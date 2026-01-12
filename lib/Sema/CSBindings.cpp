@@ -154,6 +154,8 @@ BindingSet::BindingSet(ConstraintSystem &CS, TypeVariableType *TypeVar,
 
   computeJoinsAndMeets();
   promoteBindings();
+  if (IsConflicting)
+    setConflictedBindings();
 
   ASSERT(!IsDirty);
 }
@@ -1560,16 +1562,77 @@ void BindingSet::finalizeUnresolvedMemberChainResult() {
 }
 
 void BindingSet::markConflicting(ConflictReason reason) {
+  // TEMP DEBUG: remove before committing.
+  //if (!IsConflicting)
+  //   llvm::errs() << "DBG markConflicting: tv=T" << TypeVar->getImpl().getID()
+  //  << " inSalvageMode=" << CS.inSalvageMode() << "\n";
+  //this->dump(llvm::errs(), 0);
+  //                << " Info.Bindings=" << Info.Bindings.size() << "\n";
   IsConflicting = true;
-  if (CS.inSalvageMode())
-    for (auto binding : Info.Bindings) {
-      auto *locator = binding.getLocator();
-      CS.recordConflictedType(TypeVar, binding.BindingType->getCanonicalType(),
-                              locator, reason);
+  ReasonForConflict = reason;
+}
+
+/// Which side of a conversion \p binding of \p typeVar is on.
+static ConflictRole getConflictRole(ConstraintSystem &cs,
+                                    TypeVariableType *typeVar,
+                                    const PotentialBinding &binding) {
+  switch (binding.Kind) {
+  case AllowedBindingKind::Supertypes:
+    return ConflictRole::From;
+  case AllowedBindingKind::Subtypes:
+    return ConflictRole::To;
+  case AllowedBindingKind::Fallback:
+    return ConflictRole::Unknown;
+  case AllowedBindingKind::Exact:
+    break;
+  }
+
+  // A binding promoted to exact keeps the direction of its source constraint.
+  if (auto *constraint = dyn_cast<Constraint *>(binding.BindingSource)) {
+    switch (constraint->getKind()) {
+    case ConstraintKind::Subtype:
+    case ConstraintKind::Conversion:
+    case ConstraintKind::ArgumentConversion:
+    case ConstraintKind::OperatorArgumentConversion: {
+      auto *self = cs.getRepresentative(binding.Originator ? binding.Originator
+                                                           : typeVar);
+      auto isSelf = [&](Type type) {
+        auto *other = type->getAs<TypeVariableType>();
+        return other && cs.getRepresentative(other) == self;
+      };
+      if (isSelf(constraint->getFirstType()))
+        return ConflictRole::To;
+      if (isSelf(constraint->getSecondType()))
+        return ConflictRole::From;
+      break;
     }
+    default:
+      break;
+    }
+  }
+
+  return getConflictRoleForLocator(binding.getLocator());
+}
+
+// Will only be called when BindingSet is conflicted
+void BindingSet::setConflictedBindings() {
+  ASSERT(IsConflicting);
+  if (CS.inSalvageMode())
+    for (const auto &binding : Bindings) {
+      // The hole from an earlier call is not a conflicted type.
+      if (binding.BindingType->is<HoleType>())
+        continue;
+      auto *locator = binding.getLocator();
+      CS.recordConflictedType(
+          TypeVar, binding.BindingType, locator, ReasonForConflict,
+          binding.Kind, getConflictRole(CS, TypeVar, binding),
+          getAsExpr<LiteralExpr>(simplifyLocatorToAnchor(locator)));
+    }
+
   Bindings.clear();
   Bindings.emplace_back(
       PotentialBinding::forHole(TypeVar, TypeVar->getImpl().getLocator()));
+
 }
 
 /// Decide if the new binding subsumes the existing binding, or vice versa.
@@ -1607,6 +1670,23 @@ BindingSet::subsumeBinding(const PotentialBinding &binding,
   LLVM_DEBUG(llvm::dbgs() << str << ": "                                       \
                               << existing.BindingType.getString() << " vs "    \
                               << binding.BindingType.getString() << "\n");
+
+  //Consider whether this is true outside of salvage
+  if (CS.inSalvageMode()) {
+    // (hole, no hole)
+    if (existing.BindingType->hasHole() &&
+        !binding.BindingType->hasHole()) {
+      // Existing hole signals an error
+      // Todo: add binding to something for diagnostics?
+      return SubsumeBindingResult::ExistingIsBetter();
+    }
+    // (no hole, hole)
+    if (!existing.BindingType->hasHole() &&
+        binding.BindingType->hasHole()) {
+      // A new hole signals an error
+      return SubsumeBindingResult::NewIsBetter();
+    }
+  }
 
   // (Exact, Exact)
   if (existing.Kind == AllowedBindingKind::Exact &&
@@ -1762,7 +1842,7 @@ BindingSet::subsumeBinding(const PotentialBinding &binding,
     // FIXME: Remove the rest.
     // Consider putting the should attempt fixes out of the if
     if (!CS.getASTContext().TypeCheckerOpts.SolverEnablePromoteSupertypes ||
-        CS.shouldAttemptFixes()) {
+        CS.inSalvageMode()) {
       if (binding.BindingType->isEqual(existing.BindingType))
         return SubsumeBindingResult::NewIsBetter();
 
@@ -1936,7 +2016,7 @@ void BindingSet::reduceBinding(PotentialBinding &binding) {
     auto type = binding.BindingType->getWithoutSpecifierType();
     bool conforms = llvm::all_of(Protocols,
         [&](ProtocolDecl *proto) -> bool {
-          return !CS.lookupConformance(type, proto).isInvalid();
+          return CS.CC.checkProtocolOrLiteralConformance(type, proto);
         });
     if (!conforms) {
       // Our partial solution so far is contradictory. Promote this
@@ -2144,6 +2224,10 @@ void BindingSet::addBinding(PotentialBinding binding) {
     }
   }
 
+  // No binding can make a conflicting set less conflicted.
+  if (IsConflicting && !CS.inSalvageMode())
+    return;
+
   reduceBinding(binding);
 
   auto existing = Bindings.begin();
@@ -2152,12 +2236,10 @@ void BindingSet::addBinding(PotentialBinding binding) {
     switch (result.kind) {
     case SubsumeBindingResult::BindingResultKind::Conflict:
       markConflicting(result.reason);
-
-      // Promote the new binding to exact and drop everything else.
-      binding.Kind = AllowedBindingKind::Exact;
-
-      Bindings.clear();
-      existing = Bindings.end();  // Exit the loop.
+      if (!CS.inSalvageMode())
+        return;
+      // Keep both bindings to record the full conflict.
+      ++existing;
       break;
     case SubsumeBindingResult::BindingResultKind::ExistingIsBetter:
       // Drop the new binding.
@@ -2856,6 +2938,11 @@ const BindingSet *ConstraintSystem::determineBestBindings() {
     bindings.inferTransitiveSupertypeBindings();
     bindings.determineLiteralCoverage();
 
+    // The passes above can find a conflict after construction.
+    // TODO: Revisit when the transitive passes change.
+    if (bindings.isConflicting() && bindings.isDirty())
+      bindings.setConflictedBindings();
+
 #if EXPENSIVE_CHECK
     if (!bindings.isDirty() && saved != bindings) {
       ABORT([&](auto &out) {
@@ -3228,6 +3315,11 @@ BindingSet ConstraintSystem::getBindingsFor(TypeVariableType *typeVar) {
   bindings.finalizeUnresolvedMemberChainResult();
   bindings.determineLiteralCoverage();
   bindings.coalesceIntegerAndFloatLiteralRequirements();
+
+  // The passes above can find a conflict after construction.
+  // TODO: Revisit when the transitive passes change.
+  if (bindings.isConflicting() && bindings.isDirty())
+    bindings.setConflictedBindings();
 
   return bindings;
 }
@@ -3690,6 +3782,24 @@ PotentialBindings::inferFromRelational(Constraint *constraint) {
         isToVoidTypeVar(TypeVar, &CS)) {
       kind = AllowedBindingKind::Fallback;
     }
+  }
+
+  // Void passed on from a closure result is the implied-result conversion,
+  // not a lower bound.
+  if (kind == AllowedBindingKind::Supertypes && type->isVoid()) {
+    if (auto *resultTV =
+            constraint->getFirstType()->getAs<TypeVariableType>()) {
+      if (isToVoidTypeVar(resultTV, &CS))
+        kind = AllowedBindingKind::Fallback;
+    }
+  }
+
+  // Likewise, an uninhabited type converts to any implied result, so
+  // produce a Fallback binding rather than a supertype bound.
+  if (kind == AllowedBindingKind::Supertypes && type->isUninhabited()) {
+    auto conRKind = CS.getImpliedResultConversionKind(constraint->getLocator());
+    if (conRKind != ConstraintSystem::ImpliedResultConversionKind::None)
+      kind = AllowedBindingKind::Fallback;
   }
 
   return PotentialBinding{type, kind, constraint};

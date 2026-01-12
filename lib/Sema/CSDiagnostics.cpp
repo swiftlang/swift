@@ -1023,6 +1023,8 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
 
     case ConstraintLocator::ContextualType: {
       auto purpose = getContextualTypePurpose();
+      if (purpose == CTP_Unused)
+        return false;
       assert(purpose != CTP_Unused);
 
       if (diagnoseThrowsTypeMismatch())
@@ -3998,7 +4000,7 @@ bool NonClassTypeToAnyObjectConversionFailure::diagnoseAsError() {
   if (locator->isLastElement<LocatorPathElt::ApplyArgToParam>()) {
     std::optional<ArgumentMismatchFailure> failure =
         ArgumentMismatchFailure::create(getSolution(), fromType, toType,
-                                        locator);
+                                        fromType, toType, locator);
     if (!failure)
       return false;
     return failure.value().diagnoseAsError();
@@ -4043,7 +4045,8 @@ bool NonClassTypeToAnyObjectConversionFailure::diagnoseAsNote() {
   if (locator->isLastElement<LocatorPathElt::ApplyArgToParam>()) {
     std::optional<ArgumentMismatchFailure> failure =
         ArgumentMismatchFailure::create(getSolution(), getFromType(),
-                                        getToType(), getLocator());
+                                        getToType(), getOriginalFromType(),
+                                        getOriginalToType(), getLocator());
     if (!failure)
       return false;
     return failure.value().diagnoseAsNote();
@@ -4132,6 +4135,7 @@ bool MissingCallFailure::diagnoseAsError() {
       if (MissingArgumentsFailure::isMisplacedMissingArgument(getSolution(), locator)) {
         std::optional<ArgumentMismatchFailure> failure =
             ArgumentMismatchFailure::create(getSolution(), fnType,
+                                            fnType->getResult(), fnType,
                                             fnType->getResult(), locator);
         if (!failure)
           return false;
@@ -7965,15 +7969,15 @@ ArgumentMismatchFailure::buildInfo(const Solution &solution,
   return info;
 }
 
-std::optional<ArgumentMismatchFailure>
-ArgumentMismatchFailure::create(const Solution &solution, Type argType,
-                                Type paramType, ConstraintLocator *locator,
-                                FixBehavior fixBehavior) {
+std::optional<ArgumentMismatchFailure> ArgumentMismatchFailure::create(
+    const Solution &solution, Type argType, Type paramType, Type rawArgType,
+    Type rawParamType, ConstraintLocator *locator, FixBehavior fixBehavior) {
   auto info = buildInfo(solution, locator);
   if (!info)
     return std::nullopt;
-  return ArgumentMismatchFailure(solution, argType, paramType, locator,
-                                 info.value(), fixBehavior);
+  return ArgumentMismatchFailure(solution, argType, paramType, rawArgType,
+                                 rawParamType, locator, info.value(),
+                                 fixBehavior);
 }
 
 bool ArgumentMismatchFailure::diagnoseAsError() {
@@ -10277,4 +10281,318 @@ bool NonClassBaseInDynamicMemberLookup::diagnoseAsError() {
   }
 
   return true;
+}
+
+/// Joins \p items as "a", "a and b" or "a, b, and c".
+static void printJoinedList(llvm::raw_ostream &OS,
+                            ArrayRef<std::string> items) {
+  if (items.size() == 2) {
+    OS << items.front() << " and " << items.back();
+    return;
+  }
+  interleave(
+      items.drop_back(), [&](const std::string &item) { OS << item; },
+      [&] { OS << ", "; });
+  if (items.size() > 1)
+    OS << ", and ";
+  OS << items.back();
+}
+
+auto AmbiguousConstraintFailure::groupUsesByType() -> SmallVector<UseGroup, 2> {
+  SmallVector<UseGroup, 2> groups;
+  for (const auto &use : Uses) {
+    auto type = resolveType(use.type);
+    auto group = llvm::find_if(groups, [&](const UseGroup &existing) {
+      return existing.first->isEqual(type);
+    });
+    if (group == groups.end())
+      groups.push_back({type, {&use}});
+    else
+      group->second.push_back(&use);
+  }
+  return groups;
+}
+
+std::string
+AmbiguousConstraintFailure::describeGroup(const UseGroup &group,
+                                          ArrayRef<Type> allTypes) const {
+  std::string text;
+  llvm::raw_string_ostream OS(text);
+  printTypeForConflict(group.first, allTypes, OS);
+  OS << (group.second.size() == 1 ? " as argument " : " as arguments ");
+  SmallVector<std::string, 2> positions;
+  for (auto *use : group.second)
+    positions.push_back("#" + std::to_string(use->argIdx + 1));
+  printJoinedList(OS, positions);
+  return text;
+}
+
+std::string AmbiguousConstraintFailure::describeAcrossCalls(
+    ArrayRef<UseGroup> groups, ArrayRef<Type> allTypes) const {
+  auto callAnchor = getRawAnchor();
+  auto isHere = [&](const ConflictingUse *use) {
+    return use->locator->getAnchor() == callAnchor;
+  };
+
+  SmallVector<ASTNode, 2> calls;
+  for (const auto &use : Uses) {
+    if (!llvm::is_contained(calls, use.locator->getAnchor()))
+      calls.push_back(use.locator->getAnchor());
+  }
+
+  auto typeText = [&](Type type) {
+    std::string text;
+    llvm::raw_string_ostream OS(text);
+    printTypeForConflict(type, allTypes, OS);
+    return text;
+  };
+
+  std::string text;
+  llvm::raw_string_ostream OS(text);
+
+  if (calls.size() == 2) {
+    SmallVector<std::string, 2> hereItems, elsewhereItems;
+    for (const auto &group : groups) {
+      for (bool here : {true, false}) {
+        SmallVector<std::string, 2> positions;
+        for (auto *use : group.second) {
+          if (isHere(use) == here)
+            positions.push_back("#" + std::to_string(use->argIdx + 1));
+        }
+        if (positions.empty())
+          continue;
+        std::string item;
+        llvm::raw_string_ostream IS(item);
+        IS << typeText(group.first)
+           << (positions.size() == 1 ? " at argument " : " at arguments ");
+        printJoinedList(IS, positions);
+        IS << (here ? " here" : " at another call site");
+        (here ? hereItems : elsewhereItems).push_back(item);
+      }
+    }
+    hereItems.append(elsewhereItems.begin(), elsewhereItems.end());
+    interleave(
+        hereItems, [&](const std::string &item) { OS << item; },
+        [&] { OS << ", "; });
+    return text;
+  }
+
+  SmallVector<std::string, 2> hereTypes, otherTypes;
+  for (const auto &group : groups) {
+    if (llvm::any_of(group.second, isHere))
+      hereTypes.push_back(typeText(group.first));
+    if (!llvm::all_of(group.second, isHere))
+      otherTypes.push_back(typeText(group.first));
+  }
+  interleave(
+      hereTypes, [&](const std::string &item) { OS << item; },
+      [&] { OS << ", "; });
+  OS << " at this call vs ";
+  interleave(
+      otherTypes, [&](const std::string &item) { OS << item; },
+      [&] { OS << ", "; });
+  OS << " at others";
+  return text;
+}
+
+bool AmbiguousConstraintFailure::diagnoseAsError() {
+  auto groups = groupUsesByType();
+  if (groups.size() < 2)
+    return false;
+
+  SmallVector<Type, 2> allTypes;
+  for (const auto &group : groups)
+    allTypes.push_back(group.first);
+
+  auto callAnchor = getRawAnchor();
+  bool atOneCall = llvm::all_of(Uses, [&](const ConflictingUse &use) {
+    return use.locator->getAnchor() == callAnchor;
+  });
+
+  auto *genericParam = ConflictedGeneralType->getAs<GenericTypeParamType>();
+  bool namesGenericParam = genericParam && genericParam->getDecl() &&
+                           !genericParam->getDecl()->isImplicit();
+
+  bool allArguments = llvm::all_of(Uses, [](const ConflictingUse &use) {
+    return use.kind == ConflictingUse::Kind::Argument;
+  });
+  if (!allArguments)
+    return diagnoseMixedUses(groups, allTypes,
+                             namesGenericParam ? genericParam : nullptr);
+
+  llvm::SmallString<64> list;
+  llvm::raw_svector_ostream OS(list);
+  if (!atOneCall) {
+    OS << describeAcrossCalls(groups, allTypes);
+  } else {
+    SmallVector<std::string, 2> descriptions;
+    for (const auto &group : groups)
+      descriptions.push_back(describeGroup(group, allTypes));
+    if (namesGenericParam)
+      interleave(
+          descriptions, [&](const std::string &item) { OS << item; },
+          [&] { OS << " vs. "; });
+    else
+      printJoinedList(OS, descriptions);
+  }
+
+  if (namesGenericParam)
+    emitDiagnostic(diag::conflicting_types_for_generic_parameter, genericParam,
+                   OS.str());
+  else
+    emitDiagnostic(groups.size() == 2
+                       ? diag::cannot_convert_conflicting_types
+                       : diag::cannot_convert_among_conflicting_types,
+                   OS.str());
+
+  // A note at each argument of another call.
+  for (const auto &use : Uses) {
+    if (use.locator->getAnchor() == callAnchor)
+      continue;
+    emitDiagnosticAt(
+        constraints::getLoc(simplifyLocatorToAnchor(use.locator)),
+        diag::conflicting_type_at_another_call_site, resolveType(use.type),
+        use.argIdx + 1);
+  }
+  return true;
+}
+
+/// The phrase for a branch use, e.g. `from the 'then' branch`.
+static void printBranchPhrase(llvm::raw_ostream &OS,
+                              const ConflictingUse &use) {
+  switch (use.kind) {
+  case ConflictingUse::Kind::Argument:
+    llvm_unreachable("not a branch");
+  case ConflictingUse::Kind::TernaryBranch:
+    OS << (use.thenBranch ? "from the 'then' branch" : "from the 'else' branch");
+    break;
+  case ConflictingUse::Kind::IfBranch:
+    OS << "from branch #" << use.branchIdx + 1 << " of the 'if'";
+    break;
+  case ConflictingUse::Kind::SwitchBranch:
+    OS << "from case #" << use.branchIdx + 1 << " of the 'switch'";
+    break;
+  }
+}
+
+/// The %select index and number for \p use in conflicting_type_use.
+static std::pair<unsigned, unsigned>
+getUseNoteArgs(const ConflictingUse &use) {
+  switch (use.kind) {
+  case ConflictingUse::Kind::Argument:
+    return {0, use.argIdx + 1};
+  case ConflictingUse::Kind::TernaryBranch:
+    return {use.thenBranch ? 1u : 2u, 0};
+  case ConflictingUse::Kind::IfBranch:
+    return {3, use.branchIdx + 1};
+  case ConflictingUse::Kind::SwitchBranch:
+    return {4, use.branchIdx + 1};
+  }
+  llvm_unreachable("covered switch");
+}
+
+bool AmbiguousConstraintFailure::diagnoseMixedUses(
+    ArrayRef<UseGroup> groups, ArrayRef<Type> allTypes,
+    GenericTypeParamType *namedParam) {
+  auto &SM = getASTContext().SourceMgr;
+  SmallVector<const ConflictingUse *, 4> ordered;
+  for (const auto &use : Uses)
+    ordered.push_back(&use);
+  llvm::sort(ordered, [&](const ConflictingUse *lhs, const ConflictingUse *rhs) {
+    return SM.isBeforeInBuffer(getConflictingUseLoc(*lhs),
+                               getConflictingUseLoc(*rhs));
+  });
+
+  auto *first = ordered.front();
+  auto isArgumentOf = [](const ConflictingUse *use, ASTNode call) {
+    return use->kind == ConflictingUse::Kind::Argument &&
+           use->locator->getAnchor() == call;
+  };
+  // Arguments of the first use's call belong to it.
+  auto belongsToFirst = [&](const ConflictingUse *use) {
+    return use == first ||
+           (first->kind == ConflictingUse::Kind::Argument &&
+            isArgumentOf(use, first->locator->getAnchor()));
+  };
+
+  // One entry per use; arguments of one call with the same type share one.
+  struct Entry {
+    Type type;
+    const ConflictingUse *use;
+    SmallVector<unsigned, 2> argNumbers;
+  };
+  SmallVector<Entry, 4> entries;
+  for (auto *use : ordered) {
+    auto type = resolveType(use->type);
+    if (use->kind == ConflictingUse::Kind::Argument) {
+      auto existing = llvm::find_if(entries, [&](const Entry &entry) {
+        return isArgumentOf(entry.use, use->locator->getAnchor()) &&
+               entry.type->isEqual(type);
+      });
+      if (existing != entries.end()) {
+        existing->argNumbers.push_back(use->argIdx + 1);
+        continue;
+      }
+      entries.push_back({type, use, {use->argIdx + 1}});
+      continue;
+    }
+    entries.push_back({type, use, {}});
+  }
+
+  SmallVector<std::string, 4> descriptions;
+  for (const auto &entry : entries) {
+    std::string text;
+    llvm::raw_string_ostream OS(text);
+    printTypeForConflict(entry.type, allTypes, OS);
+    if (entry.use->kind == ConflictingUse::Kind::Argument) {
+      OS << (entry.argNumbers.size() == 1 ? " as argument " : " as arguments ");
+      SmallVector<std::string, 2> positions;
+      for (auto number : entry.argNumbers)
+        positions.push_back("#" + std::to_string(number));
+      printJoinedList(OS, positions);
+    } else {
+      OS << ' ';
+      printBranchPhrase(OS, *entry.use);
+    }
+    descriptions.push_back(text);
+  }
+
+  llvm::SmallString<64> list;
+  llvm::raw_svector_ostream OS(list);
+  auto loc = getConflictingUseLoc(*first);
+  if (namedParam) {
+    interleave(
+        descriptions, [&](const std::string &item) { OS << item; },
+        [&] { OS << " vs. "; });
+    emitDiagnosticAt(loc, diag::conflicting_types_for_generic_parameter,
+                     namedParam, OS.str());
+  } else {
+    printJoinedList(OS, descriptions);
+    emitDiagnosticAt(loc,
+                     groups.size() == 2
+                         ? diag::cannot_convert_conflicting_types
+                         : diag::cannot_convert_among_conflicting_types,
+                     OS.str());
+  }
+
+  for (auto *use : ordered) {
+    if (belongsToFirst(use))
+      continue;
+    auto [select, number] = getUseNoteArgs(*use);
+    emitDiagnosticAt(getConflictingUseLoc(*use),
+                     diag::conflicting_type_use, resolveType(use->type),
+                     select, number);
+  }
+  return true;
+}
+
+bool AmbiguousConstraintFailure::diagnoseForAmbiguity(
+    ConstraintFix::CommonFixesArray commonFixes) {
+  // TODO: Expand this to compare the conflicting types across solutions.
+  for (const auto &entry : commonFixes) {
+    auto *fix = entry.second->getAs<AmbiguousConstraintFix>();
+    if (!fix || fix->getUses().size() != Uses.size())
+      return false;
+  }
+  return diagnose();
 }

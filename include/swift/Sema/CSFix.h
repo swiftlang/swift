@@ -523,6 +523,10 @@ enum class FixKind : uint8_t {
   /// execution semantics, such as going from at-most-once to a regular
   /// function type.
   ExecutionSemanticsMismatch,
+
+  /// Several uses give conflicting types to one type, e.g. two arguments
+  /// for the same generic parameter.
+  AmbiguousConstraint,
 };
 
 enum class FixImpact : unsigned {
@@ -4209,6 +4213,67 @@ public:
 
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::ExecutionSemanticsMismatch;
+  }
+};
+
+/// One conflicting type tried for a conflicted type, and where.
+struct ConflictingUse {
+  enum class Kind {
+    Argument,
+    TernaryBranch,
+    IfBranch,
+    SwitchBranch,
+  };
+  Kind kind;
+  Type type;
+  ConstraintLocator *locator;
+  /// The argument's index, for Kind::Argument.
+  unsigned argIdx = 0;
+  /// The result's index, for Kind::IfBranch and Kind::SwitchBranch.
+  unsigned branchIdx = 0;
+  /// Whether this is the 'then' branch, for Kind::TernaryBranch.
+  bool thenBranch = false;
+};
+
+/// Several uses give conflicting types to one type, e.g. two arguments for
+/// the same generic parameter.
+class AmbiguousConstraintFix final
+    : public ConstraintFix,
+      private llvm::TrailingObjects<AmbiguousConstraintFix, ConflictingUse> {
+  friend TrailingObjects;
+
+  Type ConflictedGeneralType;
+  unsigned NumUses;
+
+  AmbiguousConstraintFix(ConstraintSystem &cs, Type conflictedGeneralType,
+                         ArrayRef<ConflictingUse> uses,
+                         ConstraintLocator *locator)
+      : ConstraintFix(cs, FixKind::AmbiguousConstraint, locator),
+        ConflictedGeneralType(conflictedGeneralType), NumUses(uses.size()) {
+    std::uninitialized_copy(uses.begin(), uses.end(),
+                            getTrailingObjects(NumUses).begin());
+  }
+
+public:
+  std::string getName() const override { return "conflicting types"; }
+
+  Type getConflictedGeneralType() const { return ConflictedGeneralType; }
+
+  ArrayRef<ConflictingUse> getUses() const {
+    return getTrailingObjects(NumUses);
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override;
+
+  static AmbiguousConstraintFix *create(ConstraintSystem &cs,
+                                        Type conflictedGeneralType,
+                                        ArrayRef<ConflictingUse> uses,
+                                        ConstraintLocator *locator);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() == FixKind::AmbiguousConstraint;
   }
 };
 

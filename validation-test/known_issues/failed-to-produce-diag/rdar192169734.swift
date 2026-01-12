@@ -8,5 +8,5 @@ struct S {
 }
 
 func f(_ s: S?) {
-  g(s?.id) // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  g(s?.id) // expected-error {{cannot convert value of type 'Int?' to expected argument type '(any Error)?'}}
 }

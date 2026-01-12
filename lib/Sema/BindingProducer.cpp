@@ -181,6 +181,8 @@ TypeVarBindingProducer::TypeVarBindingProducer(
   }
 
   // Infer defaults based on "uncovered" literal protocol requirements.
+  // TODO: Consider skipping these for a conflicted set too, as with the
+  // defaults below.
   for (const auto &literal : bindings.Literals) {
     if (!literal.viableAsBinding())
       continue;
@@ -194,8 +196,12 @@ TypeVarBindingProducer::TypeVarBindingProducer(
                 literal.getSource()});
   }
 
-  for (auto *constraint : bindings.Defaults) {
-    DelayedDefaults.push_back(adjustBinding(getDefaultBinding(constraint)));
+  // A conflicted set is known to be invalid and defaults should not be
+  // used in place of the hole.
+  if (!bindings.isConflicting()) {
+    for (auto *constraint : bindings.Defaults) {
+      DelayedDefaults.push_back(adjustBinding(getDefaultBinding(constraint)));
+    }
   }
 
   // If there are no bindings to attempt let's add defaults
@@ -450,6 +456,15 @@ TypeVariableBinding::fixForHole(ConstraintSystem &cs) const {
       return std::nullopt;
   }
 
+  // A hole from a conflicting binding set could mean that the types
+  // couldn't be converted as needed, or that it needs to be repaired
+  // in repairFailure. Trying a fix with what we know now
+  if (cs.hasConflictingBindings(TypeVar)) {
+    if (auto *fix = cs.fixForConflictHole(TypeVar))
+      return std::make_pair(fix, FixImpact::Mismatch);
+    return std::nullopt;
+  }
+
   auto defaultImpact = FixImpact::Mismatch;
 
   if (auto *GP = TypeVar->getImpl().getGenericParameter()) {
@@ -690,8 +705,10 @@ bool TypeVariableBinding::attempt(ConstraintSystem &cs) const {
       return false;
     
     // Reflect in the score that this type variable couldn't be
-    // resolved and had to be bound to a hole type.
-    cs.increaseScore(SK_Hole, srcLocator);
+    // resolved and had to be bound to a hole type. A conflict hole
+    // isn't scored as a hole.
+    if (!cs.hasConflictingBindings(TypeVar))
+      cs.increaseScore(SK_Hole, srcLocator);
 
     if (auto fix = fixForHole(cs)) {
       if (cs.recordFix(/*fix=*/fix->first, /*impact=*/fix->second))

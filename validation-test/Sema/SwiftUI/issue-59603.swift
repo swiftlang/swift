@@ -85,9 +85,9 @@ struct ReceiptView: View {
     Button(action: {}, label: { Text("Receipt") })
       .buttonStyle(
         RoundedButtonStyleBuilder()
-          // expected-error@+1{{cannot convert value of type 'LinearGradient' to expected argument type 'Color'}}
+          // expected-error@+1{{conflicting types for generic parameter 'Background' ('LinearGradient' at argument #1 here, 'Color' at argument #1 at another call site)}}
           .color(LinearGradient(colors: [.red, .blue], startPoint: .top, endPoint: .bottom), for: .normal)
-          .color(Color.green, for: .highlighted)
+          .color(Color.green, for: .highlighted) // expected-note {{'Color' at argument #1 at another call site}}
           .build()
       )
   }

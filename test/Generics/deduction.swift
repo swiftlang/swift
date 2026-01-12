@@ -315,7 +315,7 @@ do {
 
     for i in min(1,2) { // expected-error{{for-in loop requires 'Int' to conform to 'Sequence'}}
     }
-    let j = min(Int(3), Float(2.5)) // expected-error{{cannot convert value of type 'Int' to expected argument type 'Float'}}
+    let j = min(Int(3), Float(2.5)) // expected-error{{cannot convert between 'Int' as argument #1 and 'Float' as argument #2}}
     let k = min(A(), A()) // expected-error{{global function 'min' requires that 'A' conform to 'Comparable'}}
     let oi : Int? = 5
     let l = min(3, oi) // expected-error {{value of optional type 'Int?' must be unwrapped to a value of type 'Int'}}

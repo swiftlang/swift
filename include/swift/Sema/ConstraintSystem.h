@@ -352,6 +352,14 @@ template <typename T = Stmt> T *castToStmt(ASTNode node) {
 SourceLoc getLoc(ASTNode node);
 SourceRange getSourceRange(ASTNode node);
 
+/// The side of a conversion that a conflicted type at \p locator is on,
+/// judged from the locator alone.
+ConflictRole getConflictRoleForLocator(ConstraintLocator *locator);
+
+/// The location of the subexpression \p use stands for: the argument or the
+/// branch's result.
+SourceLoc getConflictingUseLoc(const ConflictingUse &use);
+
 /// The result of comparing two constraint systems that are a solutions
 /// to the given set of constraints.
 enum class SolutionCompareResult {
@@ -2092,7 +2100,62 @@ public:
                  PreparedOverloadBuilder *preparedOverload = nullptr);
 
   void recordConflictedType(TypeVariableType *root, Type conflict,
-                            ConstraintLocator *loc, ConflictReason reason);
+                            ConstraintLocator *loc, ConflictReason reason,
+                            inference::AllowedBindingKind kind,
+                            ConflictRole role, LiteralExpr *literal = nullptr);
+
+  /// Returns a fix at the use site of the conflicting binding, or nullptr if
+  /// that use site isn't handled yet.
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar, Type otherType,
+                                    bool useIsFrom,
+                                    ConstraintLocator *locator);
+
+  /// A fix for uses that give \p typeVar conflicting types: arguments at one
+  /// call or several, and branches of ternary, 'if' and 'switch' expressions.
+  /// It is anchored at the use that occurs first in source. Returns nullptr
+  /// if fewer than two uses do.
+  ConstraintFix *fixForConflictingUses(TypeVariableType *typeVar);
+
+  struct ConflictMismatch {
+    Type fromType;
+    Type toType;
+    ConstraintLocator *otherLoc;
+    /// The other type has the use's role too: fromType is the use's type
+    /// and toType the disagreeing one.
+    bool sameRole = false;
+    /// Another use of the same role has a different type.
+    bool sameRoleDisagrees = false;
+  };
+
+  /// Pairs \p useType with the one conflicted type of the opposite role,
+  /// or with the one disagreeing type of its own role if there is none.
+  /// A non-null \p anchor limits candidates to that anchor.
+  std::optional<ConflictMismatch>
+  selectConflictMismatch(TypeVariableType *typeVar, ConstraintLocator *useLoc,
+                         Type useType, bool useIsFrom,
+                         ASTNode anchor = ASTNode());
+
+  /// std::nullopt means repairFailures should continue as usual.
+  std::optional<bool>
+  repairConflictHole(TypeVariableType *typeVar, Type otherType, Type lhs,
+                     Type rhs, ConstraintKind matchKind,
+                     SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+                     ConstraintLocatorBuilder locator);
+
+  /// The mismatch's source is a conflicted binding at the same anchor.
+  /// Returns whether a fix was recorded.
+  bool repairContextualConflictHole(
+      TypeVariableType *typeVar, ConstraintKind matchKind,
+      SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+      ConstraintLocator *locator);
+
+  /// A fix that diagnoses the conflict for this typeVar based on the
+  /// conflicted types and information captured while resolving the conflict
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar);
+
+  /// Whether the binding set of \p typeVar is conflicting, so that a hole
+  /// bound to it comes from the conflict rather than from a lack of bindings.
+  bool hasConflictingBindings(TypeVariableType *typeVar) const;
 
   void recordPotentialHole(TypeVariableType *typeVar);
   void recordAnyTypeVarAsPotentialHole(Type type);
@@ -4585,6 +4648,12 @@ bool exprNeedsParensOutsideFollowingOperator(
     llvm::function_ref<Expr *(const Expr *)> getParent);
 
 std::string describeGenericType(ValueDecl *GP, bool includeName = false);
+
+/// Prints \p type quoted as the diagnostic engine would, with 'aka' for
+/// typealiases and qualification when another type in \p allTypes prints
+/// alike, adding what an opaque type or archetype stands for.
+void printTypeForConflict(Type type, ArrayRef<Type> allTypes,
+                          llvm::raw_ostream &OS);
 
 } // end namespace swift
 

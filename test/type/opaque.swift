@@ -631,6 +631,7 @@ do {
 
   func test() {
     Test(v1: MyV().scaled(), v2: MyV())
-    // expected-error@-1 {{cannot convert value of type 'some Proto' to expected argument type 'MyV'}}
+    // expected-error@-1:20 {{cannot convert value of type 'some Proto' to expected argument type 'MyV'}}
+    // expected-error@-2:34 {{cannot convert value of type 'MyV' to expected argument type 'some Proto'}}
   }
 }

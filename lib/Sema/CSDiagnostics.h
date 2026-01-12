@@ -650,7 +650,7 @@ private:
 /// e.g. argument/parameter, closure result, conversions etc.
 class ContextualFailure : public FailureDiagnostic {
   ContextualTypePurpose CTP;
-  Type RawFromType, RawToType;
+  Type RawFromType, RawToType, OrigFromType, OrigToType;
 
 public:
   ContextualFailure(const Solution &solution, Type lhs, Type rhs,
@@ -661,18 +661,32 @@ public:
             locator->isForContextualType()
                 ? locator->castLastElementTo<LocatorPathElt::ContextualType>()
                       .getPurpose()
-                : solution.getContextualTypePurpose(locator->getAnchor()),
-            lhs, rhs, locator, fixBehavior) {}
+                : solution.getConstraintSystem().getContextualTypePurpose(
+                      locator->getAnchor()),
+            lhs, rhs, lhs, rhs, locator, fixBehavior) {}
+
+  ContextualFailure(const Solution &solution, Type lhs, Type rhs, Type origLhs,
+                    Type origRhs, ConstraintLocator *locator,
+                    FixBehavior fixBehavior = FixBehavior::Error)
+      : ContextualFailure(
+            solution,
+            locator->isForContextualType()
+                ? locator->castLastElementTo<LocatorPathElt::ContextualType>()
+                      .getPurpose()
+                : solution.getConstraintSystem().getContextualTypePurpose(
+                      locator->getAnchor()),
+            lhs, rhs, origLhs, origRhs, locator, fixBehavior) {}
 
   ContextualFailure(const Solution &solution, ContextualTypePurpose purpose,
-                    Type lhs, Type rhs, ConstraintLocator *locator,
+                    Type lhs, Type rhs, Type origLhs, Type origRhs,
+                    ConstraintLocator *locator,
                     FixBehavior fixBehavior = FixBehavior::Error)
       : FailureDiagnostic(solution, locator, fixBehavior), CTP(purpose),
-        RawFromType(lhs), RawToType(rhs) {
+        RawFromType(origLhs), RawToType(origRhs), OrigFromType(origLhs),
+        OrigToType(origRhs) {
     assert(lhs && "Expected a valid 'from' type");
     assert(rhs && "Expected a valid 'to' type");
   }
-
   SourceLoc getLoc() const override;
 
   Type getFromType() const { return resolve(RawFromType); }
@@ -682,6 +696,10 @@ public:
   Type getRawFromType() const { return RawFromType; }
 
   Type getRawToType() const { return RawToType; }
+
+  Type getOriginalFromType() const { return OrigFromType; }
+
+  Type getOriginalToType() const { return OrigToType; }
 
   bool diagnoseAsError() override;
 
@@ -1112,7 +1130,7 @@ public:
                          ContextualTypePurpose purpose, Type lhs, Type rhs,
                          llvm::ArrayRef<unsigned> indices,
                          ConstraintLocator *locator)
-      : ContextualFailure(solution, purpose, lhs, rhs, locator),
+      : ContextualFailure(solution, purpose, lhs, rhs, lhs, rhs, locator),
         Indices(indices.begin(), indices.end()) {
     std::sort(Indices.begin(), Indices.end());
     assert(getFromType()->is<TupleType>() && getToType()->is<TupleType>());
@@ -1135,7 +1153,7 @@ public:
   FunctionTypeMismatch(const Solution &solution, ContextualTypePurpose purpose,
                        Type lhs, Type rhs, llvm::ArrayRef<unsigned> indices,
                        ConstraintLocator *locator)
-      : ContextualFailure(solution, purpose, lhs, rhs, locator),
+      : ContextualFailure(solution, purpose, lhs, rhs, lhs, rhs, locator),
         Indices(indices.begin(), indices.end()) {
     std::sort(Indices.begin(), Indices.end());
     assert(getFromType()->is<AnyFunctionType>() && getToType()->is<AnyFunctionType>());
@@ -2317,14 +2335,16 @@ public:
 /// ```
 class ArgumentMismatchFailure : public ContextualFailure {
   FunctionArgApplyInfo Info;
+  Type rawArgType;
+  Type rawParamType;
 
 protected:
   ArgumentMismatchFailure(const Solution &solution, Type argType,
-                          Type paramType, ConstraintLocator *locator,
-                          FunctionArgApplyInfo info,
+                          Type paramType, Type rawArgType, Type rawParamType,
+                          ConstraintLocator *locator, FunctionArgApplyInfo info,
                           FixBehavior fixBehavior = FixBehavior::Error)
       : ContextualFailure(solution, argType, paramType, locator, fixBehavior),
-        Info(info) {}
+        Info(info), rawArgType(rawArgType), rawParamType(rawParamType) {}
 
   static std::optional<FunctionArgApplyInfo>
   buildInfo(const Solution &solution, ConstraintLocator *locator);
@@ -2339,7 +2359,7 @@ public:
   // synthesized locators.
   static std::optional<ArgumentMismatchFailure>
   create(const Solution &solution, Type argType, Type paramType,
-         ConstraintLocator *locator,
+         Type rawArgType, Type rawParamType, ConstraintLocator *locator,
          FixBehavior fixBehavior = FixBehavior::Error);
 
   bool diagnoseAsError() override;
@@ -2525,8 +2545,8 @@ protected:
                                 Type toType,
                                 ConversionRestrictionKind conversionKind,
                                 FixBehavior fixBehavior)
-      : ArgumentMismatchFailure(solution, fromType, toType, locator, info,
-                                fixBehavior),
+      : ArgumentMismatchFailure(solution, fromType, toType, fromType, toType,
+                                locator, info, fixBehavior),
         ConversionKind(conversionKind) {}
 
 private:
@@ -2558,7 +2578,8 @@ public:
   AssignmentTypeMismatchFailure(const Solution &solution,
                                 ContextualTypePurpose context, Type srcType,
                                 Type dstType, ConstraintLocator *locator)
-      : ContextualFailure(solution, context, srcType, dstType, locator) {}
+      : ContextualFailure(solution, context, srcType, dstType, srcType, dstType,
+                          locator) {}
 
   bool diagnoseAsError() override;
   bool diagnoseAsNote() override;
@@ -3547,6 +3568,55 @@ public:
         Member(member) {}
 
   bool diagnoseAsError() override;
+};
+
+/// Diagnose uses that give conflicting types to one type, e.g.
+///
+/// \code
+/// min(Int(3), Float(2.5))
+/// \endcode
+class AmbiguousConstraintFailure final : public FailureDiagnostic {
+  using UseGroup = std::pair<Type, SmallVector<const ConflictingUse *, 2>>;
+
+  Type ConflictedGeneralType;
+  SmallVector<ConflictingUse, 4> Uses;
+
+public:
+  AmbiguousConstraintFailure(const Solution &solution,
+                             Type conflictedGeneralType,
+                             ArrayRef<ConflictingUse> uses,
+                             ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator),
+        ConflictedGeneralType(conflictedGeneralType),
+        Uses(uses.begin(), uses.end()) {}
+
+  bool diagnoseAsError() override;
+  bool diagnoseAsNote() override { return false; }
+
+  /// Diagnose the same conflict found in several solutions.
+  bool diagnoseForAmbiguity(ConstraintFix::CommonFixesArray commonFixes);
+
+private:
+  /// The uses' distinct types, each with its uses in order.
+  SmallVector<UseGroup, 2> groupUsesByType();
+
+  /// Text like `'Int' as arguments #1 and #3`; \p allTypes are every group's
+  /// type, so that types printing alike are qualified.
+  std::string describeGroup(const UseGroup &group,
+                            ArrayRef<Type> allTypes) const;
+
+  /// The list for uses at several calls, e.g. `'A' at argument #1 here, 'B'
+  /// at argument #1 at another call site`, or `'A' at this call vs 'B', 'C'
+  /// at others` for more than two calls.
+  std::string describeAcrossCalls(ArrayRef<UseGroup> groups,
+                                  ArrayRef<Type> allTypes) const;
+
+  /// Diagnose uses of several kinds, e.g. arguments and branches: the error
+  /// at the use that occurs first, a note at every other use except
+  /// arguments of the same call. \p namedParam is the generic parameter the
+  /// message names, if any.
+  bool diagnoseMixedUses(ArrayRef<UseGroup> groups, ArrayRef<Type> allTypes,
+                         GenericTypeParamType *namedParam);
 };
 
 } // end namespace constraints

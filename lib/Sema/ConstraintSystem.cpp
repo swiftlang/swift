@@ -2107,6 +2107,25 @@ SolutionResult ConstraintSystem::salvage() {
     if (isTooComplex(viable))
       return SolutionResult::forTooComplex(getTooComplexRange());
 
+    // TEMP DEBUG: remove before committing.
+    // for(auto &v : viable) {
+    //   if (!v.ambiguousBindings.conflictMap.empty())
+    //     llvm::errs() << "solution has conflicted types " << v.ambiguousBindings.conflictMap.size() << "\n";
+    // }
+    // if (viable.empty() && !ambiguousBindings.conflictMap.empty()) {
+    //   llvm::errs() << "constraint system has conflicted types " << ambiguousBindings.conflictMap.size() << " and any fixes " << ambiguousBindings.inScopeCFixes.size() << "\n";
+    //   ambiguousBindings.print(llvm::errs());
+    //   for (auto &entry : ambiguousBindings.inScopeCFixes) {
+    //     llvm::errs() << "$T" << entry.first->getImpl().getID()
+    //                  << " has in-scope fixes:\n";
+    //     for (auto *cfix : entry.second) {
+    //       llvm::errs() << "  ";
+    //       cfix->print(llvm::errs());
+    //       llvm::errs() << "\n";
+    //     }
+    //   }
+    // }
+
     // Before removing any "fixed" solutions, let's check
     // if ambiguity is caused by fixes and diagnose if possible.
     if (diagnoseAmbiguityWithFixes(viable))
@@ -2301,6 +2320,38 @@ std::string swift::describeGenericType(ValueDecl *GP, bool includeName) {
   return OS.str().str();
 }
 
+void swift::printTypeForConflict(Type type, ArrayRef<Type> allTypes,
+                                 llvm::raw_ostream &OS) {
+  if (auto *opaque = type->getAs<OpaqueTypeArchetypeType>()) {
+    auto *decl = opaque->getDecl()->getNamingDecl();
+    OS << "'" << type << "' (result type of '"
+       << decl->getBaseName().userFacingName() << "')";
+    return;
+  }
+
+  // The engine prints a pack as its bare element list; keep 'Pack{...}'.
+  if (type->is<PackType>()) {
+    OS << "'" << type << "'";
+    return;
+  }
+
+  SmallVector<DiagnosticArgument, 4> args{type};
+  for (auto other : allTypes)
+    args.push_back(other);
+  DiagnosticEngine::formatDiagnosticText(OS, "%0", args);
+
+  if (auto archetype = type->getAs<ArchetypeType>()) {
+    auto interfaceType = archetype->getInterfaceType();
+    ValueDecl *decl = nullptr;
+    if (auto *GTPT = interfaceType->getAs<GenericTypeParamType>())
+      decl = GTPT->getDecl();
+    else if (auto *DMT = interfaceType->getAs<DependentMemberType>())
+      decl = DMT->getAssocType();
+    if (decl)
+      OS << " (" << describeGenericType(decl) << ")";
+  }
+}
+
 /// Special handling of conflicts associated with generic arguments.
 ///
 /// func foo<T>(_: T, _: T) {}
@@ -2405,18 +2456,6 @@ static bool diagnoseConflictingGenericArguments(ConstraintSystem &cs,
       conflicts[GP].append(arguments.begin(), arguments.end());
   }
 
-  auto getGenericTypeDecl = [&](ArchetypeType *archetype) -> ValueDecl * {
-    auto type = archetype->getInterfaceType();
-
-    if (auto *GTPT = type->getAs<GenericTypeParamType>())
-      return GTPT->getDecl();
-
-    if (auto *DMT = type->getAs<DependentMemberType>())
-      return DMT->getAssocType();
-
-    return nullptr;
-  };
-
   bool diagnosed = false;
   for (auto &conflict : conflicts) {
     SourceLoc loc;
@@ -2437,19 +2476,7 @@ static bool diagnoseConflictingGenericArguments(ConstraintSystem &cs,
     interleave(
         conflictingArguments,
         [&](Type argType) {
-          OS << "'" << argType << "'";
-
-          if (auto *opaque = argType->getAs<OpaqueTypeArchetypeType>()) {
-            auto *decl = opaque->getDecl()->getNamingDecl();
-            OS << " (result type of '" << decl->getBaseName().userFacingName()
-               << "')";
-            return;
-          }
-
-          if (auto archetype = argType->getAs<ArchetypeType>()) {
-            if (auto *GTD = getGenericTypeDecl(archetype))
-              OS << " (" << describeGenericType(GTD) << ")";
-          }
+          printTypeForConflict(argType, conflictingArguments, OS);
         },
         [&OS] { OS << " vs. "; });
 

@@ -19,7 +19,8 @@ func viaLocal() -> Point? {
 }
 
 func optionalChain() -> Point? { getPoints()?.map { -$0 } }
-// expected-error@-1 {{failed to produce diagnostic for expression; please submit a bug report}}
+// expected-error@-1 {{cannot convert return expression of type '[Point]?' to return type 'Point?'}}
 
 func optionalChainOnNonOptional() -> Point? { [Point.zero]?.map { -$0 } }
-// expected-error@-1 {{failed to produce diagnostic for expression; please submit a bug report}}
+// expected-error@-1 {{cannot use optional chaining on non-optional value of type '[Point]'}}
+// expected-error@-2 {{cannot convert return expression of type '[Point]?' to return type 'Point?'}}

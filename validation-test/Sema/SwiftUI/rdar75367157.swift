@@ -18,7 +18,7 @@ struct S : View {
 
   var body: some View {
     List {
-      if test != E.b.description { // expected-error {{cannot convert value of type 'E' to expected argument type 'String'}} {{14-14=.rawValue}}
+      if test != E.b.description { // expected-error {{cannot convert between 'E' as argument #1 and 'String' as argument #2}}
         EmptyView()
       }
 

@@ -5,7 +5,7 @@ func bork() {
   let array = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   let n = UInt32(3)
 
-  for ndx in n..<array.count { // expected-error {{cannot convert value of type 'UInt32' to expected argument type 'Int'}}
+  for ndx in n..<array.count { // expected-error {{cannot convert between 'UInt32' as argument #1 and 'Int' as argument #2}}
     print(ndx)
   }
 }
