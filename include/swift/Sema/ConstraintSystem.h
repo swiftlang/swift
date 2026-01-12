@@ -2090,6 +2090,16 @@ public:
   void recordConflictedType(TypeVariableType *root, Type conflict,
                             ConstraintLocator *loc, ConflictReason reason);
 
+  /// Returns a fix that diagnoses the conflict behind the hole bound to
+  /// \p typeVar, at the use site of one of its conflicted bindings other than
+  /// \p locator, or nullptr if no such use site is handled yet.
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar, Type fromType,
+                                    ConstraintLocator *locator);
+
+  /// Whether the binding set of \p typeVar is conflicting, so that a hole
+  /// bound to it comes from the conflict rather than from a lack of bindings.
+  bool hasConflictingBindings(TypeVariableType *typeVar) const;
+
   void recordPotentialHole(TypeVariableType *typeVar);
   void recordAnyTypeVarAsPotentialHole(Type type);
 

@@ -1006,7 +1006,7 @@ void ConflictedType::print(llvm::raw_ostream &out) {
 void AmbiguousBindings::print(llvm::raw_ostream &out) const {
   for (auto binding : conflictMap) {
     auto &typeVar = binding.first;
-    Type(typeVar).print(out);
+    out << "$T" << typeVar->getImpl().getID();
     if (auto *locator = typeVar->getImpl().getLocator()) {
       out << " @ ";
       locator->dump(nullptr, out);
@@ -3277,10 +3277,9 @@ bool ConstraintSystem::matchFunctionLifetimes(
   return true;
 }
 
-ConstraintSystem::SolutionKind
-ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
-                                     ConstraintKind kind, TypeMatchOptions flags,
-                                     ConstraintLocatorBuilder locator) {
+ConstraintSystem::SolutionKind ConstraintSystem::matchFunctionTypes(
+    FunctionType *func1, FunctionType *func2, ConstraintKind kind,
+    TypeMatchOptions flags, ConstraintLocatorBuilder locator) {
   // If the locator is for a @Sendable or execution semantics match, that's all
   // we want to do.
   if (auto last = locator.last()) {
@@ -4459,7 +4458,7 @@ ConstraintSystem::matchExistentialTypes(Type type1, Type type2,
               }
             }
             auto fix = AllowArgumentMismatch::create(
-                  *this, type1, proto, getConstraintLocator(anchor, path));
+                *this, type1, proto, getConstraintLocator(anchor, path));
             if (recordFix(fix, FixImpact::TypeMismatch))
               return SolutionKind::Error;
             break;
@@ -5482,6 +5481,72 @@ static bool inlineArrayCountMatches(IntegerType *count, unsigned numElements) {
 /// Attempt to repair typing failures and record fixes if needed.
 /// \return true if at least some of the failures has been repaired
 /// successfully, which allows type matcher to continue.
+/// Returns the type variable of a hole that comes from a conflicting binding
+/// set, or nullptr if \p type isn't such a hole.
+static TypeVariableType *getConflictHoleTypeVar(ConstraintSystem &cs,
+                                                Type type) {
+  auto *hole = type->getAs<HoleType>();
+  if (!hole)
+    return nullptr;
+  auto originator = hole->getOriginator();
+  if (!originator)
+    return nullptr;
+  auto *typeVar = originator->getAs<TypeVariableType>();
+  if (!typeVar || !cs.hasConflictingBindings(typeVar))
+    return nullptr;
+  return typeVar;
+}
+
+/// If either side of a mismatch is a hole from a conflicting binding set,
+/// returns its type variable and the type on the other side.
+static std::pair<TypeVariableType *, Type>
+getConflictHole(ConstraintSystem &cs, Type lhs, Type rhs) {
+  if (auto *typeVar = getConflictHoleTypeVar(cs, rhs))
+    return {typeVar, lhs};
+  if (auto *typeVar = getConflictHoleTypeVar(cs, lhs))
+    return {typeVar, rhs};
+  return {nullptr, Type()};
+}
+
+/// Returns a fix that diagnoses a conflicted binding at the place where the
+/// binding was used, or nullptr if that kind of use site isn't handled yet.
+static ConstraintFix *fixForConflictedUse(ConstraintSystem &cs, Type fromType,
+                                          Type toType,
+                                          ConstraintLocator *useLoc) {
+  auto path = useLoc->getPath();
+
+  // Locator for the fix, ending at the use-site element. The binding was
+  // found through optional payloads of the use site, so restore the
+  // optionals for the diagnostic.
+  auto fixLocatorFor = [&](unsigned index) {
+    for (auto elt : path.drop_front(index + 1)) {
+      if (elt.is<LocatorPathElt::OptionalPayload>()) {
+        fromType = OptionalType::get(fromType);
+        toType = OptionalType::get(toType);
+      }
+    }
+    return cs.getConstraintLocator(useLoc->getAnchor(),
+                                   path.take_front(index + 1));
+  };
+
+  for (unsigned i = 0, n = path.size(); i != n; ++i) {
+    switch (path[i].getKind()) {
+    case ConstraintLocator::ApplyArgToParam: {
+      auto *fixLoc = fixLocatorFor(i);
+      return AllowArgumentMismatch::create(cs, fromType, toType, fixLoc);
+    }
+    case ConstraintLocator::ContextualType: {
+      auto *fixLoc = fixLocatorFor(i);
+      return ContextualMismatch::create(cs, fromType, toType, fixLoc);
+    }
+    // TODO: Handle more kinds of use sites as cases show up.
+    default:
+      break;
+    }
+  }
+  return nullptr;
+}
+
 bool ConstraintSystem::repairFailures(
     Type lhs, Type rhs, ConstraintKind matchKind, TypeMatchOptions flags,
     SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
@@ -6482,8 +6547,8 @@ bool ConstraintSystem::repairFailures(
                                locator);
 
       if (result == SolutionKind::Solved) {
-        conversionsOrFixes.push_back(AllowInOutConversion::create(*this, lhs,
-            rhs, getConstraintLocator(locator)));
+        conversionsOrFixes.push_back(AllowInOutConversion::create(
+            *this, lhs, rhs, getConstraintLocator(locator)));
         break;
       }
     }
@@ -7006,8 +7071,22 @@ bool ConstraintSystem::repairFailures(
   }
 
   case ConstraintLocator::OptionalInjection: {
-    if (lhs->is<HoleType>() || rhs->is<HoleType>())
-      return true;
+    if (lhs->is<HoleType>() || rhs->is<HoleType>()) {
+      auto [typeVar, otherType] = getConflictHole(*this, lhs, rhs);
+
+      // Any other hole was already diagnosed elsewhere.
+      if (!typeVar)
+        return true;
+
+      // A conflict hole has no fix that explains it, so diagnose the
+      // conflict where the optional chain is used.
+      if (auto *fix = fixForConflictHole(typeVar, otherType,
+                                         getConstraintLocator(locator))) {
+        conversionsOrFixes.push_back(fix);
+        return true;
+      }
+      break;
+    }
 
     if (hasAnyRestriction())
       return false;
@@ -7025,9 +7104,8 @@ bool ConstraintSystem::repairFailures(
         return true;
       }
       if (path.back().is<LocatorPathElt::ApplyArgToParam>()) {
-        conversionsOrFixes.push_back(
-            AllowArgumentMismatch::create(*this, lhs, rhs,
-                                          getConstraintLocator(anchor, path)));
+        conversionsOrFixes.push_back(AllowArgumentMismatch::create(
+            *this, lhs, rhs, getConstraintLocator(anchor, path)));
         return true;
       }
     }
@@ -7186,9 +7264,11 @@ bool ConstraintSystem::repairFailures(
           if (!argList || argList->size() <= argIdx)
             return false;
 
+          ASSERT(argList);
+          auto paramType = overloadTy->getParams()[paramIdx].getPlainType();
+
           conversionsOrFixes.push_back(AllowArgumentMismatch::create(
-              *this, getType(argList->getExpr(argIdx)),
-              overloadTy->getParams()[paramIdx].getPlainType(), argLoc));
+              *this, getType(argList->getExpr(argIdx)), paramType, argLoc));
           return true;
         }
       }
@@ -8940,8 +9020,30 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifySubclassOfConstraint(
 
   // If we hit a type variable without a fixed type, we can't
   // solve this yet.
-  if (type->isTypeVariableOrMember())
+  if (type->isTypeVariableOrMember()) {
+    TypeVariableType *tv = type->getAs<TypeVariableType>();
+    if (ambiguousBindings.conflictMap.contains(tv) && shouldAttemptFixes()) {
+      auto bindings = ambiguousBindings.conflictMap[tv];
+      std::optional<Type> notClassType = std::nullopt;
+      for (auto b : bindings) {
+        if (!(b->getTypeForDiagnostics()->isEqual(classType))) {
+          if (b->getReason().contains(ConflictFlag::Class))
+            notClassType = b->getTypeForDiagnostics();
+          break;
+        }
+      }
+      if (notClassType.has_value()) {
+        if (auto *fix = fixRequirementFailure(*this, notClassType.value(),
+                                              classType,
+                                              getConstraintLocator(locator))) {
+          if (recordFix(fix))
+            return SolutionKind::Error;
+          return SolutionKind::Solved;
+        }
+      }
+    }
     return formUnsolved();
+  }
 
   // SubclassOf constraints are generated when opening a generic
   // signature with a RequirementKind::Superclass requirement, so
@@ -15936,17 +16038,145 @@ void ConstraintSystem::recordImplicitCallAsFunction(ConstraintLocator *locator,
     recordChange(SolverTrail::Change::RecordedImplicitCallAsFunction(locator));
 }
 
+/// Returns the from and to types of a fix that derives from
+/// ContextualMismatch, or std::nullopt for any other fix.
+///
+/// FixKind values carry no class hierarchy, so the kinds are listed by hand
+/// and must be kept in step with CSFix.h.
+static std::optional<std::pair<Type, Type>>
+getContextualMismatchTypes(const ConstraintFix *fix) {
+  switch (fix->getKind()) {
+  case FixKind::ContextualMismatch:
+  case FixKind::TreatArrayLiteralAsDictionary:
+  case FixKind::TreatArrayLiteralAsTuple:
+  case FixKind::TreatTupleAsArrayLiteral:
+  case FixKind::AllowWrappedValueMismatch:
+  case FixKind::ExplicitlyEscaping:
+  case FixKind::MarkGlobalActorFunction:
+  case FixKind::ForceOptional:
+  case FixKind::AddSendableAttribute:
+  case FixKind::DropThrowsAttribute:
+  case FixKind::IgnoreThrownErrorMismatch:
+  case FixKind::DropAsyncAttribute:
+  case FixKind::ForceDowncast:
+  case FixKind::AddressOf:
+  case FixKind::RemoveAddressOf:
+  case FixKind::GenericArgumentsMismatch:
+  case FixKind::AllowAutoClosurePointerConversion:
+  case FixKind::AllowTupleTypeMismatch:
+  case FixKind::AllowFunctionTypeMismatch:
+  case FixKind::RemoveReturn:
+  case FixKind::NotCompileTimeLiteral:
+  case FixKind::IgnoreCollectionElementContextualMismatch:
+  case FixKind::IgnoreContextualType:
+  case FixKind::IgnoreAssignmentDestinationType:
+  case FixKind::IgnoreNonMetatypeDynamicType:
+  case FixKind::AllowConversionThroughInOut:
+  case FixKind::AllowArgumentTypeMismatch:
+  case FixKind::ExpandArrayIntoVarargs:
+  case FixKind::CoerceToCheckedCast:
+  case FixKind::TreatEphemeralAsNonEphemeral:
+  case FixKind::AllowSendingMismatch:
+  case FixKind::AllowNonClassTypeToConvertToAnyObject:
+  case FixKind::AllowCoercionToForceCast:
+  case FixKind::AllowKeyPathRootTypeMismatch:
+  case FixKind::UnwrapOptionalBaseKeyPathApplication:
+  case FixKind::AllowCheckedCastCoercibleOptionalType:
+  case FixKind::AllowNoopCheckedCast:
+  case FixKind::AllowNoopExistentialToCFTypeCheckedCast:
+  case FixKind::AllowUnsupportedRuntimeCheckedCast:
+  case FixKind::AllowCheckedCastToUnrelated:
+  case FixKind::AllowTupleLabelMismatch:
+  case FixKind::AllowAssociatedValueMismatch:
+  case FixKind::IgnoreDefaultExprTypeMismatch:
+  case FixKind::AllowGlobalActorMismatch:
+  case FixKind::ExecutionSemanticsMismatch: {
+    auto *mismatch = static_cast<const ContextualMismatch *>(fix);
+    return std::make_pair(mismatch->getFromType(), mismatch->getToType());
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+/// Whether two fixes describe the same repair: the same kind at the same
+/// locator, with the same types when the fix carries types.
+///
+/// FIXME: Add an equality method to ConstraintFix so that fixes can go into
+/// sets directly, without this check.
+static bool isSameFix(const ConstraintFix *lhs, const ConstraintFix *rhs) {
+  if (lhs == rhs)
+    return true;
+  if (lhs->getKind() != rhs->getKind() ||
+      lhs->getLocator() != rhs->getLocator())
+    return false;
+
+  auto lhsTypes = getContextualMismatchTypes(lhs);
+  auto rhsTypes = getContextualMismatchTypes(rhs);
+  if (!lhsTypes || !rhsTypes)
+    return true;
+
+  return lhsTypes->first->isEqual(rhsTypes->first) &&
+         lhsTypes->second->isEqual(rhsTypes->second);
+}
+
 void ConstraintSystem::recordConflictedType(TypeVariableType *key,
                                             Type conflict,
                                             ConstraintLocator *locator,
                                             ConflictReason reason) {
+  ASSERT(locator && "conflict without a locator");
   ConflictedType *conflicted = new (getAllocator())
       ConflictedType(conflict->getCanonicalType(), conflict, locator, reason);
   ambiguousBindings.conflictMap[key].insert(conflicted);
+  if (inSalvageMode() && !Fixes.empty()) {
+    // A fix is in scope for this conflict if it has the conflict's locator
+    // or the same anchor.
+    // TODO: Consider whether any type variable in the equivalence class of
+    // the key has the same locator or anchor as the fix.
+    for (auto *cfix : Fixes) {
+      ASSERT(cfix->getLocator() && "fix without a locator");
+      if (cfix->getLocator() != locator &&
+          cfix->getAnchor() != locator->getAnchor())
+        continue;
+      auto &inScope = ambiguousBindings.inScopeCFixes[key];
+      if (llvm::none_of(inScope, [&](ConstraintFix *existing) {
+            return isSameFix(existing, cfix);
+          }))
+        inScope.insert(cfix);
+    }
+  }
 
-  if (solverState) {
+  if (solverState && !inSalvageMode()) {
     recordChange(SolverTrail::Change::AddedConflict(key, conflicted));
   }
+}
+
+ConstraintFix *
+ConstraintSystem::fixForConflictHole(TypeVariableType *typeVar, Type fromType,
+                                     ConstraintLocator *locator) {
+  if (fromType->is<HoleType>())
+    return nullptr;
+
+  auto conflicts = ambiguousBindings.conflictMap.find(typeVar);
+  if (conflicts == ambiguousBindings.conflictMap.end())
+    return nullptr;
+
+  // Diagnose the conflict where the type variable is used: at a conflicted
+  // binding that does not come from this locator.
+  for (auto *conflicted : conflicts->second) {
+    auto *useLoc = conflicted->getLoc();
+    if (!useLoc || useLoc == locator)
+      continue;
+    if (auto *fix = fixForConflictedUse(
+            *this, fromType, conflicted->getTypeForDiagnostics(), useLoc))
+      return fix;
+  }
+  return nullptr;
+}
+
+bool ConstraintSystem::hasConflictingBindings(TypeVariableType *typeVar) const {
+  auto *node = typeVar->getImpl().getGraphNode();
+  return node && node->hasBindingSet() && node->getBindingSet().isConflicting();
 }
 
 void ConstraintSystem::recordKeyPath(const KeyPathExpr *keypath,

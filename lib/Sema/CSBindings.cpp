@@ -1560,13 +1560,20 @@ void BindingSet::finalizeUnresolvedMemberChainResult() {
 }
 
 void BindingSet::markConflicting(ConflictReason reason) {
+  // TEMP DEBUG: remove before committing.
+  if (!IsConflicting)
+    llvm::errs() << "DBG markConflicting: tv=T" << TypeVar->getImpl().getID()
+                 << " inSalvageMode=" << CS.inSalvageMode()
+                 << " Info.Bindings=" << Info.Bindings.size() << "\n";
   IsConflicting = true;
+
   if (CS.inSalvageMode())
     for (auto binding : Info.Bindings) {
       auto *locator = binding.getLocator();
-      CS.recordConflictedType(TypeVar, binding.BindingType->getCanonicalType(),
+      CS.recordConflictedType(TypeVar, binding.BindingType,
                               locator, reason);
     }
+  
   Bindings.clear();
   Bindings.emplace_back(
       PotentialBinding::forHole(TypeVar, TypeVar->getImpl().getLocator()));
@@ -2144,6 +2151,21 @@ void BindingSet::addBinding(PotentialBinding binding) {
     }
   }
 
+  // Once the set is conflicting it holds only the hole; no binding can make
+  // it less conflicted. In salvage, record each further binding as another
+  // conflicted type instead of adding it.
+  if (IsConflicting) {
+    if (CS.inSalvageMode())
+      CS.recordConflictedType(TypeVar,
+                              binding.BindingType,
+                              binding.getLocator(),
+                              // TODO: Extend the set of conflict reasons; there
+                              // is no reason yet for a binding offered after
+                              // the set is already conflicting.
+                              ConflictReason(ConflictFlag::Category));
+    return;
+  }
+
   reduceBinding(binding);
 
   auto existing = Bindings.begin();
@@ -2152,13 +2174,12 @@ void BindingSet::addBinding(PotentialBinding binding) {
     switch (result.kind) {
     case SubsumeBindingResult::BindingResultKind::Conflict:
       markConflicting(result.reason);
-
-      // Promote the new binding to exact and drop everything else.
-      binding.Kind = AllowedBindingKind::Exact;
-
-      Bindings.clear();
-      existing = Bindings.end();  // Exit the loop.
-      break;
+      if (CS.inSalvageMode())
+        CS.recordConflictedType(TypeVar,
+                                binding.BindingType,
+                                binding.getLocator(), result.reason);
+      // Keep the hole from markConflicting; drop the new binding.
+      return;
     case SubsumeBindingResult::BindingResultKind::ExistingIsBetter:
       // Drop the new binding.
       return;

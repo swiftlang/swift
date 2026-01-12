@@ -450,6 +450,13 @@ TypeVariableBinding::fixForHole(ConstraintSystem &cs) const {
       return std::nullopt;
   }
 
+  // A hole from a conflicting binding set doesn't mean the type variable
+  // couldn't be inferred, so don't pick a fix from the kind of type
+  // variable. The conflict is diagnosed where its bindings are used, when
+  // constraints against the hole reach repairFailures.
+  if (cs.hasConflictingBindings(TypeVar))
+    return std::nullopt;
+
   auto defaultImpact = FixImpact::Mismatch;
 
   if (auto *GP = TypeVar->getImpl().getGenericParameter()) {
