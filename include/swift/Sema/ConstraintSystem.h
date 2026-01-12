@@ -2088,7 +2088,49 @@ public:
                  PreparedOverloadBuilder *preparedOverload = nullptr);
 
   void recordConflictedType(TypeVariableType *root, Type conflict,
-                            ConstraintLocator *loc, ConflictReason reason);
+                            ConstraintLocator *loc, ConflictReason reason,
+                            inference::AllowedBindingKind kind);
+
+  /// Returns a fix at the use site of the conflicting binding, or nullptr if
+  /// that use site isn't handled yet.
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar, Type otherType,
+                                    bool useIsFrom,
+                                    ConstraintLocator *locator);
+
+  struct ConflictMismatch {
+    Type fromType;
+    Type toType;
+    ConstraintLocator *otherLoc;
+  };
+
+  /// Pairs \p useType with the one conflicted type of the opposite role.
+  /// A non-null \p anchor limits candidates to that anchor.
+  std::optional<ConflictMismatch>
+  selectConflictMismatch(TypeVariableType *typeVar, ConstraintLocator *useLoc,
+                         Type useType, bool useIsFrom,
+                         ASTNode anchor = ASTNode());
+
+  /// std::nullopt means repairFailures should continue as usual.
+  std::optional<bool>
+  repairConflictHole(TypeVariableType *typeVar, Type otherType, Type lhs,
+                     Type rhs,
+                     SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+                     ConstraintLocatorBuilder locator);
+
+  /// The mismatch's source is a conflicted binding at the same anchor.
+  /// Returns whether a fix was recorded.
+  bool repairContextualConflictHole(
+      TypeVariableType *typeVar,
+      SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+      ConstraintLocator *locator);
+
+  /// A fix that diagnoses the conflict for this typeVar based on the
+  /// conflicted types and information captured while resolving the conflict
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar);
+
+  /// Whether the binding set of \p typeVar is conflicting, so that a hole
+  /// bound to it comes from the conflict rather than from a lack of bindings.
+  bool hasConflictingBindings(TypeVariableType *typeVar) const;
 
   void recordPotentialHole(TypeVariableType *typeVar);
   void recordAnyTypeVarAsPotentialHole(Type type);

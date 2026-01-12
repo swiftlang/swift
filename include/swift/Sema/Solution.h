@@ -34,6 +34,10 @@ namespace constraints {
 class ConstraintSystem;
 class SyntacticElementTarget;
 
+namespace inference {
+enum class AllowedBindingKind : uint8_t;
+}
+
 /// Structure for mapping a type that has been seen in a
 /// conflict, along with potentially sugared diagnostic-printable
 /// version of this type, the constraint locator from the conflict,
@@ -43,12 +47,14 @@ class ConflictedType {
   Type diagnosticType;
   ConstraintLocator *locator;
   ConflictReason reason;
+  inference::AllowedBindingKind kind;
 
 public:
   ConflictedType(CanType typeKey, Type diagnosticType,
-                 ConstraintLocator *locator, ConflictReason reason)
+                 ConstraintLocator *locator, ConflictReason reason,
+                 inference::AllowedBindingKind kind)
       : typeKey(typeKey), diagnosticType(diagnosticType), locator(locator),
-        reason(reason) {}
+        reason(reason), kind(kind) {}
   ConflictedType(const ConflictedType &) = delete;
   ConflictedType &operator=(const ConflictedType &) = delete;
 
@@ -56,6 +62,8 @@ public:
   Type getTypeForDiagnostics() { return diagnosticType; };
   ConstraintLocator *getLoc() { return locator; };
   ConflictReason getReason() { return reason; };
+  inference::AllowedBindingKind getKind() { return kind; };
+  void setKind(inference::AllowedBindingKind newKind) { kind = newKind; }
 
   void print(llvm::raw_ostream &out);
 };
@@ -65,8 +73,14 @@ public:
 /// Note: it is likely to hold more data with merged types a few
 /// PRs down the road
 struct AmbiguousBindings {
-  llvm::DenseMap<TypeVariableType *, llvm::SmallSetVector<ConflictedType *, 4>>
+  /// Conflicted types per type variable, each type at each locator once.
+  llvm::DenseMap<
+      TypeVariableType *,
+      llvm::SetVector<ConflictedType *, llvm::SmallVector<ConflictedType *, 4>,
+                      llvm::SmallDenseSet<ConflictedType *, 4>>>
       conflictMap;
+  llvm::DenseMap<TypeVariableType *, llvm::SmallSetVector<ConstraintFix *, 4>>
+      inScopeCFixes;
 
   void print(llvm::raw_ostream &out) const;
 };
@@ -806,14 +820,19 @@ public:
 namespace llvm {
 
 template <>
-struct DenseMapInfo<swift::constraints::ConflictedType> {
-  static unsigned getHashValue(swift::constraints::ConflictedType Val) {
-    return DenseMapInfo<swift::TypeBase *>::getHashValue(
-        Val.getKeyType().getPointer());
+struct DenseMapInfo<swift::constraints::ConflictedType *> {
+  static unsigned getHashValue(swift::constraints::ConflictedType *Val) {
+    return DenseMapInfo<swift::constraints::ConstraintLocator *>::getHashValue(
+        Val->getLoc());
   }
-  static bool isEqual(swift::constraints::ConflictedType LHS,
-                      swift::constraints::ConflictedType RHS) {
-    return LHS.getKeyType().getPointer() == RHS.getKeyType().getPointer();
+  static bool isEqual(swift::constraints::ConflictedType *LHS,
+                      swift::constraints::ConflictedType *RHS) {
+    if (LHS->getLoc() != RHS->getLoc())
+      return false;
+    return LHS->getKeyType()->isEqual(RHS->getKeyType()) ||
+           swift::constraints::isLikelyExactMatch(LHS->getKeyType(),
+                                                  RHS->getKeyType())
+               .value_or(true);
   }
 };
 
