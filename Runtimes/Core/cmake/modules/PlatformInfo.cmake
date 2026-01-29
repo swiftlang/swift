@@ -50,7 +50,7 @@ if(NOT SwiftCore_ARCH_SUBDIR)
   message(CONFIGURE_LOG "Swift Arch: ${arch}")
 endif()
 
-if(APPLE)
+if(APPLE AND NOT SwiftCore_EMBEDDED)
   # Note: *moduleTriple* doesn't have an "x" on the end of "macos"; just to be
   # safe, we support both cases here.
   set(availability_platform_macos "macOS")

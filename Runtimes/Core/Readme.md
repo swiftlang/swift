@@ -91,3 +91,25 @@ cmake --build build
 > The `x86_64-MacOSX.cmake` cache requires that `CMAKE_OSX_DEPLOYMENT_TARGET` is
 > set before usage. Therefore, setting `CMAKE_OSX_DEPLOYMENT_TARGET` must come
 > before specifying the cache or you will get an error message.
+
+### Embedded Builds
+
+Embedded builds have a different build graph and limitations than the normal
+"desktop" runtime build. Enable configuring the embedded runtime builds with the
+`SwiftCore_EMBEDDED` flag.
+
+```sh
+cmake -B build-embedded -S . -G Ninja \
+  -D CMAKE_Swift_COMPILER_TARGET=arm64-apple-macos14 \
+  -D CMAKE_Swift_COMPILER=<swiftc> \
+  -D SwiftCore_EMBEDDED=YES
+cmake --build build-embedded
+```
+
+Depending on the needs of your embedded runtime, you may need to pass
+`CMAKE_OSX_SYSROOT`, `CMAKE_OSX_DEPLOYMENT_TARGET`, `CMAKE_SYSROOT`,
+`CMAKE_Swift_COMPILER_WORKS`, or some combination of these variables.
+
+Other standard CMake variables like, `CMAKE_COLOR_DIAGNOSTICS` and
+`CMAKE_EXPORT_COMPILE_COMMANDS` may also be applied in order to have color
+diagnostics and LSP support.
