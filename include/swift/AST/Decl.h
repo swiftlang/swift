@@ -1202,6 +1202,15 @@ public:
   /// declaration.
   void forEachAttachedMacro(MacroRole role, MacroCallback) const;
 
+  /// Attach a compiler-synthesized \p macro to this declaration via an implicit
+  /// custom attribute.
+  ///
+  /// Unlike a source-written macro attribute, the attribute is bound directly
+  /// to \p macro (which is typically not discoverable by name lookup), and the
+  /// names \p macro introduces for the given \p role are registered so that
+  /// unqualified lookup finds its expansion.
+  void attachInternalMacro(MacroDecl *macro, MacroRole role);
+
   /// Retrieve the discriminator for the given custom attribute that names
   /// an attached macro.
   unsigned getAttachedMacroDiscriminator(DeclBaseName macroName, MacroRole role,
@@ -8898,6 +8907,30 @@ public:
 
   void setYields(YieldList *Yields);
 
+  /// Whether any of this function's parameter types is a standard-library type
+  /// that `@_SwiftifyImport` generates for a safe wrapper: a `*Span` or a
+  /// `Unsafe*BufferPointer`. Such a signature marks an `@c @implementation`
+  /// function as a safe implementation of an imported C function whose unsafe
+  /// C entry point is provided by a synthesized `@_AddSafeFFImplPeer` peer.
+  ///
+  /// Only parameter types participate; a safe-interop result type is not yet
+  /// supported and is diagnosed separately (see `hasSafeInteropResultType`).
+  bool hasSafeInteropSignature() const;
+
+  /// Whether this function's result type is a "safe interop" standard-library
+  /// type. The inverse transform emits no result conversion, so such a result
+  /// is currently unsupported for a safe `@c @implementation`.
+  bool hasSafeInteropResultType() const;
+
+  /// Whether this is a Safe Foreign Function Implementation (SafeFFImpl): an
+  /// `@implementation` of an imported C function whose parameter types include
+  /// a safe-interop type (see `hasSafeInteropSignature`). Such a function is
+  /// Swift-only; the C function's entry point is a separate
+  /// `@_AddSafeFFImplPeer` peer function that the compiler generates from it.
+  ///
+  /// Note: This does not check whether the peer function exists.
+  bool isSafeFFImpl() const;
+
   bool hasImplicitSelfDecl() const {
     return Bits.AbstractFunctionDecl.HasImplicitSelfDecl;
   }
@@ -10492,6 +10525,8 @@ public:
   static bool classof(const Decl *D) {
     return D->getKind() == DeclKind::Macro;
   }
+
+  bool isSafeFFImplMacro() const;
 
   using DeclContext::operator new;
   using DeclContext::operator delete;
