@@ -937,6 +937,16 @@ classImplementsProtocol(const clang::ObjCInterfaceDecl *constInterface,
   return interface->ClassImplementsProtocol(proto, checkCategories);
 }
 
+/// Set weak storage interface on a VarDecl, wrapping its type in
+/// WeakStorageType and adding the ReferenceOwnershipAttr.
+static void setWeakStorageInterface(VarDecl *var, Type type) {
+  ASTContext &ctx = var->getASTContext();
+  var->getAttrs().add(new (ctx)
+                          ReferenceOwnershipAttr(ReferenceOwnership::Weak));
+  var->setInterfaceType(WeakStorageType::get(
+      type->isOptional() ? type : type->wrapInOptionalType(), ctx));
+}
+
 static void
 applyPropertyOwnership(VarDecl *prop,
                        clang::ObjCPropertyAttribute::Kind attrs) {
@@ -950,10 +960,7 @@ applyPropertyOwnership(VarDecl *prop,
     return;
   }
   if (attrs & clang::ObjCPropertyAttribute::kind_weak) {
-    prop->addAttribute(new (ctx)
-                           ReferenceOwnershipAttr(ReferenceOwnership::Weak));
-    prop->setInterfaceType(WeakStorageType::get(
-        prop->getInterfaceType(), ctx));
+    setWeakStorageInterface(prop, prop->getInterfaceType());
     return;
   }
   if ((attrs & clang::ObjCPropertyAttribute::kind_assign) ||
@@ -3065,13 +3072,19 @@ namespace {
           return nullptr;
 
         case NonTrivialCause::HasWeak:
-          Impl.addImportDiagnostic(
-              decl,
-              Diagnostic(
-                  diag::record_non_trivial_weak_ref,
-                  Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
-              decl->getLocation());
-          return nullptr;
+          if (Impl.SwiftContext.LangOpts.hasFeature(
+                  Feature::ImportCStructsWithArcFields)) {
+            hasArcFields = true;
+          } else {
+            Impl.addImportDiagnostic(
+                decl,
+                Diagnostic(
+                    diag::record_non_trivial_weak_ref,
+                    Impl.SwiftContext.AllocateCopy(decl->getNameAsString())),
+                decl->getLocation());
+            return nullptr;
+          }
+          break;
 
         case NonTrivialCause::UserProvidedCxx:
           break;
@@ -5826,20 +5839,25 @@ namespace {
         importedType = ImportedType(closureType, false);
       }
 
-      if (!importedType)
+      auto objcLifetime = decl->getType().getObjCLifetime();
+
+      if (!importedType) {
+        auto importTypeKind = ImportTypeKind::RecordField;
+        if (objcLifetime == clang::Qualifiers::OCL_Weak)
+          importTypeKind = ImportTypeKind::RecordFieldWithReferenceSemantics;
+
         importedType =
-            importType(decl->getType(), ImportTypeKind::RecordField,
+            importType(decl->getType(), importTypeKind,
                        ImportDiagnosticAdder(Impl, decl, decl->getLocation()),
                        isInSystemModule(dc), Bridgeability::None,
                        getImportTypeAttrs(decl));
+      }
       if (!importedType) {
         Impl.addImportDiagnostic(
             decl, Diagnostic(diag::record_field_not_imported, decl),
             decl->getSourceRange().getBegin());
         return nullptr;
       }
-
-      auto type = importedType.getType();
 
       auto result = Impl.createDeclWithClangNode<VarDecl>(
           decl, getAccessLevel(decl), /*IsStatic*/ false,
@@ -5851,11 +5869,24 @@ namespace {
         assert(result->supportsMutation());
         result->overwriteSetterAccess(AccessLevel::Private);
       }
+
       result->setIsObjC(false);
       result->setIsDynamic(false);
-      result->setInterfaceType(type);
-      ClangImporter::Implementation::recordImplicitUnwrapForDecl(
-          result, importedType.isImplicitlyUnwrapped());
+
+      // Handle ARC ownership for struct fields.
+      if (objcLifetime == clang::Qualifiers::OCL_Weak) {
+        if (auto nullability = decl->getType()->getNullability()) {
+          // A weak + nonnull field can't be represented in Swift — refuse it
+          // and let VisitRecordDecl fail the whole struct.
+          if (*nullability == clang::NullabilityKind::NonNull) {
+            Impl.addImportDiagnostic(
+                decl, Diagnostic(diag::record_field_weak_nonnull, decl),
+                decl->getSourceRange().getBegin());
+            return nullptr;
+          }
+        }
+        setWeakStorageInterface(result, importedType.getType());
+      }
 
       // Union fields should only be available indirectly via a computed
       // property. Since the union is made of all of the fields at once, this
