@@ -1394,3 +1394,41 @@ Added: _$ss9ConstCellVMn
 
 // Removed: _createOffsetBasedKeyPath
 Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
+
+// Unicode.Scalar.Properties.bidiClass and the Unicode.BidiClass enum
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0Ovg
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0OvpMV
+Added: _$ss7UnicodeO9BidiClassO10whitespaceyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO11leftToRightyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO11rightToLeftyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO12arabicLetteryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO12arabicNumberyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO12otherNeutralyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO14europeanNumberyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO14nonspacingMarkyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO15boundaryNeutralyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO15commonSeparatoryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO16segmentSeparatoryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO17europeanSeparatoryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO18europeanTerminatoryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO18firstStrongIsolateyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO18leftToRightIsolateyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO18paragraphSeparatoryA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO18rightToLeftIsolateyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO19leftToRightOverrideyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO19rightToLeftOverrideyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO20leftToRightEmbeddingyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO20popDirectionalFormatyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO20rightToLeftEmbeddingyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO21popDirectionalIsolateyA2DmFWC
+Added: _$ss7UnicodeO9BidiClassO2eeoiySbAD_ADtFZ
+Added: _$ss7UnicodeO9BidiClassO4hash4intoys6HasherVz_tF
+Added: _$ss7UnicodeO9BidiClassO9hashValueSivg
+Added: _$ss7UnicodeO9BidiClassO9hashValueSivpMV
+Added: _$ss7UnicodeO9BidiClassOMa
+Added: _$ss7UnicodeO9BidiClassOMn
+Added: _$ss7UnicodeO9BidiClassON
+Added: _$ss7UnicodeO9BidiClassOSHsMc
+Added: _$ss7UnicodeO9BidiClassOSHsWP
+Added: _$ss7UnicodeO9BidiClassOSQsMc
+Added: _$ss7UnicodeO9BidiClassOSQsWP
