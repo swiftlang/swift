@@ -71,6 +71,7 @@ SWIFT_ARGUMENT(swift::Identifier, "Identifier", "identifier")
 SWIFT_ARGUMENT(bool, "Bool", "boolean")
 SWIFT_ARGUMENT(unsigned, "UInt", "unsigned")
 SWIFT_ARGUMENT(int, "Int", "integer")
+SWIFT_ARGUMENT(swift::StaticSpellingKind, "BridgedStaticSpelling", "staticSpelling")
 #undef SWIFT_ARGUMENT
 
 /// Swift keywords that cannot be used as a member name without backticks.
