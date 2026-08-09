@@ -449,7 +449,8 @@ public func buildReplacementFunctionBody(
     buffer: buffer,
     moduleName: originalFile.pointee.moduleName,
     fileName: originalFile.pointee.fileName,
-    syntax: Syntax(body)
+    syntax: Syntax(body),
+    generatedKind: .replacedFunctionBody
   )
   let configuredRegions = bodyFile.configuredRegions(astContext: ctx)
 
