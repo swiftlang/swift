@@ -1725,6 +1725,13 @@ SWIFT_NAME("BridgedDecl.setDelayedBodyParsed(self:_:fingerprint:)")
 void BridgedDecl_setDelayedBodyParsed(BridgedDecl decl, BridgedBraceStmt body,
                                       BridgedFingerprint fingerprint);
 
+/// Mark \p decl as possibly capturing bindings introduced by a top-level 'guard'
+/// statement, so that SILGen computes its capture list even though the function
+/// is not itself in a local context. Applies to any function that follows such a
+/// 'guard' at file scope.
+SWIFT_NAME("BridgedDecl.setHasTopLevelLocalContextCaptures(self:)")
+void BridgedDecl_setHasTopLevelLocalContextCaptures(BridgedDecl decl);
+
 SWIFT_NAME("BridgedDestructorDecl.setParsedBody(self:_:)")
 void BridgedDestructorDecl_setParsedBody(BridgedDestructorDecl decl,
                                          BridgedBraceStmt body);
