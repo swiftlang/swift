@@ -10,9 +10,11 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Generates Swift bindings for the diagnostics declared in
-// DiagnosticsParse.def, so that Swift code in the compiler (notably ASTGen) can
-// emit them.
+// Generates Swift bindings for the diagnostics declared in one of the
+// compiler's Diagnostics*.def files, so that Swift code in the compiler (notably
+// ASTGen) can emit them. Diagnostic IDs are unique across the .def files, since
+// they are all one enum, so the bindings generated from different files cannot
+// collide.
 //
 // Each diagnostic becomes a static member of `CompilerDiagnostic`, named by
 // the diagnostic's ID converted to lowerCamelCase, whose parameters mirror the
@@ -24,7 +26,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsParse.h"
+#include "swift/AST/DiagnosticsSema.h"
 #include "swift/Basic/LLVMInitialize.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -34,6 +38,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
 #include <optional>
@@ -233,7 +238,8 @@ BindingsWriter::finish(llvm::StringRef defName, llvm::StringRef generatorName) {
 
   std::string contents;
   llvm::raw_string_ostream out(contents);
-  out << "//===--- DiagnosticsParse.swift - Generated diagnostic bindings "
+  llvm::StringRef swiftName = llvm::sys::path::stem(defName);
+  out << "//===--- " << swiftName << ".swift - Generated diagnostic bindings "
          "---===//\n"
          "//\n"
          "// This source file is part of the Swift.org open source project\n"
@@ -290,19 +296,38 @@ BindingsWriter::finish(llvm::StringRef defName, llvm::StringRef generatorName) {
 namespace swift {
 namespace diag {
 
-/// Adds every diagnostic declared in DiagnosticsParse.def to \p writer.
-///
-/// This is in \c swift::diag so that the types in the signatures resolve as
-/// they do in the declarations of the diagnostics, such as
-/// \c diag::DeclAttribute.
+// Each of these adds every diagnostic declared in one .def file to \p writer.
+// Each .def file undefines DIAG when it is done, so each defines it anew.
+//
+// They are in \c swift::diag so that the types in the signatures resolve as
+// they do in the declarations of the diagnostics, such as
+// \c diag::DeclAttribute.
+static void addCommonDiagnostics(BindingsWriter &writer) {
+#define DIAG(KIND, ID, Group, Options, Text, Signature)                        \
+  writer.add<void Signature>(#ID, #KIND, Text, #Signature);
+#include "swift/AST/DiagnosticsCommon.def"
+}
+
 static void addParseDiagnostics(BindingsWriter &writer) {
 #define DIAG(KIND, ID, Group, Options, Text, Signature)                        \
   writer.add<void Signature>(#ID, #KIND, Text, #Signature);
 #include "swift/AST/DiagnosticsParse.def"
 }
 
+static void addSemaDiagnostics(BindingsWriter &writer) {
+#define DIAG(KIND, ID, Group, Options, Text, Signature)                        \
+  writer.add<void Signature>(#ID, #KIND, Text, #Signature);
+#include "swift/AST/DiagnosticsSema.def"
+}
+
 } // end namespace diag
 } // end namespace swift
+
+static llvm::cl::opt<std::string> DefName(
+    "def",
+    llvm::cl::desc("The .def file to generate bindings for: DiagnosticsCommon, "
+                   "DiagnosticsParse or DiagnosticsSema"),
+    llvm::cl::value_desc("name"), llvm::cl::Required);
 
 static llvm::cl::opt<std::string>
     OutputFilename("o", llvm::cl::desc("Path of the Swift file to write"),
@@ -312,12 +337,21 @@ int main(int argc, char *argv[]) {
   PROGRAM_START(argc, argv);
 
   llvm::cl::ParseCommandLineOptions(
-      argc, argv, "Swift bindings generator for DiagnosticsParse.def\n");
+      argc, argv, "Swift bindings generator for Diagnostics*.def files\n");
 
   BindingsWriter writer;
-  swift::diag::addParseDiagnostics(writer);
-  auto contents = writer.finish("include/swift/AST/DiagnosticsParse.def",
-                                "tools/swift-def-to-swift-converter");
+  if (DefName == "DiagnosticsCommon") {
+    swift::diag::addCommonDiagnostics(writer);
+  } else if (DefName == "DiagnosticsParse") {
+    swift::diag::addParseDiagnostics(writer);
+  } else if (DefName == "DiagnosticsSema") {
+    swift::diag::addSemaDiagnostics(writer);
+  } else {
+    llvm::errs() << "error: unknown .def file '" << DefName << "'\n";
+    return EXIT_FAILURE;
+  }
+  std::string defPath = "include/swift/AST/" + DefName + ".def";
+  auto contents = writer.finish(defPath, "tools/swift-def-to-swift-converter");
   if (!contents)
     return EXIT_FAILURE;
 
