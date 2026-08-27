@@ -192,6 +192,27 @@ static IsTake_t getMoveKind(SILType type, SILFunction *function) {
   return type.isTrivial(*function) ? IsNotTake : IsTake;
 }
 
+/// Does \p call return a @guaranteed_address result of loadable type?
+///
+/// A @guaranteed_address result is an object before lowering and the address
+/// the callee returns after it. A loadable one has no storage in
+/// `valueStorageMap`, which only holds address-only values, so nothing would
+/// rewrite its uses. Such a call is rewritten by
+/// rewriteLoadableGuaranteedAddressApply, which reloads the result from the
+/// returned address and leaves those uses with the object they expect.
+///
+/// An address-only @guaranteed_address result needs none of this: it is mapped
+/// through `valueStorageMap` and rewritten by the DefRewriter.
+static bool hasLoadableGuaranteedAddressResult(ApplySite call,
+                                               SILFunction *function) {
+  if (!getLoweredCallConv(call).hasGuaranteedAddressResult())
+    return false;
+  auto fullApply = call.asFullApplySite();
+  if (!fullApply || fullApply.getKind() != FullApplySiteKind::ApplyInst)
+    return false;
+  return !fullApply.getResult()->getType().isAddressOnly(*function);
+}
+
 //===----------------------------------------------------------------------===//
 //                                Multi-Result
 //
@@ -570,6 +591,12 @@ struct AddressLoweringState {
   // parameters are rewritten.
   SmallBlotSetVector<ApplySite, 16> indirectApplies;
 
+  // All applies of a loadable @guaranteed_address result. They have no
+  // indirect results to convert, and their result never enters the
+  // valueStorageMap, so they are rewritten on their own rather than through
+  // `indirectApplies`.
+  SmallVector<ApplyInst *, 2> loadableGuaranteedAddressApplies;
+
   // unconditional_checked_cast instructions of loadable type which need to be
   // rewritten.
   SmallVector<UnconditionalCheckedCastInst *, 2> nonopaqueResultUCCs;
@@ -946,7 +973,7 @@ protected:
 } // end anonymous namespace
 
 /// Top-level entry. Populates AddressLoweringState's `valueStorageMap`,
-/// `indirectApplies`, and `exitingInsts`.
+/// `indirectApplies`, `loadableGuaranteedAddressApplies`, and `exitingInsts`.
 ///
 /// Find all Opaque/Resilient SILValues and add them
 /// to valueStorageMap in RPO.
@@ -962,8 +989,13 @@ void OpaqueValueVisitor::mapValueStorage() {
       }
     }
     for (auto &inst : *block) {
-      if (auto apply = ApplySite::isa(&inst))
-        checkForIndirectApply(apply);
+      if (auto apply = ApplySite::isa(&inst)) {
+        if (hasLoadableGuaranteedAddressResult(apply, pass.function))
+          pass.loadableGuaranteedAddressApplies.push_back(
+              cast<ApplyInst>(&inst));
+        else
+          checkForIndirectApply(apply);
+      }
 
       if (auto *yieldInst = dyn_cast<YieldInst>(&inst)) {
         pass.yieldInsts.push_back(yieldInst);
@@ -2813,6 +2845,7 @@ public:
 
   void convertApplyWithIndirectResults();
   void convertBeginApplyWithOpaqueYield();
+  void convertLoadableGuaranteedAddressApply();
 
 protected:
   SILBasicBlock::iterator getCallResultInsertionPoint() {
@@ -2847,6 +2880,10 @@ protected:
 
   SILValue materializeIndirectOutputAddress(ApplyOutput kind,
                                             SILValue oldResult, SILType argTy);
+
+  void reloadGuaranteedAddressResult(SILValue oldResult, SILValue resultAddr);
+
+  void createLoweredApply(ArrayRef<SILValue> newCallArgs);
 
   void rewriteApply(ArrayRef<SILValue> newCallArgs);
 
@@ -3105,16 +3142,11 @@ SILValue ApplyRewriter::materializeIndirectOutputAddress(ApplyOutput kind,
   return SILValue(allocInst);
 }
 
-void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
+/// Replace the apply with one that passes \p newCallArgs and returns its
+/// results in lowered form. Updates `this->apply` to the new instruction; the
+/// old one remains in place.
+void ApplyRewriter::createLoweredApply(ArrayRef<SILValue> newCallArgs) {
   auto *oldCall = cast<ApplyInst>(apply.getInstruction());
-
-  // A borrow accessor's @guaranteed_address result changes to returning a
-  // single direct address after lowering. We capture the old result value
-  // so that uses of it are redirected to that returned address.
-  SILValue guaranteedResult;
-  if (loweredCalleeConv.hasGuaranteedAddressResult()) {
-    guaranteedResult = apply.getResult();
-  }
 
   // Address lowering may change the rewritten apply's argument count
   // when opaque-value lowering inserts or merges operands. Forward the
@@ -3133,6 +3165,18 @@ void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
       /*isolationCrossing=*/std::nullopt, argLocs);
 
   this->apply = FullApplySite(newCall);
+}
+
+void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
+  // A borrow accessor's @guaranteed_address result changes to returning a
+  // single direct address after lowering. We capture the old result value
+  // so that uses of it are redirected to that returned address.
+  SILValue guaranteedResult;
+  if (loweredCalleeConv.hasGuaranteedAddressResult()) {
+    guaranteedResult = apply.getResult();
+  }
+
+  createLoweredApply(newCallArgs);
 
   // No need to delete this apply. It either has a single address-only result
   // and will be deleted at the end of the pass. Or it has multiple results and
@@ -3157,6 +3201,105 @@ static void
 emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
                                             SILValue enclosingValue,
                                             AddressLoweringState &pass);
+
+/// Top-level entry: Replace an apply of a loadable @guaranteed_address result
+/// with an apply that returns the address, and reload the result from it. The
+/// original apply remains in place, with no uses.
+///
+/// Input (L = Loadable):
+///
+///   %result = apply : $() -> @guaranteed_address L  // %result is an object
+///
+/// Output:
+///
+///   %addr    = apply() : $() -> @guaranteed_address L  // %addr is an address
+///   %result  = <load, copy or borrow of %addr>
+///   %oldCall = apply() : $() -> @guaranteed_address L  // original, no uses
+///
+/// The call has no other results, so there is no indirect result to allocate
+/// storage for.
+void ApplyRewriter::convertLoadableGuaranteedAddressApply() {
+  SILValue oldResult = apply.getResult();
+
+  // The arguments were already lowered to addresses by CallArgRewriter.
+  SmallVector<SILValue, 8> newCallArgs;
+  for (SILValue arg : apply.getArguments())
+    newCallArgs.push_back(arg);
+
+  createLoweredApply(newCallArgs);
+
+  reloadGuaranteedAddressResult(oldResult, apply.getResult());
+}
+
+/// Reload the loadable value that \p resultAddr, the address returned by the
+/// lowered call, points at and redirect the uses of \p oldResult to it.
+///
+/// The reload goes immediately after the call, ahead of the teardown of any
+/// temporary that was materialized for an argument: the returned address may
+/// point into one. Subscripting an InlineArray held in a register does exactly
+/// that -- self is materialized into a store_borrow temporary whose
+/// dealloc_stack follows the call, and the element address points into it.
+///
+/// So a non-trivial value cannot be borrowed in place; it has to be copied out
+/// of the address while that address is still valid. Uses that expect the
+/// guaranteed ownership of the original result get a borrow of the copy.
+void ApplyRewriter::reloadGuaranteedAddressResult(SILValue oldResult,
+                                                  SILValue resultAddr) {
+  // SILGen ends the borrow scope of a non-trivial result with an end_borrow
+  // right after its uses. The reloaded value gets its own scope ends below, at
+  // the boundary of the uses it is rewritten for, so drop the old ones. Left in
+  // place they would move onto the new borrow, which would then be ended
+  // twice, and they would also hide a lone copy behind a second use.
+  SmallVector<EndBorrowInst *, 2> oldScopeEnds;
+  for (auto *use : oldResult->getUses()) {
+    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
+      oldScopeEnds.push_back(endBorrow);
+  }
+  for (auto *endBorrow : oldScopeEnds)
+    pass.deleter.forceDelete(endBorrow);
+
+  if (oldResult->use_empty())
+    return;
+
+  auto reloadBuilder = pass.getBuilder(getResultInsertionPoint());
+
+  if (oldResult->getType().isTrivial(*pass.function)) {
+    auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
+                                          LoadOwnershipQualifier::Trivial);
+    oldResult->replaceAllUsesWith(load);
+    return;
+  }
+
+  // A lone copy of the result is served by loading that copy directly.
+  if (auto *use = oldResult->getSingleUse()) {
+    if (auto *copy = dyn_cast<CopyValueInst>(use->getUser())) {
+      auto *load = reloadBuilder.createLoad(copy->getLoc(), resultAddr,
+                                            LoadOwnershipQualifier::Copy);
+      copy->replaceAllUsesWith(load);
+      pass.deleter.forceDelete(copy);
+      return;
+    }
+  }
+
+  // Otherwise the uses expect a guaranteed value. Borrow the copy for as long
+  // as they need it, then destroy it.
+  auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
+                                        LoadOwnershipQualifier::Copy);
+  auto *borrow = reloadBuilder.createBeginBorrow(callLoc, load);
+  oldResult->replaceAllUsesWith(borrow);
+
+  emitEndBorrows(borrow, pass);
+
+  SmallVector<EndBorrowInst *, 4> scopeEnds;
+  for (auto *use : borrow->getUses()) {
+    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
+      scopeEnds.push_back(endBorrow);
+  }
+  for (auto *endBorrow : scopeEnds) {
+    pass.getBuilder(std::next(endBorrow->getIterator()))
+        .createDestroyValue(pass.genLoc(), load);
+  }
+}
 
 void ApplyRewriter::convertBeginApplyWithOpaqueYield() {
   // Avoid revisiting this apply.
@@ -5981,6 +6124,18 @@ static void rewriteIndirectApply(ApplySite anyApply,
   }
 }
 
+// Rewrite an apply of a loadable @guaranteed_address result, which is neither
+// mapped to storage nor visited as an indirect apply.
+static void rewriteLoadableGuaranteedAddressApply(ApplyInst *apply,
+                                                  AddressLoweringState &pass) {
+  // The arguments may still include loadable indirect parameters.
+  CallArgRewriter(apply, pass).rewriteArguments();
+
+  ApplyRewriter(apply, pass).convertLoadableGuaranteedAddressApply();
+
+  pass.deleter.forceDelete(apply);
+}
+
 static void rewriteNonopaqueUnconditionalCheckedCast(
     UnconditionalCheckedCastInst *uncondCheckedCast,
     AddressLoweringState &pass) {
@@ -6046,6 +6201,10 @@ static void rewriteFunction(AddressLoweringState &pass) {
     if (optionalApply) {
       rewriteIndirectApply(optionalApply.value(), pass);
     }
+  }
+
+  for (auto *apply : pass.loadableGuaranteedAddressApplies) {
+    rewriteLoadableGuaranteedAddressApply(apply, pass);
   }
 
   for (auto *ucci : pass.nonopaqueResultUCCs) {
