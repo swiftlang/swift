@@ -31,7 +31,38 @@ extension LoadBorrowInst : OnoneSimplifiable, SILCombineSimplifiable {
       return
     }
 
+    if replaceWithValueHint(context) {
+      return
+    }
+
     tryForwardStoreBorrow(context)
+  }
+
+  /// If RLE cannot eliminate a redundant `load_borrow` it records the available value in the value
+  /// hint instead. If that value does not need to be kept alive by a borrow scope, the
+  /// `load_borrow` can be replaced by it after all:
+  /// ```
+  ///   %1 = load_borrow %0, value_hint %v      // %v has "none" ownership
+  ///   // ... uses of %1
+  ///   end_borrow %1
+  /// ```
+  /// ->
+  /// ```
+  ///   // ... uses of %v
+  /// ```
+  ///
+  /// The hinted value can lose its ownership long after RLE set the hint. For example when a
+  /// `partial_apply` is turned into a `thin_to_thick_function` by the ConstantCapturePropagation.
+  private func replaceWithValueHint(_ context: SimplifyContext) -> Bool {
+    guard let valueHint, valueHint.hasGenuineNoneOwnership(context),
+          // A reborrow cannot be replaced by a value which is not a borrow introducer.
+          uses.endingLifetime.hasOnlyUsers(ofType: EndBorrowInst.self)
+    else {
+      return false
+    }
+    context.erase(instructions: uses.endingLifetime.users(ofType: EndBorrowInst.self))
+    replace(with: valueHint, context)
+    return true
   }
 
   /// The load of a global let variable is replaced by its static initializer value.
