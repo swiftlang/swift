@@ -62,63 +62,153 @@ extension Instruction {
 /// to cover the entire range. This is useful for optimizations where a borrowed value needs
 /// to remain live throughout a specific code region.
 ///
+/// If `value` has multiple borrow introducers, e.g. a guaranteed phi, the scopes of all introducers are
+/// extended. Either all scopes are extended or none of them is modified.
+///
 /// Returns true if the borrow scope was successfully extended or already overlaps the range,
 /// returns false if the extension is not possible due to conflicting lifetime constraints.
+/// For a trivial value (ownership `none`) returns true, because it has no borrow scope.
+/// For an owned or unowned value returns false.
 ///
 func extendBorrowScope(of value: Value,
                        toOverlap range: InstructionRange,
                        _ context: FunctionPassContext) -> Bool
 {
-  guard let beginBorrow = BeginBorrowValue(value.lookThroughForwardingInstructions) else {
+  switch value.ownership {
+  case .owned, .unowned:
     return false
+  case .none:
+    return true
+  case .guaranteed:
+    var scopeExtension = BorrowScopeExtension(context)
+    defer { scopeExtension.deinitialize() }
+
+    // First collect all changes for all introducers without modifying anything. This ensures that the
+    // analysis of one scope is not influenced by the changes made for another scope (e.g. a new
+    // `end_borrow` which may write to the address of a `load_borrow`), and that nothing is changed
+    // if one of the scopes cannot be extended.
+    for beginBorrow in value.getBorrowIntroducers(context) {
+      guard scopeExtension.collect(extending: beginBorrow, toOverlap: range, context) else {
+        return false
+      }
+    }
+    scopeExtension.apply(context)
+    return true
   }
-  if case .functionArgument = beginBorrow {
-    // The lifetime of a guaranteed function argument spans over the whole function.
+}
+
+/// The changes which are needed to extend one or more borrow scopes: the `end_borrow`s which are
+/// moved out of a range.
+private struct BorrowScopeExtension {
+  private var endBorrowsToErase: Stack<Instruction>
+  private var newEndBorrows: Stack<(insertionPoint: Instruction,
+                                    beginBorrow: Value,
+                                    enclosingBorrow: BeginBorrowValue?)>
+
+  // The scopes which are already handled, e.g. because a scope is both, a borrow introducer and
+  // the enclosing scope of another introducer.
+  private var handledScopes: ValueSet
+
+  init(_ context: FunctionPassContext) {
+    endBorrowsToErase = Stack(context)
+    newEndBorrows = Stack(context)
+    handledScopes = ValueSet(context)
+  }
+
+  mutating func deinitialize() {
+    endBorrowsToErase.deinitialize()
+    newEndBorrows.deinitialize()
+    handledScopes.deinitialize()
+  }
+
+  /// Collects the changes which are needed to extend the scope of `beginBorrow` - and of all scopes
+  /// which must enclose it - so that it overlaps `range`. Doesn't modify anything.
+  /// Returns false if the scope cannot be extended.
+  mutating func collect(extending beginBorrow: BeginBorrowValue,
+                        toOverlap range: InstructionRange,
+                        _ context: FunctionPassContext) -> Bool
+  {
+    if case .functionArgument = beginBorrow {
+      // The lifetime of a guaranteed function argument spans over the whole function.
+      return true
+    }
+    if !handledScopes.insert(beginBorrow.value) {
+      return true
+    }
+
+    guard var endBorrowsToMove = getEndBorrows(of: beginBorrow, inRange: range, context) else {
+      return false
+    }
+    defer { endBorrowsToMove.deinitialize() }
+
+    if endBorrowsToMove.isEmpty {
+      // The borrow scope already completely overlaps the range. Nothing to do.
+      return true
+    }
+
+    var rangeEndInstructions = InstructionSet(context)
+    defer { rangeEndInstructions.deinitialize() }
+    rangeEndInstructions.insert(contentsOf: range.ends)
+    rangeEndInstructions.insert(contentsOf: range.exits)
+
+    var insertionPoints: Stack<Instruction>
+
+    // If the borrowed address is a projection of another borrowed reference, that borrow scope must
+    // enclose this borrow scope. Therefore it needs to be extended as well:
+    // ```
+    //   %1 = begin_borrow %0
+    //   %2 = ref_element_addr %1, #field
+    //   %3 = load_borrow %2
+    //   end_borrow %1
+    //   end_borrow %3              // ill formed: use of the address after `end_borrow %1`
+    // ```
+    var enclosingBorrow: BeginBorrowValue? = nil
+
+    switch beginBorrow {
+    case .beginBorrow(let bbi):
+      guard let ips = getInsertionPoints(for: bbi, endBorrowsToMove, rangeEndInstructions, context) else {
+        return false
+      }
+      insertionPoints = ips
+
+    case .loadBorrow(let loadBorrow):
+      enclosingBorrow = loadBorrow.address.beginBorrowOfAddress
+      guard let ips = getInsertionPoints(for: loadBorrow, endBorrowsToMove, rangeEndInstructions,
+                                         ignoreEndBorrowsOf: enclosingBorrow, context) else {
+        return false
+      }
+      insertionPoints = ips
+
+    default:
+      return false
+    }
+    defer { insertionPoints.deinitialize() }
+
+    if let enclosingBorrow,
+       !collect(extending: enclosingBorrow, toOverlap: range, context) {
+      return false
+    }
+
+    endBorrowsToErase.append(contentsOf: endBorrowsToMove)
+    newEndBorrows.append(contentsOf: insertionPoints.map { ($0, beginBorrow.value, enclosingBorrow) })
     return true
   }
 
-  guard var endBorrowsToMove = getEndBorrows(of: beginBorrow, inRange: range, context) else {
-    return false
-  }
-  defer { endBorrowsToMove.deinitialize() }
-
-  if endBorrowsToMove.isEmpty {
-    // The borrow scope already completely overlaps the range. Nothing to do.
-    return true
-  }
-
-  var rangeEndInstructions = InstructionSet(context)
-  defer { rangeEndInstructions.deinitialize() }
-  rangeEndInstructions.insert(contentsOf: range.ends)
-  rangeEndInstructions.insert(contentsOf: range.exits)
-
-  var insertionPoints: Stack<Instruction>
-
-  switch beginBorrow {
-  case .beginBorrow(let bbi):
-    guard let ips = getInsertionPoints(for: bbi, endBorrowsToMove, rangeEndInstructions, context) else {
-      return false
+  /// Moves the `end_borrow`s out of the range(s).
+  func apply(_ context: FunctionPassContext) {
+    // Note that an insertion point is never an erased `end_borrow`: insertion points are range ends or
+    // exits, whereas the erased `end_borrow`s are inside the range.
+    context.erase(instructions: endBorrowsToErase)
+    for (insertionPoint, beginBorrow, enclosingBorrow) in newEndBorrows {
+      // The `end_borrow`s of the enclosing scopes may already have been moved to this insertion point.
+      // This scope is nested inside them, so its `end_borrow` must come first.
+      var insertBefore = insertionPoint
+      while let prev = insertBefore.previous, prev.isEndBorrow(ofScope: enclosingBorrow) {
+        insertBefore = prev
+      }
+      Builder(before: insertBefore, context).createEndBorrow(of: beginBorrow)
     }
-    insertionPoints = ips
-
-  case .loadBorrow(let loadBorrow):
-    guard let ips = getInsertionPoints(for: loadBorrow, endBorrowsToMove, rangeEndInstructions, context) else {
-      return false
-    }
-    insertionPoints = ips
-
-  default:
-    return false
   }
-  defer { insertionPoints.deinitialize() }
-
-  // Move the `end_borrow`s out of the range.
-  //
-  context.erase(instructions: endBorrowsToMove)
-  for insertionPoint in insertionPoints {
-    Builder(before: insertionPoint, context).createEndBorrow(of: beginBorrow.value)
-  }
-  return true
 }
 
 private func getEndBorrows(of beginBorrow: BeginBorrowValue,
@@ -175,6 +265,7 @@ private func getInsertionPoints(for beginBorrow: BeginBorrowInst,
 private func getInsertionPoints(for loadBorrow: LoadBorrowInst,
                                 _ endBorrowsToMove: Stack<Instruction>,
                                 _ rangeEndInstructions: InstructionSet,
+                                ignoreEndBorrowsOf enclosingBorrow: BeginBorrowValue?,
                                 _ context: FunctionPassContext) -> Stack<Instruction>?
 {
   var worklist = InstructionWorklist(context)
@@ -188,7 +279,12 @@ private func getInsertionPoints(for loadBorrow: LoadBorrowInst,
     if rangeEndInstructions.contains(inst) {
       insertionPoints.append(inst)
     } else {
-      if inst.mayWrite(toAddress: loadBorrow.address, aliasAnalysis) {
+      // Alias analysis conservatively reports a "write" for the `end_borrow` of the reference which
+      // holds the loaded address. That's exactly the borrow scope which is extended along with this
+      // one, so it does not limit this borrow scope either.
+      if inst.mayWrite(toAddress: loadBorrow.address, aliasAnalysis),
+         !inst.isEndBorrow(ofScope: enclosingBorrow)
+      {
         insertionPoints.deinitialize()
         return nil
       }
@@ -196,6 +292,32 @@ private func getInsertionPoints(for loadBorrow: LoadBorrowInst,
     }
   }
   return insertionPoints
+}
+
+extension Instruction {
+  /// True if this is an `end_borrow` which ends the borrow scope of `beginBorrow` - or the scope of a
+  /// borrow which (transitively) holds the address that `beginBorrow` loads from.
+  ///
+  /// Such enclosing scopes must contain `beginBorrow`'s scope, therefore `extendBorrowScope` extends
+  /// them together with it. That's why callers which extend `beginBorrow`'s scope can treat all of
+  /// those `end_borrow`s alike: they neither limit the new scope nor may they precede its end.
+  func isEndBorrow(ofScope beginBorrow: BeginBorrowValue?) -> Bool {
+    guard let endBorrow = self as? EndBorrowInst else {
+      return false
+    }
+    var scope = beginBorrow
+    while let currentScope = scope {
+      if endBorrow.borrow == currentScope.value {
+        return true
+      }
+      // Only a `load_borrow`'s scope is enclosed by the borrow scope of the address' base reference.
+      guard case .loadBorrow(let loadBorrow) = currentScope else {
+        return false
+      }
+      scope = loadBorrow.address.beginBorrowOfAddress
+    }
+    return false
+  }
 }
 
 extension Value {

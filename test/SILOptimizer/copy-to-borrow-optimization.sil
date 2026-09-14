@@ -24,6 +24,7 @@ sil @get_owned_obj : $@convention(thin) () -> @owned Builtin.NativeObject
 sil @unreachable_guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> MyNever
 sil @inout_user : $@convention(thin) (@inout FakeOptional<NativeObjectPair>) -> ()
 sil @get_native_object : $@convention(thin) () -> @owned Builtin.NativeObject
+sil @deinit_barrier : $@convention(thin) () -> ()
 sil [ossa] @get_enum : $@convention(thin) () -> @owned EnumA
 
 struct NativeObjectPair {
@@ -110,6 +111,7 @@ struct MyArray {
 
 sil @getKlass : $@convention(thin) () -> @owned Klass
 sil @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+sil @inout_klass_user : $@convention(thin) (@inout Klass) -> ()
 // Same as `guaranteed_klass_user`, but it's known to not write to memory.
 sil @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> () {
 [global:]
@@ -4645,6 +4647,128 @@ bb1:
   return %r
 }
 
+// A `copy_value` of a value with `none` ownership - e.g. the payload-less case of a non-trivial
+// enum - is not a borrow and cannot be converted to one. `remove(copy:)` only handles owned and
+// guaranteed sources, so `optimize(copy:)` must bail out before reaching it.
+// Note that `extendBorrowScope` returns true for a trivial value, which is why the ownership has to
+// be checked in the pass itself. The `apply` is a deinit barrier which keeps `removeDead` from
+// deleting the copy, so that this test can observe the copy surviving.
+// CHECK-LABEL: sil [ossa] @dont_optimize_copy_of_trivial_enum :
+// CHECK:         [[E:%.*]] = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[E]]
+// CHECK:         destroy_value [[C]]
+// CHECK:       } // end sil function 'dont_optimize_copy_of_trivial_enum'
+sil [ossa] @dont_optimize_copy_of_trivial_enum : $@convention(thin) () -> () {
+bb0:
+  %0 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+  %1 = copy_value %0
+  %2 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %3 = apply %2() : $@convention(thin) () -> ()
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// The `destroy_value [dead_end]` sits after both `end_borrow`s, because in a dead-end block the
+// cleanups of independent owned values are emitted in an arbitrary order. Both borrow scopes have to
+// be extended over it: the inner `load_borrow`'s address is projected from the outer borrowed
+// reference, so extending only the inner scope would move its `end_borrow` out of the outer one.
+// CHECK-LABEL: sil [ossa] @copy_of_nested_load_borrow_with_dead_end_destroy :
+// CHECK-NOT:     copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %4
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'copy_of_nested_load_borrow_with_dead_end_destroy'
+sil [ossa] @copy_of_nested_load_borrow_with_dead_end_destroy : $@convention(thin) (@in_guaranteed Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %cond : $Builtin.Int1):
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  destroy_value [dead_end] %4
+  unreachable
+}
+
+// Same, but the enclosing borrow scope is a `begin_borrow` of an owned value.
+// CHECK-LABEL: sil [ossa] @copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy :
+// CHECK-NOT:     copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %4
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy'
+sil [ossa] @copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy : $@convention(thin) (@owned Klass, Builtin.Int1) -> () {
+bb0(%0 : @owned $Klass, %cond : $Builtin.Int1):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  destroy_value [dead_end] %4
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// The enclosing borrow scope cannot be extended across a write to the memory the inner
+// `load_borrow` reads from.
+// CHECK-LABEL: sil [ossa] @dont_extend_nested_borrow_scopes_across_write :
+// CHECK:         copy_value
+// CHECK:       } // end sil function 'dont_extend_nested_borrow_scopes_across_write'
+sil [ossa] @dont_extend_nested_borrow_scopes_across_write : $@convention(thin) (@inout Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %cond : $Builtin.Int1):
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  %w = function_ref @inout_klass_user : $@convention(thin) (@inout Klass) -> ()
+  apply %w(%0) : $@convention(thin) (@inout Klass) -> ()
+  destroy_value [dead_end] %4
+  unreachable
+}
 
 struct PointerNE: ~Escapable {
   var x: Builtin.RawPointer

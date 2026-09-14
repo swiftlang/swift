@@ -181,7 +181,7 @@ private func optimize(load: LoadInst, _ context: FunctionPassContext) -> Bool {
   }
 
   load.replaceWithLoadBorrow(within: loadBorrowLiverange, collectedUses: collectedUses,
-                             enclosingBorrow: baseBorrow?.value)
+                             enclosingBorrow: baseBorrow)
   return true
 }
 
@@ -199,14 +199,20 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
   // or borrow scope must cover them, too. Those are included in `ends`.
   liverange.insert(contentsOf: collectedUses.ends)
 
-  if copy.fromValue.ownership == .owned {
+  switch copy.fromValue.ownership {
+  case .owned:
     if !liverange.isFullyContainedIn(scopeOf: copy.fromValue, context) {
       return false
     }
-  } else {
+  case .guaranteed:
     guard extendBorrowScope(of: copy.fromValue, toOverlap: liverange, context) else {
       return false
     }
+  case .none, .unowned:
+    // A `copy_value` of a trivial value is a no-op which is removed by SimplifyCopyValue, and an
+    // unowned value cannot be borrowed. `remove(copy:)` below handles neither.
+    // Note that `extendBorrowScope` returns true for a trivial value, so this must be checked here.
+    return false
   }
 
   remove(copy: copy, collectedUses: collectedUses, liverange: liverange)
@@ -716,7 +722,7 @@ private func splitBorrowScope(of beginBorrow: BeginBorrowInst,
 private extension LoadInst {
   func replaceWithLoadBorrow(within liverange: InstructionRange,
                              collectedUses: Uses,
-                             enclosingBorrow: Value? = nil
+                             enclosingBorrow: BeginBorrowValue? = nil
   ) {
     let context = collectedUses.context
     let builder = Builder(before: self, context)
@@ -756,7 +762,7 @@ private func remove(copy: CopyValueInst, collectedUses: Uses, liverange: Instruc
 private func createEndBorrows(for beginBorrow: Value,
                               atEndOf liverange: InstructionRange,
                               collectedUses: Uses,
-                              enclosingBorrow: Value? = nil
+                              enclosingBorrow: BeginBorrowValue? = nil
 ) {
   let context = collectedUses.context
 
@@ -769,13 +775,11 @@ private func createEndBorrows(for beginBorrow: Value,
   //
   for endInst in collectedUses.ends.atEndOf(liverange) {
     var insertionPoint = endInst
-    if let enclosingBorrow {
-      // If we already inserted `end_borrow`s for an enclosing scope - e.g. when the borrow scope of the
-      // load's base was extended - we need to make sure that the `end_borrow`s for this (inner) scope are
-      // inserted before the `end_borrow`s of the enclosing scope.
-      while let prev = insertionPoint.previous as? EndBorrowInst, prev.borrow == enclosingBorrow {
-        insertionPoint = prev
-      }
+    // If we already inserted `end_borrow`s for an enclosing scope - e.g. when the borrow scope of the
+    // load's base and everything enclosing it was extended - we need to make sure that the
+    // `end_borrow`s for this (inner) scope are inserted before the `end_borrow`s of those scopes.
+    while let prev = insertionPoint.previous, prev.isEndBorrow(ofScope: enclosingBorrow) {
+      insertionPoint = prev
     }
     let builder = Builder(before: insertionPoint, context)
     builder.createEndBorrow(of: beginBorrow)
