@@ -78,6 +78,7 @@ namespace clang {
   class CodeGenerator;
   class CXXDestructorDecl;
   class Decl;
+  class FunctionDecl;
   class GlobalDecl;
   class Type;
   class ObjCProtocolDecl;
@@ -1421,6 +1422,10 @@ public:
   /// Global blocks, keyed by their invoke function and constant capture.
   llvm::DenseMap<std::pair<llvm::Constant *, llvm::Constant *>,
                  llvm::Constant *> GlobalBlocks;
+
+  llvm::Function *
+  getAddrOfClangInlineBuiltinClone(const clang::FunctionDecl *fd,
+                                   ForDefinition_t forDefinition);
 
 private:
   using CopyAddrHelperGenerator =
