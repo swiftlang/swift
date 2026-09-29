@@ -2375,6 +2375,102 @@ bb0(%0 : @owned $S):
   return %0
 }
 
+// The outer scope of the copied `struct` is not found by `lookThroughForwardingInstructions`, because
+// the `struct` has multiple operands.
+// CHECK-LABEL: sil [ossa] @extend_outer_scope_of_multi_operand_struct :
+// CHECK:         [[LB:%.*]] = load_borrow %0
+// CHECK:         [[SB:%.*]] = store_borrow
+// CHECK:         apply undef([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       } // end sil function 'extend_outer_scope_of_multi_operand_struct'
+sil [ossa] @extend_outer_scope_of_multi_operand_struct : $@convention(thin) (@in_guaranteed Klass, Builtin.Int32) -> () {
+bb0(%0 : $*Klass, %1 : $Builtin.Int32):
+  %2 = load_borrow %0
+  %3 = struct $StructWithDataAndOwner (%1, %2)
+  %4 = copy_value %3
+  %5 = alloc_stack $StructWithDataAndOwner
+  store %4 to [init] %5
+  end_borrow %2
+  %8 = apply undef(%5) : $@convention(thin) (@in_guaranteed StructWithDataAndOwner) -> ()
+  destroy_addr %5
+  dealloc_stack %5
+  %11 = tuple ()
+  return %11
+}
+
+// The copied `struct` has two borrow introducers. The `end_borrow` of the `store_borrow` must be
+// inserted before the moved `end_borrow`s of both outer scopes.
+// CHECK-LABEL: sil [ossa] @extend_outer_scopes_of_multiple_borrow_introducers :
+// CHECK:         [[LB1:%.*]] = load_borrow %0
+// CHECK:         [[LB2:%.*]] = load_borrow %1
+// CHECK:         [[SB:%.*]] = store_borrow
+// CHECK:         apply undef([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB2]]
+// CHECK-NEXT:    end_borrow [[LB1]]
+// CHECK:       } // end sil function 'extend_outer_scopes_of_multiple_borrow_introducers'
+sil [ossa] @extend_outer_scopes_of_multiple_borrow_introducers : $@convention(thin) (@in_guaranteed Builtin.NativeObject, @in_guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : $*Builtin.NativeObject):
+  %2 = load_borrow %0
+  %3 = load_borrow %1
+  %4 = struct $NativeObjectPair (%2, %3)
+  %5 = copy_value %4
+  %6 = alloc_stack $NativeObjectPair
+  store %5 to [init] %6
+  end_borrow %3
+  end_borrow %2
+  %10 = apply undef(%6) : $@convention(thin) (@in_guaranteed NativeObjectPair) -> ()
+  destroy_addr %6
+  dealloc_stack %6
+  %13 = tuple ()
+  return %13
+}
+
+// The scope of the outer `load_borrow` encloses the scope of the inner `load_borrow`, because the inner
+// address is projected from the outer reference. Both scopes are extended over the `destroy_addr` in the
+// dead-end block and the `end_borrow` of the `store_borrow` must be inserted before both of them.
+// CHECK-LABEL: sil [ossa] @extend_enclosing_scope_of_load_borrow :
+// CHECK:         [[LB1:%.*]] = load_borrow %0
+// CHECK:         [[LB2:%.*]] = load_borrow
+// CHECK:         [[SB:%.*]] = store_borrow [[LB2]]
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB2]]
+// CHECK-NEXT:    end_borrow [[LB1]]
+// CHECK-NEXT:    dealloc_stack
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'extend_enclosing_scope_of_load_borrow'
+sil [ossa] @extend_enclosing_scope_of_load_borrow : $@convention(thin) (@in_guaranteed Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %1 : $Builtin.Int1):
+  %2 = load_borrow %0
+  %3 = ref_element_addr %2, #Klass.base
+  %4 = load_borrow %3
+  %5 = copy_value %4
+  %6 = alloc_stack $Klass
+  store %5 to [init] %6
+  %8 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %9 = apply %8(%6) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_addr %6
+  dealloc_stack %6
+  end_borrow %4
+  end_borrow %2
+  %15 = tuple ()
+  return %15
+
+bb2:
+  end_borrow %4
+  end_borrow %2
+  destroy_addr %6
+  dealloc_stack %6
+  unreachable
+}
+
 // CHECK-LABEL: sil [ossa] @remove_copy_of_forwarded_borrow :
 // CHECK:         [[DS:%.*]] = destructure_struct
 // CHECK-NOT:     copy_value
