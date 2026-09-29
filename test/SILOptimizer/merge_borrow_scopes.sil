@@ -122,16 +122,19 @@ bb0(%0 : @owned $Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
   return %r : $()
 }
 
-// Borrow scopes in different basic blocks are not merged: the pass operates
-// per-block and does not propagate the scope dictionary across branches.
+// Borrow scopes in different basic blocks are merged if the first scope dominates the second one.
 //
-// CHECK-LABEL: sil [ossa] @dont_merge_across_blocks :
+// CHECK-LABEL: sil [ossa] @merge_across_blocks :
 // CHECK:       bb0
-// CHECK:         begin_borrow
-// CHECK:       bb1
-// CHECK:         begin_borrow
-// CHECK:       } // end sil function 'dont_merge_across_blocks'
-sil [ossa] @dont_merge_across_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK:         apply {{%.*}}([[B]])
+// CHECK-NEXT:    br bb1
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_across_blocks'
+sil [ossa] @merge_across_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
 bb0(%0 : @owned $Builtin.NativeObject):
   %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   %1 = begin_borrow %0 : $Builtin.NativeObject
@@ -142,6 +145,298 @@ bb1:
   %5 = begin_borrow %0 : $Builtin.NativeObject
   %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
   end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// An `end_borrow` is inserted on paths which don't reach the second scope.
+//
+// CHECK-LABEL: sil [ossa] @merge_across_blocks_with_exit :
+// CHECK:       bb0
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK:         cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       bb2:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'merge_across_blocks_with_exit'
+sil [ossa] @merge_across_blocks_with_exit : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %0 : $Builtin.NativeObject
+  br bb3
+bb2:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
+// Don't merge if none of the scopes dominates the other one.
+//
+// CHECK-LABEL: sil [ossa] @dont_merge_non_dominating_scopes :
+// CHECK:       bb1:
+// CHECK-NEXT:    begin_borrow
+// CHECK:       bb2:
+// CHECK-NEXT:    begin_borrow
+// CHECK:       } // end sil function 'dont_merge_non_dominating_scopes'
+sil [ossa] @dont_merge_non_dominating_scopes : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br undef, bb1, bb2
+bb1:
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb3
+bb2:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  br bb3
+bb3:
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// A scope inside a loop is merged into a dominating scope outside the loop.
+// The merged scope spans the whole loop and ends at the loop exit.
+//
+// CHECK-LABEL: sil [ossa] @merge_into_loop :
+// CHECK:       bb0
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK:         apply {{%.*}}([[B]])
+// CHECK-NEXT:    br bb1
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb1
+// CHECK:       bb3:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_into_loop'
+sil [ossa] @merge_into_loop : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  cond_br undef, bb2, bb3
+bb2:
+  br bb1
+bb3:
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// Both scopes are inside the loop. The merged scope begins in the loop header and must end
+// before the back-edge.
+//
+// CHECK-LABEL: sil [ossa] @merge_within_loop :
+// CHECK:       bb1:
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    cond_br undef, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    br bb1
+// CHECK:       bb3:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_within_loop'
+sil [ossa] @merge_within_loop : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  br bb1
+bb1:
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  cond_br undef, bb2, bb3
+bb2:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  br bb1
+bb3:
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// A nested scope which follows a merged scope in the same block is merged, too.
+//
+// CHECK-LABEL: sil [ossa] @merge_nested_after_merged_in_block :
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'merge_nested_after_merged_in_block'
+sil [ossa] @merge_nested_after_merged_in_block : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  %4 = begin_borrow %0 : $Builtin.NativeObject
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  %8 = apply %use(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %4 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// Three scopes in three blocks are merged into a single scope.
+//
+// CHECK-LABEL: sil [ossa] @merge_three_scopes_across_blocks :
+// CHECK:       bb0
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    br bb1
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    br bb2
+// CHECK:       bb2:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'merge_three_scopes_across_blocks'
+sil [ossa] @merge_three_scopes_across_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  br bb2
+bb2:
+  %9 = begin_borrow %0 : $Builtin.NativeObject
+  %10 = apply %use(%9) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %9 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// The dominating scope comes after the dominated scope in the block order.
+//
+// CHECK-LABEL: sil [ossa] @merge_into_later_dominating_scope :
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%[0-9]+}}([[B:%[0-9]+]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       bb2:
+// CHECK-NEXT:    [[B]] = begin_borrow %0
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    br bb1
+// CHECK:       } // end sil function 'merge_into_later_dominating_scope'
+sil [ossa] @merge_into_later_dominating_scope : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  br bb2
+bb1:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+bb2:
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+}
+
+// The dominating scope also ends in a branch which doesn't lead to the second scope.
+//
+// CHECK-LABEL: sil [ossa] @merge_with_dominating_scope_in_other_branch :
+// CHECK:       bb0
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    apply {{%.*}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    br bb3
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_with_dominating_scope_in_other_branch'
+sil [ossa] @merge_with_dominating_scope_in_other_branch : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  cond_br undef, bb1, bb2
+bb1:
+  %3 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb3
+bb2:
+  end_borrow %1 : $Builtin.NativeObject
+  %7 = begin_borrow %0 : $Builtin.NativeObject
+  %8 = apply %use(%7) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %7 : $Builtin.NativeObject
+  br bb3
+bb3:
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// In canonical SIL, the `lexical`, `pointer_escape` and `var_decl` flags don't prevent merging.
+//
+// CHECK-LABEL: sil [ossa] @merge_flagged_scopes :
+// CHECK:         begin_borrow [lexical] %0
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_flagged_scopes'
+sil [ossa] @merge_flagged_scopes : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow [lexical] %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  %4 = begin_borrow [pointer_escape] %0 : $Builtin.NativeObject
+  %5 = apply %use(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %4 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %8 = begin_borrow [var_decl] %0 : $Builtin.NativeObject
+  %9 = apply %use(%8) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %8 : $Builtin.NativeObject
   destroy_value %0 : $Builtin.NativeObject
   %r = tuple ()
   return %r : $()

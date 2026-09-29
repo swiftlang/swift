@@ -1,0 +1,142 @@
+// RUN: %target-sil-opt %s -merge-borrow-scopes | %FileCheck %s
+
+// In raw SIL, borrow scopes with a `lexical`, `pointer_escape` or `var_decl` flag are not merged.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+sil @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+
+// CHECK-LABEL: sil [ossa] @merge_unflagged_scopes :
+// CHECK:         begin_borrow %0
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'merge_unflagged_scopes'
+sil [ossa] @merge_unflagged_scopes : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @dont_merge_lexical_in_block :
+// CHECK:         begin_borrow %0
+// CHECK:         end_borrow
+// CHECK:         begin_borrow [lexical] %0
+// CHECK:       } // end sil function 'dont_merge_lexical_in_block'
+sil [ossa] @dont_merge_lexical_in_block : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  %4 = begin_borrow [lexical] %0 : $Builtin.NativeObject
+  %5 = apply %use(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %4 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// A flagged scope is not merged into a following scope either.
+//
+// CHECK-LABEL: sil [ossa] @dont_merge_into_pointer_escape_in_block :
+// CHECK:         begin_borrow [pointer_escape] %0
+// CHECK:         end_borrow
+// CHECK:         begin_borrow %0
+// CHECK:       } // end sil function 'dont_merge_into_pointer_escape_in_block'
+sil [ossa] @dont_merge_into_pointer_escape_in_block : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow [pointer_escape] %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  %4 = begin_borrow %0 : $Builtin.NativeObject
+  %5 = apply %use(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %4 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// Unflagged scopes are merged around a flagged scope, which stays unchanged.
+//
+// CHECK-LABEL: sil [ossa] @merge_around_var_decl_in_block :
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    apply {{%[0-9]+}}([[B]])
+// CHECK-NEXT:    [[V:%.*]] = begin_borrow [var_decl] %0
+// CHECK-NEXT:    apply {{%[0-9]+}}([[V]])
+// CHECK-NEXT:    end_borrow [[V]]
+// CHECK-NEXT:    apply {{%[0-9]+}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'merge_around_var_decl_in_block'
+sil [ossa] @merge_around_var_decl_in_block : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  %4 = begin_borrow [var_decl] %0 : $Builtin.NativeObject
+  %5 = apply %use(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %4 : $Builtin.NativeObject
+  %8 = begin_borrow %0 : $Builtin.NativeObject
+  %9 = apply %use(%8) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %8 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @dont_merge_lexical_across_blocks :
+// CHECK:       bb0
+// CHECK:         begin_borrow [lexical] %0
+// CHECK:       bb1:
+// CHECK:         begin_borrow %0
+// CHECK:       } // end sil function 'dont_merge_lexical_across_blocks'
+sil [ossa] @dont_merge_lexical_across_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow [lexical] %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %5 = begin_borrow %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @dont_merge_pointer_escape_across_blocks :
+// CHECK:       bb0
+// CHECK:         begin_borrow %0
+// CHECK:       bb1:
+// CHECK:         begin_borrow [pointer_escape] %0
+// CHECK:       } // end sil function 'dont_merge_pointer_escape_across_blocks'
+sil [ossa] @dont_merge_pointer_escape_across_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %use = function_ref @use_obj : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %1 = begin_borrow %0 : $Builtin.NativeObject
+  %2 = apply %use(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %1 : $Builtin.NativeObject
+  br bb1
+bb1:
+  %5 = begin_borrow [pointer_escape] %0 : $Builtin.NativeObject
+  %6 = apply %use(%5) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %5 : $Builtin.NativeObject
+  destroy_value %0 : $Builtin.NativeObject
+  %r = tuple ()
+  return %r : $()
+}

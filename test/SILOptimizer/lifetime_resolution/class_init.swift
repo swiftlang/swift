@@ -100,6 +100,7 @@ class Throwing {
 // CHECK-NEXT:    dealloc_partial_ref [[SELF]], [[METATYPE]]
 // CHECK:         cond_br {{%.*}}, [[X_INIT:bb[0-9]+]], {{bb[0-9]+}}
 // CHECK:       [[X_INIT]]:
+// CHECK-NEXT:    end_borrow {{%.*}}
 // CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[SELF]]
 // CHECK-NEXT:    [[X:%.*]] = ref_element_addr [[BORROW]], #Partial.x
 // CHECK-NEXT:    destroy_addr [[X]]
@@ -129,6 +130,7 @@ class Partial {
 // CHECK:         cond_br {{%.*}}, {{bb[0-9]+}}, {{bb[0-9]+}}
 // CHECK:         cond_br {{%.*}}, [[FAIL:bb[0-9]+]], {{bb[0-9]+}}
 // CHECK:       [[FAIL]]:
+// CHECK-NEXT:    end_borrow {{%.*}}
 // CHECK-NEXT:    [[LOADED:%.*]] = load [trivial] [[BITS]]
 // CHECK-NEXT:    [[MASK:%.*]] = integer_literal $Builtin.Int2, 1
 // CHECK-NEXT:    [[X_BIT:%.*]] = builtin "and_Int2"([[LOADED]], [[MASK]])
@@ -156,6 +158,7 @@ class Conditional {
 // CHECK-LABEL: sil hidden [ossa] [opaque] @$s4test15ThrowsPartiallyCACyKcfc :
 // CHECK:         [[SELF:%.*]] = end_init_let_ref %0
 // CHECK:       bb2([[ERROR:%.*]] : @owned $any Error):
+// CHECK-NEXT:    end_borrow {{%.*}}
 // CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[SELF]]
 // CHECK-NEXT:    [[X:%.*]] = ref_element_addr [[BORROW]], #ThrowsPartially.x
 // CHECK-NEXT:    destroy_addr [[X]]
@@ -191,6 +194,7 @@ class ThrowsPartially {
 // CHECK-NEXT:    [[X2_ACCESS:%.*]] = begin_access [modify] [dynamic] [[X2]]
 // CHECK-NEXT:    store {{.*}} to [init] [[X2_ACCESS]]
 // CHECK:       [[ERROR_BB]]([[ERROR:%.*]] : @owned $any Error):
+// CHECK-NEXT:    end_borrow {{%.*}}
 // CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[SELF]]
 // CHECK-NEXT:    [[Y:%.*]] = ref_element_addr [[BORROW]], #ConsumedThenThrows.y
 // CHECK-NEXT:    destroy_addr [[Y]]
