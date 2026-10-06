@@ -61,9 +61,11 @@ bb0:
 // CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc ptr @alloc_non_const_count
 // CHECK:      [[TMP:%.*]] = call swiftcc %swift.metadata_response @"$s{{[a-zA-Z0-9_]+}}Ma"([[INT]] 0)
 // CHECK:      [[M:%[0-9]+]] = extractvalue %swift.metadata_response [[TMP]], 0
-// CHECK-NEXT: [[S:%[0-9]+]] = mul i64 4, %0
-// CHECK-NEXT: [[A:%[0-9]+]] = add i64 20, [[S]]
-// CHECK-NEXT: [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr [[M]], i64 [[A]], i64 7)
+// CHECK:      [[MUL:%[0-9]+]] = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 4, i64 %0)
+// CHECK:      [[S:%[0-9]+]] = extractvalue { i64, i1 } [[MUL]], 0
+// CHECK:      [[AA:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 20, i64 [[S]])
+// CHECK:      [[A:%[0-9]+]] = extractvalue { i64, i1 } [[AA]], 0
+// CHECK:      [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr [[M]], i64 [[A]], i64 7)
 // CHECK-NEXT:  ret ptr [[O]]
 sil @alloc_non_const_count : $@convention(thin) (Builtin.Word) -> @owned TestClass {
 bb0(%c : $Builtin.Word):
@@ -74,13 +76,18 @@ bb0(%c : $Builtin.Word):
 // CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc ptr @alloc_2_non_const_count
 // CHECK:      [[TMP:%.*]] = call swiftcc %swift.metadata_response @"$s{{[a-zA-Z0-9_]+}}Ma"([[INT]] 0)
 // CHECK:      [[M:%[0-9]+]] = extractvalue %swift.metadata_response [[TMP]], 0
-// CHECK-NEXT: [[S1:%[0-9]+]] = mul i64 1, %0
-// CHECK-NEXT: [[S2:%[0-9]+]] = add i64 17, [[S1]]
-// CHECK-NEXT: [[S3:%[0-9]+]] = add i64 [[S2]], 3
-// CHECK-NEXT: [[S4:%[0-9]+]] = and i64 [[S3]], -4
-// CHECK-NEXT: [[S5:%[0-9]+]] = mul i64 4, %1
-// CHECK-NEXT: [[S6:%[0-9]+]] = add i64 [[S4]], [[S5]]
-// CHECK-NEXT: [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr [[M]], i64 [[S6]], i64 7)
+// CHECK:      [[M0:%[0-9]+]] = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 1, i64 %0)
+// CHECK:      [[S1:%[0-9]+]] = extractvalue { i64, i1 } [[M0]], 0
+// CHECK:      [[AA0:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 17, i64 [[S1]])
+// CHECK:      [[S2:%[0-9]+]] = extractvalue { i64, i1 } [[AA0]], 0
+// CHECK:      [[AA1:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 [[S2]], i64 3)
+// CHECK:      [[S3:%[0-9]+]] = extractvalue { i64, i1 } [[AA1]], 0
+// CHECK:      [[S4:%[0-9]+]] = and i64 [[S3]], -4
+// CHECK:      [[M1:%[0-9]+]] = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 4, i64 %1)
+// CHECK:      [[S5:%[0-9]+]] = extractvalue { i64, i1 } [[M1]], 0
+// CHECK:      [[AA2:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 [[S4]], i64 [[S5]])
+// CHECK:      [[S6:%[0-9]+]] = extractvalue { i64, i1 } [[AA2]], 0
+// CHECK:      [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr [[M]], i64 [[S6]], i64 7)
 // CHECK-NEXT:  ret ptr [[O]]
 sil @alloc_2_non_const_count : $@convention(thin) (Builtin.Word, Builtin.Word) -> @owned TestClass {
 bb0(%c1 : $Builtin.Word, %c2 : $Builtin.Word):
@@ -89,11 +96,14 @@ bb0(%c1 : $Builtin.Word, %c2 : $Builtin.Word):
 }
 
 // CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc ptr @alloc_generic
-// CHECK:      [[S1:%[0-9]+]] = add i64 17, %flags.alignmentMask
-// CHECK-NEXT: [[S2:%[0-9]+]] = xor i64 %flags.alignmentMask, -1
-// CHECK-NEXT: [[S3:%[0-9]+]] = and i64 [[S1]], [[S2]]
-// CHECK-NEXT: [[S4:%[0-9]+]] = mul i64 %stride, %0
-// CHECK-NEXT: [[S5:%[0-9]+]] = add i64 [[S3]], [[S4]]
+// CHECK:      [[AA0:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 17, i64 %flags.alignmentMask)
+// CHECK:      [[S1:%[0-9]+]] = extractvalue { i64, i1 } [[AA0]], 0
+// CHECK:      [[S2:%[0-9]+]] = xor i64 %flags.alignmentMask, -1
+// CHECK:      [[S3:%[0-9]+]] = and i64 [[S1]], [[S2]]
+// CHECK:      [[MUL:%[0-9]+]] = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %stride, i64 %0)
+// CHECK:      [[S4:%[0-9]+]] = extractvalue { i64, i1 } [[MUL]], 0
+// CHECK:      [[AA1:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 [[S3]], i64 [[S4]])
+// CHECK:      [[S5:%[0-9]+]] = extractvalue { i64, i1 } [[AA1]], 0
 // CHECK-NEXT: [[A:%[0-9]+]] = or i64 7, %flags.alignmentMask
 // CHECK:      call noalias ptr @swift_allocObject(ptr %{{[0-9]+}}, i64 [[S5]], i64 [[A]])
 // CHECK:      ret
@@ -113,11 +123,13 @@ bb0(%0 : $Builtin.Word, %1 : $@thick T.Type):
 // CHECK-native-NEXT: [[ALIGN_ADDR:%[0-9]+]] = getelementptr inbounds i8, ptr %0, i32 28
 // CHECK-NEXT: [[ALIGN:%[0-9]+]] = load i16, ptr [[ALIGN_ADDR]]
 // CHECK-NEXT: [[ALIGN64:%[0-9]+]] = zext i16 [[ALIGN]] to i64
-// CHECK-NEXT: [[ALIGN_TMP:%[0-9]+]] = add i64 [[SIZE64]], 3
-// CHECK-NEXT: [[ALIGNED:%[0-9]+]] = and i64 [[ALIGN_TMP]], -4
-// CHECK-NEXT: [[TOTAL_SIZE:%[0-9]+]] = add i64 [[ALIGNED]], 12
-// CHECK-NEXT: [[TOTAL_ALIGN:%[0-9]+]] = or i64 [[ALIGN64]], 3
-// CHECK-NEXT: [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr %0, i64 [[TOTAL_SIZE]], i64 [[TOTAL_ALIGN]])
+// CHECK:      [[AA0:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 [[SIZE64]], i64 3)
+// CHECK:      [[ALIGN_TMP:%[0-9]+]] = extractvalue { i64, i1 } [[AA0]], 0
+// CHECK:      [[ALIGNED:%[0-9]+]] = and i64 [[ALIGN_TMP]], -4
+// CHECK:      [[AA1:%[0-9]+]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 [[ALIGNED]], i64 12)
+// CHECK:      [[TOTAL_SIZE:%[0-9]+]] = extractvalue { i64, i1 } [[AA1]], 0
+// CHECK:      [[TOTAL_ALIGN:%[0-9]+]] = or i64 [[ALIGN64]], 3
+// CHECK:      [[O:%[0-9]+]] = call noalias ptr @swift_allocObject(ptr %0, i64 [[TOTAL_SIZE]], i64 [[TOTAL_ALIGN]])
 // CHECK-NEXT:  ret ptr [[O]]
 sil @alloc_dynamic : $@convention(thin) (@thick TestClass.Type) -> @owned TestClass {
 bb0(%0 : $@thick TestClass.Type):
