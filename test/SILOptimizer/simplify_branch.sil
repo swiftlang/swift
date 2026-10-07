@@ -32,6 +32,7 @@ enum IntOrRef {
 
 sil @useC : $@convention(thin) (@guaranteed C) -> ()
 sil @barrier : $@convention(thin) () -> ()
+sil @use_int : $@convention(thin) (Builtin.Int64) -> ()
 
 // CHECK-LABEL: sil @merge_blocks_same_location1
 // CHECK:         %0 = integer_literal $Builtin.Int64, 0
@@ -143,6 +144,519 @@ bb2:
 
 bb3(%3 : $Builtin.Int64):
   return %3 : $Builtin.Int64
+}
+
+// Phis in a loop which only pass around the same value are replaced by that value.
+// None of the phis can be replaced by just looking at its own incoming values.
+// CHECK-LABEL: sil [ossa] @replace_phi_cycle_with_incoming
+// CHECK:       bb1:
+// CHECK:         function_ref @use_int
+// CHECK-NEXT:    apply %{{[0-9]+}}(%0)
+// CHECK-NEXT:    apply %{{[0-9]+}}(%0)
+// CHECK:         return %0
+// CHECK:       } // end sil function 'replace_phi_cycle_with_incoming'
+sil [ossa] @replace_phi_cycle_with_incoming : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%2 : $Builtin.Int64, %3 : $Builtin.Int64):
+  %4 = function_ref @use_int : $@convention(thin) (Builtin.Int64) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (Builtin.Int64) -> ()
+  %6 = apply %4(%3) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%3 : $Builtin.Int64)
+
+bb4(%10 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%10 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb6:
+  return %10 : $Builtin.Int64
+}
+
+// A phi cycle with two different incoming values must not be replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_phi_cycle_with_different_incoming
+// CHECK:       bb1([[P1:%[0-9]+]] : $Builtin.Int64, [[P2:%[0-9]+]] : $Builtin.Int64):
+// CHECK:         apply %{{[0-9]+}}([[P1]])
+// CHECK:         apply %{{[0-9]+}}([[P2]])
+// CHECK:       } // end sil function 'dont_replace_phi_cycle_with_different_incoming'
+sil [ossa] @dont_replace_phi_cycle_with_different_incoming : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb1(%2 : $Builtin.Int64, %3 : $Builtin.Int64):
+  %4 = function_ref @use_int : $@convention(thin) (Builtin.Int64) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (Builtin.Int64) -> ()
+  %6 = apply %4(%3) : $@convention(thin) (Builtin.Int64) -> ()
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%3 : $Builtin.Int64)
+
+bb4(%10 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%10 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb6:
+  return %10 : $Builtin.Int64
+}
+
+// The phi web of this cycle consists of 32 phis, which is still within the phi budget.
+// CHECK-LABEL: sil [ossa] @replace_phi_cycle_at_budget_limit :
+// CHECK:       bb1:
+// CHECK:         return %0
+// CHECK:       } // end sil function 'replace_phi_cycle_at_budget_limit'
+sil [ossa] @replace_phi_cycle_at_budget_limit : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%1 : $Builtin.Int64, %2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%2 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb4(%3 : $Builtin.Int64, %4 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb7(%3 : $Builtin.Int64, %4 : $Builtin.Int64)
+
+bb6:
+  br bb7(%4 : $Builtin.Int64, %3 : $Builtin.Int64)
+
+bb7(%5 : $Builtin.Int64, %6 : $Builtin.Int64):
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb10(%5 : $Builtin.Int64, %6 : $Builtin.Int64)
+
+bb9:
+  br bb10(%6 : $Builtin.Int64, %5 : $Builtin.Int64)
+
+bb10(%7 : $Builtin.Int64, %8 : $Builtin.Int64):
+  cond_br undef, bb11, bb12
+
+bb11:
+  br bb13(%7 : $Builtin.Int64, %8 : $Builtin.Int64)
+
+bb12:
+  br bb13(%8 : $Builtin.Int64, %7 : $Builtin.Int64)
+
+bb13(%9 : $Builtin.Int64, %10 : $Builtin.Int64):
+  cond_br undef, bb14, bb15
+
+bb14:
+  br bb16(%9 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb15:
+  br bb16(%10 : $Builtin.Int64, %9 : $Builtin.Int64)
+
+bb16(%11 : $Builtin.Int64, %12 : $Builtin.Int64):
+  cond_br undef, bb17, bb18
+
+bb17:
+  br bb19(%11 : $Builtin.Int64, %12 : $Builtin.Int64)
+
+bb18:
+  br bb19(%12 : $Builtin.Int64, %11 : $Builtin.Int64)
+
+bb19(%13 : $Builtin.Int64, %14 : $Builtin.Int64):
+  cond_br undef, bb20, bb21
+
+bb20:
+  br bb22(%13 : $Builtin.Int64, %14 : $Builtin.Int64)
+
+bb21:
+  br bb22(%14 : $Builtin.Int64, %13 : $Builtin.Int64)
+
+bb22(%15 : $Builtin.Int64, %16 : $Builtin.Int64):
+  cond_br undef, bb23, bb24
+
+bb23:
+  br bb25(%15 : $Builtin.Int64, %16 : $Builtin.Int64)
+
+bb24:
+  br bb25(%16 : $Builtin.Int64, %15 : $Builtin.Int64)
+
+bb25(%17 : $Builtin.Int64, %18 : $Builtin.Int64):
+  cond_br undef, bb26, bb27
+
+bb26:
+  br bb28(%17 : $Builtin.Int64, %18 : $Builtin.Int64)
+
+bb27:
+  br bb28(%18 : $Builtin.Int64, %17 : $Builtin.Int64)
+
+bb28(%19 : $Builtin.Int64, %20 : $Builtin.Int64):
+  cond_br undef, bb29, bb30
+
+bb29:
+  br bb31(%19 : $Builtin.Int64, %20 : $Builtin.Int64)
+
+bb30:
+  br bb31(%20 : $Builtin.Int64, %19 : $Builtin.Int64)
+
+bb31(%21 : $Builtin.Int64, %22 : $Builtin.Int64):
+  cond_br undef, bb32, bb33
+
+bb32:
+  br bb34(%21 : $Builtin.Int64, %22 : $Builtin.Int64)
+
+bb33:
+  br bb34(%22 : $Builtin.Int64, %21 : $Builtin.Int64)
+
+bb34(%23 : $Builtin.Int64, %24 : $Builtin.Int64):
+  cond_br undef, bb35, bb36
+
+bb35:
+  br bb37(%23 : $Builtin.Int64, %24 : $Builtin.Int64)
+
+bb36:
+  br bb37(%24 : $Builtin.Int64, %23 : $Builtin.Int64)
+
+bb37(%25 : $Builtin.Int64, %26 : $Builtin.Int64):
+  cond_br undef, bb38, bb39
+
+bb38:
+  br bb40(%25 : $Builtin.Int64, %26 : $Builtin.Int64)
+
+bb39:
+  br bb40(%26 : $Builtin.Int64, %25 : $Builtin.Int64)
+
+bb40(%27 : $Builtin.Int64, %28 : $Builtin.Int64):
+  cond_br undef, bb41, bb42
+
+bb41:
+  br bb43(%27 : $Builtin.Int64, %28 : $Builtin.Int64)
+
+bb42:
+  br bb43(%28 : $Builtin.Int64, %27 : $Builtin.Int64)
+
+bb43(%29 : $Builtin.Int64, %30 : $Builtin.Int64):
+  cond_br undef, bb44, bb45
+
+bb44:
+  br bb46(%29 : $Builtin.Int64, %30 : $Builtin.Int64)
+
+bb45:
+  br bb46(%30 : $Builtin.Int64, %29 : $Builtin.Int64)
+
+bb46(%31 : $Builtin.Int64, %32 : $Builtin.Int64):
+  cond_br undef, bb47, bb48
+
+bb47:
+  br bb1(%31 : $Builtin.Int64, %32 : $Builtin.Int64)
+
+bb48:
+  return %31 : $Builtin.Int64
+}
+
+// The phi web of this cycle consists of 33 phis, which exceeds the phi budget.
+// CHECK-LABEL: sil [ossa] @dont_replace_phi_cycle_exceeding_budget :
+// CHECK:       bb1(%{{[0-9]+}} : $Builtin.Int64, %{{[0-9]+}} : $Builtin.Int64):
+// CHECK:       bb49([[C:%[0-9]+]] : $Builtin.Int64):
+// CHECK:         return [[C]]
+// CHECK:       } // end sil function 'dont_replace_phi_cycle_exceeding_budget'
+sil [ossa] @dont_replace_phi_cycle_exceeding_budget : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  br bb1(%0 : $Builtin.Int64, %0 : $Builtin.Int64)
+
+bb1(%1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%1 : $Builtin.Int64, %2 : $Builtin.Int64)
+
+bb3:
+  br bb4(%2 : $Builtin.Int64, %1 : $Builtin.Int64)
+
+bb4(%3 : $Builtin.Int64, %4 : $Builtin.Int64):
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb7(%3 : $Builtin.Int64, %4 : $Builtin.Int64)
+
+bb6:
+  br bb7(%4 : $Builtin.Int64, %3 : $Builtin.Int64)
+
+bb7(%5 : $Builtin.Int64, %6 : $Builtin.Int64):
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb10(%5 : $Builtin.Int64, %6 : $Builtin.Int64)
+
+bb9:
+  br bb10(%6 : $Builtin.Int64, %5 : $Builtin.Int64)
+
+bb10(%7 : $Builtin.Int64, %8 : $Builtin.Int64):
+  cond_br undef, bb11, bb12
+
+bb11:
+  br bb13(%7 : $Builtin.Int64, %8 : $Builtin.Int64)
+
+bb12:
+  br bb13(%8 : $Builtin.Int64, %7 : $Builtin.Int64)
+
+bb13(%9 : $Builtin.Int64, %10 : $Builtin.Int64):
+  cond_br undef, bb14, bb15
+
+bb14:
+  br bb16(%9 : $Builtin.Int64, %10 : $Builtin.Int64)
+
+bb15:
+  br bb16(%10 : $Builtin.Int64, %9 : $Builtin.Int64)
+
+bb16(%11 : $Builtin.Int64, %12 : $Builtin.Int64):
+  cond_br undef, bb17, bb18
+
+bb17:
+  br bb19(%11 : $Builtin.Int64, %12 : $Builtin.Int64)
+
+bb18:
+  br bb19(%12 : $Builtin.Int64, %11 : $Builtin.Int64)
+
+bb19(%13 : $Builtin.Int64, %14 : $Builtin.Int64):
+  cond_br undef, bb20, bb21
+
+bb20:
+  br bb22(%13 : $Builtin.Int64, %14 : $Builtin.Int64)
+
+bb21:
+  br bb22(%14 : $Builtin.Int64, %13 : $Builtin.Int64)
+
+bb22(%15 : $Builtin.Int64, %16 : $Builtin.Int64):
+  cond_br undef, bb23, bb24
+
+bb23:
+  br bb25(%15 : $Builtin.Int64, %16 : $Builtin.Int64)
+
+bb24:
+  br bb25(%16 : $Builtin.Int64, %15 : $Builtin.Int64)
+
+bb25(%17 : $Builtin.Int64, %18 : $Builtin.Int64):
+  cond_br undef, bb26, bb27
+
+bb26:
+  br bb28(%17 : $Builtin.Int64, %18 : $Builtin.Int64)
+
+bb27:
+  br bb28(%18 : $Builtin.Int64, %17 : $Builtin.Int64)
+
+bb28(%19 : $Builtin.Int64, %20 : $Builtin.Int64):
+  cond_br undef, bb29, bb30
+
+bb29:
+  br bb31(%19 : $Builtin.Int64, %20 : $Builtin.Int64)
+
+bb30:
+  br bb31(%20 : $Builtin.Int64, %19 : $Builtin.Int64)
+
+bb31(%21 : $Builtin.Int64, %22 : $Builtin.Int64):
+  cond_br undef, bb32, bb33
+
+bb32:
+  br bb34(%21 : $Builtin.Int64, %22 : $Builtin.Int64)
+
+bb33:
+  br bb34(%22 : $Builtin.Int64, %21 : $Builtin.Int64)
+
+bb34(%23 : $Builtin.Int64, %24 : $Builtin.Int64):
+  cond_br undef, bb35, bb36
+
+bb35:
+  br bb37(%23 : $Builtin.Int64, %24 : $Builtin.Int64)
+
+bb36:
+  br bb37(%24 : $Builtin.Int64, %23 : $Builtin.Int64)
+
+bb37(%25 : $Builtin.Int64, %26 : $Builtin.Int64):
+  cond_br undef, bb38, bb39
+
+bb38:
+  br bb40(%25 : $Builtin.Int64, %26 : $Builtin.Int64)
+
+bb39:
+  br bb40(%26 : $Builtin.Int64, %25 : $Builtin.Int64)
+
+bb40(%27 : $Builtin.Int64, %28 : $Builtin.Int64):
+  cond_br undef, bb41, bb42
+
+bb41:
+  br bb43(%27 : $Builtin.Int64, %28 : $Builtin.Int64)
+
+bb42:
+  br bb43(%28 : $Builtin.Int64, %27 : $Builtin.Int64)
+
+bb43(%29 : $Builtin.Int64, %30 : $Builtin.Int64):
+  cond_br undef, bb44, bb45
+
+bb44:
+  br bb46(%29 : $Builtin.Int64, %30 : $Builtin.Int64)
+
+bb45:
+  br bb46(%30 : $Builtin.Int64, %29 : $Builtin.Int64)
+
+bb46(%31 : $Builtin.Int64, %32 : $Builtin.Int64):
+  cond_br undef, bb47, bb48
+
+bb47:
+  br bb49(%31 : $Builtin.Int64)
+
+bb48:
+  br bb49(%32 : $Builtin.Int64)
+
+bb49(%33 : $Builtin.Int64):
+  cond_br undef, bb50, bb51
+
+bb50:
+  br bb1(%33 : $Builtin.Int64, %33 : $Builtin.Int64)
+
+bb51:
+  return %33 : $Builtin.Int64
+}
+
+// Owned phi cycles are not replaced, because this would require copying the incoming value.
+// CHECK-LABEL: sil [ossa] @dont_replace_owned_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @owned $C):
+// CHECK:       bb4(%{{[0-9]+}} : @owned $C):
+// CHECK:       bb6(%{{[0-9]+}} : @owned $C):
+// CHECK:       } // end sil function 'dont_replace_owned_phi_cycle'
+sil [ossa] @dont_replace_owned_phi_cycle : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  br bb1(%0 : $C)
+
+bb1(%2 : @owned $C):
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%2 : $C)
+
+bb3:
+  br bb6(%2 : $C)
+
+bb4(%6 : @owned $C):
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%6 : $C)
+
+bb6(%9 : @owned $C):
+  br bb4(%9 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%6 : $C)
+
+bb9:
+  return %6 : $C
+}
+
+// Reborrow phi cycles are not replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_reborrow_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       bb4(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       bb6(%{{[0-9]+}} : @reborrow $C):
+// CHECK:       } // end sil function 'dont_replace_reborrow_phi_cycle'
+sil [ossa] @dont_replace_reborrow_phi_cycle : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0 : $C
+  br bb1(%1 : $C)
+
+bb1(%2 : @reborrow $C):
+  %3 = borrowed %2 : $C from (%0 : $C)
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%3 : $C)
+
+bb3:
+  br bb6(%3 : $C)
+
+bb4(%6 : @reborrow $C):
+  %7 = borrowed %6 : $C from (%0 : $C)
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%7 : $C)
+
+bb6(%9 : @reborrow $C):
+  %10 = borrowed %9 : $C from (%0 : $C)
+  br bb4(%10 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%7 : $C)
+
+bb9:
+  fix_lifetime %7 : $C
+  end_borrow %7 : $C
+  destroy_value %0 : $C
+  %r = tuple ()
+  return %r : $()
+}
+
+// Guaranteed phi cycles are not replaced.
+// CHECK-LABEL: sil [ossa] @dont_replace_guaranteed_phi_cycle
+// CHECK:       bb1(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       bb4(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       bb6(%{{[0-9]+}} : @guaranteed $C):
+// CHECK:       } // end sil function 'dont_replace_guaranteed_phi_cycle'
+sil [ossa] @dont_replace_guaranteed_phi_cycle : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = struct_extract %0 : $S, #S.c
+  br bb1(%1 : $C)
+
+bb1(%2 : @guaranteed $C):
+  %3 = borrowed %2 : $C from (%0 : $S)
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%3 : $C)
+
+bb3:
+  br bb6(%3 : $C)
+
+bb4(%6 : @guaranteed $C):
+  %7 = borrowed %6 : $C from (%0 : $S)
+  cond_br undef, bb5, bb7
+
+bb5:
+  br bb1(%7 : $C)
+
+bb6(%9 : @guaranteed $C):
+  %10 = borrowed %9 : $C from (%0 : $S)
+  br bb4(%10 : $C)
+
+bb7:
+  cond_br undef, bb8, bb9
+
+bb8:
+  br bb6(%7 : $C)
+
+bb9:
+  fix_lifetime %7 : $C
+  %r = tuple ()
+  return %r : $()
 }
 
 // A re-borrow phi whose incoming operands are all `begin_borrow`s of the same value
