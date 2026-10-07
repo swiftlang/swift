@@ -3830,6 +3830,13 @@ suppressingFeatureAvailabilityOSVersionQueryKind(
 }
 
 static void
+suppressingFeatureTransferableProtocol(PrintOptions &options,
+                                       llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressTransferableProtocol, true);
+  action();
+}
+
+static void
 suppressingFeatureCChar32IsUInt32(PrintOptions &options,
                                   llvm::function_ref<void()> action) {
   llvm::SaveAndRestore<bool> scope(options.SuppressCChar32IsUInt32, true);

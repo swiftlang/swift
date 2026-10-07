@@ -489,6 +489,10 @@ public:
   /// clauses of protocols.
   bool SuppressDeinitableProtocol = false;
 
+  /// Suppress printing of Transferable and ~Transferable in inheritance
+  /// and requirement lists.
+  bool SuppressTransferableProtocol = false;
+
   /// Print the stdlib's CChar32 typealias with its old underlying type,
   /// Unicode.Scalar.
   bool SuppressCChar32IsUInt32 = false;
