@@ -1200,21 +1200,21 @@ func testPatternConformances() {
   // FIXME: These diagnostics should only be emitted once.
   func foo(_ any: Any) {
     switch any {
-    case WithHashable<NotHashable>.x: () // expected-error 2 {{type 'NotHashable' does not conform to protocol 'Hashable'}}
+    case WithHashable<NotHashable>.x: () // expected-error {{type 'NotHashable' does not conform to protocol 'Hashable'}}
     case E<UnsafePointer<Void>>.x: () // expected-warning 2 {{UnsafePointer<Void> has been replaced by UnsafeRawPointer}}
     case E<any (any Q)>.x: () // expected-error 2 {{redundant 'any' in type 'any any Q'}}
     case E<(a: Int)>.x: () // expected-error 2 {{cannot create a single-element tuple with an element label}}
     case E<(a: Int, a: Int)>.x: () // expected-error 2 {{cannot create a tuple with a duplicate element label}}
     }
 
-    if case WithHashable<NotHashable>.x = any {} // expected-error 2 {{type 'NotHashable' does not conform to protocol 'Hashable'}}
+    if case WithHashable<NotHashable>.x = any {} // expected-error {{type 'NotHashable' does not conform to protocol 'Hashable'}}
     if case E<UnsafePointer<Void>>.x = any {} // expected-warning 2 {{UnsafePointer<Void> has been replaced by UnsafeRawPointer}}
     if case E<any (any Q)>.x = any {} // expected-error 2 {{redundant 'any' in type 'any any Q'}}
     if case E<(a: Int)>.x = any {} // expected-error 2 {{cannot create a single-element tuple with an element label}}
     if case E<(a: Int, a: Int)>.x = any {} // expected-error 2 {{cannot create a tuple with a duplicate element label}}
 
     _ = { switch any { case WithHashable<NotHashable>.x: () } }
-    // expected-error@-1 2 {{type 'NotHashable' does not conform to protocol 'Hashable'}}
+    // expected-error@-1 {{type 'NotHashable' does not conform to protocol 'Hashable'}}
     _ = { switch any { case E<UnsafePointer<Void>>.x: (); default: () } }
     // expected-warning@-1 2 {{UnsafePointer<Void> has been replaced by UnsafeRawPointer}}
     _ = { switch any { case E<any (any Q)>.x: (); default: () } }
