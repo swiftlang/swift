@@ -22,11 +22,38 @@
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Options/Options.h"
 #include "llvm/Support/IOSandbox.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/WindowsDriver/MSVCPaths.h"
 
 using namespace swift;
 
 using Path = SmallString<128>;
+
+namespace {
+/// An include directory where VFS files may be injected.
+struct IncludeDir {
+  /// The VFS target path with `.` and `..` removed.
+  Path path;
+
+  /// The real directory on disk when removing `..` across a symlink (e.g.
+  /// `/lib -> usr/lib`) makes \c path point to a different directory.
+  std::optional<Path> realPath;
+
+  StringRef pathOnDisk() const {
+    return realPath ? StringRef(*realPath) : StringRef(path);
+  }
+};
+} // namespace
+
+/// Remaps \c dir.path to \c dir.realPath in the VFS so headers relative to an
+/// injected module map resolve on disk.
+static void addRedirectedDirectory(
+    const IncludeDir &dir,
+    SmallVectorImpl<std::pair<std::string, std::string>> &redirectedDirs) {
+  if (dir.realPath)
+    redirectedDirs.emplace_back(std::string(dir.path),
+                                std::string(*dir.realPath));
+}
 
 static std::optional<Path>
 getActualModuleMapPath(StringRef name, SearchPathOptions &Opts,
@@ -95,18 +122,20 @@ getActualModuleMapPath(StringRef name, SearchPathOptions &Opts,
 /// Given an include path directory, returns a path to inject the module map to.
 /// If a module map already exists, returns `None`.
 static std::optional<Path> getInjectedModuleMapPath(
-    const Path &dir,
+    const IncludeDir &dir,
     const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs) {
-  Path legacyPath(dir);
-  llvm::sys::path::append(legacyPath, "module.map");
-  if (vfs->exists(legacyPath))
-    return std::nullopt;
+  // Check the real directory on disk because the VFS overlay has not been
+  // mounted yet, but return the lexically dot-removed virtual path where
+  // Clang's InMemoryFileSystem will look up the injected module map.
+  for (StringRef name : {"module.map", "module.modulemap"}) {
+    Path existingPath(dir.pathOnDisk());
+    llvm::sys::path::append(existingPath, name);
+    if (vfs->exists(existingPath))
+      return std::nullopt;
+  }
 
-  Path path(dir);
+  Path path(dir.path);
   llvm::sys::path::append(path, "module.modulemap");
-  if (vfs->exists(path))
-    return std::nullopt;
-
   return path;
 }
 
@@ -156,8 +185,9 @@ ClangImporter::createClangDriver(
 /// finding the include path for a specific library among a list of include
 /// paths.
 ///
-/// \return an absolute path without dots (`../`, './').
-static std::optional<Path> findFirstIncludeDir(
+/// \return an \c IncludeDir whose \c path is absolute and has no dots (`../`,
+/// './').
+static std::optional<IncludeDir> findFirstIncludeDir(
     const llvm::opt::InputArgList &args,
     const ArrayRef<const char *> expectedFileNames,
     const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs) {
@@ -186,9 +216,26 @@ static std::optional<Path> findFirstIncludeDir(
       // module map's virtual path must be absolute in the VFS overlay.
       if (vfs->makeAbsolute(dir))
         continue;
-      // VFS does not allow mapping paths that contain `../` or `./`.
-      llvm::sys::path::remove_dots(dir, /*remove_dot_dot=*/true);
-      return dir;
+      IncludeDir result{dir, std::nullopt};
+      // Both InMemoryFileSystem and RedirectingFileSystem normalize lookup
+      // paths lexically with remove_dots(/*remove_dot_dot=*/true), so virtual
+      // files must be injected at the dot-removed path. However, when the
+      // Clang driver emits an include path that traverses `..` across a
+      // symlink (e.g. `<sysroot>/lib/gcc/.../../../../../include/c++/<ver>`
+      // with `<sysroot>/lib -> usr/lib`), lexical dot removal drops the
+      // symlink component and lands on a non-existent directory
+      // (`<sysroot>/include/c++/<ver>`). Detect that mismatch and record the
+      // real directory on disk so we can both probe real headers before the
+      // overlay is mounted and emit a `directory-remap` entry so Clang
+      // resolves headers relative to the injected module map.
+      llvm::sys::path::remove_dots(result.path, /*remove_dot_dot=*/true);
+      if (result.path != dir) {
+        auto sameFile = vfs->equivalent(dir, result.path);
+        Path realPath;
+        if (!(sameFile && *sameFile) && !vfs->getRealPath(dir, realPath))
+          result.realPath = realPath;
+      }
+      return result;
     }
   }
   return std::nullopt;
@@ -224,11 +271,12 @@ ClangImporter::createClangArgs(const ClangImporterOptions &ClangImporterOpts,
   return clangDriverArgs;
 }
 
-static SmallVector<std::pair<std::string, std::string>, 2>
-getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
-                   std::optional<ArrayRef<StringRef>> maybeHeaderFileNames,
-                   const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs,
-                   bool suppressDiagnostic) {
+static SmallVector<std::pair<std::string, std::string>, 2> getLibcFileMapping(
+    const ASTContext &ctx, StringRef modulemapFileName,
+    std::optional<ArrayRef<StringRef>> maybeHeaderFileNames,
+    const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs,
+    bool suppressDiagnostic,
+    SmallVectorImpl<std::pair<std::string, std::string>> &redirectedDirs) {
   const llvm::Triple &triple = ctx.LangOpts.Target;
 
   // Extract the libc path from Clang driver.
@@ -253,7 +301,7 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
   // chosen headers to determine if the include path actually contains libc.
   // Ideally we would check that all of the headers referenced from the
   // modulemap are present.
-  Path libcDir;
+  IncludeDir libcDir;
   if (auto dir = findFirstIncludeDir(
           parsedIncludeArgs, {"inttypes.h", "unistd.h", "stdint.h"}, vfs)) {
     libcDir = dir.value();
@@ -272,7 +320,7 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
     // FIXME: Emit a warning of some kind.
     return {};
 
-  Path injectedModuleMapPath(libcDir);
+  Path injectedModuleMapPath(libcDir.path);
   llvm::sys::path::append(injectedModuleMapPath, "module.modulemap");
   SmallVector<std::pair<std::string, std::string>, 2> vfsMappings{
       {std::string(injectedModuleMapPath), std::string(actualModuleMapPath)}};
@@ -285,7 +333,7 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
       llvm::sys::path::remove_filename(actualHeaderPath);
       llvm::sys::path::append(actualHeaderPath, filename);
 
-      Path injectedHeaderPath(libcDir);
+      Path injectedHeaderPath(libcDir.path);
       llvm::sys::path::append(injectedHeaderPath, filename);
 
       vfsMappings.push_back(
@@ -293,11 +341,14 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
     }
   }
 
+  addRedirectedDirectory(libcDir, redirectedDirs);
   return vfsMappings;
 }
 
 static void getLibStdCxxFileMapping(
-    ClangInvocationFileMapping &fileMapping, const ASTContext &ctx,
+    ClangInvocationFileMapping &fileMapping,
+    SmallVectorImpl<std::pair<std::string, std::string>> &redirectedDirs,
+    const ASTContext &ctx,
     const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs,
     bool suppressDiagnostic) {
   assert(ctx.LangOpts.EnableCXXInterop &&
@@ -340,7 +391,7 @@ static void getLibStdCxxFileMapping(
                               clang::options::OPT_nostdlibinc))
     return;
 
-  Path cxxStdlibDir;
+  IncludeDir cxxStdlibDir;
   if (auto dir = findFirstIncludeDir(parsedStdlibArgs,
                                      {"cstdlib", "string", "vector"}, vfs)) {
     cxxStdlibDir = dir.value();
@@ -377,7 +428,7 @@ static void getLibStdCxxFileMapping(
   else
     return;
 
-  Path injectedHeaderPath(cxxStdlibDir);
+  Path injectedHeaderPath(cxxStdlibDir.path);
   llvm::sys::path::append(injectedHeaderPath, "libstdcxx.h");
 
   // Add additional headers to the static libstdc++ module map, only when these
@@ -397,6 +448,7 @@ static void getLibStdCxxFileMapping(
 
   fileMapping.redirectedFiles.push_back(
       {std::string(injectedHeaderPath), std::string(actualHeaderPath)});
+  addRedirectedDirectory(cxxStdlibDir, redirectedDirs);
 
   auto contents = (*buf)->getBuffer();
   auto headerInjectionPoint = contents.find("/// additional headers");
@@ -493,7 +545,7 @@ static void getLibStdCxxFileMapping(
   os << contents.substr(0, headerInjectionPoint);
   SmallString<256> filePath;
   auto includeHeaderInModuleMap = [&](StringRef filename) {
-    filePath.assign(cxxStdlibDir);
+    filePath.assign(cxxStdlibDir.pathOnDisk());
     llvm::sys::path::append(filePath, filename);
     if (vfs->exists(filePath))
       os << "header \"" << filename << "\"\n  ";
@@ -761,33 +813,35 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
   // affected modulemaps.
   result.requiresBuiltinHeadersInSystemModules = false;
 
+  SmallVector<std::pair<std::string, std::string>, 1> redirectedDirs;
+
   SmallVector<std::pair<std::string, std::string>, 2> libcFileMapping;
   if (triple.isOSWASI()) {
     // WASI Mappings
     libcFileMapping =
-      getLibcFileMapping(ctx, "wasi-libc.modulemap", std::nullopt, vfs,
-                         suppressDiagnostic);
+        getLibcFileMapping(ctx, "wasi-libc.modulemap", std::nullopt, vfs,
+                           suppressDiagnostic, redirectedDirs);
 
     // WASI's module map needs fixing
     result.requiresBuiltinHeadersInSystemModules = true;
   } else if (triple.isOSEmscripten()) {
     // Emscripten Mappings
     libcFileMapping =
-      getLibcFileMapping(ctx, "emscripten-libc.modulemap", std::nullopt, vfs,
-                         suppressDiagnostic);
+        getLibcFileMapping(ctx, "emscripten-libc.modulemap", std::nullopt, vfs,
+                           suppressDiagnostic, redirectedDirs);
 
     // Emscripten's module map needs fixing
     result.requiresBuiltinHeadersInSystemModules = true;
   } else if (triple.isMusl()) {
     libcFileMapping =
-      getLibcFileMapping(ctx, "musl.modulemap", StringRef("SwiftMusl.h"), vfs,
-                         suppressDiagnostic);
+        getLibcFileMapping(ctx, "musl.modulemap", StringRef("SwiftMusl.h"), vfs,
+                           suppressDiagnostic, redirectedDirs);
   } else if (triple.isAndroid()) {
     // Android uses the android-specific module map that overlays the NDK.
     StringRef headerFiles[] = {"SwiftAndroidNDK.h", "SwiftBionic.h"};
     libcFileMapping =
-      getLibcFileMapping(ctx, "android.modulemap", headerFiles, vfs,
-                         suppressDiagnostic);
+        getLibcFileMapping(ctx, "android.modulemap", headerFiles, vfs,
+                           suppressDiagnostic, redirectedDirs);
 
     if (!libcFileMapping.empty()) {
       sysroot = libcFileMapping[0].first;
@@ -796,9 +850,9 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
   } else if (triple.isOSGlibc() || triple.isOSOpenBSD() ||
              triple.isOSFreeBSD()) {
     // BSD/Linux Mappings
-    libcFileMapping = getLibcFileMapping(ctx, "glibc.modulemap",
-                                         StringRef("SwiftGlibc.h"), vfs,
-                                         suppressDiagnostic);
+    libcFileMapping =
+        getLibcFileMapping(ctx, "glibc.modulemap", StringRef("SwiftGlibc.h"),
+                           vfs, suppressDiagnostic, redirectedDirs);
 
     // glibc.modulemap needs fixing
     result.requiresBuiltinHeadersInSystemModules = true;
@@ -806,21 +860,40 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
   result.redirectedFiles.append(libcFileMapping);
 
   if (ctx.LangOpts.EnableCXXInterop)
-    getLibStdCxxFileMapping(result, ctx, vfs, suppressDiagnostic);
+    getLibStdCxxFileMapping(result, redirectedDirs, ctx, vfs,
+                            suppressDiagnostic);
 
   GetWindowsFileMappings(result, ctx, vfs);
 
-  // push the redirect files into a YAML vfs overlay file.
+  // Push redirected files and directories into a VFS overlay.
+  // RedirectingFileSystem accepts JSON (valid YAML) and natively supports flat
+  // 'file' and 'directory-remap' root entries (unlike YAMLVFSWriter, which
+  // does not emit 'directory-remap'). Emit file redirects before directory
+  // remaps so injected files take precedence.
   if (!result.redirectedFiles.empty()) {
-    // Create a vfs overlay map for all redirects.
-    llvm::vfs::YAMLVFSWriter vfsWriter;
-    vfsWriter.setUseExternalNames(true);
-    for (const auto &mapping : result.redirectedFiles)
-      vfsWriter.addFileMapping(mapping.first, mapping.second);
-
     std::string vfsYAML;
     llvm::raw_string_ostream os(vfsYAML);
-    vfsWriter.write(os);
+    llvm::json::OStream json(os, /*IndentSize=*/2);
+    json.object([&] {
+      json.attribute("version", 0);
+      json.attribute("use-external-names", true);
+      json.attributeArray("roots", [&] {
+        for (const auto &[virtualPath, realPath] : result.redirectedFiles) {
+          json.object([&] {
+            json.attribute("type", "file");
+            json.attribute("name", virtualPath);
+            json.attribute("external-contents", realPath);
+          });
+        }
+        for (const auto &[virtualDir, realDir] : redirectedDirs) {
+          json.object([&] {
+            json.attribute("type", "directory-remap");
+            json.attribute("name", virtualDir);
+            json.attribute("external-contents", realDir);
+          });
+        }
+      });
+    });
 
     result.overridenFiles.emplace_back(llvm::MemoryBuffer::getMemBufferCopy(
         vfsYAML, ClangImporter::getClangSystemOverlayFile(ctx.SearchPathOpts)));
