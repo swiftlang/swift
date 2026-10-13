@@ -7959,11 +7959,22 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   auto paramsA = paramsOf(a), paramsB = paramsOf(b);
   if (paramsA.size() != paramsB.size())
     return false;
+  const auto *clangA = dyn_cast_or_null<clang::FunctionDecl>(a->getClangDecl());
+  const auto *clangB = dyn_cast_or_null<clang::FunctionDecl>(b->getClangDecl());
+  // Compare a cell as the parameter it spells.
+  auto typeOf = [](Type type, const clang::FunctionDecl *other,
+                   unsigned index) {
+    if (other && index < other->getNumParams())
+      if (Type projected = importer::getCellProjection(
+              type, other->getParamDecl(index)->getType()))
+        return projected;
+    return type;
+  };
   for (auto i : indices(paramsA)) {
     // Compare canonical types, on the same `getOldType()`s, exactly what
     // `ObjCImplementationChecker` does.
-    if (paramsA[i].getOldType()->getCanonicalType() !=
-        paramsB[i].getOldType()->getCanonicalType())
+    if (typeOf(paramsA[i].getOldType(), clangB, i)->getCanonicalType() !=
+        typeOf(paramsB[i].getOldType(), clangA, i)->getCanonicalType())
       return false;
   }
   return true;
@@ -10845,6 +10856,54 @@ importer::getCxxOperatorKind(StringRef name) {
       return op;
   }
   return std::nullopt;
+}
+
+Type importer::getCellReferent(Type type, bool &isConst) {
+  if (auto *inOut = type->getAs<InOutType>())
+    type = inOut->getObjectType();
+  auto *cell = type->getAs<StructType>();
+  if (!cell || !cell->hasGenericArgs())
+    return Type();
+  ASTContext &ctx = cell->getASTContext();
+  if (cell->getDecl() == ctx.getCellDecl())
+    isConst = true;
+  else if (cell->getDecl() == ctx.getMutableCellDecl())
+    isConst = false;
+  else
+    return Type();
+  return cell->getGenericArgs()[0];
+}
+
+/// Whether \p type is a `__single` pointer.
+static bool isSinglePointer(clang::QualType type) {
+  if (!type->isPointerType())
+    return false;
+  while (const auto *attributed = type->getAs<clang::AttributedType>()) {
+    if (attributed->getAttrKind() == clang::attr::PtrSingle)
+      return true;
+    type = attributed->getModifiedType();
+  }
+  return false;
+}
+
+Type importer::getCellProjection(Type type, clang::QualType clangType) {
+  bool isConst;
+  Type referent = getCellReferent(type, isConst);
+  bool isReference = clangType->isLValueReferenceType();
+  if (!referent || !(isReference || isSinglePointer(clangType)) ||
+      clangType->getPointeeType().isConstQualified() != isConst)
+    return Type();
+  // A reference or a pointer to a foreign reference type imports as the
+  // object itself.
+  if (clangType->getPointeeType()->isRecordType() &&
+      referent->isForeignReferenceType())
+    return Type();
+  if (isReference)
+    return isConst ? referent : InOutType::get(referent);
+  // A pointer that may be null imports as an optional, which a cell does not
+  // match.
+  return referent->wrapInPointer(isConst ? PTK_UnsafePointer
+                                         : PTK_UnsafeMutablePointer);
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
