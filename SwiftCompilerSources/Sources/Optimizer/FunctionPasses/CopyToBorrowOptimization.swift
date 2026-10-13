@@ -38,6 +38,22 @@ import SIL
 /// ```
 ///   // uses of %0
 /// ```
+///
+///    If the source is an owned value, the `copy_value` is replaced by a `begin_borrow` of the source:
+///
+/// ```
+///   %1 = copy_value %0   // %0 = an owned value
+///   // uses of %1
+///   destroy_value %1     // %0 is still alive here
+/// ```
+/// ->
+/// ```
+///   %1 = begin_borrow %0
+///   // uses of %1
+///   end_borrow %1
+/// ```
+///    If %0 is destroyed within the liverange of %1 in a dead-end block, the `destroy_value` of %0 is
+///    sunk to the end of the liverange of %1 in that block (see `trySinkDestroys`).
 
 /// The optimization can be done if:
 /// * In case of a `load`: during the (forward-extended) lifetime of the loaded value the
@@ -610,17 +626,19 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
     return false
   }
 
-  var liverange = InstructionRange(begin: copy, context)
-  defer { liverange.deinitialize() }
   // The lifetime of the copy can also end without a `destroy_value`, e.g. in a `destructure_struct` with only
   // trivial results. Such forwarding instructions become uses of the source value, so the source's lifetime
   // or borrow scope must cover them, too. Those are included in `ends`.
-  liverange.insert(contentsOf: collectedUses.ends)
+  var liverange = InstructionRange(begin: copy, ends: collectedUses.ends, context)
+  defer { liverange.deinitialize() }
 
   switch copy.fromValue.ownership {
   case .owned:
     if !liverange.isFullyContainedIn(scopeOf: copy.fromValue, context) {
-      return false
+      // Note that this modifies the IR if it succeeds.
+      if !trySinkDestroys(of: copy.fromValue, toEndOf: liverange, context) {
+        return false
+      }
     }
   case .guaranteed:
     guard extendBorrowScope(of: copy.fromValue, toOverlap: liverange, context) else {
@@ -634,6 +652,59 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
   }
 
   remove(copy: copy, collectedUses: collectedUses, liverange: liverange)
+  return true
+}
+
+/// Moves `destroy_value`s of the owned `value` which are inside the `liverange` of its copy to the
+/// end of the `liverange`, if the `liverange` also ends in their (dead-end) blocks:
+/// ```
+///   %1 = copy_value %0
+///   ...
+///   destroy_value %0             // inside the liverange of %1
+///   apply %noreturn()
+///   destroy_value [dead_end] %1
+///   unreachable
+/// ```
+/// ->
+/// ```
+///   %1 = copy_value %0
+///   ...
+///   apply %noreturn()
+///   destroy_value [dead_end] %1
+///   destroy_value %0
+///   unreachable
+/// ```
+/// The object stays alive until the end of the copy's liverange anyway. So extending the lifetime
+/// of `value` to this point doesn't change semantics.
+///
+/// This is only done in dead-end blocks. Otherwise, if `value` is destroyed within the copy's liverange,
+/// the copy is rather a "move", which is better handled by CopyPropagation. Turning it into a borrow
+/// would require a copy for forwarded values which escape, e.g. are stored to memory.
+///
+/// Returns false - without modifying anything - if not all lifetime-ending uses of `value` inside
+/// the `liverange` can be sunk.
+/// Note that it returns true if there are no lifetime-ending uses of `value` inside the `liverange` at all.
+private func trySinkDestroys(of value: Value, toEndOf liverange: InstructionRange,
+                          _ context: FunctionPassContext) -> Bool
+{
+  let deadEndBlocks = context.deadEndBlocks
+  for use in value.uses.endingLifetime where liverange.contains(use.instruction) {
+    guard let destroy = use.instruction as? DestroyValueInst,
+          deadEndBlocks.isDeadEnd(destroy.parentBlock),
+          !liverange.inclusiveRangeContains(destroy.parentBlock.terminator)
+    else {
+      return false
+    }
+  }
+  for use in value.uses.endingLifetime where liverange.contains(use.instruction) {
+    let destroy = use.instruction
+    let terminator = destroy.parentBlock.terminator
+    // Move the destroy right after the end of the liverange in this block. Don't move it further
+    // to not extend the lifetime of the object, e.g. over a deinit barrier.
+    let reverseInsts = ReverseInstructionList(first: terminator.previous)
+    let lastInRange = reverseInsts.first(where: { liverange.inclusiveRangeContains($0) })!
+    destroy.move(before: lastInRange.next!, context)
+  }
   return true
 }
 
