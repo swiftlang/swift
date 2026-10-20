@@ -1114,12 +1114,19 @@ bool SimplifyCFG::simplifyBranchOperands(OperandValueArrayRef Operands) {
   return callbacks.hadCallbackInvocation();
 }
 
-static bool onlyHasTerminatorAndDebugInsts(SILBasicBlock *BB) {
+/// Returns true if \p BB only contains debug instructions and a terminator.
+/// If \p allowEndBorrows is true, also `end_borrow` instructions are accepted.
+static bool onlyHasTerminatorAndDebugInsts(SILBasicBlock *BB,
+                                           bool allowEndBorrows) {
   TermInst *Terminator = BB->getTerminator();
   SILBasicBlock::iterator Iter = BB->begin();
   while (&*Iter != Terminator) {
-    if (!(&*Iter)->isDebugInstruction())
+    if (isa<EndBorrowInst>(&*Iter)) {
+      if (!allowEndBorrows)
+        return false;
+    } else if (!(&*Iter)->isDebugInstruction()) {
       return false;
+    }
     ++Iter;
   }
   return true;
@@ -1135,7 +1142,11 @@ struct TrampolineDest {
   SmallVector<SILValue, 4> newSourceBranchArgs;
 
   TrampolineDest() {}
-  TrampolineDest(SILBasicBlock *sourceBB, SILBasicBlock *targetBB);
+  /// If \p allowEndBorrows is true, targetBB may contain `end_borrow`
+  /// instructions. This requires that the source block ends with a `br`, so
+  /// that the `end_borrow`s can be copied into the source block.
+  TrampolineDest(SILBasicBlock *sourceBB, SILBasicBlock *targetBB,
+                 bool allowEndBorrows = false);
   TrampolineDest(const TrampolineDest &) = delete;
   TrampolineDest &operator=(const TrampolineDest &) = delete;
   TrampolineDest(TrampolineDest &&) = default;
@@ -1155,9 +1166,10 @@ struct TrampolineDest {
 } // end anonymous namespace
 
 TrampolineDest::TrampolineDest(SILBasicBlock *sourceBB,
-                               SILBasicBlock *targetBB) {
+                               SILBasicBlock *targetBB,
+                               bool allowEndBorrows) {
   // Ignore blocks with more than one instruction.
-  if (!onlyHasTerminatorAndDebugInsts(targetBB))
+  if (!onlyHasTerminatorAndDebugInsts(targetBB, allowEndBorrows))
     return;
 
   auto *targetBranch = dyn_cast<BranchInst>(targetBB->getTerminator());
@@ -1209,12 +1221,15 @@ TrampolineDest::TrampolineDest(SILBasicBlock *sourceBB,
   destBB = destBlock;
 }
 
-/// Clones the debug_values of a bypassed \p trampolineBB before \p insertPt.
-static void forwardTrampolineDebugValues(SILBasicBlock *trampolineBB,
-                                         SILInstruction *insertPt) {
+/// Clones all non-terminator instructions of a bypassed \p trampolineBB
+/// before \p insertPt, preserving their order. Those are debug_values and, if
+/// the TrampolineDest allowed it, end_borrows.
+static void forwardTrampolineInsts(SILBasicBlock *trampolineBB,
+                                   SILInstruction *insertPt) {
   for (SILInstruction &inst : *trampolineBB) {
-    if (isa<DebugValueInst>(inst))
-      inst.clone(insertPt);
+    if (isa<TermInst>(inst))
+      break;
+    inst.clone(insertPt);
   }
 }
 
@@ -1441,12 +1456,14 @@ bool SimplifyCFG::simplifyBranchBlock(BranchInst *BI) {
 
   // If the destination block is a simple trampoline (jump to another block)
   // then jump directly.
-  if (auto trampolineDest = TrampolineDest(BB, DestBB)) {
+  if (auto trampolineDest =
+          TrampolineDest(BB, DestBB, /*allowEndBorrows=*/true)) {
     LLVM_DEBUG(llvm::dbgs()
                << "jump to trampoline from bb" << BB->getDebugID() << " to bb"
                << trampolineDest.destBB->getDebugID() << '\n');
-    // Debug values from the bypassed trampoline are forwarded before the `br`.
-    forwardTrampolineDebugValues(DestBB, BI);
+    // Debug values and end_borrows from the bypassed trampoline are forwarded
+    // before the `br`.
+    forwardTrampolineInsts(DestBB, BI);
     SILBuilderWithScope(BI).createBranch(BI->getLoc(), trampolineDest.destBB,
                                          trampolineDest.newSourceBranchArgs);
     // Eliminating the trampoline can expose opportunities to improve the
@@ -1673,8 +1690,7 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
     eraseTrampolineDestArgs(trueTrampolineDest);
     // Debug values from the bypassed trampoline are forwarded to its
     // destination, as the destination has exactly one predecessor.
-    forwardTrampolineDebugValues(TrueSide,
-                                 &*trueTrampolineDest.destBB->begin());
+    forwardTrampolineInsts(TrueSide, &*trueTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
         BI->getLoc(), BI->getCondition(), trueTrampolineDest.destBB,
         FalseSide, BI->getTrueBBCount(), BI->getFalseBBCount());
@@ -1696,8 +1712,7 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
                << falseTrampolineDest.destBB->getDebugID() << '\n');
 
     eraseTrampolineDestArgs(falseTrampolineDest);
-    forwardTrampolineDebugValues(FalseSide,
-                                 &*falseTrampolineDest.destBB->begin());
+    forwardTrampolineInsts(FalseSide, &*falseTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
         BI->getLoc(), BI->getCondition(), TrueSide,
         falseTrampolineDest.destBB, BI->getTrueBBCount(),
