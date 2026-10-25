@@ -346,8 +346,9 @@ SwiftError* swift_distributed_makeDistributedTargetAccessorNotFoundError();
 /// If the accessor has a leading isolated `(any Actor)?` parameter pass it the `(isolatedActor, isolatedActorWTable)`.
 /// The accessor decodes the arguments on the caller's executor, then hops to the requested isolation
 /// and executes the target method there without any further executor switch.
+SWIFT_CC(swiftasync)
 static void dispatchToDistributedAccessor(
-    AsyncContext *callerContext,
+    SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
     DefaultActor *actor,
     HeapObject *isolatedActor,
     void **isolatedActorWTable,
@@ -367,8 +368,7 @@ static void dispatchToDistributedAccessor(
     auto resumeInParent =
         function_cast<TargetExecutorSignature::ContinuationType *>(
             callerContext->ResumeParent);
-    resumeInParent(callerContext, error);
-    return;
+    return resumeInParent(callerContext, error);
   }
 
   AsyncContext *calleeContext;
@@ -386,11 +386,10 @@ static void dispatchToDistributedAccessor(
     calleeContext->ResumeParent =
         function_cast<TaskContinuationFunction *>(resume);
 
-    accessorEntry(calleeContext, argumentDecoder, argumentTypes, resultBuffer,
-                  substitutions, witnessTables, numWitnessTables, actor,
-                  isolatedActor, isolatedActorWTable, decoderType,
-                  decoderWitnessTable);
-    return;
+    return accessorEntry(calleeContext, argumentDecoder, argumentTypes,
+                         resultBuffer, substitutions, witnessTables,
+                         numWitnessTables, actor, isolatedActor,
+                         isolatedActorWTable, decoderType, decoderWitnessTable);
   }
 
   auto *asyncFnPtr = reinterpret_cast<
@@ -407,9 +406,10 @@ static void dispatchToDistributedAccessor(
   calleeContext->ResumeParent =
       function_cast<TaskContinuationFunction *>(resume);
 
-  accessorEntry(calleeContext, argumentDecoder, argumentTypes, resultBuffer,
-                substitutions, witnessTables, numWitnessTables, actor,
-                decoderType, decoderWitnessTable);
+  return accessorEntry(calleeContext, argumentDecoder, argumentTypes,
+                       resultBuffer, substitutions, witnessTables,
+                       numWitnessTables, actor, decoderType,
+                       decoderWitnessTable);
 }
 
 SWIFT_CC(swiftasync)
@@ -426,7 +426,7 @@ void swift_distributed_execute_target(
     Metadata *decoderType,
     void **decoderWitnessTable
     ) {
-  dispatchToDistributedAccessor(
+  return dispatchToDistributedAccessor(
       callerContext, actor,
       /*isolatedActor=*/nullptr, /*isolatedActorWTable=*/nullptr,
       findDistributedAccessor(targetNameStart, targetNameLength),
@@ -452,7 +452,7 @@ void swift_distributed_execute_target_with_isolation(
     Metadata *decoderType,
     void **decoderWitnessTable
     ) {
-  dispatchToDistributedAccessor(
+  return dispatchToDistributedAccessor(
       callerContext, actor,
       isolatedActor, isolatedActorWTable,
       reinterpret_cast<const AccessibleFunctionRecord *>(accessorRecord),
