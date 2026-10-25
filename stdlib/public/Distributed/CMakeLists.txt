@@ -27,6 +27,7 @@ set(swift_distributed_link_libraries
 
 add_swift_target_library(swiftDistributed ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   DistributedActor.cpp
+  ThreadingError.cpp
   DistributedActor.swift
   DistributedActorSystem.swift
   DistributedAssertions.swift
@@ -53,6 +54,7 @@ add_swift_target_library(swiftDistributed ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS
   SWIFT_MODULE_DEPENDS_HAIKU Glibc
   SWIFT_MODULE_DEPENDS_WINDOWS CRT WinSDK
 
+  INCORPORATE_OBJECT_LIBRARIES_SHARED_ONLY swiftThreading
   LINK_LIBRARIES ${swift_distributed_link_libraries}
 
   C_COMPILE_FLAGS
@@ -100,6 +102,7 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_DISTRIBUTE
   set(SWIFT_SDK_embedded_THREADING_PACKAGE embedded)
   set(SWIFT_STDLIB_TRACING FALSE)
   list(APPEND LLVM_OPTIONAL_SOURCES
+    ThreadingError.cpp
     TracingDistributed.cpp
     TracingDistributedSignpost.cpp)
 

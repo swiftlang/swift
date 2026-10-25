@@ -174,15 +174,13 @@ distributed actor Greeter {
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_execute_target: actor=0x{{[0-9a-f]+}} actorType=main.Greeter targetActorId={{.*}} target=$s4main7GreeterC5greet4nameS2S_tYaKFTE
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_decode_arguments: actor=0x{{[0-9a-f]+}} target=$s4main7GreeterC5greet4nameS2S_tYaKFTE
 
-    // Looking the accessor up falls inside the decode interval: once for the
-    // existence pre-check and once for the generic environment
-    // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC5greet4nameS2S_tYaKFTE
+    // Looking the accessor up falls inside the decode interval, and happens only
+    // once: the record found is what the target is then executed with
     // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC5greet4nameS2S_tYaKFTE
     // CHECK-NEXT: end]{{.*}}distributed_inbound_decode_arguments: argumentCount=1 success=true errorType=
 
     // Executing the target, which decodes the argument values as it goes
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_invoke_target: actor=0x{{[0-9a-f]+}} target=$s4main7GreeterC5greet4nameS2S_tYaKFTE
-    // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC5greet4nameS2S_tYaKFTE
     // CHECK-NEXT: end]{{.*}}distributed_inbound_invoke_target: success=true errorType=
     // CHECK-NEXT: event]{{.*}}distributed_inbound_invoke_result_handler: actor=0x{{[0-9a-f]+}} target=$s4main7GreeterC5greet4nameS2S_tYaKFTE success=true errorType=
 
@@ -199,10 +197,8 @@ distributed actor Greeter {
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_execute_target: {{.*}}target=$s4main7GreeterC4boomSSyYaKFTE
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_decode_arguments: actor=0x{{[0-9a-f]+}} target=$s4main7GreeterC4boomSSyYaKFTE
     // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC4boomSSyYaKFTE
-    // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC4boomSSyYaKFTE
     // CHECK-NEXT: end]{{.*}}distributed_inbound_decode_arguments: argumentCount=0 success=true errorType=
     // CHECK-NEXT: begin]{{.*}}distributed_inbound_invoke_target: actor=0x{{[0-9a-f]+}} target=$s4main7GreeterC4boomSSyYaKFTE
-    // CHECK-NEXT: event]{{.*}}distributed_inbound_find_accessible_function: targetName=$s4main7GreeterC4boomSSyYaKFTE
 
     // The three nested intervals that reach the error all report the target's
     // error type: the invoke interval, the enclosing execute interval, and the
