@@ -1,0 +1,164 @@
+// RUN: %target-swift-emit-silgen -module-name test \
+// RUN:   -enable-experimental-feature Lifetimes \
+// RUN:   -enable-experimental-feature AddressableTypes %s | %FileCheck %s
+
+// REQUIRES: swift_feature_Lifetimes
+// REQUIRES: swift_feature_AddressableTypes
+
+struct View: ~Escapable {
+  var p: Int32
+
+  @_lifetime(immortal)
+  init() { p = 0 }
+
+  var isEmpty: Bool { p == 0 }
+}
+
+final class Token {}
+
+@_addressableForDependencies
+struct Base {
+  var token: Token
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { _overrideLifetime(View(), borrowing: self) }
+  }
+
+  @_lifetime(borrow self)
+  borrowing func makeView() -> View {
+    _overrideLifetime(View(), borrowing: self)
+  }
+
+  @_lifetime(&self)
+  mutating func makeMutableView() -> View {
+    _overrideLifetime(View(), mutating: &self)
+  }
+}
+
+struct Outer {
+  var base: Base?
+}
+
+// A base with no addressable storage.
+struct NoAddr {
+  var n: Int32
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { _overrideLifetime(View(), borrowing: self) }
+  }
+}
+
+func f(_ s: View?) {}
+
+// Non-Escapable value consumed inside a chain whose result is escapable.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test8consumed{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> Optional<Bool> {
+// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
+// CHECK:         select_enum_addr [[BORROW]]
+// CHECK-NOT:     copy_value
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[BORROW]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test8consumed{{.*}}'
+func consumed(_ b: Base?) -> Bool? {
+  b?.view.isEmpty
+}
+
+// A method call borrows the optional in place.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test10methodCall{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> () {
+// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
+// CHECK:         select_enum_addr [[BORROW]]
+// CHECK-NOT:     copy_value
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[BORROW]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test10methodCall{{.*}}'
+func methodCall(_ b: Base?) {
+  f(b?.makeView())
+}
+
+// The move-only wrapper of a `borrowing` parameter is removed before the
+// optional is tested.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test14borrowingParam{{.*}} : $@convention(thin) (@guaranteed Optional<Base>) -> () {
+// CHECK:         [[STORE:%.*]] = store_borrow
+// CHECK:         [[WRAPPED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[STORE]]
+// CHECK:         [[BORROW:%.*]] = moveonlywrapper_to_copyable_addr [[WRAPPED]]
+// CHECK:         select_enum_addr [[BORROW]]
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[BORROW]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test14borrowingParam{{.*}}'
+func borrowingParam(_ b: borrowing Base?) {
+  f(b?.view)
+}
+
+// The read access to an `inout` optional ends on both branches.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test9inoutBase{{.*}} : $@convention(thin) (@inout Optional<Base>) -> () {
+// CHECK:         [[ACCESS:%.*]] = begin_access [read] {{.*}} %0
+// CHECK:         select_enum_addr [[ACCESS]]
+// CHECK:         cond_br {{%.*}}, [[SOME:bb[0-9]+]], [[NONE:bb[0-9]+]]
+// CHECK:       [[SOME]]:
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[ACCESS]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK:         end_access [[ACCESS]]
+// CHECK:       [[NONE]]:
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-LABEL: } // end sil function '$s4test9inoutBase{{.*}}'
+func inoutBase(_ b: inout Base?) {
+  f(b?.view)
+}
+
+// A mutating method takes a modify access.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test14mutatingMethod{{.*}} : $@convention(thin) (@inout Optional<Base>) -> () {
+// CHECK:         [[ACCESS:%.*]] = begin_access [modify] {{.*}} %0
+// CHECK:         select_enum_addr [[ACCESS]]
+// CHECK:         cond_br {{%.*}}, [[SOME:bb[0-9]+]], [[NONE:bb[0-9]+]]
+// CHECK:       [[SOME]]:
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[ACCESS]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@inout Base) ->
+// CHECK:         end_access [[ACCESS]]
+// CHECK:       [[NONE]]:
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-LABEL: } // end sil function '$s4test14mutatingMethod{{.*}}'
+func mutatingMethod(_ b: inout Base?) {
+  f(b?.makeMutableView())
+}
+
+// Both levels of a nested chain branch to the same failure block.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test6nested{{.*}} : $@convention(thin) (@guaranteed Optional<Outer>) -> () {
+// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
+// CHECK:         select_enum_addr [[BORROW]]
+// CHECK:         cond_br {{%.*}}, [[SOME1:bb[0-9]+]], [[NONE1:bb[0-9]+]]
+// CHECK:       [[NONE1]]:
+// CHECK-NEXT:    br [[FAIL:bb[0-9]+]]
+// CHECK:       [[SOME1]]:
+// CHECK:         [[OUTER:%.*]] = unchecked_inplace_enum_data_addr [[BORROW]]
+// CHECK:         [[INNER:%.*]] = struct_element_addr [[OUTER]], #Outer.base
+// CHECK:         select_enum_addr [[INNER]]
+// CHECK:         cond_br {{%.*}}, [[SOME2:bb[0-9]+]], [[NONE2:bb[0-9]+]]
+// CHECK:       [[NONE2]]:
+// CHECK-NEXT:    br [[FAIL]]
+// CHECK:       [[SOME2]]:
+// CHECK-NOT:     copy_value
+// CHECK:         [[BASE:%.*]] = unchecked_inplace_enum_data_addr [[INNER]]
+// CHECK:         apply {{%.*}}([[BASE]]) : $@convention(method) (@in_guaranteed Base) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test6nested{{.*}}'
+func nested(_ o: Outer?) {
+  f(o?.base?.view)
+}
+
+// The optional is passed by value because the base isn't addressable.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test6noAddr{{.*}} : $@convention(thin) (Optional<NoAddr>) -> () {
+// CHECK:         switch_enum %0, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]({{.*}} : $NoAddr):
+// CHECK-NOT:     store_borrow
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (NoAddr) -> @lifetime(borrow 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test6noAddr{{.*}}'
+func noAddr(_ b: NoAddr?) {
+  f(b?.view)
+}
