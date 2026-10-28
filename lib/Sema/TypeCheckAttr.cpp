@@ -5774,9 +5774,21 @@ void AttributeChecker::visitCustomAttr(CustomAttr *attr) {
 
     // Try resolving an attached macro attribute.
     if (auto *macro = attr->getResolvedMacro()) {
+      // A macro is expanded only for the roles that apply to the declaration it
+      // is attached to; the others are ignored (SE-0389). It is an error only
+      // if none of its roles apply.
+      SmallVector<MacroRole, 4> inapplicableRoles;
+      bool hasApplicableRole = false;
       for (auto *roleAttr : macro->getAttrs().getAttributes<MacroRoleAttr>()) {
         auto role = roleAttr->getMacroRole();
-        if (isInvalidAttachedMacro(role, D)) {
+        if (isInvalidAttachedMacro(role, D))
+          inapplicableRoles.push_back(role);
+        else
+          hasApplicableRole = true;
+      }
+
+      if (!hasApplicableRole) {
+        for (auto role : inapplicableRoles) {
           diagnoseAndRemoveAttr(attr, diag::macro_attached_to_invalid_decl,
                                 getMacroRoleString(role), D);
         }
