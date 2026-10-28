@@ -3868,9 +3868,13 @@ namespace {
             }
           }
         }
-        if (decl->needsImplicitDefaultConstructor())
+        // Declare the implicit default constructor so that it can be looked up
+        // in lookupClangConstructors() (which defines it)
+        if (decl->needsImplicitDefaultConstructor()) {
           clangSema.DeclareImplicitDefaultConstructor(
               const_cast<clang::CXXRecordDecl *>(decl));
+        }
+
         // If the C++ struct is annotated as non-copyable, we should not try to
         // instantiate its copy constructor.
         bool isExplicitlyNonCopyable = hasNonCopyableAttr(decl);
