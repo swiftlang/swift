@@ -5781,10 +5781,10 @@ void AttributeChecker::visitCustomAttr(CustomAttr *attr) {
       bool hasApplicableRole = false;
       for (auto *roleAttr : macro->getAttrs().getAttributes<MacroRoleAttr>()) {
         auto role = roleAttr->getMacroRole();
-        if (isInvalidAttachedMacro(role, D))
-          inapplicableRoles.push_back(role);
-        else
+        if (D->isAttachedMacroRoleApplicable(role))
           hasApplicableRole = true;
+        else
+          inapplicableRoles.push_back(role);
       }
 
       if (!hasApplicableRole) {
