@@ -6969,6 +6969,9 @@ ERROR(distributed_witness_typed_throws_requirement,none,
       "method can throw any error",
       (const ValueDecl *, const ValueDecl *, Type))
 
+ERROR(nowait_not_supported_yet,none,
+      "'nowait' calls are not supported yet", ())
+
 ERROR(concurrency_lib_missing,none,
       "missing '%0' declaration, probably because the '_Concurrency' "
       "module was not imported", (StringRef))

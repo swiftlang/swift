@@ -2382,6 +2382,11 @@ BridgedUnsafeExpr BridgedUnsafeExpr_createParsed(BridgedASTContext cContext,
                                                  swift::SourceLoc unsafeLoc,
                                                  BridgedExpr cSubExpr);
 
+SWIFT_NAME("BridgedNowaitExpr.createParsed(_:nowaitLoc:subExpr:)")
+BridgedNowaitExpr BridgedNowaitExpr_createParsed(BridgedASTContext cContext,
+                                             swift::SourceLoc nowaitLoc,
+                                             BridgedExpr cSubExpr);
+
 SWIFT_NAME("BridgedInOutExpr.createParsed(_:loc:subExpr:)")
 BridgedInOutExpr BridgedInOutExpr_createParsed(BridgedASTContext cContext,
                                                swift::SourceLoc loc,

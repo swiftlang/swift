@@ -3814,6 +3814,10 @@ namespace {
       return expr;
     }
 
+    Expr *visitNowaitExpr(NowaitExpr *expr) {
+      llvm_unreachable("'nowait' calls are rejected by constraint generation");
+    }
+
     Expr *visitCopyExpr(CopyExpr *expr) {
       return transformExprWithSubExpr(expr);
     }

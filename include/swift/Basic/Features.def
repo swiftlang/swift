@@ -778,6 +778,9 @@ EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 /// Allow spelling and conforming to `AnyReference`.
 EXPERIMENTAL_FEATURE(AnyReference, true)
 
+/// The 'nowait' fire-and-forget call expression.
+EXPERIMENTAL_FEATURE(OnewayCalls, false)
+
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE
 #undef UPCOMING_FEATURE

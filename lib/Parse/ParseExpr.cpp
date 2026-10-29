@@ -473,6 +473,23 @@ ParserResult<Expr> Parser::parseExprSequenceElement(Diag<> message,
     return sub;
   }
 
+  if (Context.LangOpts.hasFeature(Feature::OnewayCalls) &&
+      Tok.isContextualKeyword("nowait") &&
+      !peekToken().isAtStartOfLine() &&
+      (peekToken().isAny(tok::identifier, tok::kw_self, tok::kw_super,
+                         tok::kw_Self, tok::dollarident, tok::code_complete) ||
+       (peekToken().is(tok::l_paren) &&
+        peekToken().getRange().getStart() != Tok.getRange().getEnd()))) {
+    Tok.setKind(tok::contextual_keyword);
+    SourceLoc nowaitLoc = consumeToken();
+    ParserResult<Expr> sub =
+        parseExprSequenceElement(diag::expected_expr_after_nowait, isExprBasic);
+    if (!sub.hasCodeCompletion() && !sub.isNull()) {
+      sub = makeParserResult(new (Context) NowaitExpr(nowaitLoc, sub.get()));
+    }
+    return sub;
+  }
+
   if (Context.LangOpts.hasFeature(Feature::OldOwnershipOperatorSpellings)) {
     if (Tok.isContextualKeyword("_move")) {
       Tok.setKind(tok::contextual_keyword);

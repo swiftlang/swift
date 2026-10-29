@@ -2219,6 +2219,35 @@ public:
   }
 };
 
+/// NowaitExpr - A 'nowait' surrounding a Void-returning, non-throwing call,
+/// means that the call should be dispatched fire-and-forget rather than
+/// awaited
+class NowaitExpr final : public Expr {
+  Expr *SubExpr;
+  SourceLoc NowaitLoc;
+
+public:
+  NowaitExpr(SourceLoc nowaitLoc, Expr *sub, bool implicit = false)
+      : Expr(ExprKind::Nowait, implicit), SubExpr(sub), NowaitLoc(nowaitLoc) {}
+
+  /// Create an implicit 'nowait', which is always of type 'Void'
+  static NowaitExpr *createImplicit(ASTContext &ctx, SourceLoc nowaitLoc,
+                                  Expr *sub);
+
+  SourceLoc getLoc() const { return NowaitLoc; }
+  SourceLoc getNowaitLoc() const { return NowaitLoc; }
+
+  Expr *getSubExpr() const { return SubExpr; }
+  void setSubExpr(Expr *E) { SubExpr = E; }
+
+  SourceLoc getStartLoc() const { return NowaitLoc; }
+  SourceLoc getEndLoc() const { return getSubExpr()->getEndLoc(); }
+
+  static bool classof(const Expr *e) {
+    return e->getKind() == ExprKind::Nowait;
+  }
+};
+
 /// UnsafeExpr - An 'unsafe' surrounding an expression, marking that the
 /// expression contains uses of unsafe declarations.
 ///

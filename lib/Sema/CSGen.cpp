@@ -1467,6 +1467,13 @@ namespace {
       return CS.getType(expr->getSubExpr());
     }
 
+    Type visitNowaitExpr(NowaitExpr *expr) {
+      // TODO: Type check 'nowait' calls
+      CS.getASTContext().Diags.diagnose(expr->getNowaitLoc(),
+                                        diag::nowait_not_supported_yet);
+      return Type();
+    }
+
     Type visitForceTryExpr(AnyTryExpr *expr) {
       auto valueTy = CS.createTypeVariable(CS.getConstraintLocator(expr),
                                            TVO_PrefersSubtypeBinding |

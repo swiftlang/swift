@@ -303,6 +303,13 @@ DeclRefExpr *Expr::getMemberOperatorRef() {
   return operatorRef;
 }
 
+NowaitExpr *NowaitExpr::createImplicit(ASTContext &ctx, SourceLoc nowaitLoc,
+                                   Expr *sub) {
+  auto *nowait = new (ctx) NowaitExpr(nowaitLoc, sub, /*implicit=*/true);
+  nowait->setType(ctx.TheEmptyTupleType);
+  return nowait;
+}
+
 ConcreteDeclRef
 Expr::getReferencedDecl(ReferencedDeclLookThrough lookThrough) const {
   // clang-format off
@@ -370,6 +377,7 @@ Expr::getReferencedDecl(ReferencedDeclLookThrough lookThrough) const {
   PASS_THROUGH_REFERENCE(Unsafe, getSubExpr);
   PASS_THROUGH_REFERENCE(Consume, getSubExpr);
   PASS_THROUGH_REFERENCE(Copy, getSubExpr);
+  PASS_THROUGH_REFERENCE(Nowait, getSubExpr);
   PASS_THROUGH_REFERENCE(Borrow, getSubExpr);
   PASS_THROUGH_REFERENCE(Try, getSubExpr);
   PASS_THROUGH_REFERENCE(ForceTry, getSubExpr);
@@ -746,6 +754,7 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
     return true;
 
   case ExprKind::Await:
+  case ExprKind::Nowait:
   case ExprKind::Unsafe:
   case ExprKind::Consume:
   case ExprKind::Copy:
@@ -964,6 +973,7 @@ bool Expr::isValidParentOfTypeExpr(Expr *typeExpr) const {
   case ExprKind::Sequence:
   case ExprKind::Paren:
   case ExprKind::Await:
+  case ExprKind::Nowait:
   case ExprKind::Unsafe:
   case ExprKind::Consume:
   case ExprKind::Copy:

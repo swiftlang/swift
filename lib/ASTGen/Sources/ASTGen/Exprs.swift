@@ -100,6 +100,8 @@ extension ASTGenVisitor {
       return self.generate(prefixOperatorExpr: node)
     case .regexLiteralExpr(let node):
       return self.generate(regexLiteralExpr: node).asExpr
+    case .nowaitExpr(let node):
+      return self.generate(nowaitExpr: node).asExpr
     case .sequenceExpr(let node):
       return self.generate(sequenceExpr: node)
     case .simpleStringLiteralExpr:
@@ -1595,6 +1597,14 @@ extension ASTGenVisitor {
     return .createParsed(
       self.ctx,
       unsafeLoc: self.generateSourceLoc(node.unsafeKeyword),
+      subExpr: self.generate(expr: node.expression)
+    )
+  }
+
+  func generate(nowaitExpr node: NowaitExprSyntax) -> BridgedNowaitExpr {
+    return .createParsed(
+      self.ctx,
+      nowaitLoc: self.generateSourceLoc(node.nowaitKeyword),
       subExpr: self.generate(expr: node.expression)
     )
   }

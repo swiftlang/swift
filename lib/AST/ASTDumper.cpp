@@ -3878,6 +3878,11 @@ public:
     printRec(E->getSubExpr(), Label::optional("sub_expr"));
     printFoot();
   }
+  void visitNowaitExpr(NowaitExpr *E, Label label) {
+    printCommon(E, "nowait_expr", label);
+    printRec(E->getSubExpr(), Label::optional("sub_expr"));
+    printFoot();
+  }
   void visitBorrowExpr(BorrowExpr *E, Label label) {
     printCommon(E, "borrow_expr", label);
     printRec(E->getSubExpr(), Label::optional("sub_expr"));
