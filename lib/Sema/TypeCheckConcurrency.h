@@ -817,6 +817,48 @@ bool checkIsolatedConformancesForIsolationCrossing(
 ActorIsolation inferConformanceIsolation(
     NormalProtocolConformance *conformance, bool hasKnownIsolatedWitness);
 
+/// Whether the signature of a function is compatible with a 'nowait' call of
+/// it, or why it is not, see 'checkOnewayCompatibleSignature'. The reasons
+/// are in the order in which they are checked.
+enum class OnewayCompatibility : uint8_t {
+  /// The signature is compatible.
+  Compatible,
+  /// The function is isolated through an optional 'isolated' parameter. Its
+  /// argument may be nil, and the call then is not isolated to any actor
+  /// which it could be enqueued on. This restriction is arbitrary, but
+  /// currently we support only well-known actor targets in oneway calls.
+  IncompatibleOptionalIsolatedParameter,
+  /// The function has an 'inout' parameter. The caller does not wait for a
+  /// 'nowait' call, so it cannot get the value back, and the call would access
+  /// the caller's variable after the caller has moved on.
+  IncompatibleInoutParameter,
+  /// The function is a mutating method, whose 'self' is 'inout'.
+  IncompatibleMutatingMethod,
+  /// The function has a non-escapable parameter, whose lifetime is bound to
+  /// the caller's scope, which the call outlives. A non-escaping closure is
+  /// not one: it is formed in the closure of the 'nowait' instead.
+  IncompatibleNonEscapableParameter,
+  /// The function returns a value, which nobody would receive: anything but
+  /// 'Void', including 'Optional<Void>' and 'Never'.
+  IncompatibleReturnsValue,
+  /// The function can throw an error, which nobody would receive.
+  IncompatibleThrows,
+};
+
+/// Check whether the signature of \p fn is compatible with a 'nowait' call of
+/// it, see 'OnewayCompatibility'. There is nobody to receive the result or
+/// the error of a 'nowait' call, so the function must return 'Void', even if
+/// its result is '@discardableResult', and must not throw. 'Optional<Void>'
+/// and 'Never' are values, and a 'throws(Never)' function does not throw.
+OnewayCompatibility checkOnewayCompatibleSignature(AbstractFunctionDecl *fn);
+
+/// Check whether the function type \p fnType is compatible with a 'nowait'
+/// call, like 'checkOnewayCompatibleSignature(AbstractFunctionDecl *)'. For
+/// the callee of a call which is not a function declaration, like a closure,
+/// and for the substituted type of a call of a generic function. Its
+/// parameter types must not contain type parameters.
+OnewayCompatibility checkOnewayCompatibleSignature(AnyFunctionType *fnType);
+
 } // end namespace swift
 
 namespace llvm {

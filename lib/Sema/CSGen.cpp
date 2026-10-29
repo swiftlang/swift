@@ -1468,10 +1468,8 @@ namespace {
     }
 
     Type visitNowaitExpr(NowaitExpr *expr) {
-      // TODO: Type check 'nowait' calls
-      CS.getASTContext().Diags.diagnose(expr->getNowaitLoc(),
-                                        diag::nowait_not_supported_yet);
-      return Type();
+      // 'nowait <call>' always produces Void
+      return CS.getASTContext().TheEmptyTupleType;
     }
 
     Type visitForceTryExpr(AnyTryExpr *expr) {

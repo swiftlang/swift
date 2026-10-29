@@ -7339,6 +7339,60 @@ InferredActorIsolation ActorIsolationRequest::evaluate(
   return inferredIsolation;
 }
 
+/// Determine if the passed \p fnType function type is compatible with
+/// '@oneway', i.e. if it can be called with 'nowait' rather than 'await'.
+static OnewayCompatibility checkOnewayCompatibleSignatureImpl(
+    AnyFunctionType *fnType, bool isMutating,
+    llvm::function_ref<Type(Type)> mapIntoContext) {
+  auto params = fnType->getParams();
+  for (const auto &param : params)
+    if (param.isIsolated() && param.getPlainType()->getOptionalObjectType())
+      return OnewayCompatibility::IncompatibleOptionalIsolatedParameter;
+  for (const auto &param : params)
+    if (param.isInOut())
+      return OnewayCompatibility::IncompatibleInoutParameter;
+  if (isMutating)
+    return OnewayCompatibility::IncompatibleMutatingMethod;
+  for (const auto &param : params) {
+    // A closure, also an '@autoclosure' argument, is formed in the closure of
+    // the 'nowait', so it may be non-escaping
+    Type paramTy = param.getPlainType();
+    if (paramTy->hasError() || paramTy->is<AnyFunctionType>())
+      continue;
+    if (!mapIntoContext(paramTy)->isEscapable())
+      return OnewayCompatibility::IncompatibleNonEscapableParameter;
+  }
+
+  Type resultTy = fnType->getResult();
+  if (!resultTy->hasError() && !resultTy->isVoid())
+    return OnewayCompatibility::IncompatibleReturnsValue;
+  if (auto thrownTy = fnType->getEffectiveThrownErrorType();
+      thrownTy && !(*thrownTy)->isNever())
+    return OnewayCompatibility::IncompatibleThrows;
+  return OnewayCompatibility::Compatible;
+}
+
+OnewayCompatibility
+swift::checkOnewayCompatibleSignature(AnyFunctionType *fnType) {
+  return checkOnewayCompatibleSignatureImpl(fnType, /*isMutating=*/false,
+                                            [](Type type) { return type; });
+}
+
+OnewayCompatibility
+swift::checkOnewayCompatibleSignature(AbstractFunctionDecl *fn) {
+  // The type of the function as it is called, after a method is applied to
+  // its 'self'
+  Type fnTy = fn->hasImplicitSelfDecl() ? fn->getMethodInterfaceType()
+                                        : fn->getInterfaceType();
+  auto *anyFnTy = fnTy ? fnTy->getAs<AnyFunctionType>() : nullptr;
+  if (!anyFnTy)
+    return OnewayCompatibility::Compatible;
+  auto *func = dyn_cast<FuncDecl>(fn);
+  return checkOnewayCompatibleSignatureImpl(
+      anyFnTy, /*isMutating=*/func && func->isMutating(),
+      [&](Type type) { return fn->mapTypeIntoEnvironment(type); });
+}
+
 bool HasIsolatedSelfRequest::evaluate(
     Evaluator &evaluator, ValueDecl *value) const {
   // Only ever applies to members of actors.
