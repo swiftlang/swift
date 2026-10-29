@@ -2405,6 +2405,12 @@ namespace {
     SmallVector<const DeclContext *, 4> contextStack;
     SmallVector<llvm::PointerUnion<ApplyExpr *, LookupExpr *>, 4> applyStack;
     SmallVector<std::pair<OpaqueValueExpr *, Expr *>, 4> opaqueValues;
+    /// Enclosing 'nowait' expressions and whether an explicit 'try' directly
+    /// covers each one, innermost last.
+    SmallVector<std::pair<NowaitExpr *, bool>, 1> nowaitStack;
+    /// Explicit 'try' expressions currently being walked (nullptr separates
+    /// non-implicit closures).
+    SmallVector<AnyTryExpr *, 2> explicitTryStack;
     SmallVector<const PatternBindingDecl *, 2> patternBindingStack;
     llvm::function_ref<Type(Expr *)> getType;
     llvm::function_ref<ActorIsolation(AbstractClosureExpr *)>
@@ -3335,6 +3341,17 @@ namespace {
         return Action::Continue(expr);
       }
 
+      if (auto *tryExpr = dyn_cast<AnyTryExpr>(expr)) {
+        if (!tryExpr->isImplicit())
+          explicitTryStack.push_back(tryExpr);
+      }
+
+      if (auto *nowait = dyn_cast<NowaitExpr>(expr)) {
+        bool hasEnclosingTry =
+            !explicitTryStack.empty() && explicitTryStack.back() != nullptr;
+        nowaitStack.push_back({nowait, hasEnclosingTry});
+      }
+
       auto determineClosureIsolationInContext =
           [&](AbstractClosureExpr *closure, Expr *context) {
             // If closure has explicit captures its isolation was determined as
@@ -3541,6 +3558,18 @@ namespace {
         assert(opaqueValues.back().first == openExistential->getOpaqueValue());
         opaqueValues.pop_back();
         return Action::Continue(expr);
+      }
+
+      if (auto *nowait = dyn_cast<NowaitExpr>(expr)) {
+        assert(nowaitStack.back().first == nowait);
+        nowaitStack.pop_back();
+      }
+
+      if (auto *tryExpr = dyn_cast<AnyTryExpr>(expr)) {
+        if (!tryExpr->isImplicit()) {
+          assert(explicitTryStack.back() == tryExpr);
+          explicitTryStack.pop_back();
+        }
       }
 
       if (auto *closure = dyn_cast<AbstractClosureExpr>(expr)) {
@@ -3973,6 +4002,72 @@ namespace {
       NotDistributed, // fail: non-distributed declaration in distributed actor
     };
 
+    /// A 'nowait' of a call which goes through a distributed thunk (i.e. on a
+    /// distributed actor which may be remote) requires the function to be
+    /// '@oneway'. Calls on a known-to-be-local distributed actor (such as
+    /// 'isolated self', an 'isolated' parameter, or inside 'whenLocal') do not
+    /// go through a distributed thunk and follow normal actor 'nowait' rules.
+    ///
+    /// \returns true if an error was diagnosed.
+    bool diagnoseNowaitOfNonOnewayDistributedFunction(ApplyExpr *apply,
+                                                      ValueDecl *decl) {
+      if (!apply->isOnewayNowaitOperand())
+        return false;
+      auto found = llvm::find_if(
+          llvm::reverse(nowaitStack),
+          [](const std::pair<NowaitExpr *, bool> &entry) {
+            return !entry.first->isImplicit();
+          });
+      if (found == nowaitStack.rend())
+        return false;
+      NowaitExpr *nowait = found->first;
+      bool hasEnclosingTry = found->second;
+
+      auto *func = dyn_cast_or_null<FuncDecl>(decl);
+      if (!func || !func->isDistributed() || func->isOneway())
+        return false;
+
+      ctx.Diags.diagnose(nowait->getNowaitLoc(),
+                         diag::nowait_distributed_requires_oneway, func);
+
+      auto isEditable = [&](ValueDecl *vd) {
+        auto *sf = vd->getDeclContext()->getParentSourceFile();
+        return vd->getModuleContext() == getDeclContext()->getParentModule() &&
+               vd->getLoc().isValid() && sf &&
+               sf->Kind != SourceFileKind::MacroExpansion;
+      };
+      ValueDecl *toMark = isEditable(func) ? func : nullptr;
+      if (!toMark) {
+        if (auto *proto = func->getDeclContext()->getExtendedProtocolDecl()) {
+          for (auto *req : proto->lookupDirect(func->getName())) {
+            if (req->isProtocolRequirement() && isEditable(req)) {
+              toMark = req;
+              break;
+            }
+          }
+        }
+      }
+      if (toMark) {
+        toMark->diagnose(diag::nowait_distributed_add_oneway, toMark)
+            .fixItInsert(toMark->getAttributeInsertionLoc(false), "@oneway ");
+      }
+
+      const DeclContext *callerDC = getDeclContext();
+      while (auto *closure = dyn_cast<AbstractClosureExpr>(callerDC)) {
+        if (!closure->isImplicit())
+          break;
+        callerDC = closure->getParent();
+      }
+      if (callerDC->isAsyncContext()) {
+        ctx.Diags
+            .diagnose(nowait->getNowaitLoc(),
+                      diag::nowait_distributed_use_await, hasEnclosingTry, func)
+            .fixItReplace(nowait->getNowaitLoc(),
+                          hasEnclosingTry ? "await" : "try await");
+      }
+      return true;
+    }
+
     /// Determine whether we can access the given declaration that is
     /// isolated to a distributed actor from a location that is potentially not
     /// local to this process.
@@ -4360,6 +4455,10 @@ namespace {
           return true;
 
         std::tie(setThrows, usesDistributedThunk) = *distributedAccess;
+
+        if (usesDistributedThunk &&
+            diagnoseNowaitOfNonOnewayDistributedFunction(apply, calleeDecl))
+          return true;
       }
 
       // Mark as implicitly async/throws/distributed thunk as needed.

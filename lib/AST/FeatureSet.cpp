@@ -722,6 +722,11 @@ static bool usesFeatureOnewayCalls(Decl *decl) {
     return finder.found;
   };
 
+  // The '@oneway' attribute is gated on this feature
+  if (decl->getAttrs().hasAttribute<OnewayAttr>())
+    return true;
+
+  // An inlinable body which uses 'nowait' is printed into the interface
   if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl))
     return hasInlinableNowaitCall(afd);
   if (auto *storage = dyn_cast<AbstractStorageDecl>(decl))

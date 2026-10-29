@@ -638,6 +638,7 @@ extension ASTGenVisitor {
         .NSManaged,
         .ObjCMembers,
         .ObjCNonLazyRealization,
+        .Oneway,
         .Owned,
         .Preconcurrency,
         .PropertyWrapper,

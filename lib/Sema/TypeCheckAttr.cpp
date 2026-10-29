@@ -563,6 +563,7 @@ public:
 
   void visitCoroutineAttr(CoroutineAttr *attr);
   void visitScopeParamsAttr(ScopeParamsAttr *attr);
+  void visitOnewayAttr(OnewayAttr *attr);
 };
 
 } // end anonymous namespace
@@ -3171,6 +3172,43 @@ void AttributeChecker::visitSILGenNameAttr(SILGenNameAttr *A) {
 
 void AttributeChecker::visitCoroutineAttr(CoroutineAttr *attr) {
   // FIXME: allow only on @differentiable for modify accessorts
+}
+
+void AttributeChecker::visitOnewayAttr(OnewayAttr *attr) {
+  // '@oneway' is only allowed on distributed methods ('distributed func'),
+  // not on local actor methods, global actor functions, accessors, or
+  // 'distributed var' properties.
+  auto *FD = dyn_cast<FuncDecl>(D);
+  if (!FD || isa<AccessorDecl>(FD) || !FD->isDistributed()) {
+    diagnoseAndRemoveAttr(attr, diag::oneway_requires_distributed_method);
+    return;
+  }
+
+  // A '@oneway' distributed method is called with 'nowait', which never
+  // observes a reply and has no caller to receive an error from the body, so
+  // its signature must be compatible with 'nowait'. See 'OnewayCompatibility'.
+  switch (checkOnewayCompatibleSignature(FD)) {
+  case OnewayCompatibility::Compatible:
+    break;
+  case OnewayCompatibility::IncompatibleOptionalIsolatedParameter:
+    diagnoseAndRemoveAttr(attr, diag::oneway_optional_isolated_parameter, FD);
+    return;
+  case OnewayCompatibility::IncompatibleInoutParameter:
+    diagnoseAndRemoveAttr(attr, diag::oneway_inout_parameter, FD);
+    return;
+  case OnewayCompatibility::IncompatibleMutatingMethod:
+    diagnoseAndRemoveAttr(attr, diag::oneway_mutating, FD);
+    return;
+  case OnewayCompatibility::IncompatibleNonEscapableParameter:
+    diagnoseAndRemoveAttr(attr, diag::oneway_nonescapable_parameter, FD);
+    return;
+  case OnewayCompatibility::IncompatibleReturnsValue:
+    diagnoseAndRemoveAttr(attr, diag::oneway_requires_void_result, FD);
+    return;
+  case OnewayCompatibility::IncompatibleThrows:
+    diagnoseAndRemoveAttr(attr, diag::oneway_requires_nonthrowing, FD);
+    return;
+  }
 }
 
 void AttributeChecker::visitUsedAttr(UsedAttr *attr) {

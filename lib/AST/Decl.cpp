@@ -12646,6 +12646,10 @@ OperatorDecl *FuncDecl::getOperatorDecl() const {
                            nullptr);
 }
 
+bool FuncDecl::isOneway() const {
+  return getAttrs().hasAttribute<OnewayAttr>();
+}
+
 bool FuncDecl::isStatic() const {
   ASTContext &ctx = getASTContext();
   return evaluateOrDefault(ctx.evaluator,

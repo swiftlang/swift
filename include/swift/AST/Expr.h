@@ -351,12 +351,13 @@ protected:
     NumCaptures : 32
   );
 
-  SWIFT_INLINE_BITFIELD(ApplyExpr, Expr, 1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(ApplyExpr, Expr, 1+1+1+1+1+1,
     ThrowsIsSet : 1,
     ImplicitlyAsync : 1,
     ImplicitlyThrows : 1,
     NoAsync : 1,
-    ShouldApplyDistributedThunk : 1
+    ShouldApplyDistributedThunk : 1,
+    IsOnewayNowaitOperand : 1
   );
 
   SWIFT_INLINE_BITFIELD_EMPTY(CallExpr, ApplyExpr);
@@ -5072,6 +5073,7 @@ protected:
     Bits.ApplyExpr.ImplicitlyThrows = false;
     Bits.ApplyExpr.NoAsync = false;
     Bits.ApplyExpr.ShouldApplyDistributedThunk = false;
+    Bits.ApplyExpr.IsOnewayNowaitOperand = false;
   }
 
 public:
@@ -5187,6 +5189,14 @@ public:
   }
   void setShouldApplyDistributedThunk(bool flag) {
     Bits.ApplyExpr.ShouldApplyDistributedThunk = flag;
+  }
+
+  /// Whether this call is the operand of a 'nowait', e.g. the 'x.f()' in
+  /// 'nowait x.f()'. Overload resolution prefers a '@oneway' callee for such a
+  /// call, see \c constraints::ApplicationKind
+  bool isOnewayNowaitOperand() const { return Bits.ApplyExpr.IsOnewayNowaitOperand; }
+  void setIsOnewayNowaitOperand(bool flag = true) {
+    Bits.ApplyExpr.IsOnewayNowaitOperand = flag;
   }
 
   ValueDecl *getCalledValue(bool skipFunctionConversions = false) const;

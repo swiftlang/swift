@@ -9198,6 +9198,11 @@ public:
 
   bool isStatic() const;
 
+  /// Whether this function is declared '@oneway': it is meant to be called
+  /// with 'nowait'. This does not affect the function type, so a function
+  /// which differs from another one only in being '@oneway' redeclares it
+  bool isOneway() const;
+
   /// \returns the way 'static'/'class' was spelled in the source.
   StaticSpellingKind getStaticSpelling() const {
     return static_cast<StaticSpellingKind>(Bits.FuncDecl.StaticSpelling);

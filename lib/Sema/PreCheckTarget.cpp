@@ -1658,6 +1658,10 @@ public:
           diags.diagnose(loc, diag::nowait_requires_call);
           return finish(false, new (Ctx) ErrorExpr(NE->getSourceRange()));
         }
+      } else {
+        // Let overload resolution prefer a '@oneway' callee for this
+        // call
+        operandCall->setIsOnewayNowaitOperand();
       }
       // Wrap the operand as 'try await <call>' inside an
       // 'async throws(any Error)' operation closure. 'await' handles the

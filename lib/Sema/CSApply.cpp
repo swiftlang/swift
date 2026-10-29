@@ -3852,7 +3852,13 @@ namespace {
     }
 
     /// Whether the callee of the 'nowait' call \p apply is a function which is
-    /// isolated to an actor.
+    /// isolated to an actor instance (also through an 'isolated' parameter)
+    /// or to a global actor. A 'nonisolated', 'nonisolated(nonsending)' or
+    /// '@concurrent' function is not, and neither is a requirement of a
+    /// protocol which is neither constrained to 'Actor' or 'DistributedActor'
+    /// nor isolated to a global actor, also when it is called through an
+    /// existential or a generic parameter. Whether the function is '@oneway'
+    /// does not matter, since '@oneway' requires the same isolation.
     ///
     /// A call of a function value, like a closure, is
     /// accepted only if its function type is isolated to a global actor or
@@ -3985,6 +3991,11 @@ namespace {
         return expr;
       }
 
+      // Pre-checking only marks a call which is the operand itself, mark one
+      // in an optional chain as well ('nowait a?.f()')
+      if (!expr->isImplicit())
+        call->setIsOnewayNowaitOperand();
+
       // A 'nowait' call is enqueued on the callee's actor, so the callee must
       // be isolated to an actor: an actor instance, also through an
       // 'isolated' parameter, or a global actor
@@ -3993,9 +4004,8 @@ namespace {
                            diag::nowait_requires_actor_isolated_callee);
         return expr;
       }
-      // A 'nowait' of a distributed function would have to make a remote call
-      // without waiting for its reply, which distributed actor systems do not
-      // support yet
+      // Calling a '@oneway' distributed function with 'nowait' is not supported
+      // yet (lifted in the next commit).
       if (!expr->isImplicit()) {
         ValueDecl *callee =
             call->getCalledValue(/*skipFunctionConversions=*/true);
@@ -4003,10 +4013,12 @@ namespace {
           if (auto *selfApply = dyn_cast<SelfApplyExpr>(call->getFn()))
             callee =
                 selfApply->getCalledValue(/*skipFunctionConversions=*/true);
-        if (auto *calleeFunc = dyn_cast_or_null<AbstractFunctionDecl>(callee);
-            calleeFunc && calleeFunc->isDistributed()) {
+        if (auto *calleeFunc = dyn_cast_or_null<FuncDecl>(callee);
+            calleeFunc && calleeFunc->isDistributed() &&
+            calleeFunc->isOneway()) {
           ctx.Diags.diagnose(expr->getNowaitLoc(),
-                             diag::nowait_distributed_not_supported, calleeFunc);
+                             diag::nowait_distributed_not_supported,
+                             calleeFunc);
           return expr;
         }
       }

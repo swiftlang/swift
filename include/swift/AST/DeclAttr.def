@@ -976,7 +976,18 @@ DECL_ATTR(_tailAllocated, TailAllocated,
   184)
 DECL_ATTR_FEATURE_REQUIREMENT(TailAllocated, TailAllocatedAttribute)
 
-LAST_DECL_ATTR(TailAllocated)
+// '@oneway' applies only to distributed methods and causes the compiler to
+// synthesize an additional synchronous throwing distributed thunk for
+// 'try nowait' calls. Removing '@oneway' drops that symbol, so it is ABI and
+// API breaking to remove. OnVar is listed so '@oneway distributed var' gets
+// the tailored diagnostic instead of a generic attribute error.
+SIMPLE_DECL_ATTR(oneway, Oneway,
+  OnFunc | OnVar,
+  ABIStableToAdd | ABIBreakingToRemove | APIStableToAdd | APIBreakingToRemove | EquivalentInABIAttr,
+  185)
+DECL_ATTR_FEATURE_REQUIREMENT(Oneway, OnewayCalls)
+
+LAST_DECL_ATTR(Oneway)
 
 #undef DECL_ATTR_ALIAS
 #undef CONTEXTUAL_DECL_ATTR_ALIAS
