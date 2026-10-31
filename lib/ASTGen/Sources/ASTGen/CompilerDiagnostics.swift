@@ -83,9 +83,31 @@ struct CompilerDiagnostic {
   let id: swift.DiagID
   let arguments: [CompilerDiagnosticArgument]
 
+  /// If nonzero, the diagnostic is only a warning in language modes before this
+  /// major version, like `InFlightDiagnostic::warnUntilLanguageMode`.
+  var warnUntilMajor: Int = 0
+
   init(_ id: swift.DiagID, _ arguments: [CompilerDiagnosticArgument] = []) {
     self.id = id
     self.arguments = arguments
+  }
+
+  /// This diagnostic, as a warning until the given language mode.
+  func warnUntilLanguageMode(_ major: Int) -> Self {
+    var copy = self
+    copy.warnUntilMajor = major
+    return copy
+  }
+
+  /// The language mode before which this diagnostic is only a warning, if any.
+  var bridgedWarnUntilLanguageMode: BridgedLanguageMode {
+    switch warnUntilMajor {
+    case 0: return .none
+    case 4: return .v4
+    case 5: return .v5
+    case 6: return .v6
+    default: fatalError("unknown major language mode \(warnUntilMajor)")
+    }
   }
 }
 
@@ -175,7 +197,7 @@ extension ASTGenVisitor {
             highlightAt: highlightRange?.getStart() ?? nil,
             highlightLength: highlightRange?.getByteLength() ?? 0,
             fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count),
-            warnUntilLanguageMode: .none
+            warnUntilLanguageMode: diagnostic.bridgedWarnUntilLanguageMode
           )
         }
       }
