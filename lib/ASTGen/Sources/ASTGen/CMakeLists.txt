@@ -21,7 +21,8 @@ endif()
 # tools in SWIFT_NATIVE_SWIFT_TOOLS_PATH.
 set(_astgen_diagnostic_def_files
   DiagnosticsCommon
-  DiagnosticsParse)
+  DiagnosticsParse
+  DiagnosticsSema)
 
 set(_astgen_generated_diagnostics)
 foreach(def_file ${_astgen_diagnostic_def_files})
