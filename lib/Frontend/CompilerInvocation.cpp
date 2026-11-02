@@ -950,6 +950,21 @@ static std::optional<Feature> getImpliedFeature(Feature specifiedFeature) {
   llvm_unreachable("unhandled Feature in switch");
 }
 
+/// Whether `feature` is an experimental feature that this compiler was built to
+/// enable by default.
+///
+/// Such a feature is enabled unless the command line mentions it, and it can be
+/// turned off with `-disable-experimental-feature` even where experimental
+/// features are otherwise restricted.
+static bool isOnByDefaultInThisBuild(Feature feature) {
+#if SWIFT_BUILD_SWIFT_SYNTAX && defined(SWIFT_ENABLE_ASTGEN_BY_DEFAULT)
+  // Parse with the swift-syntax parser and ASTGen.
+  if (feature == Feature::ParserASTGen)
+    return true;
+#endif
+  return false;
+}
+
 bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
                              DiagnosticEngine &Diags) {
   using namespace options;
@@ -1037,9 +1052,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
     }
 
     // If this is a known experimental feature, allow it in +Asserts
-    // (non-release) builds for testing purposes.
+    // (non-release) builds for testing purposes. A feature this build turns on
+    // by default can always be turned back off.
+    bool isOptingOutOfDefault =
+        !isEnableFeatureFlag && isOnByDefaultInThisBuild(*feature);
     if (Opts.RestrictNonProductionExperimentalFeatures &&
-        !feature->isAvailableInProduction()) {
+        !feature->isAvailableInProduction() && !isOptingOutOfDefault) {
       Diags.diagnose(SourceLoc(),
                      diag::experimental_not_supported_in_production,
                      featureName);
@@ -1160,6 +1178,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
       continue;
     }
   }
+
+  // Turn on ASTGen if this build does so by default, unless the command line
+  // enabled or disabled it explicitly.
+  if (isOnByDefaultInThisBuild(Feature::ParserASTGen) &&
+      !seenFeatures.contains(Feature::ParserASTGen))
+    Opts.enableFeature(Feature::ParserASTGen);
 
   // Map historical flags over to experimental features. We do this for all
   // compilers because that's how existing experimental feature flags work.
