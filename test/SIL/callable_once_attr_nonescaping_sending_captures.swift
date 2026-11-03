@@ -653,18 +653,16 @@ func testCaptureMergedIntoIsolatedParameterRegion(_ a: StateActor) async {
 func handBackNonSendingInOut(_ f: @callable(once) (inout NS) -> Void) {
   var x = NS()
   f(&x)
-  // FIXME: 'x' is in the region of 'f' after the call, so sending it should be
-  // diagnosed. This is also accepted for a regular closure
-  // (rdar://193245037).
-  Task { [x] in useValue(x) }
+  // 'x' is in the region of 'f' after the call, so sending it is diagnosed.
+  Task { [x] in useValue(x) } // expected-error {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
+  // expected-note@-1 {{closure captures 'x' which is accessible to code in the current isolation context}}
 }
 
 func handBackNonSendingResult(_ f: @callable(once) () -> NS) {
   let result = f()
-  // FIXME: 'result' is in the region of 'f', so sending it should be
-  // diagnosed. This is also accepted for a regular closure
-  // (rdar://193245037).
-  Task { useValue(result) }
+  // 'result' is in the region of 'f', so sending it is diagnosed.
+  Task { useValue(result) } // expected-error {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
+  // expected-note@-1 {{closure captures 'result' which is accessible to code in the current isolation context}}
 }
 
 func testCaptureHandedBackWithoutSending() {
