@@ -713,7 +713,7 @@ namespace {
     const clang::RecordDecl *clangDecl;
 
     clang::QualType getClangQualType() const {
-      return clang::QualType(clangDecl->getTypeForDecl(), 0);
+      return clangDecl->getASTContext().getCanonicalTagType(clangDecl);
     }
 
     void emitCopyWithCopyConstructor(IRGenFunction &IGF, SILType T,
@@ -759,6 +759,11 @@ namespace {
     TypeLayoutEntry *buildTypeLayoutEntry(IRGenModule &IGM, SILType T,
                                           bool useStructLayouts) const override {
       return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
+    }
+
+    void printForAbstractTypeLayoutInfo(IRGenModule &IGM, llvm::raw_ostream &OS,
+                                        unsigned indentation) const override {
+      printRecordTypeInfoAbstractLayoutInfo(IGM, OS, indentation);
     }
 
     std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
