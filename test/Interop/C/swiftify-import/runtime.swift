@@ -130,28 +130,10 @@ interop_mixed_param_return(const int* __counted_by_or_null(count) _Nullable in_o
 import StdlibUnittest
 import Test
 
-extension InlineArray: Equatable where Element: Equatable {
-  public static func == (lhs: Self, rhs: Self) -> Bool {
-    for i in lhs.indices {
-        guard lhs[i] == rhs[i] else { return false }
-    }
-    return true
-  }
-}
-
 extension UnsafeBufferPointer: Equatable where Element: Equatable {
   public static func == (lhs: Self, rhs: Self) -> Bool {
     for i in lhs.indices {
         guard unsafe lhs[i] == rhs[i] else { return false }
-    }
-    return true
-  }
-}
-
-extension Span: Equatable where Element: Equatable {
-  public static func == (lhs: Self, rhs: Self) -> Bool {
-    for i in lhs.indices {
-        guard lhs[i] == rhs[i] else { return false }
     }
     return true
   }
@@ -164,6 +146,24 @@ func expectEqual<T: Equatable & ~Escapable>(_ a: T?, _ b: T?) {
   guard let b = b else {
     return expectTrue(false)
   }
+  expectTrue(a == b)
+}
+
+// Span and InlineArray conform to Equatable only from Swift 6.5, but their
+// `==` operators are available at this test's 6.2 deployment target.
+func expectEqual<T: Equatable>(_ a: Span<T>?, _ b: Span<T>?) {
+  guard let a = a else {
+    return expectTrue(b == nil)
+  }
+  guard let b = b else {
+    return expectTrue(false)
+  }
+  expectTrue(a == b)
+}
+
+func expectEqual<let count: Int, T: Equatable>(
+  _ a: InlineArray<count, T>, _ b: InlineArray<count, T>
+) {
   expectTrue(a == b)
 }
 

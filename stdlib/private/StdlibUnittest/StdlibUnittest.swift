@@ -3456,6 +3456,33 @@ public func checkHashable<T : Hashable>(
     stackTrace: stackTrace.pushIf(showFrame, file: file, line: line))
 }
 
+/// Test that `==`, `!=` and `hashValue` agree with `expectedEqual` for `lhs`
+/// and `rhs`, calling them through the `Equatable` and `Hashable`
+/// conformances.
+///
+/// Unlike `checkHashable(expectedEqual:_:_:)`, this does not need to copy its
+/// arguments into a collection, so it supports non-copyable and non-escapable
+/// types.
+public func checkEquatableHashable<T: Hashable & ~Copyable & ~Escapable>(
+  expectedEqual: Bool, _ lhs: borrowing T, _ rhs: borrowing T,
+  _ message: @autoclosure () -> String = "",
+  stackTrace: SourceLocStack = SourceLocStack(),
+  showFrame: Bool = true,
+  file: String = #file, line: UInt = #line
+) {
+  let stackTrace = stackTrace.pushIf(showFrame, file: file, line: line)
+  expectEqual(expectedEqual, lhs == rhs, message(),
+    stackTrace: stackTrace, showFrame: false)
+  expectEqual(expectedEqual, rhs == lhs, message(),
+    stackTrace: stackTrace, showFrame: false)
+  expectEqual(!expectedEqual, lhs != rhs, message(),
+    stackTrace: stackTrace, showFrame: false)
+  if expectedEqual {
+    expectEqual(lhs.hashValue, rhs.hashValue, message(),
+      stackTrace: stackTrace, showFrame: false)
+  }
+}
+
 public enum ExpectedComparisonResult {
   case lt, eq, gt
 
