@@ -511,72 +511,120 @@ static ProtocolConformanceRef getBuiltinMetaTypeTypeConformance(
 static ProtocolConformanceRef
 getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
                                  ProtocolDecl *protocol) {
-  if (auto kp = protocol->getKnownProtocolKind()) {
+  auto kp = protocol->getKnownProtocolKind();
+  if (!kp)
+    return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+
+  ASTContext &ctx = protocol->getASTContext();
+  auto conforms = [&](ArrayRef<Requirement> condReqs = {}) {
+    return ProtocolConformanceRef(ctx.getBuiltinConformance(
+        type, protocol, BuiltinConformanceKind::Synthesized, condReqs));
+  };
+  auto doesNotConform = [&] {
+    return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+  };
+  auto conformsIf = [&](Type elementType) {
+    return conforms(Requirement(RequirementKind::Conformance, elementType,
+                                protocol->getDeclaredInterfaceType()));
+  };
+
+  // We can delegate to `isBitwiseCopyable` to make the judgment for `BitwiseCopyable`.
+  if (*kp == KnownProtocolKind::BitwiseCopyable)
+    return builtinType->isBitwiseCopyable() ? conforms() : doesNotConform();
+
+  switch (builtinType->getBuiltinTypeKind()) {
+  // Plain values are Sendable, as are references to actors, executors, and
+  // continuations, which the runtime synchronizes and which exist to be shared
+  // across isolation domains.
+  case BuiltinTypeKind::BuiltinInteger:
+  case BuiltinTypeKind::BuiltinIntegerLiteral:
+  case BuiltinTypeKind::BuiltinFloat:
+  case BuiltinTypeKind::BuiltinPackIndex:
+  case BuiltinTypeKind::BuiltinImplicitActor:
+  case BuiltinTypeKind::BuiltinExecutor:
+  case BuiltinTypeKind::BuiltinRawUnsafeContinuation:
     switch (*kp) {
     case KnownProtocolKind::Sendable:
     case KnownProtocolKind::SendableMetatype:
     case KnownProtocolKind::Copyable:
     case KnownProtocolKind::Escapable:
-    case KnownProtocolKind::Deinitable: {
-      ASTContext &ctx = protocol->getASTContext();
-
-      // FixedArray is Sendable, Copyable, or Escapable if its element type is.
-      if (auto bfa = dyn_cast<BuiltinFixedArrayType>(builtinType)) {
-        Requirement condReq(RequirementKind::Conformance, bfa->getElementType(),
-                            protocol->getDeclaredInterfaceType());
-        return ProtocolConformanceRef(
-          ctx.getBuiltinConformance(type, protocol,
-                                    BuiltinConformanceKind::Synthesized,
-                                    condReq));
-      }
-
-      if (auto bba = dyn_cast<BuiltinBorrowType>(builtinType)) {
-        // Borrow is always Copyable.
-        if (*kp == KnownProtocolKind::Copyable) {
-          return ProtocolConformanceRef(
-              ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized,
-                                      ArrayRef<Requirement>()));
-        }
-        // Borrow is never Escapable.
-        if (*kp == KnownProtocolKind::Escapable) {
-          return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
-        }
-
-        // Borrow is Sendable[Metatype] if its element type is.
-        // FIXME: If the type arguments contain type variables, this should set
-        // up a proper conditional conformance.
-        if (lookupConformance(bba->getReferentType(), protocol)) {
-          return ProtocolConformanceRef(
-            ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized,
-                                      ArrayRef<Requirement>()));
-        }
-      }
-    
-      // All other builtin types are Sendable, SendableMetatype, Copyable, and
-      // Escapable.
-      return ProtocolConformanceRef(
-          ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized,
-                                  ArrayRef<Requirement>()));
-    }
-    // Some builtin types are BitwiseCopyable.
-    case KnownProtocolKind::BitwiseCopyable: {
-      if (builtinType->isBitwiseCopyable()) {
-        ASTContext &ctx = protocol->getASTContext();
-        return ProtocolConformanceRef(ctx.getBuiltinConformance(
-            type, protocol, BuiltinConformanceKind::Synthesized,
-            ArrayRef<Requirement>()));
-      }
-      break;
-    }
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
     default:
-      break;
+        return doesNotConform();
+    }
+
+  // Builtins that reference shared mutable state should not be `Sendable`.
+  // Standarrd library types that use them in safe ways can be `@unchecked Sendable`.
+  case BuiltinTypeKind::BuiltinJob:
+  case BuiltinTypeKind::BuiltinRawPointer:
+  case BuiltinTypeKind::BuiltinNativeObject:
+  case BuiltinTypeKind::BuiltinBridgeObject:
+  case BuiltinTypeKind::BuiltinUnsafeValueBuffer:
+  case BuiltinTypeKind::BuiltinDefaultActorStorage:
+  case BuiltinTypeKind::BuiltinNonDefaultDistributedActorStorage:
+  case BuiltinTypeKind::BuiltinUnboundGeneric:
+    switch (*kp) {
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
+    default:
+        return doesNotConform();
+    }
+
+  // Vectors are Sendable if their element type is.
+  case BuiltinTypeKind::BuiltinVector:
+    switch (*kp) {
+    case KnownProtocolKind::Sendable:
+      return conformsIf(cast<BuiltinVectorType>(builtinType)->getElementType());
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
+    default:
+        return doesNotConform();
+    }
+
+  // FixedArray is Sendable, SendableMetatype, Copyable, Escapable, or
+  // Deinitable if its element type is.
+  case BuiltinTypeKind::BuiltinFixedArray:
+    switch (*kp) {
+    case KnownProtocolKind::Sendable:
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+      return conformsIf(
+          cast<BuiltinFixedArrayType>(builtinType)->getElementType());
+    default:
+        return doesNotConform();
+    }
+
+  // Borrow is always Copyable, never Escapable, and Sendable[Metatype] if its
+  // referent type is.
+  case BuiltinTypeKind::BuiltinBorrow:
+    switch (*kp) {
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Deinitable:
+      return conforms();
+    case KnownProtocolKind::Escapable:
+      return doesNotConform();
+    case KnownProtocolKind::Sendable:
+    case KnownProtocolKind::SendableMetatype:
+      return conformsIf(
+          cast<BuiltinBorrowType>(builtinType)->getReferentType());
+    default:
+        return doesNotConform();
     }
   }
-
-  return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+  llvm_unreachable("fully enumerated switch");
 }
 
 static ProtocolConformanceRef getPackTypeConformance(
