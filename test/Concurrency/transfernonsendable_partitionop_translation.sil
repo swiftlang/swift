@@ -3346,9 +3346,10 @@ bb0(%0 : @guaranteed $NonSendableKlass, %1 : @guaranteed $NonSendableKlass):
 // CHECK-NEXT:     Rep Value: %0 = argument of bb0 : $NonSendableKlass
 // CHECK-NEXT: %%1: TrackableValue. State: TrackableValueState[id: 1][is_no_alias: yes][is_sendable: no][region_value_kind: disconnected].
 // CHECK-NEXT:     Rep Value:   %1 = alloc_stack $NonSendableKlass
-// CHECK-NEXT: %%2: TrackableValue. State: TrackableValueState[id: 2][is_no_alias: no][is_sendable: yes][region_value_kind: disconnected].
+// CHECK-NEXT: %%2: TrackableValue. State: TrackableValueState[id: 2][is_no_alias: yes][is_sendable: no][region_value_kind: disconnected].
 // CHECK-NEXT:     Rep Value:   %4 = alloc_stack $Builtin.UnsafeValueBuffer
 // CHECK-NEXT: require %%1:   begin_unpaired_access [read] [dynamic] %1 : $*NonSendableKlass, %4 : $*Builtin.UnsafeValueBuffer
+// CHECK-NEXT: require %%2:   begin_unpaired_access [read] [dynamic] %1 : $*NonSendableKlass, %4 : $*Builtin.UnsafeValueBuffer
 // CHECK-NEXT: end running test {{.*}} on test_begin_unpaired_access: sil_regionanalysis_partitionoptranslation with: @instruction[-1]
 sil [ossa] @test_begin_unpaired_access : $@convention(thin) (@guaranteed NonSendableKlass) -> () {
 bb0(%0 : @guaranteed $NonSendableKlass):
