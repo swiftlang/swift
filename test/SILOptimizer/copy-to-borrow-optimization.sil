@@ -5751,6 +5751,42 @@ bb0(%0 : @owned $Klass):
   %r = tuple ()
   return %r
 }
+
+// CHECK-LABEL: sil [ossa] @load_copy_with_fix_lifetime :
+// CHECK:         [[LB:%.*]] = load_borrow %1
+// CHECK:         fix_lifetime %1
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[LB]]
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:         apply {{%.*}}([[C]])
+// CHECK:         destroy_value [[C]]
+// CHECK:       } // end sil function 'load_copy_with_fix_lifetime'
+sil [ossa] @load_copy_with_fix_lifetime : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  fix_lifetime %1
+  %4 = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@guaranteed Klass) -> ()
+  %11 = apply %4(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
 struct PointerNE: ~Escapable {
   var x: Builtin.RawPointer
 

@@ -1120,6 +1120,9 @@ private func collectInitialMemoryWriteBlocks(of load: LoadInst,
       //   destroy_value %2   // not the final end of the liverange - but still not a write
       //   destroy_value %3
       return false
+    case is FixLifetimeInst:
+      // A `fix_lifetime` doesn't write to memory (alias analysis is conservative for it).
+      return false
     default:
       return inst.mayWrite(toAddress: address, aliasAnalysis)
     }
