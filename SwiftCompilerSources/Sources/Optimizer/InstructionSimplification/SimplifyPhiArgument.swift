@@ -15,6 +15,8 @@ import SIL
 extension Phi {
   // Triggered from `BranchInst.simplify`
   func simplify(_ context: SimplifyContext) {
+    canonicalizeOwnershipToNone(context)
+
     if replacePhiWithIncomingValue(phi: self, context) {
       return
     }
@@ -32,6 +34,32 @@ extension Phi {
     }
     if sinkIncomingAggregates(context) {
       return
+    }
+  }
+
+  /// If none of the incoming values has ownership, the ownership of an owned phi must be `.none`:
+  /// ```
+  ///   bb1:
+  ///     %1 = enum $Optional<C>, #Optional.none!enumelt   // ownership: none
+  ///     br bb3(%1)
+  ///   bb2:
+  ///     br bb3(%2)                                      // %2 has ownership "none"
+  ///   bb3(%3 : @owned $Optional<C>):                    // -> ownership: none
+  ///     destroy_value %3                                // removed by SimplifyDestroyValue
+  /// ```
+  ///
+  /// This is similar to `ForwardingInstruction.canonicalizeOwnershipToNone`.
+  private func canonicalizeOwnershipToNone(_ context: SimplifyContext) {
+    guard value.ownership == .owned,
+          // Move-only values are always owned.
+          !value.type.isMoveOnly,
+          incomingValues.allSatisfy({ $0.ownership == .none })
+    else {
+      return
+    }
+    value.set(ownership: .none, context)
+    for use in value.uses {
+      context.notifyInstructionChanged(use.instruction)
     }
   }
 
@@ -253,7 +281,9 @@ extension Phi {
             // The aggregate's only purpose must be to feed the phi. Debug uses are salvaged when the
             // aggregate is erased.
             aggregate.uses.ignoreDebugUses.singleUse != nil,
-            // E.g. a struct with only trivial fields has no ownership, even if the phi has ownership.
+            // If all aggregates have no ownership, the phi has no ownership either (see
+            // `canonicalizeOwnershipToNone`). But an aggregate may be owned even if all its
+            // operands have no ownership, because its forwarding ownership is not canonicalized yet.
             aggregate.ownership == value.ownership
       else {
         return nil
