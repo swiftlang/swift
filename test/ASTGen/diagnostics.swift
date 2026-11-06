@@ -33,7 +33,9 @@ _ = [(Int) -> async throws Int]()
 // expected-error@-1{{'async throws' must precede '->'}} {{15-21=}} {{21-28=}} {{12-12=async }} {{12-12=throws }}
 //
 
-@freestanding // expected-error {{expected '(' in 'freestanding' attribute}}
+// The diagnostic points at the token after the attribute name.
+// expected-error@+2 {{expected '(' in 'freestanding' attribute}}
+@freestanding
 func dummy() {}
 
 @_silgen_name("whatever", extra)  // expected-error@:27 {{unexpected arguments in '_silgen_name' attribute}}
