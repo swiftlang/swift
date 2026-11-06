@@ -12,6 +12,8 @@
 
 #if SPAN_COMPATIBILITY_STUB
 import Swift
+#else
+import SwiftShims
 #endif
 
 /// `RawSpan` represents a contiguous region of memory
@@ -1083,6 +1085,66 @@ extension RawSpan: Iterable {
   @_lifetime(borrow self)
   public func makeBorrowingIterator() -> Span<UInt8>.BorrowingIterator {
     .init(Span(viewing: self))
+  }
+}
+#endif
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension RawSpan: Equatable {}
+
+@available(SwiftStdlib 6.5, *)
+extension RawSpan: Hashable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension RawSpan {
+  /// Returns a Boolean value indicating whether two raw spans contain the
+  /// same bytes in the same order.
+  ///
+  /// `==` compares the bytes the spans contain, not the memory regions they
+  /// view. Two spans over different memory regions are equal when
+  /// their bytes are equal. To check whether two spans refer to the same
+  /// memory region, use `isIdentical(to:)`. Empty spans are equal regardless
+  /// of the memory region they refer to:
+  ///
+  ///     let numbers1 = [1, 2, 3]
+  ///     let numbers2 = [1, 2, 3]
+  ///     numbers1.span.bytes == numbers2.span.bytes // true
+  ///     numbers1.span.bytes.isIdentical(to: numbers2.span.bytes) // false
+  ///
+  ///     let empty: [Int] = []
+  ///     empty.span.bytes == RawSpan() // true
+  ///     empty.span.bytes.isIdentical(to: RawSpan()) // false
+  ///
+  /// Comparing bytes is not the same as comparing the values those bytes
+  /// represent. For example, the bytes of `0.0` and `-0.0` differ, though
+  /// the two values compare as equal. And if the bytes belong to values of a
+  /// type whose memory representation includes padding, any internal or
+  /// trailing padding takes part in the comparison.
+  ///
+  /// - Parameters:
+  ///   - lhs: A raw span to compare.
+  ///   - rhs: Another raw span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of bytes in the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    guard lhs._count == rhs._count else { return false }
+    guard unsafe lhs._count > 0 && lhs._pointer != rhs._pointer else {
+      return true
+    }
+    let diff = unsafe _swift_stdlib_memcmp(lhs._start(), rhs._start(), lhs._count)
+    return diff == 0
+  }
+
+  /// Hashes the bytes of this raw span by feeding them into the given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the bytes
+  ///   of this raw span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(byteCount) // discriminator
+    hasher.combine(bytes: self)
   }
 }
 #endif
