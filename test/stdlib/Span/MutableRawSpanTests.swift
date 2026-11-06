@@ -1435,3 +1435,53 @@ suite.test("MutableRawSpan Sendability")
   let span = MutableRawSpan(_unsafeBytes: buffer)
   send(span)
 }
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var array1 = Array<UInt8>(0..<16)
+  var array2 = Array<UInt8>(0..<16)
+  var array3 = Array<UInt8>(0..<15)
+  var span1 = array1.mutableSpan
+  var span2 = array2.mutableSpan
+  var span3 = array3.mutableSpan
+  var bytes1 = span1.mutableBytes
+  let bytes2 = span2.mutableBytes
+  let bytes3 = span3.mutableBytes
+
+  checkEquatableHashable(expectedEqual: true, bytes1, bytes1)
+  checkEquatableHashable(expectedEqual: true, bytes1, bytes2)
+  checkEquatableHashable(expectedEqual: false, bytes1, bytes3)
+  bytes1.storeBytes(of: 42, toByteOffset: 15, as: UInt8.self)
+  checkEquatableHashable(expectedEqual: false, bytes1, bytes2)
+  bytes1.storeBytes(of: 15, toByteOffset: 15, as: UInt8.self)
+  checkEquatableHashable(expectedEqual: true, bytes1, bytes2)
+
+  var empty: [UInt8] = []
+  var emptySpan = empty.mutableSpan
+  checkEquatableHashable(
+    expectedEqual: true, MutableRawSpan(), emptySpan.mutableBytes
+  )
+}
+
+suite.test("hash(into:) includes the byte count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  var array1 = Array<UInt8>(0..<3)
+  var array2 = Array<UInt8>(0..<3)
+  var span1 = array1.mutableSpan
+  var span2 = array2.mutableSpan
+  var bytes1 = span1.mutableBytes
+  var bytes2 = span2.mutableBytes
+
+  var hasher1 = Hasher()
+  hasher1.combine(bytes1._mutatingExtracting(0..<2))
+  hasher1.combine(bytes1._mutatingExtracting(2..<3))
+  var hasher2 = Hasher()
+  hasher2.combine(bytes2._mutatingExtracting(0..<1))
+  hasher2.combine(bytes2._mutatingExtracting(1..<3))
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
+}
