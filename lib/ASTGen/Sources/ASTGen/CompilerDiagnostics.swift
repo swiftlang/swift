@@ -154,9 +154,10 @@ extension ASTGenVisitor {
     _ diagnostic: CompilerDiagnostic,
     at loc: SourceLoc,
     highlight: Syntax? = nil,
+    highlightRange explicitRange: CharSourceRange? = nil,
     fixIts: [CompilerDiagnosticFixIt] = []
   ) {
-    let highlightRange = highlight.map { self.generateCharSourceRange($0) }
+    let highlightRange = explicitRange ?? highlight.map { self.generateCharSourceRange($0) }
 
     // Copy the text of the string arguments and fix-it replacements into one
     // buffer that only lives for the duration of the call. Nothing needs it
