@@ -119,6 +119,7 @@ extension Parser.LanguageFeatures {
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
     mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
+    mapFeature(.BareSlashRegexLiterals, to: .bareSlashRegexLiterals)
   }
 }
 
