@@ -269,6 +269,7 @@ public func emitParserDiagnostics(
     var anyDiags = false
 
     let downgrade = downgradePlaceholderErrorsToWarnings != 0
+    let isSwift6 = ctx.langOpts.isLanguageModeAtLeast(major: 6, minor: 0)
     sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgrade
     let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
     // If the diagnostic is in an unparsed #if region, don't emit it.
@@ -278,13 +279,13 @@ public func emitParserDiagnostics(
     if delayFunctionBodies != 0 {
       // Diagnostics inside bodies built on demand wait for the body.
       sourceFile.pointee.holdBackDelayedDiagnostics(&diags) {
-        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade)
+        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade, isSwift6: isSwift6)
       }
     }
 
     let diagnosticEngine = BridgedDiagnosticEngine(raw: diagEnginePtr)
     for diag in diags {
-      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade)
+      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade, isSwift6: isSwift6)
       if emitOnlyErrors != 0, diagnosticSeverity != .error {
         continue
       }
@@ -306,14 +307,19 @@ public func emitParserDiagnostics(
 /// a warning in a playground or with `-warn-on-editor-placeholder`.
 func parserDiagnosticSeverity(
   _ diagnostic: Diagnostic,
-  downgradePlaceholderErrorsToWarnings: Bool
+  downgradePlaceholderErrorsToWarnings: Bool,
+  isSwift6: Bool
 ) -> DiagnosticSeverity {
   if downgradePlaceholderErrorsToWarnings,
     diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
   {
     return .warning
   }
-  return diagnostic.diagMessage.severity
+  return severityForParserDiagnostic(
+    diagnostic,
+    default: diagnostic.diagMessage.severity,
+    isSwift6: isSwift6
+  )
 }
 
 /// Find a token in the given source file at the given location.
