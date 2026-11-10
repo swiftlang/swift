@@ -10,9 +10,9 @@ struct SpuriousSemi {
   ; // expected-cparser-error{{unexpected ';' separator}} {{3-5=}} expected-astgen-error {{unexpected ';' separator}}
   var a : Int ; ; // expected-cparser-error{{unexpected ';' separator}} {{17-19=}} expected-astgen-error {{unexpected ';' separator}}
   func b () {};
-  ; static func c () {};  // expected-cparser-error{{unexpected ';' separator}} {{3-5=}} expected-astgen-error {{unexpected ';' separator}}
+  ; static func c () {};  // expected-error {{unexpected ';' separator}} {{3-5=}}
   ;;
-  // expected-cparser-error @-1 {{unexpected ';' separator}} {{3-4=}} expected-astgen-error@-1 {{unexpected ';' separator}}
+  // expected-cparser-error @-1 {{unexpected ';' separator}} {{3-4=}} expected-astgen-error@-1 {{unexpected ';' separator}}{{3-4=}} {{4-5=}}
   // expected-cparser-error @-2 {{unexpected ';' separator}} {{4-5=}}
 }
 
