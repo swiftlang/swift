@@ -61,18 +61,27 @@ fileprivate func emitDiagnosticParts(
 
   // Emit changes for a Fix-It. When asked to, make the edits one change that
   // spans them all, as the C++ parser does for the Fix-Its it attaches to notes.
+  // An insertion right next to the text another edit replaces is one change,
+  // as in the C++ parser. Such a change is left as it is.
   var mergedEdits: [SourceEdit] = []
+  var wasMerged: [Bool] = []
   for edit in edits.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
-    if canonicalizeEdits, let last = mergedEdits.last {
+    if let last = mergedEdits.last,
+      canonicalizeEdits
+        || (edit.range.lowerBound <= last.range.upperBound
+          && (edit.range.isEmpty || last.range.isEmpty || wasMerged[wasMerged.count - 1]))
+    {
       mergedEdits[mergedEdits.count - 1] = SourceEdit(
-        range: last.range.lowerBound..<edit.range.upperBound,
+        range: last.range.lowerBound..<max(last.range.upperBound, edit.range.upperBound),
         replacement: last.replacement + edit.replacement
       )
+      wasMerged[wasMerged.count - 1] = true
     } else {
       mergedEdits.append(edit)
+      wasMerged.append(false)
     }
   }
-  for edit in mergedEdits {
+  for (editIndex, edit) in mergedEdits.enumerated() {
     var lower = edit.range.lowerBound
     var upper = edit.range.upperBound
     var replacement = Array(edit.replacement.utf8)
@@ -81,7 +90,7 @@ fileprivate func emitDiagnosticParts(
     // front of the indentation whose spaces it changes.
     let start = offset + lower.utf8Offset
     let end = offset + upper.utf8Offset
-    if trimEdits, !canonicalizeEdits, start >= 0, end <= sourceFileBuffer.count, start <= end {
+    if trimEdits, !canonicalizeEdits, !wasMerged[editIndex], start >= 0, end <= sourceFileBuffer.count, start <= end {
       let original = Array(sourceFileBuffer[start..<end])
       func isContinuation(_ byte: UInt8) -> Bool { byte & 0xC0 == 0x80 }
       // Trim what is common at the end first, so that an insertion lands right

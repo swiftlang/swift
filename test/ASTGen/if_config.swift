@@ -3,7 +3,7 @@
 // REQUIRES: swift_feature_ParserASTGen
 
 #if NOT_SET
-func f { } // expected-error{{expected parameter clause in function signature}} {{7-8=}}{{8-8=(}}{{8-8=) }}
+func f { } // expected-error{{expected parameter clause in function signature}} {{7-8=() }}
            //
 #endif
 

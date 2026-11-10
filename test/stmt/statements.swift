@@ -460,11 +460,11 @@ func f21080671() {
 // https://twitter.com/radexp/status/694561060230184960
 func f(_ x : Int, y : Int) {
   if x == y && #available(iOS 52, *) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{availability condition cannot be used in an expression, only as a condition of 'if' or 'guard'}} expected-astgen-error {{cannot convert value of type '_' to expected argument type 'Bool'}}
-  if #available(iOS 52, *) && x == y {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{27-30=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{27-28=}}{{28-31=}}{{31-31=, }}
+  if #available(iOS 52, *) && x == y {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{27-30=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{27-28=}} {{28-31=, }}
 
   // https://twitter.com/radexp/status/694790631881883648
-  if x == y && let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-13=}}{{13-16=}}{{16-16=, }}
-  if x == y&&let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-14=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-14=}}{{14-14=, }}
+  if x == y && let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-13=}} {{13-16=, }}
+  if x == y&&let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-14=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-14=, }}
 }
 
 

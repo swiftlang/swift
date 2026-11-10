@@ -30,7 +30,7 @@ func testEditorPlaceholder() -> Int {
 }
 
 _ = [(Int) -> async throws Int]()
-// expected-error@-1{{'async throws' must precede '->'}} {{15-21=}} {{21-28=}} {{12-12=async }} {{12-12=throws }}
+// expected-error@-1{{'async throws' must precede '->'}} {{12-12=async throws }} {{15-21=}} {{21-28=}}
 //
 
 // The diagnostic points at the token after the attribute name.
@@ -75,7 +75,7 @@ func misisngTypeTest() {
                   //
 }
 func misisngPatternTest(arr: [Int]) {
-  for {} // expected-error {{expected pattern, 'in', and expression in 'for' statement}} {{7-7=<#pattern#> }} {{7-7=in }} {{7-7=<#expression#> }}
+  for {} // expected-error {{expected pattern, 'in', and expression in 'for' statement}} {{7-7=<#pattern#> in <#expression#> }}
          //
 }
 

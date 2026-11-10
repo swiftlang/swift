@@ -152,23 +152,23 @@ func incompleteThrowType() {
 }
 
 // rdar://21328447
-func fixitThrow0() throw {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-25=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{26-26=throws }}{{20-26=}}
-func fixitThrow1() throw -> Int {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-25=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{26-26=throws }}{{20-26=}}
+func fixitThrow0() throw {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-25=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{20-26=throws }}
+func fixitThrow1() throw -> Int {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-25=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{20-26=throws }}
 func fixitThrow2() throws {
   var _: (Int)
   throw MSV.Foo
-  var _: (Int) throw -> Int // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{16-21=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{22-22=throws }}{{16-22=}}
+  var _: (Int) throw -> Int // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{16-21=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{16-22=throws }}
 }
 
 let fn: () -> throws Void  // expected-cparser-error{{'throws' may only occur before '->'}} {{12-12=throws }} {{15-22=}} expected-astgen-error {{'throws' must precede '->'}}
 
 // https://github.com/apple/swift/issues/53979
 
-func fixitTry0<T>(a: T) try where T:ExpressibleByStringLiteral {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{25-28=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{29-29=throws }}{{25-29=}}
-func fixitTry1<T>(a: T) try {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{25-28=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{29-29=throws }}{{25-29=}}
-func fixitTry2() try {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{18-21=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{22-22=throws }}{{18-22=}}
-let fixitTry3 : () try -> Int // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-23=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{24-24=throws }}{{20-24=}}
+func fixitTry0<T>(a: T) try where T:ExpressibleByStringLiteral {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{25-28=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{25-29=throws }}
+func fixitTry1<T>(a: T) try {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{25-28=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{25-29=throws }}
+func fixitTry2() try {} // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{18-21=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{18-22=throws }}
+let fixitTry3 : () try -> Int // expected-cparser-error{{expected throwing specifier; did you mean 'throws'?}} {{20-23=throws}} expected-astgen-error {{expected throwing specifier; did you mean 'throws'?}}{{20-24=throws }}
 
-func fixitAwait0() await { } // expected-cparser-error{{expected async specifier; did you mean 'async'?}}{{20-25=async}} expected-astgen-error {{expected async specifier; did you mean 'async'?}}{{26-26=async }}{{20-26=}}
-func fixitAwait1() await -> Int { } // expected-cparser-error{{expected async specifier; did you mean 'async'?}}{{20-25=async}} expected-astgen-error {{expected async specifier; did you mean 'async'?}}{{26-26=async }}{{20-26=}}
+func fixitAwait0() await { } // expected-cparser-error{{expected async specifier; did you mean 'async'?}}{{20-25=async}} expected-astgen-error {{expected async specifier; did you mean 'async'?}}{{20-26=async }}
+func fixitAwait1() await -> Int { } // expected-cparser-error{{expected async specifier; did you mean 'async'?}}{{20-25=async}} expected-astgen-error {{expected async specifier; did you mean 'async'?}}{{20-26=async }}
 func fixitAwait2() throws await -> Int { } // expected-cparser-error{{expected async specifier; did you mean 'async'?}}{{27-32=async}} expected-astgen-error {{'await' must precede 'throws'}}
