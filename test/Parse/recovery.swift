@@ -576,25 +576,25 @@ class SubModule {
     class Base2<T> {}
 }
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{34-35=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{31-31=: }}{{30-31=}}{{34-36=}}{{34-34= }}    
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{34-35=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{30-31=: }} {{34-36= }}    
 class WrongInheritanceClause1(Int) {} // expected-astgen-error {{inheritance from non-protocol, non-class type 'Int'}}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{41-42=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{31-31=: }}{{30-31=}}{{41-43=}}
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{41-42=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{30-31=: }} {{41-43=}}
 class WrongInheritanceClause2(Base2<Int>) {}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} {{49-50=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{34-34=: }}{{33-34=}}{{49-51=}}{{49-49= }}
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} {{49-50=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{33-34=: }} {{49-51= }}
 class WrongInheritanceClause3<T>(SubModule.Base1) where T:AnyObject {}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{51-52=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{31-31=: }}{{30-31=}}{{51-53=}}
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} {{51-52=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{30-31=: }} {{51-53=}}
 class WrongInheritanceClause4(SubModule.Base2<Int>) {}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} {{54-55=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{34-34=: }}{{33-34=}}{{54-56=}}
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} {{54-55=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{33-34=: }} {{54-56=}}
 class WrongInheritanceClause5<T>(SubModule.Base2<Int>) where T:AnyObject {}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{31-31=: }}{{30-31=}} 
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{30-31=: }} 
 class WrongInheritanceClause6(Int {} // expected-astgen-error {{inheritance from non-protocol, non-class type 'Int'}}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{34-34=: }}{{33-34=}} 
+// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{33-34=: }} 
 class WrongInheritanceClause7<T>(Int where T:AnyObject {} // expected-astgen-error {{inheritance from non-protocol, non-class type 'Int'}}
 
 class Base {}
@@ -695,7 +695,7 @@ func f1() {
 
 // <rdar://problem/20489838> QoI: Nonsensical error and fixit if "let" is missing between 'if let ... where' clauses
 func testMultiPatternConditionRecovery(x: Int?) {
-  // expected-cparser-error@+1 {{expected ',' joining parts of a multi-clause condition}} {{15-21=,}} expected-astgen-error@+1 {{expected ',' joining parts of a multi-clause condition}}{{15-16=}}{{22-22=, }}{{16-22=}}
+  // expected-cparser-error@+1 {{expected ',' joining parts of a multi-clause condition}} {{15-21=,}} expected-astgen-error@+1 {{expected ',' joining parts of a multi-clause condition}}{{15-16=}}{{16-22=, }}
   if let y = x where y == 0, let z = x {
     _ = y
     _ = z
@@ -830,12 +830,12 @@ func f() { // expected-cparser-note 2{{did you mean 'f'?}} expected-astgen-note 
 
 // rdar://problem/22478168
 // https://github.com/apple/swift/issues/53396
-// expected-cparser-error@+1 {{expected '=' instead of '==' to assign default value for parameter}} {{21-23==}} expected-astgen-error@+1 {{expected '=' instead of '==' to assign default value for parameter}}{{21-24=}}{{24-24== }}
+// expected-cparser-error@+1 {{expected '=' instead of '==' to assign default value for parameter}} {{21-23==}} expected-astgen-error@+1 {{expected '=' instead of '==' to assign default value for parameter}}{{21-24== }}
 func f_53396(a: Int == 0) {}
 
 // rdar://38225184
 extension Collection where Element == Int && Index == Int {} //
-// expected-cparser-error@-1 {{expected ',' to separate the requirements of this 'where' clause}} {{43-45=,}} expected-astgen-error@-1 {{expected ',' to separate the requirements of this 'where' clause}}{{43-46=}}{{42-43=}}{{46-46=, }}
+// expected-cparser-error@-1 {{expected ',' to separate the requirements of this 'where' clause}} {{43-45=,}} expected-astgen-error@-1 {{expected ',' to separate the requirements of this 'where' clause}}{{42-43=}} {{43-46=, }}
 
 func testSkipUnbalancedParen() {
   ?( // expected-cparser-error {{expected expression}} expected-astgen-error {{unexpected code '?(' in function}}

@@ -17,7 +17,7 @@ if !#available(OSX 52, *) { // expected-cparser-error {{#available cannot be use
 if let _ = Optional(5), !#available(OSX 52, *) { // expected-cparser-error {{#available cannot be used as an expression, did you mean to use '#unavailable'?}} {{25-36=#unavailable}} expected-astgen-error {{availability condition cannot be used in an expression; did you mean '#unavailable'?}}
 }
 
-if #available(OSX 51, *) && #available(OSX 52, *) { // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{25-28=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{25-26=}}{{29-29=, }}{{26-29=}}
+if #available(OSX 51, *) && #available(OSX 52, *) { // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{25-28=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{25-26=}} {{26-29=, }}
 }
 
 
