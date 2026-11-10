@@ -445,11 +445,11 @@ func r23684220(_ b: Any) {
 
 // <rdar://problem/21080671> QoI: try/catch (instead of do/catch) creates silly diagnostics
 func f21080671() {
-  try {  // expected-cparser-error {{the 'do' keyword is used to specify a 'catch' region}} {{3-6=do}} expected-astgen-error {{the 'do' keyword is used to specify a 'catch' region}}
+  try {  // expected-error {{the 'do' keyword is used to specify a 'catch' region}} {{3-6=do}}
   } catch { }
   
   
-  try {  // expected-cparser-error {{the 'do' keyword is used to specify a 'catch' region}} {{3-6=do}} expected-astgen-error {{the 'do' keyword is used to specify a 'catch' region}}
+  try {  // expected-error {{the 'do' keyword is used to specify a 'catch' region}} {{3-6=do}}
     f21080671()
   } catch let x as Int {
   } catch {

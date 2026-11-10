@@ -209,7 +209,7 @@ func testTryOnThen() throws -> Int {
     try then {} // expected-warning {{no calls to throwing functions occur within 'try' expression}}
 
     try then throwingFn()
-    // expected-cparser-error@-1 {{'try' must be placed on the produced expression}} {{5-9=}} {{14-14=try }} expected-astgen-error@-1 {{'try' must be placed on the produced expression}}
+    // expected-error@-1 {{'try' must be placed on the produced expression}} {{5-9=}} {{14-14=try }}
   }
 }
 
