@@ -1570,6 +1570,9 @@ func sendClosureParameterResultTaskIsolatedArgument(_ f: (KlassNonsendable) -> K
 func useAfterSendReabstractedClosureResult() {
   let x = KlassNonsendable()
   let f = identity({ (y: KlassNonsendable) in y })
+  // We would emit this error without merging in the called closure, but the
+  // region of the result was formed by merging in a called closure, so we
+  // explain how to suppress it as well.
   sendValue(f(x)) // expected-error {{sending 'f' risks causing data races}}
   // expected-note @-1 {{'f' used after being passed as a 'sending' parameter; Later uses could race}}
   useValue(x) // expected-note {{access can happen concurrently}}

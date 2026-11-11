@@ -722,3 +722,29 @@ func storeResult(_ wrapper: Wrapper, _ f: @callable(once) () -> NS) {
   storeResult(wrapper) { ns }
   sendValue(ns) // expected-error {{sending 'ns' risks causing data races}} expected-note {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
 }
+
+// A called closure can also tie the captures that an isolated closure doesn't
+// send to its own captures, through the result or a parameter of the isolated
+// closure, so they are merged with the callee.
+
+@MainActor func testUnsentCaptureOfIsolatedClosureMergedWithClosureCalleeResult() {
+  let wrapper = Wrapper()
+  let store: (@callable(once) () -> NS) -> Void = { f in wrapper.value = f() }
+  let ns = NS()
+  store { ns }
+  sendValue(ns) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+}
+
+@MainActor func testUnsentCaptureOfIsolatedClosureMergedWithClosureCalleeParameter() {
+  let wrapper = Wrapper()
+  let run: (@callable(once) (Wrapper) -> Void) -> Void = { f in f(wrapper) }
+  let ns = NS()
+  run { w in w.value = ns }
+  // FIXME: 'ns' is reachable from 'wrapper', which the callee captures, so
+  // sending it should be diagnosed. The body of the closure ties 'ns' to its
+  // parameter, which is treated as sending 'ns', so it's never merged with the
+  // callee. This is also accepted when the callee is a function and for a
+  // closure that isn't '@callable(once)'.
+  sendValue(ns)
+}

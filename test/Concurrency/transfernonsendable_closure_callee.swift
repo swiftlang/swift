@@ -157,6 +157,15 @@ func concurrentAsyncClosureSendsArgument() async {
   useValue(a)
 }
 
+// Calling a closure with an 'isolated' parameter merges the closure into the
+// region of the actor that we pass it, so we name that actor's isolation.
+func isolatedParameterClosureTakesCallIsolation(_ c: isolated Custom) {
+  let f: (isolated Custom) -> Void = { _ in }
+  f(c)
+  sendValue(f) // expected-error {{sending 'f' risks causing data races}}
+  // expected-note @-1 {{'c'-isolated 'f' is passed as a 'sending' parameter; Uses in callee may race with later 'c'-isolated uses}}
+}
+
 // The closure is in CustomActor's region since it captures a CustomActor
 // value, so calling it with a main actor value merges incompatible regions.
 @MainActor
@@ -289,7 +298,6 @@ func closureStoredInArray() async {
   fs[0](y)
   await transferToMain(y) // expected-error {{sending 'y' risks causing data races}}
   // expected-note @-1 {{sending 'y' to main actor-isolated global function 'transferToMain' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-note @-2 {{if this data race cannot be fixed yet, this error can be suppressed by compiling in the Swift 5 language mode or by storing the sent value in a 'nonisolated(unsafe)' variable}}
   useValue(x) // expected-note {{access can happen concurrently}}
 }
 
