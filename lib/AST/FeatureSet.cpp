@@ -1027,6 +1027,8 @@ static bool usesFeatureObjCAttrAllowsCArrays(Decl *decl) {
   return usesFeatureIndirectly(decl, Feature::ObjCAttrAllowsCArrays);
 }
 
+UNINTERESTING_FEATURE(AnyReference)
+
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet
 // ----------------------------------------------------------------------------

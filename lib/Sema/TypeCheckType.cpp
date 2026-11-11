@@ -2326,6 +2326,20 @@ void TypeResolver::diagnoseGenericArgumentsOnSelf(
   }
 }
 
+bool TypeChecker::diagnoseExperimentalAnyReference(SourceLoc loc,
+                                                   const DeclContext *dc) {
+  auto &ctx = dc->getASTContext();
+  auto *sourceFile = dc->getParentSourceFile();
+  if (ctx.LangOpts.hasFeature(Feature::AnyReference) ||
+      (sourceFile && (sourceFile->Kind == SourceFileKind::Interface ||
+                      sourceFile->Kind == SourceFileKind::SIL)))
+    return false;
+
+  ctx.Diags.diagnose(loc, diag::type_requires_experimental_feature,
+                     "_AnyReference", "AnyReference");
+  return true;
+}
+
 NeverNullType
 TypeResolver::resolveUnqualifiedIdentTypeRepr(UnqualifiedIdentTypeRepr *repr,
                                               TypeResolutionOptions options) {
@@ -2468,6 +2482,11 @@ TypeResolver::resolveUnqualifiedIdentTypeRepr(UnqualifiedIdentTypeRepr *repr,
       repr->setInvalid();
       return ErrorType::get(ctx);
     }
+
+    if (repr->getLoc().isValid() && isa<TypeAliasDecl>(currentDecl) &&
+        currentDecl->isStdlibDecl() &&
+        currentDecl->getName().is("_AnyReference"))
+      TypeChecker::diagnoseExperimentalAnyReference(repr->getLoc(), DC);
 
     repr->setValue(currentDecl, currentDC);
     return current;
