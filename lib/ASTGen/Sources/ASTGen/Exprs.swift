@@ -1287,22 +1287,30 @@ extension ASTGenVisitor {
   }
 
   func generate(prefixOperatorExpr node: PrefixOperatorExprSyntax) -> BridgedExpr {
-    if node.operator.rawText == "-" {
+    // An operator that was separated from its operand is the unexpected token
+    // in front of a missing prefix operator.
+    var operatorToken = node.operator
+    if operatorToken.presence == .missing,
+      let separated = node.unexpectedBeforeOperator?.compactMap({ $0.as(TokenSyntax.self) }).first
+    {
+      operatorToken = separated
+    }
+    if operatorToken.rawText == "-" {
       if let subNode = node.expression.as(IntegerLiteralExprSyntax.self) {
         let literal = self.generate(integerLiteralExpr: subNode)
-        literal.setNegative(loc: self.generateSourceLoc(node.operator))
+        literal.setNegative(loc: self.generateSourceLoc(operatorToken))
         return literal.asExpr
       }
       if let subNode = node.expression.as(FloatLiteralExprSyntax.self) {
         let literal = self.generate(floatLiteralExpr: subNode)
-        literal.setNegative(loc: self.generateSourceLoc(node.operator))
+        literal.setNegative(loc: self.generateSourceLoc(operatorToken))
         return literal.asExpr
       }
     }
     return BridgedPrefixUnaryExpr.createParsed(
       self.ctx,
       operator: self.createUnresolvedDeclRefExpr(
-        token: node.operator,
+        token: operatorToken,
         kind: .prefixOperator
       ).asExpr,
       operand: self.generate(expr: node.expression)
