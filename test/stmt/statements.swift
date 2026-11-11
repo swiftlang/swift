@@ -243,8 +243,8 @@ func DoStmt() {
 func DoWhileStmt1() { //
   // expected-cparser-note@+2 {{did you mean 'repeat-while' statement?}} {{3-5=repeat}}
   // expected-cparser-note@+1 {{did you mean separate 'do' and 'while' statements?}} {{+1:5-5=\n}}
-  do { // expected-cparser-error {{'do-while' statement is not allowed}}
-  } while true // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{expected code block in 'while' statement}}
+  do { // expected-error {{'do-while' statement is not allowed}}
+  } while true //
 }
 
 func DoWhileStmt2() {
@@ -257,7 +257,7 @@ func DoWhileStmt2() {
 }
 
 func LabeledDoStmt() {
-  LABEL: { // expected-cparser-error {{labeled block needs 'do'}} {{10-10=do }} expected-astgen-error {{unexpected code in function}} expected-astgen-error {{cannot find 'LABEL' in scope}}
+  LABEL: { // expected-error {{labeled block needs 'do'}} {{10-10=do }}
   }
 }
 
@@ -459,11 +459,11 @@ func f21080671() {
 // <rdar://problem/24467411> QoI: Using "&& #available" should fixit to comma
 // https://twitter.com/radexp/status/694561060230184960
 func f(_ x : Int, y : Int) {
-  if x == y && #available(iOS 52, *) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{availability condition cannot be used in an expression, only as a condition of 'if' or 'guard'}} expected-astgen-error {{cannot convert value of type '_' to expected argument type 'Bool'}}
-  if #available(iOS 52, *) && x == y {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{27-30=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{27-28=}} {{28-31=, }}
+  if x == y && #available(iOS 52, *) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-13=}}{{13-16=, }}
+  if #available(iOS 52, *) && x == y {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{27-30=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{27-28=}}{{28-31=, }}
 
   // https://twitter.com/radexp/status/694790631881883648
-  if x == y && let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-13=}} {{13-16=, }}
+  if x == y && let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-15=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-13=}}{{13-16=, }}
   if x == y&&let _ = Optional(y) {}  // expected-cparser-error {{expected ',' joining parts of a multi-clause condition}} {{12-14=,}} expected-astgen-error {{expected ',' joining parts of a multi-clause condition}}{{12-14=, }}
 }
 

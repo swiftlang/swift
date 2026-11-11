@@ -518,7 +518,7 @@ func exprPostfix1(x : Int) {
 }
 
 func exprPostfix2() {
-  _ = .42 // expected-cparser-error {{'.42' is not a valid floating point literal; it must be written '0.42'}} {{7-7=0}} expected-astgen-error {{'.42' is not a valid floating point literal; it must be written '0.42'}}
+  _ = .42 // expected-error {{'.42' is not a valid floating point literal; it must be written '0.42'}} {{7-7=0}}
 }
 
 //===--- Recovery for expr-super.
@@ -591,10 +591,10 @@ class WrongInheritanceClause4(SubModule.Base2<Int>) {}
 // expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} {{54-55=}} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{33-34=: }} {{54-56=}}
 class WrongInheritanceClause5<T>(SubModule.Base2<Int>) where T:AnyObject {}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{30-31=: }} 
+// expected-error@+1 {{expected ':' to begin inheritance clause}} {{30-31=: }} 
 class WrongInheritanceClause6(Int {} // expected-astgen-error {{inheritance from non-protocol, non-class type 'Int'}}
 
-// expected-cparser-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} expected-astgen-error@+1 {{expected ':' to begin inheritance clause}}{{33-34=: }} 
+// expected-error@+1 {{expected ':' to begin inheritance clause}} {{33-34=: }} 
 class WrongInheritanceClause7<T>(Int where T:AnyObject {} // expected-astgen-error {{inheritance from non-protocol, non-class type 'Int'}}
 
 class Base {}

@@ -232,7 +232,7 @@ func test_unary1() {
   x = *x      // expected-error {{'*' is not a prefix unary operator}}
   x = x*      // expected-error {{'*' is not a postfix unary operator}}
   x = +(-x)
-  x = + -x // expected-cparser-error {{unary operator cannot be separated from its operand}} {{8-9=}} expected-astgen-error {{expected expression in function}}
+  x = + -x // expected-error {{unary operator cannot be separated from its operand}} {{8-9=}}
 }
 func test_unary2() {
   var x: Int
