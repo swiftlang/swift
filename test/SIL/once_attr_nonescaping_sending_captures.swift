@@ -655,14 +655,16 @@ func handBackNonSendingInOut(_ f: @once (inout NS) -> Void) {
   f(&x)
   // 'x' is in the region of 'f' after the call, so sending it is diagnosed.
   Task { [x] in useValue(x) } // expected-error {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
-  // expected-note@-1 {{closure captures 'x' which is accessible to code in the current isolation context}}
+  // expected-note@-1 {{if this data race cannot be fixed yet, this error can be suppressed by compiling in the Swift 5 language mode or by storing the sent value in a 'nonisolated(unsafe)' variable}}
+  // expected-note@-2 {{closure captures 'x' which is accessible to code in the current isolation context}}
 }
 
 func handBackNonSendingResult(_ f: @once () -> NS) {
   let result = f()
   // 'result' is in the region of 'f', so sending it is diagnosed.
   Task { useValue(result) } // expected-error {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
-  // expected-note@-1 {{closure captures 'result' which is accessible to code in the current isolation context}}
+  // expected-note@-1 {{if this data race cannot be fixed yet, this error can be suppressed by compiling in the Swift 5 language mode or by storing the sent value in a 'nonisolated(unsafe)' variable}}
+  // expected-note@-2 {{closure captures 'result' which is accessible to code in the current isolation context}}
 }
 
 func testCaptureHandedBackWithoutSending() {
@@ -721,4 +723,31 @@ func storeResult(_ wrapper: Wrapper, _ f: @once () -> NS) {
   let ns = NS()
   storeResult(wrapper) { ns }
   sendValue(ns) // expected-error {{sending 'ns' risks causing data races}} expected-note {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+}
+
+// A called closure can also tie the captures that an isolated closure doesn't
+// send to its own captures, through the result or a parameter of the isolated
+// closure, so they are merged with the callee.
+
+@MainActor func testUnsentCaptureOfIsolatedClosureMergedWithClosureCalleeResult() {
+  let wrapper = Wrapper()
+  let store: (@once () -> NS) -> Void = { f in wrapper.value = f() }
+  let ns = NS()
+  store { ns }
+  sendValue(ns) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+  // expected-note@-2 {{if this data race cannot be fixed yet, this error can be suppressed by compiling in the Swift 5 language mode or by storing the sent value in a 'nonisolated(unsafe)' variable}}
+}
+
+@MainActor func testUnsentCaptureOfIsolatedClosureMergedWithClosureCalleeParameter() {
+  let wrapper = Wrapper()
+  let run: (@once (Wrapper) -> Void) -> Void = { f in f(wrapper) }
+  let ns = NS()
+  run { w in w.value = ns }
+  // FIXME: 'ns' is reachable from 'wrapper', which the callee captures, so
+  // sending it should be diagnosed. The body of the closure ties 'ns' to its
+  // parameter, which is treated as sending 'ns', so it's never merged with the
+  // callee. This is also accepted when the callee is a function and for a
+  // closure that isn't '@once'.
+  sendValue(ns)
 }
