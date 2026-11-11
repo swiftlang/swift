@@ -64,9 +64,9 @@ let _ = S<[Int.Type of 3]>()
 let _ = S<[sending P & Q of 3]>()
 // expected-error@-1 {{element count must precede inline array element type}}
 // expected-error@-2 {{'sending' may only be used on parameters and results}}
-let _ = S<[some P & Q -> Int of 3]>() // expected-astgen-error {{expected ')' in function type}}
+let _ = S<[some P & Q -> Int of 3]>() //
 // expected-error@-1 {{element count must precede inline array element type}}
-// expected-cparser-error@-2 {{single argument function types require parentheses}} expected-astgen-error@-2 {{expected '(' to start function type}}
+// expected-error@-2 {{single argument function types require parentheses}}
 // expected-error@-3 {{'some' types are only permitted in properties, subscripts, and functions}}
 let _ = S<[~P of 3]>()
 // expected-error@-1 {{element count must precede inline array element type}}

@@ -166,11 +166,11 @@ typealias T03 = P1? & P2 // expected-error {{non-protocol, non-class type '(any 
 typealias T04 = P1 & P2! // expected-error {{non-protocol, non-class type '(any P2)?' cannot be used within a protocol-constrained type}}
 // expected-warning@-1 {{using '!' here is deprecated}}
 // expected-note@-2:24 {{use '?' instead}}
-typealias T05 = P1 & P2 -> P3 // expected-cparser-error {{single argument function types require parentheses}} {{17-17=(}} {{24-24=)}} expected-astgen-error {{expected '(' to start function type}} expected-astgen-error {{expected ')' in function type}}
-typealias T06 = P1 -> P2 & P3 // expected-cparser-error {{single argument function types require parentheses}} {{17-17=(}} {{19-19=)}} expected-astgen-error {{expected '(' to start function type}} expected-astgen-error {{expected ')' in function type}}
+typealias T05 = P1 & P2 -> P3 // expected-cparser-error {{single argument function types require parentheses}} {{17-17=(}} {{24-24=)}} expected-astgen-error {{single argument function types require parentheses}}{{17-17=(}}{{24-25=) }}
+typealias T06 = P1 -> P2 & P3 // expected-cparser-error {{single argument function types require parentheses}} {{17-17=(}} {{19-19=)}} expected-astgen-error {{single argument function types require parentheses}}{{17-17=(}}{{19-20=) }}
 typealias T07 = P1 & protocol<P2, P3> // expected-error {{protocol<...>' composition syntax has been removed; join the type constraints using '&'}} {{22-38=P2 & P3}}
 func fT07(x: T07) -> P1 & P2 & P3 { return x } // OK, 'P1 & protocol<P2, P3>' is parsed as 'P1 & P2 & P3'.
-let _: P1 & P2 & P3 -> P1 & P2 & P3 = fT07 // expected-cparser-error {{single argument function types require parentheses}} {{8-8=(}} {{20-20=)}} expected-astgen-error {{expected '(' to start function type}} expected-astgen-error {{expected ')' in function type}}
+let _: P1 & P2 & P3 -> P1 & P2 & P3 = fT07 // expected-cparser-error {{single argument function types require parentheses}} {{8-8=(}} {{20-20=)}} expected-astgen-error {{single argument function types require parentheses}}{{8-8=(}}{{20-21=) }}
 
 struct S01: P5 & P6 {}
 struct S02: P5? & P6 {} // expected-error {{non-protocol, non-class type '(any P5)?' cannot be used within a protocol-constrained type}}

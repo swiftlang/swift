@@ -108,7 +108,7 @@ typealias Z2 = ~A.B.C // expected-error {{type 'A.B.C' cannot be suppressed}}
 typealias Z3 = ~A? // expected-error {{type 'A?' cannot be suppressed}}
 typealias Z4 = ~Rope<Int> // expected-error {{type 'Rope<Int>' cannot be suppressed}}
 typealias Z5 = (~Int) -> Void // expected-error {{type 'Int' cannot be suppressed}}
-typealias Z6 = ~() -> () // expected-cparser-error {{single argument function types require parentheses}} expected-astgen-error {{expected '(' to start function type}} expected-astgen-error {{expected ')' in function type}}
+typealias Z6 = ~() -> () // expected-error {{single argument function types require parentheses}}
                          // expected-error@-1 {{type '()' cannot be suppressed}}
 typealias Z7 = ~(Copyable & CopyHashable) // expected-error {{type 'CopyHashable' cannot be suppressed}}
 typealias Z8 = ~Copyable & CopyHashable // expected-error {{composition cannot contain '~Copyable' when another member requires 'Copyable'}}

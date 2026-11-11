@@ -335,7 +335,7 @@ enum Lens<T> {
 // now and we shouldn't pretend to.
 // rdar://46684504
 enum HasVariadic {
-  case variadic(x: Int...) // expected-cparser-error {{variadic enum cases are not supported}} expected-astgen-error {{unexpected code '...' in parameter clause}}
+  case variadic(x: Int...) // expected-error {{variadic enum cases are not supported}}
 }
 
 // https://github.com/apple/swift/issues/44784
