@@ -53,7 +53,7 @@ void CallbackClassifier::classifyInto(
 }
 
 bool CallbackClassifier::tryClassifyNode(ASTNode Node) {
-  auto *Statement = Node.dyn_cast<Stmt *>();
+  auto *Statement = dyn_cast<Stmt *>(Node);
   if (!Statement)
     return false;
 

@@ -436,7 +436,7 @@ ContextFreeCodeCompletionResult::calculateContextualTypeRelation(
 // MARK: - CodeCompletionResult
 
 const Decl *CodeCompletionResult::getAssociatedDecl() const {
-  if (auto *Ctx = DeclOrCtx.dyn_cast<ASTContext *>()) {
+  if (auto *Ctx = dyn_cast_if_present<ASTContext *>(DeclOrCtx)) {
     auto SwiftUSR = ContextFree.getSwiftUSR();
     if (SwiftUSR.empty())
       return nullptr;
@@ -444,7 +444,7 @@ const Decl *CodeCompletionResult::getAssociatedDecl() const {
     DeclOrCtx = Demangle::getDeclForUSR(*Ctx, SwiftUSR);
   }
 
-  return DeclOrCtx.dyn_cast<const Decl *>();
+  return dyn_cast_if_present<const Decl *>(DeclOrCtx);
 }
 
 CodeCompletionResult *

@@ -2321,7 +2321,7 @@ generateIR(const IRGenOptions &IRGenOpts, const TBDGenOptions &TBDOpts,
            ArrayRef<std::string> parallelOutputFilenames,
            ArrayRef<std::string> parallelIROutputFilenames,
            std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     return performIRGeneration(SF, IRGenOpts, TBDOpts, std::move(SM),
                                OutputFilename, PSPs, std::move(CAS),
                                SF->getPrivateDiscriminator().str(), &HashGlobal,
@@ -2396,7 +2396,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     // Modules with SIB files cannot be validated. This is because SIB files
     // may have serialized hand-crafted SIL definitions that are invisible to
     // TBDGen as it is an AST-only traversal.
-    if (auto *mod = MSF.dyn_cast<ModuleDecl *>()) {
+    if (auto *mod = dyn_cast<ModuleDecl *>(MSF)) {
       bool hasSIB = llvm::any_of(mod->getFiles(), [](const FileUnit *File) -> bool {
         auto SASTF = dyn_cast<SerializedASTFile>(File);
         return SASTF && SASTF->isSIB();
@@ -2443,7 +2443,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
   // Ignore embedded symbols from external modules for validation to remove
   // noise from e.g. statically-linked libraries.
   Opts.embedSymbolsFromModules.clear();
-  if (auto *SF = MSF.dyn_cast<SourceFile *>()) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF)) {
     return validateTBD(SF, IRModule, Opts, diagnoseExtraSymbolsInTBD);
   } else {
     return validateTBD(cast<ModuleDecl *>(MSF), IRModule, Opts,
@@ -2543,7 +2543,7 @@ static bool performCompileStepsPostSILGen(
   const IRGenOptions &IRGenOpts = Invocation.getIRGenOptions();
 
   std::optional<BufferIndirectlyCausingDiagnosticRAII> ricd;
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     ricd.emplace(*SF);
 
   if (observer)

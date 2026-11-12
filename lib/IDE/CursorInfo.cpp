@@ -341,7 +341,7 @@ private:
     auto BaseLocator =
         CS.getConstraintLocator(Locator, ConstraintLocator::MemberRefBase);
     if (auto BaseExpr =
-            simplifyLocatorToAnchor(BaseLocator).dyn_cast<Expr *>()) {
+            dyn_cast_if_present<Expr *>(simplifyLocatorToAnchor(BaseLocator))) {
       IsDynamicRef =
           ide::isDynamicRef(BaseExpr, OverloadInfo.getValue(),
                             [&S](Expr *E) { return S.getResolvedType(E); });

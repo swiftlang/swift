@@ -230,7 +230,7 @@ bool fine_grained_dependencies::withReferenceDependencies(
     const DependencyTracker &depTracker, llvm::vfs::OutputBackend &backend,
     StringRef outputPath, bool alsoEmitDotFile,
     llvm::function_ref<bool(SourceFileDepGraph &&)> cont) {
-  if (auto *MD = MSF.dyn_cast<const ModuleDecl *>()) {
+  if (auto *MD = dyn_cast<const ModuleDecl *>(MSF)) {
     SourceFileDepGraph g =
         ModuleDepGraphFactory(backend, MD, alsoEmitDotFile).construct();
     return cont(std::move(g));

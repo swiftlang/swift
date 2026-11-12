@@ -385,7 +385,8 @@ GenericSignatureImpl::getLocalRequirements(Type depType) const {
 
 ASTContext &GenericSignatureImpl::getASTContext() const {
   // Canonical signatures store the ASTContext directly.
-  if (auto ctx = CanonicalSignatureOrASTContext.dyn_cast<ASTContext *>())
+  if (auto ctx =
+          dyn_cast_if_present<ASTContext *>(CanonicalSignatureOrASTContext))
     return *ctx;
 
   // For everything else, just get it from the generic parameter.

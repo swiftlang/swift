@@ -304,7 +304,7 @@ template <typename T = Expr> T *getAsExpr(ASTNode node) {
   if (node.isNull())
     return nullptr;
 
-  if (auto *E = node.dyn_cast<Expr *>())
+  if (auto *E = dyn_cast<Expr *>(node))
     return dyn_cast_or_null<T>(E);
 
   return nullptr;
@@ -319,28 +319,28 @@ template <typename T> bool isExpr(ASTNode node) {
 }
 
 template <typename T = Decl> T *getAsDecl(ASTNode node) {
-  if (auto *E = node.dyn_cast<Decl *>())
+  if (auto *E = dyn_cast_if_present<Decl *>(node))
     return dyn_cast_or_null<T>(E);
   return nullptr;
 }
 
 template <typename T = TypeRepr>
 T *getAsTypeRepr(ASTNode node) {
-  if (auto *type = node.dyn_cast<TypeRepr *>())
+  if (auto *type = dyn_cast_if_present<TypeRepr *>(node))
     return dyn_cast_or_null<T>(type);
   return nullptr;
 }
 
 template <typename T = Stmt>
 T *getAsStmt(ASTNode node) {
-  if (auto *S = node.dyn_cast<Stmt *>())
+  if (auto *S = dyn_cast_if_present<Stmt *>(node))
     return dyn_cast_or_null<T>(S);
   return nullptr;
 }
 
 template <typename T = Pattern>
 T *getAsPattern(ASTNode node) {
-  if (auto *P = node.dyn_cast<Pattern *>())
+  if (auto *P = dyn_cast_if_present<Pattern *>(node))
     return dyn_cast_or_null<T>(P);
   return nullptr;
 }

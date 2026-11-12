@@ -421,7 +421,7 @@ public:
 
     for (size_t EI = 0; EI != Elements.size(); ++EI) {
       swift::ASTNode &Element = Elements[EI];
-      if (auto *E = Element.dyn_cast<Expr *>()) {
+      if (auto *E = dyn_cast<Expr *>(Element)) {
         E->walk(CF);
         if (auto *AE = dyn_cast<AssignExpr>(E)) {
           if (auto *MRE = dyn_cast<MemberRefExpr>(AE->getDest())) {
@@ -572,7 +572,7 @@ public:
             }
           }
         }
-      } else if (auto *S = Element.dyn_cast<Stmt *>()) {
+      } else if (auto *S = dyn_cast<Stmt *>(Element)) {
         S->walk(CF);
         if (auto *RS = dyn_cast<ReturnStmt>(S)) {
           if (RS->hasResult() && shouldLog(RS->getResult())) {
@@ -610,7 +610,7 @@ public:
             Elements[EI] = NS;
           }
         }
-      } else if (auto *D = Element.dyn_cast<Decl *>()) {
+      } else if (auto *D = dyn_cast<Decl *>(Element)) {
         D->walk(CF);
         if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
           if (!PBD->isAsyncLet()) {
@@ -817,11 +817,12 @@ public:
 
   bool shouldLog(ASTNode node) {
     // Don't try to log ~Copyable types, as we can't pass them to the generic logging functions yet.
-    if (auto *VD = dyn_cast_or_null<ValueDecl>(node.dyn_cast<Decl *>())) {
+    if (auto *VD =
+            dyn_cast_or_null<ValueDecl>(dyn_cast_if_present<Decl *>(node))) {
       auto interfaceTy = VD->getInterfaceType();
       auto contextualTy = VD->getInnermostDeclContext()->mapTypeIntoEnvironment(interfaceTy);
       return contextualTy->isCopyable();
-    } else if (auto *E = node.dyn_cast<Expr *>()) {
+    } else if (auto *E = dyn_cast_if_present<Expr *>(node)) {
       return E->getType()->isCopyable();
     } else {
       return true;

@@ -1352,9 +1352,9 @@ bool SILParser::parseSILType(SILType &Result,
   parsedAttrs.parse(P);
 
   // Global functions are implicitly @convention(thin) if not specified otherwise.
-  if (IsFuncDecl && !llvm::any_of(parsedAttrs.Attributes,
-                                  [](TypeOrCustomAttr attr) {
-        if (auto typeAttr = attr.dyn_cast<TypeAttribute*>())
+  if (IsFuncDecl &&
+      !llvm::any_of(parsedAttrs.Attributes, [](TypeOrCustomAttr attr) {
+        if (auto typeAttr = dyn_cast<TypeAttribute *>(attr))
           return isa<ConventionTypeAttr>(typeAttr);
         return false;
       })) {

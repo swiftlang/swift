@@ -301,7 +301,7 @@ struct SILDeclRef {
 
   ValueDecl *getDecl() const;
   AbstractClosureExpr *getAbstractClosureExpr() const {
-    return loc.dyn_cast<AbstractClosureExpr *>();
+    return dyn_cast_if_present<AbstractClosureExpr *>(loc);
   }
   ClosureExpr *getClosureExpr() const;
   AutoClosureExpr *getAutoClosureExpr() const;

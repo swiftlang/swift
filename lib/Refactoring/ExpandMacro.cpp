@@ -141,12 +141,12 @@ getMacroExpansionBuffers(SourceManager &sourceMgr, ResolvedCursorInfoPtr Info) {
   // FIXME: A resolved cursor should contain a slice up to its reference.
   // We shouldn't need to find it again.
   ContextFinder Finder(*Info->getSourceFile(), Info->getLoc(), [&](ASTNode N) {
-    if (auto *expr =
-            dyn_cast_or_null<MacroExpansionExpr>(N.dyn_cast<Expr *>())) {
+    if (auto *expr = dyn_cast_or_null<MacroExpansionExpr>(
+            dyn_cast<Expr *>(N))) {
       return expr->getStartLoc() == Info->getLoc() ||
              expr->getMacroNameLoc().getBaseNameLoc() == Info->getLoc();
-    } else if (auto *decl =
-                   dyn_cast_or_null<MacroExpansionDecl>(N.dyn_cast<Decl *>())) {
+    } else if (auto *decl = dyn_cast_or_null<MacroExpansionDecl>(
+                   dyn_cast<Decl *>(N))) {
       return decl->getStartLoc() == Info->getLoc() ||
              decl->getMacroNameLoc().getBaseNameLoc() == Info->getLoc();
     }
@@ -158,10 +158,10 @@ getMacroExpansionBuffers(SourceManager &sourceMgr, ResolvedCursorInfoPtr Info) {
   if (!Finder.getContexts().empty()) {
     std::optional<unsigned> bufferID;
     if (auto *target = dyn_cast_or_null<MacroExpansionExpr>(
-            Finder.getContexts()[0].dyn_cast<Expr *>())) {
+            dyn_cast<Expr *>(Finder.getContexts()[0]))) {
       bufferID = getMacroExpansionBuffer(sourceMgr, target);
     } else if (auto *target = dyn_cast_or_null<MacroExpansionDecl>(
-                   Finder.getContexts()[0].dyn_cast<Decl *>())) {
+                   dyn_cast<Decl *>(Finder.getContexts()[0]))) {
       bufferID = getMacroExpansionBuffer(sourceMgr, target);
     }
 
@@ -221,7 +221,7 @@ static NominalTypeDecl *findProtocolsAndNominal(
   };
 
   ContextFinder Finder(*containingSF, loc, [&](ASTNode N) {
-    auto *D = N.dyn_cast<Decl *>();
+    auto *D = dyn_cast<Decl *>(N);
     if (!D)
       return false;
     if (auto *ext = dyn_cast<ExtensionDecl>(D))
@@ -235,7 +235,7 @@ static NominalTypeDecl *findProtocolsAndNominal(
 
   // Get innermost context using reverse
   for (auto ctx : llvm::reverse(Finder.getContexts())) {
-    auto *D = ctx.dyn_cast<Decl *>();
+    auto *D = dyn_cast<Decl *>(ctx);
     if (auto *ext = dyn_cast_or_null<ExtensionDecl>(D)) {
       if (collectProtocols(InheritedTypes(ext)))
         return ext->getExtendedNominal();

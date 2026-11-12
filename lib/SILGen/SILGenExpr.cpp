@@ -8277,9 +8277,9 @@ RValue RValueEmitter::visitMacroExpansionExpr(MacroExpansionExpr *E,
   else if (auto *MED = E->getSubstituteDecl()) {
     Mangle::ASTMangler mangler(MED->getASTContext());
     MED->forEachExpandedNode([&](ASTNode node) {
-      if (auto *expr = node.dyn_cast<Expr *>())
+      if (auto *expr = dyn_cast<Expr *>(node))
         visit(expr, C);
-      else if (auto *stmt = node.dyn_cast<Stmt *>())
+      else if (auto *stmt = dyn_cast<Stmt *>(node))
         SGF.emitStmt(stmt);
       else
         SGF.visit(cast<Decl *>(node));

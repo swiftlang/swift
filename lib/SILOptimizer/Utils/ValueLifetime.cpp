@@ -102,7 +102,7 @@ void ValueLifetimeAnalysis::propagateLiveness() {
 SILInstruction *ValueLifetimeAnalysis::findLastUserInBlock(SILBasicBlock *bb) {
   // Walk backwards in bb looking for last use of the value.
   for (auto &inst : llvm::reverse(*bb)) {
-    ASSERT(defValue.dyn_cast<SILInstruction *>() != &inst &&
+    ASSERT(dyn_cast<SILInstruction *>(defValue) != &inst &&
            "Found def before finding use!");
 
     if (userSet.count(&inst))
@@ -355,7 +355,7 @@ blockContainsDeallocRef(SILBasicBlock *bb,
       return true;
     // We know that inst is not a nullptr, so if we have a SILArgument, this
     // will always fail as we want.
-    if (inst == defValue.dyn_cast<SILInstruction *>())
+    if (inst == dyn_cast<SILInstruction *>(defValue))
       return false;
   }
   return false;
@@ -384,7 +384,7 @@ bool ValueLifetimeAnalysis::containsDeallocRef(const FrontierImpl &frontier) {
 
 void ValueLifetimeAnalysis::dump() const {
   llvm::errs() << "lifetime of def: ";
-  if (auto *ii = defValue.dyn_cast<SILInstruction *>()) {
+  if (auto *ii = dyn_cast<SILInstruction *>(defValue)) {
     llvm::errs() << *ii;
   } else {
     llvm::errs() << *cast<SILArgument *>(defValue);

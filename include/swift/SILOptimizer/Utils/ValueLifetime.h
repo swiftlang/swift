@@ -223,14 +223,14 @@ public:
 
 private:
   SILFunction *getFunction() const {
-    if (auto *inst = defValue.dyn_cast<SILInstruction *>()) {
+    if (auto *inst = dyn_cast<SILInstruction *>(defValue)) {
       return inst->getFunction();
     }
     return cast<SILArgument *>(defValue)->getFunction();
   }
 
   SILBasicBlock *getDefValueParentBlock() const {
-    if (auto *inst = defValue.dyn_cast<SILInstruction *>()) {
+    if (auto *inst = dyn_cast<SILInstruction *>(defValue)) {
       return inst->getParent();
     }
     return cast<SILArgument *>(defValue)->getParent();

@@ -699,7 +699,7 @@ static void validateMacroExpansion(SourceFile *expansionBuffer,
 
   for (auto item : expansionBuffer->getTopLevelItems()) {
     auto &ctx = expansionBuffer->getASTContext();
-    auto *decl = item.dyn_cast<Decl *>();
+    auto *decl = dyn_cast<Decl *>(item);
     if (!decl) {
       if (role != MacroRole::CodeItem &&
           role != MacroRole::Preamble &&
@@ -749,12 +749,12 @@ static bool isFromExpansionOfMacro(SourceFile *sourceFile, MacroDecl *macro,
     if (!expansion)
       return false;
 
-    if (auto expansionExpr = dyn_cast_or_null<MacroExpansionExpr>(
-            expansion.dyn_cast<Expr *>())) {
+    if (auto expansionExpr =
+            dyn_cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(expansion))) {
       if (expansionExpr->getMacroRef().getDecl() == macro)
         return true;
     } else if (auto expansionDecl = dyn_cast_or_null<MacroExpansionDecl>(
-            expansion.dyn_cast<Decl *>())) {
+                   dyn_cast<Decl *>(expansion))) {
       if (expansionDecl->getMacroRef().getDecl() == macro)
         return true;
     } else if (auto *macroAttr = sourceFile->getAttachedMacroAttribute()) {
@@ -989,7 +989,7 @@ static CharSourceRange getExpansionInsertionRange(MacroRole role,
   }
 
   case MacroRole::Body: {
-    if (auto *expr = target.dyn_cast<Expr *>()) {
+    if (auto *expr = dyn_cast<Expr *>(target)) {
       ASSERT(isa<ClosureExpr>(expr));
 
       // A closure body macro expansion replaces the full source
@@ -1066,7 +1066,7 @@ createMacroSourceFile(std::unique_ptr<llvm::MemoryBuffer> buffer,
         .getFullName()
         .getString(macroName);
   else if (auto expansionExpr =
-               dyn_cast_or_null<MacroExpansionExpr>(target.dyn_cast<Expr *>()))
+               dyn_cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(target)))
     expansionExpr->getMacroName().getFullName().getString(macroName);
   else if (auto expansionDecl =
                dyn_cast_or_null<MacroExpansionDecl>(cast<Decl *>(target)))
@@ -1334,7 +1334,7 @@ std::optional<unsigned> swift::expandMacroExpr(MacroExpansionExpr *mee) {
     }
 
     auto codeItem = topLevelItems.front();
-    if (auto *expr = codeItem.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast<Expr *>(codeItem))
       expandedExpr = expr;
   } else {
     // We produced the expanded expression via a builtin macro above,
@@ -1396,7 +1396,7 @@ swift::expandFreestandingMacro(MacroExpansionDecl *med) {
 
   auto topLevelItems = macroSourceFile->getTopLevelItems();
   for (auto item : topLevelItems) {
-    if (auto *decl = item.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast<Decl *>(item))
       decl->setDeclContext(dc);
   }
   return macroSourceFile->getBufferID();

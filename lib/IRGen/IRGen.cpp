@@ -1641,7 +1641,7 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
 
   auto filesToEmit = desc.getFilesToEmit();
   auto *primaryFile =
-      dyn_cast_or_null<SourceFile>(desc.Ctx.dyn_cast<FileUnit *>());
+      dyn_cast_or_null<SourceFile>(dyn_cast<FileUnit *>(desc.Ctx));
 
   IRGenerator irgen(Opts, *SILMod, desc.CAS);
 

@@ -37,7 +37,7 @@ llvm::orc::ThreadSafeModule GeneratedModule::intoThreadSafeContext() && {
 
 void swift::simple_display(llvm::raw_ostream &out,
                            const IRGenDescriptor &desc) {
-  auto *MD = desc.Ctx.dyn_cast<ModuleDecl *>();
+  auto *MD = dyn_cast<ModuleDecl *>(desc.Ctx);
   if (MD) {
     out << "IR Generation for module " << MD->getName();
   } else {
@@ -58,7 +58,7 @@ TinyPtrVector<FileUnit *> IRGenDescriptor::getFilesToEmit() const {
     return {};
 
   // For a whole module, we emit IR for all files.
-  if (auto *mod = Ctx.dyn_cast<ModuleDecl *>())
+  if (auto *mod = dyn_cast<ModuleDecl *>(Ctx))
     return TinyPtrVector<FileUnit *>(mod->getFiles());
 
   // For a primary file, we emit IR for both it and potentially its
@@ -71,13 +71,13 @@ TinyPtrVector<FileUnit *> IRGenDescriptor::getFilesToEmit() const {
 }
 
 ModuleDecl *IRGenDescriptor::getParentModule() const {
-  if (auto *file = Ctx.dyn_cast<FileUnit *>())
+  if (auto *file = dyn_cast<FileUnit *>(Ctx))
     return file->getParentModule();
   return cast<ModuleDecl *>(Ctx);
 }
 
 TBDGenDescriptor IRGenDescriptor::getTBDGenDescriptor() const {
-  if (auto *file = Ctx.dyn_cast<FileUnit *>()) {
+  if (auto *file = dyn_cast<FileUnit *>(Ctx)) {
     return TBDGenDescriptor::forFile(file, TBDOpts);
   } else {
     auto *M = cast<ModuleDecl *>(Ctx);

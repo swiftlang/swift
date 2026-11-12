@@ -8926,13 +8926,14 @@ DerivativeAttrOriginalDeclRequest::evaluate(Evaluator &evaluator,
       attr->setInvalid();
 
   // If the typechecker has resolved the original function, return it.
-  if (auto *FD = attr->OriginalFunctions.dyn_cast<AbstractFunctionDecl **>())
+  if (auto *FD =
+          dyn_cast_if_present<AbstractFunctionDecl **>(attr->OriginalFunctions))
     return llvm::TinyPtrVector<AbstractFunctionDecl *>(
         ArrayRef(FD, attr->NumOriginalFunctions));
 
   // If the function can be lazily resolved, do so now.
   if (auto *ResolverContextData =
-          attr->OriginalFunctions.dyn_cast<uint64_t *>()) {
+          dyn_cast_if_present<uint64_t *>(attr->OriginalFunctions)) {
     assert(attr->Resolver && "resolver must be set");
     llvm::TinyPtrVector<AbstractFunctionDecl *> resolvedAFDs;
     for (auto declID :
@@ -10594,7 +10595,7 @@ FileDefaults FileDefaultsRequest::evaluate(Evaluator &evaluator,
   FileDefaults result;
 
   for (auto item : file->getTopLevelItems()) {
-    auto *FDD = dyn_cast_or_null<FileDefaultDecl>(item.dyn_cast<Decl *>());
+    auto *FDD = dyn_cast_or_null<FileDefaultDecl>(dyn_cast<Decl *>(item));
     if (!FDD)
       continue;
 

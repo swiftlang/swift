@@ -35,7 +35,7 @@ InheritedTypeResult InheritedTypeRequest::evaluate(
   DeclContext *dc;
   TypeResolverContext context;
 
-  if (auto typeDecl = decl.dyn_cast<const TypeDecl *>()) {
+  if (auto typeDecl = dyn_cast<const TypeDecl *>(decl)) {
     if (auto nominal = dyn_cast<NominalTypeDecl>(typeDecl)) {
       dc = (DeclContext *)nominal;
       context = TypeResolverContext::Inherited;

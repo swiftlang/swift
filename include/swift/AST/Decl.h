@@ -1034,7 +1034,7 @@ public:
 
   LLVM_READONLY
   DeclContext *getDeclContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc;
 
     return getDeclContextForModule();
@@ -1074,7 +1074,7 @@ public:
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc->getASTContext();
 
     return *cast<ASTContext *>(Context);
@@ -6990,7 +6990,7 @@ public:
   PatternBindingDecl *getParentPatternBinding() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<PatternBindingDecl *>();
+    return dyn_cast<PatternBindingDecl *>(Parent);
   }
   void setParentPatternBinding(PatternBindingDecl *PBD) {
     assert(PBD);
@@ -7028,7 +7028,7 @@ public:
   Stmt *getParentPatternStmt() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<Stmt *>();
+    return dyn_cast<Stmt *>(Parent);
   }
 
   void setParentPatternStmt(Stmt *s) {
@@ -7046,7 +7046,7 @@ public:
   VarDecl *getParentVarDecl() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<VarDecl *>();
+    return dyn_cast<VarDecl *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -7208,7 +7208,7 @@ public:
   CaptureListExpr *getParentCaptureList() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<CaptureListExpr *>();
+    return dyn_cast<CaptureListExpr *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -7742,7 +7742,7 @@ public:
   /// default expression.
   Expr *getStructuralDefaultExpr() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<Expr *>();
+      return dyn_cast_if_present<Expr *>(stored->DefaultArg);
     return nullptr;
   }
 
@@ -7752,7 +7752,7 @@ public:
 
   VarDecl *getStoredProperty() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<VarDecl *>();
+      return dyn_cast_if_present<VarDecl *>(stored->DefaultArg);
     return nullptr;
   }
 

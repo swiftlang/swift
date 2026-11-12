@@ -37,7 +37,7 @@ bool ProtocolConformanceRef::isInvalid() const {
   if (!Union)
     return true;
 
-  if (auto pack = Union.dyn_cast<PackConformance *>())
+  if (auto pack = dyn_cast<PackConformance *>(Union))
     return pack->isInvalid();
 
   return false;

@@ -43,7 +43,7 @@ namespace {
         return false;
 
       unsigned ID;
-      if (auto *activeDiag = info.dyn_cast<const clang::Diagnostic *>())
+      if (auto *activeDiag = dyn_cast<const clang::Diagnostic *>(info))
         ID = activeDiag->getID();
       else
         ID = cast<const clang::StoredDiagnostic *>(info)->getID();

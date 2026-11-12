@@ -214,7 +214,7 @@ BindExtensionsRequest::evaluate(Evaluator &evaluator, ModuleDecl *M) const {
     };
 
     for (auto item : SF->getTopLevelItems()) {
-      if (auto D = item.dyn_cast<Decl *>())
+      if (auto D = dyn_cast<Decl *>(item))
         visitTopLevelDecl(D);
     }
 

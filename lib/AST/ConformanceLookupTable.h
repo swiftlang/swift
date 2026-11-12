@@ -357,7 +357,7 @@ class ConformanceLookupTable : public ASTAllocated<ConformanceLookupTable> {
 
     /// Retrieve the conformance for this entry, if it has one.
     ProtocolConformance *getConformance() const {
-      return Conformance.dyn_cast<ProtocolConformance *>();
+      return dyn_cast<ProtocolConformance *>(Conformance);
     }
 
     /// Retrieve the conformance entry where the conformance was

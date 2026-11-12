@@ -3956,10 +3956,10 @@ public:
       : pointer(pointer) {}
 
   FreestandingMacroExpansion *getFreestanding() const {
-    return pointer.dyn_cast<FreestandingMacroExpansion *>();
+    return dyn_cast_if_present<FreestandingMacroExpansion *>(pointer);
   }
   CustomAttr *getAttr() const {
-    return pointer.dyn_cast<CustomAttr *>();
+    return dyn_cast_if_present<CustomAttr *>(pointer);
   }
   void *getOpaqueValue() const {
     return pointer.getOpaqueValue();

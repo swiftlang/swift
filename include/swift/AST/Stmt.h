@@ -682,7 +682,9 @@ public:
   }
 
   /// Boolean Condition Accessors.
-  Expr *getBooleanOrNull() const { return Condition.dyn_cast<Expr *>(); }
+  Expr *getBooleanOrNull() const {
+    return dyn_cast_if_present<Expr *>(Condition);
+  }
 
   Expr *getBoolean() const {
     assert(getKind() == CK_Boolean && "Not a condition");
@@ -695,7 +697,7 @@ public:
 
   /// Pattern Binding Accessors.
   ConditionalPatternBindingInfo *getPatternBindingOrNull() const {
-    return Condition.dyn_cast<ConditionalPatternBindingInfo *>();
+    return dyn_cast_if_present<ConditionalPatternBindingInfo *>(Condition);
   }
 
   ConditionalPatternBindingInfo *getPatternBinding() const {

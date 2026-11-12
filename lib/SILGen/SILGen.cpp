@@ -2521,7 +2521,7 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
         return isa<SerializedASTFile>(File);
       });
   if (shouldDeserialize) {
-    auto *primary = desc.context.dyn_cast<FileUnit *>();
+    auto *primary = dyn_cast<FileUnit *>(desc.context);
     auto recordedFloor = silMod->getSILLoader()->getAllForModule(
         silMod->getSwiftModule()->getName(), primary);
 

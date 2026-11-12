@@ -559,8 +559,8 @@ public:
       return cast<llvm::MDNode>(CachedInlinedAt->second);
 
     auto L = decodeFileAndLocation(CS->Loc);
-    auto Scope = getOrCreateScope(CS->Parent.dyn_cast<const SILDebugScope *>());
-    if (auto *Fn = CS->Parent.dyn_cast<SILFunction *>())
+    auto Scope = getOrCreateScope(dyn_cast<const SILDebugScope *>(CS->Parent));
+    if (auto *Fn = dyn_cast<SILFunction *>(CS->Parent))
       Scope = getOrCreateScope(Fn->getDebugScope());
     // Pretend transparent functions don't exist.
     if (!Scope)
@@ -577,7 +577,8 @@ private:
   /// Perform a couple of soundness checks on scopes.
   static bool parentScopesAreSane(const SILDebugScope *DS) {
     auto *Parent = DS;
-    while ((Parent = Parent->Parent.dyn_cast<const SILDebugScope *>())) {
+    while (
+        (Parent = dyn_cast_if_present<const SILDebugScope *>(Parent->Parent))) {
       if (!DS->InlinedCallSite)
         assert(!Parent->InlinedCallSite &&
                "non-inlined scope has an inlined parent");
@@ -3719,7 +3720,7 @@ llvm::DIScope *IRGenDebugInfoImpl::getOrCreateScope(const SILDebugScope *DS) {
 
   // If this is an (inlined) function scope, the function may
   // not have been created yet.
-  if (auto *SILFn = DS->Parent.dyn_cast<SILFunction *>()) {
+  if (auto *SILFn = dyn_cast_if_present<SILFunction *>(DS->Parent)) {
     auto *FnScope = SILFn->getDebugScope();
     // FIXME: This is a bug in the SIL deserialization.
     if (!FnScope)
@@ -3824,7 +3825,7 @@ IRGenDebugInfoImpl::emitFunction(const SILDebugScope *DS, llvm::Function *Fn,
 
   // Some IRGen-generated helper functions don't have a corresponding
   // SIL function, hence the dyn_cast.
-  auto *SILFn = DS ? DS->Parent.dyn_cast<SILFunction *>() : nullptr;
+  auto *SILFn = DS ? dyn_cast_if_present<SILFunction *>(DS->Parent) : nullptr;
 
   StringRef LinkageName;
   if (!outlinedFromName.empty())
@@ -4317,7 +4318,7 @@ struct DbgIntrinsicEmitter {
   llvm::DbgRecord *insert(llvm::Value *Addr, llvm::DILocalVariable *VarInfo,
                           llvm::DIExpression *Expr,
                           const llvm::DILocation *DL) {
-    if (auto *Inst = InsertPt.dyn_cast<llvm::Instruction *>()) {
+    if (auto *Inst = dyn_cast<llvm::Instruction *>(InsertPt)) {
       return insert(Addr, VarInfo, Expr, DL, Inst);
     } else {
       return insert(Addr, VarInfo, Expr, DL,
@@ -4480,7 +4481,7 @@ void IRGenDebugInfoImpl::emitDbgIntrinsic(
 
     // Ok, we now have our insert pt. Call the appropriate operations.
     assert(InsertPt);
-    if (auto *InsertBefore = InsertPt.dyn_cast<llvm::Instruction *>()) {
+    if (auto *InsertBefore = dyn_cast<llvm::Instruction *>(InsertPt)) {
       inserter.insert(Storage, Var, Expr, DL, InsertBefore);
     } else {
       inserter.insert(Storage, Var, Expr, DL,

@@ -1284,9 +1284,9 @@ resolveTypeDeclsToNominal(Evaluator &evaluator,
 SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
     Evaluator &evaluator,
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) const {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<const ProtocolDecl>(typeDecl);
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   const DeclContext *dc =
       protoDecl ? (const DeclContext *)protoDecl : (const DeclContext *)extDecl;
@@ -1348,8 +1348,8 @@ SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
 
 SelfBounds swift::getSelfBoundsFromWhereClause(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
   auto &ctx = typeDecl ? typeDecl->getASTContext()
                        : extDecl->getASTContext();
   return evaluateOrDefault(ctx.evaluator,
@@ -3579,7 +3579,7 @@ DirectlyReferencedTypeDecls InheritedDeclsReferencedRequest::evaluate(
   if (auto typeRepr = typeLoc.getTypeRepr()) {
     // Figure out the context in which name lookup will occur.
     DeclContext *dc;
-    if (auto typeDecl = decl.dyn_cast<const TypeDecl *>())
+    if (auto typeDecl = dyn_cast<const TypeDecl *>(decl))
       dc = typeDecl->getInnermostDeclContext();
     else
       dc = (DeclContext *)cast<const ExtensionDecl *>(decl);
@@ -4349,8 +4349,8 @@ void swift::getDirectlyInheritedNominalTypeDecls(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl,
     unsigned i, llvm::SmallVectorImpl<InheritedNominalEntry> &result,
     InvertibleProtocolSet &inverses, bool &anyObject) {
-  auto typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   ASTContext &ctx = typeDecl ? typeDecl->getASTContext()
                              : extDecl->getASTContext();
@@ -4415,7 +4415,7 @@ swift::getDirectlyInheritedNominalTypeDecls(
     getDirectlyInheritedNominalTypeDecls(decl, i, result, inverses, anyObject);
   }
 
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<ProtocolDecl>(typeDecl);
   if (!protoDecl)
     return result;

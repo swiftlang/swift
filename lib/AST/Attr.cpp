@@ -3772,7 +3772,7 @@ DeclContext *CustomAttrOwner::getDeclContext() const {
   if (auto *D = getAsDecl())
     return D->getDeclContext();
 
-  return Owner.dyn_cast<DeclContext *>();
+  return dyn_cast<DeclContext *>(Owner);
 }
 
 CustomAttr::CustomAttr(SourceLoc atLoc, SourceRange range, TypeExpr *type,

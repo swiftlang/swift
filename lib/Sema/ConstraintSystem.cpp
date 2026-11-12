@@ -533,7 +533,7 @@ Type ConstraintSystem::getCaughtErrorType(CatchNode catchNode) {
   // Retrieve the thrown error type of a closure.
   // FIXME: This will need to change when we do inference of thrown error
   // types in closures.
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     auto closureTy = simplifyType(getType(closure))->castTo<FunctionType>();
     return closureTy->getEffectiveThrownErrorTypeOrNever();
   }
@@ -4859,19 +4859,19 @@ void ConstraintSystem::maybeProduceFallbackDiagnostic(SourceLoc loc) const {
 }
 
 SourceLoc constraints::getLoc(ASTNode anchor) {
-  if (auto *E = anchor.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(anchor)) {
     return E->getLoc();
-  } else if (auto *T = anchor.dyn_cast<TypeRepr *>()) {
+  } else if (auto *T = dyn_cast<TypeRepr *>(anchor)) {
     return T->getLoc();
-  } else if (auto *V = anchor.dyn_cast<Decl *>()) {
+  } else if (auto *V = dyn_cast<Decl *>(anchor)) {
     if (auto VD = dyn_cast<VarDecl>(V))
       return VD->getNameLoc();
     return anchor.getStartLoc();
-  } else if (auto *S = anchor.dyn_cast<Stmt *>()) {
+  } else if (auto *S = dyn_cast<Stmt *>(anchor)) {
     return S->getStartLoc();
-  } else if (auto *P = anchor.dyn_cast<Pattern *>()) {
+  } else if (auto *P = dyn_cast<Pattern *>(anchor)) {
     return P->getLoc();
-  } else if (auto *C = anchor.dyn_cast<StmtConditionElement *>()) {
+  } else if (auto *C = dyn_cast<StmtConditionElement *>(anchor)) {
     return C->getStartLoc();
   } else {
     auto *I = cast<CaseLabelItem *>(anchor);
@@ -5321,19 +5321,19 @@ ASTNode constraints::findAsyncNode(ClosureExpr *closure) {
 
 void constraints::dumpAnchor(ASTNode anchor, SourceManager *SM,
                              raw_ostream &out) {
-  if (auto *expr = anchor.dyn_cast<Expr *>()) {
+  if (auto *expr = dyn_cast_if_present<Expr *>(anchor)) {
     out << Expr::getKindName(expr->getKind());
     if (SM) {
       out << '@';
       expr->getLoc().print(out, *SM);
     }
-  } else if (auto *pattern = anchor.dyn_cast<Pattern *>()) {
+  } else if (auto *pattern = dyn_cast_if_present<Pattern *>(anchor)) {
     out << Pattern::getKindName(pattern->getKind()) << "Pattern";
     if (SM) {
       out << '@';
       pattern->getLoc().print(out, *SM);
     }
-  } else if (auto *decl = anchor.dyn_cast<Decl *>()) {
+  } else if (auto *decl = dyn_cast_if_present<Decl *>(anchor)) {
     if (auto *VD = dyn_cast<ValueDecl>(decl)) {
       VD->dumpRef(out);
     } else {

@@ -114,7 +114,7 @@ getScopeAttrs(ArrayRef<TypeRepr *> reprs) {
     repr->findIf([&](TypeRepr *nested) {
       if (auto *attributed = dyn_cast<AttributedTypeRepr>(nested))
         for (auto attr : attributed->getAttrs())
-          if (auto *typeAttr = attr.dyn_cast<TypeAttribute *>();
+          if (auto *typeAttr = dyn_cast_if_present<TypeAttribute *>(attr);
               isa_and_nonnull<ScopedTypeAttr, AccessScopeTypeAttr>(typeAttr))
             attrs.push_back(typeAttr);
       return false;

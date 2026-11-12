@@ -522,9 +522,9 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
       MED->forEachExpandedNode([&](ASTNode expandedNode) {
         if (alreadyFailed) return;
 
-        if (auto *expr = expandedNode.dyn_cast<Expr *>()) {
+        if (auto *expr = dyn_cast<Expr *>(expandedNode)) {
           alreadyFailed = doIt(expr) == nullptr;
-        } else if (auto *stmt = expandedNode.dyn_cast<Stmt *>()) {
+        } else if (auto *stmt = dyn_cast<Stmt *>(expandedNode)) {
           alreadyFailed = doIt(stmt) == nullptr;
         } else {
           auto decl = cast<Decl *>(expandedNode);
@@ -1957,7 +1957,7 @@ Stmt *Traversal::visitOpaqueStmt(OpaqueStmt *OS) {
 
 Stmt *Traversal::visitBraceStmt(BraceStmt *BS) {
   for (auto &Elem : BS->getElements()) {
-    if (auto *SubExpr = Elem.dyn_cast<Expr*>()) {
+    if (auto *SubExpr = dyn_cast<Expr *>(Elem)) {
       if (Expr *E2 = doIt(SubExpr))
         Elem = E2;
       else
@@ -1965,7 +1965,7 @@ Stmt *Traversal::visitBraceStmt(BraceStmt *BS) {
       continue;
     }
 
-    if (auto *S = Elem.dyn_cast<Stmt*>()) {
+    if (auto *S = dyn_cast<Stmt *>(Elem)) {
       if (Stmt *S2 = doIt(S))
         Elem = S2;
       else
@@ -2322,7 +2322,7 @@ bool Traversal::visitErrorTypeRepr(ErrorTypeRepr *T) {
 bool Traversal::visitAttributedTypeRepr(AttributedTypeRepr *T) {
   if (Walker.shouldWalkIntoCustomAttrs()) {
     for (auto attr : T->getAttrs()) {
-      auto *CA = attr.dyn_cast<CustomAttr *>();
+      auto *CA = dyn_cast<CustomAttr *>(attr);
       if (!CA)
         continue;
       if (visitCustomAttr(CA))

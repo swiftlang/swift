@@ -1188,7 +1188,7 @@ SILInlineCloner::getOrCreateInlineScope(const SILDebugScope *CalleeScope) {
   auto InlinedAt =
       getOrCreateInlineScope(CalleeScope->InlinedCallSite);
 
-  auto *ParentFunction = CalleeScope->Parent.dyn_cast<SILFunction *>();
+  auto *ParentFunction = dyn_cast<SILFunction *>(CalleeScope->Parent);
   if (ParentFunction)
     ParentFunction = remapParentFunction(
         FuncBuilder, M, ParentFunction, SubsMap,
@@ -1196,7 +1196,7 @@ SILInlineCloner::getOrCreateInlineScope(const SILDebugScope *CalleeScope) {
                            ->getInvocationGenericSignature(),
         ForInlining);
 
-  auto *ParentScope = CalleeScope->Parent.dyn_cast<const SILDebugScope *>();
+  auto *ParentScope = dyn_cast<const SILDebugScope *>(CalleeScope->Parent);
   auto *InlinedScope = new (M) SILDebugScope(
       CalleeScope->Loc, ParentFunction,
       ParentScope ? getOrCreateInlineScope(ParentScope) : nullptr, InlinedAt);

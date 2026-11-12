@@ -157,7 +157,7 @@ SourceLoc TypeRepr::findAttrLoc(TypeAttrKind kind) const {
   auto typeRepr = this;
   while (auto attrTypeRepr = dyn_cast<AttributedTypeRepr>(typeRepr)) {
     for (auto attr : attrTypeRepr->getAttrs()) {
-      if (auto typeAttr = attr.dyn_cast<TypeAttribute*>())
+      if (auto typeAttr = dyn_cast<TypeAttribute *>(attr))
         if (typeAttr->getKind() == kind) {
           auto startLoc = typeAttr->getStartLoc();
           if (startLoc.isValid())
@@ -177,7 +177,7 @@ CustomAttr *TypeRepr::findCustomAttr() const {
   auto typeRepr = this;
   while (auto attrTypeRepr = dyn_cast<AttributedTypeRepr>(typeRepr)) {
     for (auto attr : attrTypeRepr->getAttrs()) {
-      if (auto typeAttr = attr.dyn_cast<CustomAttr*>())
+      if (auto typeAttr = dyn_cast<CustomAttr *>(attr))
         return typeAttr;
     }
 
@@ -256,7 +256,7 @@ void DeclRefTypeRepr::overwriteNameRef(DeclNameRef newId) {
 bool DeclRefTypeRepr::isBound() const { return isa<TypeDecl *>(NameOrDecl); }
 
 TypeDecl *DeclRefTypeRepr::getBoundDecl() const {
-  return NameOrDecl.dyn_cast<TypeDecl *>();
+  return dyn_cast_if_present<TypeDecl *>(NameOrDecl);
 }
 
 DeclContext *DeclRefTypeRepr::getDeclContext() const {
@@ -374,7 +374,7 @@ AttributedTypeRepr *AttributedTypeRepr::create(const ASTContext &C,
 
 TypeAttribute *AttributedTypeRepr::get(TypeAttrKind kind) const {
   for (auto attr : getAttrs()) {
-    auto typeAttr = attr.dyn_cast<TypeAttribute*>();
+    auto typeAttr = dyn_cast<TypeAttribute *>(attr);
     if (typeAttr && typeAttr->getKind() == kind)
       return typeAttr;
   }
@@ -383,7 +383,7 @@ TypeAttribute *AttributedTypeRepr::get(TypeAttrKind kind) const {
 
 ReferenceOwnership AttributedTypeRepr::getSILOwnership() const {
   for (auto attr : getAttrs()) {
-    auto typeAttr = attr.dyn_cast<TypeAttribute*>();
+    auto typeAttr = dyn_cast<TypeAttribute *>(attr);
     if (!typeAttr) continue;
     switch (typeAttr->getKind()) {
 #define REF_STORAGE(Name, name, ...)                                           \
@@ -414,7 +414,7 @@ void AttributedTypeRepr::printAttrs(llvm::raw_ostream &OS) const {
 void AttributedTypeRepr::printAttrs(ASTPrinter &Printer,
                                     const PrintOptions &Options) const {
   for (auto attr : getAttrs()) {
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       Printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
       Printer << "@";
       customAttr->getTypeRepr()->print(Printer, Options, std::nullopt);

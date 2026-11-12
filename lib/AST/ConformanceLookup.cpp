@@ -285,7 +285,7 @@ using EitherFunctionType =
 static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
   FunctionTypeRepresentation representation;
 
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     if (silFnTy->isSendable())
       return true;
 
@@ -320,7 +320,7 @@ static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Copyable.
 static bool isCopyableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto fnTy = eitherFnTy.dyn_cast<const AnyFunctionType *>())
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
     return !fnTy->isNoncopyable();
 
   return !cast<const SILFunctionType *>(eitherFnTy)->isNoncopyable();
@@ -328,7 +328,7 @@ static bool isCopyableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Deinitable.
 static bool isDeinitableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto fnTy = eitherFnTy.dyn_cast<const AnyFunctionType *>())
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
     return !fnTy->isNondeinitable();
 
   return !cast<const SILFunctionType *>(eitherFnTy)->isNondeinitable();
@@ -336,7 +336,7 @@ static bool isDeinitableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Escapable.
 static bool isEscapableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     return !silFnTy->isNoEscape();
   }
 
@@ -354,7 +354,7 @@ static bool isBitwiseCopyableFunctionType(EitherFunctionType eitherFnTy) {
     return false;
 
   SILFunctionTypeRepresentation representation;
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     representation = silFnTy->getRepresentation();
   } else {
     auto fnTy = cast<const AnyFunctionType *>(eitherFnTy);

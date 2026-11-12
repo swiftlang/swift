@@ -129,7 +129,7 @@ public:
     }
 
     ProtocolDecl *getProtocol() const {
-      if (auto *proto = protocolOrConformance.dyn_cast<ProtocolDecl*>()) {
+      if (auto *proto = dyn_cast<ProtocolDecl *>(protocolOrConformance)) {
         return proto;
       }
       return cast<ProtocolConformance *>(protocolOrConformance)->getProtocol();

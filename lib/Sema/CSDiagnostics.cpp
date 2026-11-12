@@ -3849,7 +3849,7 @@ void MissingCallFailure::tryComputedPropertyFixIts() const {
 
   if (auto TLCD = dyn_cast<TopLevelCodeDecl>(getDC())) {
     if (TLCD->getBody()->isImplicit()) {
-      if (auto decl = TLCD->getBody()->getFirstElement().dyn_cast<Decl *>()) {
+      if (auto decl = dyn_cast<Decl *>(TLCD->getBody()->getFirstElement())) {
         if (auto binding = dyn_cast<PatternBindingDecl>(decl)) {
           PBD = binding;
         }
@@ -7382,7 +7382,7 @@ void MissingGenericArgumentsFailure::emitGenericSignatureNote(
     return (type == params.end()) ? Type() : type->second;
   };
 
-  auto baseType = anchor.dyn_cast<TypeRepr *>();
+  auto baseType = dyn_cast<TypeRepr *>(anchor);
   if (!baseType)
     return;
 
@@ -7482,7 +7482,7 @@ bool MissingGenericArgumentsFailure::findArgumentLocations(
 }
 
 SourceLoc SkipUnhandledConstructInResultBuilderFailure::getLoc() const {
-  if (auto stmt = unhandled.dyn_cast<Stmt *>())
+  if (auto stmt = dyn_cast<Stmt *>(unhandled))
     return stmt->getStartLoc();
 
   return cast<Decl *>(unhandled)->getLoc();
@@ -7571,13 +7571,13 @@ bool SkipUnhandledConstructInResultBuilderFailure::diagnoseStorage(
 void SkipUnhandledConstructInResultBuilderFailure::diagnosePrimary(
     bool asNote) {
 
-  if (auto *decl = unhandled.dyn_cast<Decl *>()) {
+  if (auto *decl = dyn_cast<Decl *>(unhandled)) {
     auto *PB = dyn_cast<PatternBindingDecl>(decl);
     if (PB && diagnosePatternBinding(PB))
       return;
   }
 
-  if (auto stmt = unhandled.dyn_cast<Stmt *>()) {
+  if (auto stmt = dyn_cast<Stmt *>(unhandled)) {
     emitDiagnostic(asNote ? diag::note_result_builder_control_flow
                           : diag::result_builder_control_flow,
                    builder->getName());
@@ -7652,7 +7652,7 @@ bool SkipUnhandledConstructInResultBuilderFailure::diagnoseAsError() {
   // Following errors are already diagnosed:
   //  - brace statement - error related to absence of appropriate buildBlock
   //  - switch/case statements - empty body
-  if (auto *stmt = unhandled.dyn_cast<Stmt *>()) {
+  if (auto *stmt = dyn_cast<Stmt *>(unhandled)) {
     if (isa<BraceStmt>(stmt))
       return true;
 
@@ -9949,8 +9949,8 @@ bool CheckedCastToUnrelatedFailure::diagnoseAsError() {
 }
 
 bool InvalidWeakAttributeUse::diagnoseAsError() {
-  auto *pattern =
-      dyn_cast_or_null<NamedPattern>(getAnchor().dyn_cast<Pattern *>());
+  auto *pattern = dyn_cast_or_null<NamedPattern>(
+      dyn_cast_if_present<Pattern *>(getAnchor()));
   if (!pattern)
     return false;
 

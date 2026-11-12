@@ -612,7 +612,7 @@ extractTypePropertyInfo(VarDecl *propertyDecl) {
   if (auto accessorDecl = propertyDecl->getAccessor(AccessorKind::Get)) {
     if (auto body = accessorDecl->getTypecheckedBody()) {
       auto node = body->getFirstElement();
-      if (auto *stmt = node.dyn_cast<Stmt *>()) {
+      if (auto *stmt = dyn_cast<Stmt *>(node)) {
         if (stmt->getKind() == StmtKind::Return) {
           return {
               propertyDecl,
@@ -669,7 +669,7 @@ ConstValueTypeInfo ConstantValueInfoRequest::evaluate(
     const {
 
   auto shouldExtract = [&](DeclContext *decl) {
-    if (auto SF = extractionScope.dyn_cast<const SourceFile *>())
+    if (auto SF = dyn_cast<const SourceFile *>(extractionScope))
       return decl->getOutermostParentSourceFile() == SF;
     return decl->getParentModule() == cast<ModuleDecl *>(extractionScope);
   };
@@ -1134,7 +1134,7 @@ void writeEnumCases(
 
 std::optional<std::shared_ptr<CompileTimeValue>>
 getResultBuilderElementFromASTNode(const ASTNode node) {
-  if (auto *D = node.dyn_cast<Decl *>()) {
+  if (auto *D = dyn_cast<Decl *>(node)) {
     if (auto *patternBinding = dyn_cast<PatternBindingDecl>(D)) {
       if (auto originalInit = patternBinding->getOriginalInit(0)) {
         return extractCompileTimeValue(
@@ -1227,7 +1227,7 @@ getResultBuilderMembersFromBraceStmt(BraceStmt *braceStmt,
       ResultBuilderMembers.push_back(
           std::make_shared<BuilderValue::SingleMember>(
               resultBuilderElement.value()));
-    } else if (auto *stmt = elem.dyn_cast<Stmt *>()) {
+    } else if (auto *stmt = dyn_cast<Stmt *>(elem)) {
       if (auto *ifStmt = dyn_cast<IfStmt>(stmt)) {
         ResultBuilderMembers.push_back(
             std::make_shared<BuilderValue::ConditionalMember>(
@@ -1235,7 +1235,7 @@ getResultBuilderMembersFromBraceStmt(BraceStmt *braceStmt,
       } else if (auto *doStmt = dyn_cast<DoStmt>(stmt)) {
         if (auto body = doStmt->getBody()) {
           for (auto elem : body->getElements()) {
-            if (auto *stmt = elem.dyn_cast<Stmt *>()) {
+            if (auto *stmt = dyn_cast<Stmt *>(elem)) {
               if (auto *forEachStmt = dyn_cast<ForEachStmt>(stmt)) {
                 ResultBuilderMembers.push_back(
                     std::make_shared<BuilderValue::ArrayMember>(

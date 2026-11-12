@@ -714,7 +714,7 @@ static Expr *synthesizeCallerSideDefault(const ParamDecl *param,
         createDefaultArgumentSourceFile(text, loc, defaultExpr, dc);
     auto topLevelItems = defaultArgSourceFile->getTopLevelItems();
     for (auto item : topLevelItems) {
-      if (auto *expr = item.dyn_cast<Expr *>())
+      if (auto *expr = dyn_cast<Expr *>(item))
         if (auto *callerSideMacroExpansionExpr =
                 dyn_cast<MacroExpansionExpr>(expr)) {
           callerSideMacroExpansionExpr->setImplicit();

@@ -585,7 +585,7 @@ public:
     State *getState() {
       ASSERT(!isa<VarDecl *>(stateOrAlias) &&
              "must get state from original AddressableBuffer");
-      return stateOrAlias.dyn_cast<State*>();
+      return dyn_cast_if_present<State *>(stateOrAlias);
     }
     
     ~AddressableBuffer();

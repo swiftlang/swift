@@ -368,7 +368,7 @@ SwiftLookupTable::resolveContext(StringRef unresolvedName) {
                      std::make_pair(ContextKind::TranslationUnit, StringRef()));
     bool entryFound = false;
     for (auto entry : entries) {
-      if (auto decl = entry.dyn_cast<clang::NamedDecl *>()) {
+      if (auto decl = dyn_cast<clang::NamedDecl *>(entry)) {
         if (isa<clang::TagDecl>(decl) ||
             isa<clang::ObjCInterfaceDecl>(decl) ||
             isa<clang::NamespaceDecl>(decl)) {
@@ -514,9 +514,9 @@ bool SwiftLookupTable::addLocalEntry(
          SingleEntry newEntry,
          SmallVectorImpl<StoredSingleEntry> &entries) {
   // Check whether this entry matches any existing entry.
-  auto decl = newEntry.dyn_cast<clang::NamedDecl *>();
-  auto macro = newEntry.dyn_cast<clang::MacroInfo *>();
-  auto moduleMacro = newEntry.dyn_cast<clang::ModuleMacro *>();
+  auto decl = dyn_cast<clang::NamedDecl *>(newEntry);
+  auto macro = dyn_cast<clang::MacroInfo *>(newEntry);
+  auto moduleMacro = dyn_cast<clang::ModuleMacro *>(newEntry);
   const clang::Decl *canonicalDecl = decl ? decl->getCanonicalDecl() : nullptr;
 
   int64_t declComparisons = 0;
@@ -613,11 +613,11 @@ void SwiftLookupTable::addEntry(DeclName name, SingleEntry newEntry,
     }
 
      // This is a new context for this name. Add it.
-    auto decl = newEntry.dyn_cast<clang::NamedDecl *>();
-    auto macro = newEntry.dyn_cast<clang::MacroInfo *>();
-    auto moduleMacro = newEntry.dyn_cast<clang::ModuleMacro *>();
+    auto decl = dyn_cast<clang::NamedDecl *>(newEntry);
+    auto macro = dyn_cast<clang::MacroInfo *>(newEntry);
+    auto moduleMacro = dyn_cast<clang::ModuleMacro *>(newEntry);
 
-     FullTableEntry entry;
+    FullTableEntry entry;
     entry.Context = context;
     if (decl)
       entry.DeclsOrMacros.emplace_back(decl);
@@ -1185,10 +1185,10 @@ namespace {
     StoredSingleEntry ids;
 
     // Construct a StoredSingleEntry with the ID(s) for `mappedEntry`.
-    if (auto *decl = mappedEntry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto *decl = dyn_cast<clang::NamedDecl *>(mappedEntry)) {
       ids = StoredSingleEntry::forSerializedDecl(
                                  astWriter.getDeclID(decl).getRawValue());
-    } else if (auto *macro = mappedEntry.dyn_cast<clang::MacroInfo *>()) {
+    } else if (auto *macro = dyn_cast<clang::MacroInfo *>(mappedEntry)) {
       ids = StoredSingleEntry::forSerializedMacro(
           astWriter.getMacroRef(macro, /*Name=*/nullptr));
     } else {

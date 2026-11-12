@@ -5017,7 +5017,7 @@ void ASTMangler::appendMacroExpansionContext(
   {
     auto parent = ASTNode::getFromOpaqueValue(generatedSourceInfo->astNode);
     if (auto expr =
-            cast_or_null<MacroExpansionExpr>(parent.dyn_cast<Expr *>())) {
+            cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(parent))) {
       outerExpansionLoc = expr->getLoc();
       baseName = expr->getMacroName().getBaseName();
       discriminator = expr->getDiscriminator();
@@ -5227,7 +5227,7 @@ struct CastInfo<To, const DeclOrEnclosingContext>
 } // end namespace llvm
 
 const DeclContext *DeclOrEnclosingContext::getEnclosingContext() const {
-  if (auto decl = dyn_cast<const Decl *>()) {
+  if (auto decl = llvm::dyn_cast<const Decl *>(*this)) {
     return decl->getDeclContext();
   }
 
@@ -5280,7 +5280,7 @@ std::string ASTMangler::mangleAttachedMacroExpansion(
     auto precheckedMangleContext =
         getPrecheckedLocalContextDiscriminator(Context, decl, name);
     if (auto mangleDecl = dyn_cast_or_null<ValueDecl>(
-            precheckedMangleContext.first.dyn_cast<const Decl *>())) {
+            dyn_cast<const Decl *>(precheckedMangleContext.first))) {
       appendContextOf(mangleDecl, nullBase);
     } else {
       appendContext(
