@@ -36,8 +36,13 @@ extension ASTGenVisitor {
       if let firstToken = firstArg.as(TokenSyntax.self), firstToken.rawTokenKind == .identifier, peekAvailabilityMacroName(firstToken.rawText) {
         //   @available(myFeature, *)
         isShorthand = true
-      } else if firstArg.is(PlatformVersionSyntax.self) {
+      } else if let platformVersion = firstArg.as(PlatformVersionSyntax.self),
+        platformVersion.version != nil || peekAvailabilityMacroName(platformVersion.platform.rawText)
+      {
         //   @available(myPlatform 2.7, *)
+        //   @available(myFeature, *)
+        // A platform with no version, as in `@available(myPlatform)`, starts the
+        // extended form unless it names an availability macro.
         isShorthand = true
       } else {
         isShorthand = false
@@ -155,7 +160,12 @@ extension ASTGenVisitor {
     let attrNameText = String(syntaxText: attrName)
 
     // The platfrom.
-    guard let platformToken = args.popFirst()?.argument.as(TokenSyntax.self) else {
+    let firstArgument = args.popFirst()?.argument
+    // A platform alone, as in `@available(macOS)`, is a platform with no version.
+    guard
+      let platformToken = firstArgument?.as(TokenSyntax.self)
+        ?? firstArgument?.as(PlatformVersionSyntax.self).flatMap({ $0.version == nil ? $0.platform : nil })
+    else {
       self.diagnose(.attrAvailabilityExpectedPlatform(attrNameText), at: range.start)
       return nil
     }

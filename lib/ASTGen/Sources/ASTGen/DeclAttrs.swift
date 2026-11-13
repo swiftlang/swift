@@ -971,7 +971,7 @@ extension ASTGenVisitor {
       name = self.generateWithLabeledExprListArguments(attribute: node) {
           args in
         if underscored {
-          self.generateConsumingSimpleStringLiteralAttrOption(args: &args)
+          self.generateConsumingSimpleStringLiteralAttrOption(args: &args, diagnoseMissingIn: node)
         } else {
            self.generateConsumingPlainIdentifierAttrOption(args: &args) {
              return $0.rawText.bridged
@@ -1828,6 +1828,15 @@ extension ASTGenVisitor {
       }
       isDefault = false
       name = sectionName
+    } else if node.arguments != nil {
+      // `@_section()`, with an argument list that has no argument.
+      if !node.hasError {
+        self.diagnose(
+          .attrExpectedStringLiteral(node.attributeName.trimmedDescription),
+          at: node.attributeName
+        )
+      }
+      return nil
     } else {
       self.diagnoseExpectedAttributeArguments(node)
       return nil
@@ -2856,7 +2865,9 @@ extension ASTGenVisitor {
   ///   @semantics("semantics_name")
   func generateSemanticsAttr(attribute node: AttributeSyntax) -> BridgedSemanticsAttr? {
     self.generateWithLabeledExprListArguments(attribute: node) { args in
-      guard let value = self.generateConsumingSimpleStringLiteralAttrOption(args: &args) else {
+      guard
+        let value = self.generateConsumingSimpleStringLiteralAttrOption(args: &args, diagnoseMissingIn: node)
+      else {
         return nil
       }
 
@@ -2911,7 +2922,9 @@ extension ASTGenVisitor {
   ///   ```
   func generateTargetAttr(attribute node: AttributeSyntax) -> BridgedTargetAttr? {
     self.generateWithLabeledExprListArguments(attribute: node) { args in
-      guard let value = self.generateConsumingSimpleStringLiteralAttrOption(args: &args) else {
+      guard
+        let value = self.generateConsumingSimpleStringLiteralAttrOption(args: &args, diagnoseMissingIn: node)
+      else {
         return nil
       }
 
@@ -2931,7 +2944,12 @@ extension ASTGenVisitor {
   func generateSILGenNameAttr(attribute node: AttributeSyntax) -> BridgedSILGenNameAttr? {
     return self.generateWithLabeledExprListArguments(attribute: node) { args in
       guard let arg = args.popFirst() else {
-        // TODO: Diagnose.
+        if !node.hasError {
+          self.diagnose(
+            .attrExpectedStringLiteral(node.attributeName.trimmedDescription),
+            at: node.attributeName
+          )
+        }
         return nil
       }
 
@@ -3727,10 +3745,13 @@ extension ASTGenVisitor {
   func generateConsumingAttrOption<R>(
     args: inout Slice<LabeledExprListSyntax>,
     label: SyntaxText?,
+    diagnoseMissing: (() -> Void)? = nil,
     _ valueGeneratorFunction: (ExprSyntax) -> R?
   ) -> R? {
     guard let arg = args.first else {
-      // TODO: Diagnose.
+      if let diagnoseMissing {
+        diagnoseMissing()
+      }
       return nil
     }
     guard arg.label?.rawText == label else {
@@ -3761,9 +3782,21 @@ extension ASTGenVisitor {
   func generateConsumingSimpleStringLiteralAttrOption(
     args: inout Slice<LabeledExprListSyntax>,
     label: SyntaxText? = nil,
-    attributeName: String? = nil
+    attributeName: String? = nil,
+    diagnoseMissingIn attribute: AttributeSyntax? = nil
   ) -> BridgedStringRef? {
-    return self.generateConsumingAttrOption(args: &args, label: label) {
+    // An argument list with no argument at all, as in `@_cdecl()`.
+    let diagnoseMissing: (() -> Void)? = attribute.flatMap { attribute in
+      guard !attribute.hasError else { return nil }
+      return {
+        self.diagnose(
+          .attrExpectedStringLiteral(attribute.attributeName.trimmedDescription),
+          at: attribute.attributeName
+        )
+      }
+    }
+    let attributeName = attributeName ?? attribute?.attributeName.trimmedDescription
+    return self.generateConsumingAttrOption(args: &args, label: label, diagnoseMissing: diagnoseMissing) {
       self.generateStringLiteralTextIfNotInterpolated(expr: $0, attributeName: attributeName)
     }
   }
