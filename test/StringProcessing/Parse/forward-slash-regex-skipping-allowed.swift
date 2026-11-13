@@ -14,8 +14,9 @@
 // CPARSER-NOT: {{"Parse.NumFunctionsParsed" [^0]}}
 //
 // ASTGen builds the bodies that contain a regex literal even when asked to skip
-// them, since whether a `/` starts one depends on what follows.
-// ASTGEN-NOT: {{"Parse.NumFunctionsParsed" -}}
+// them, since whether a `/` starts one depends on what follows. That is `a`,
+// `b` and `c` below; every other body must still be skipped.
+// ASTGEN-NOT: {{"Parse.NumFunctionsParsed" ([4-9]|[1-9][0-9])}}
 
 // Ensures there is a parse error
 var : Int // expected-error{{expected pattern}}
