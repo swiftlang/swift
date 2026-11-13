@@ -5452,6 +5452,12 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
         selfType, protocolType->getDecl());
     assert(witnessMethodConformance &&
            "found witness_method without matching conformance");
+
+    // The lookup above used contextual types so that conditional requirements
+    // could be checked. Store the conformance in terms of interface types,
+    // like the rest of the function type and like SILGen does.
+    witnessMethodConformance =
+        witnessMethodConformance.mapConformanceOutOfEnvironment();
   }
 
   if (shouldStoreClangType(representation) && !clangFnType) {
