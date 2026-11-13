@@ -134,7 +134,7 @@ extension ASTGenVisitor {
       // Without the feature, the C++ parser does not take 'inout' as a binding
       // specifier in a pattern; it fails parsing the rest as a type.
       if !self.ctx.langOpts.hasFeature(.ReferenceBindings) {
-        self.diagnose(.attr_only_on_parameters("inout"), at: node.bindingSpecifier)
+        self.diagnose(.attrOnlyOnParameters("inout"), at: node.bindingSpecifier)
       }
     case "borrowing", "_borrowing":
       // `borrowing` in a pattern is deprecated spelling for `let`, but it still
@@ -142,12 +142,12 @@ extension ASTGenVisitor {
       // a binding name.
       introducer = .borrowing
       self.diagnose(
-        .borrowing_syntax_change,
+        .borrowingSyntaxChange,
         at: node.bindingSpecifier,
         fixIts: [.init(replace: self.generateCharSourceRange(node.bindingSpecifier), with: "let")]
       )
       if !node.pattern.is(IdentifierPatternSyntax.self) {
-        self.diagnose(.borrowing_subpattern_unsupported, at: node.pattern)
+        self.diagnose(.borrowingSubpatternUnsupported, at: node.pattern)
       }
     default: introducer = .var
     }
@@ -205,13 +205,13 @@ extension ASTGenVisitor {
         case .var: 2
         }
       if self.ctx.langOpts.hasFeature(.ReferenceBindings) {
-        self.diagnose(.var_pattern_in_var_inout(index), at: node.bindingSpecifier)
+        self.diagnose(.varPatternInVarInout(index), at: node.bindingSpecifier)
       } else {
-        self.diagnose(.var_pattern_in_var(index), at: node.bindingSpecifier)
+        self.diagnose(.varPatternInVar(index), at: node.bindingSpecifier)
       }
     }
     if introducer == .let, isImplicitlyImmutable {
-      self.diagnose(.let_pattern_in_immutable_context, at: node.bindingSpecifier)
+      self.diagnose(.letPatternInImmutableContext, at: node.bindingSpecifier)
     }
   }
 

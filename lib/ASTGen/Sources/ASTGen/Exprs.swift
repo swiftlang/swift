@@ -212,7 +212,7 @@ extension ASTGenVisitor {
     // 'try' must precede 'await'.
     if let tryExpr = node.expression.as(TryExprSyntax.self) {
       self.diagnose(
-        .await_before_try,
+        .awaitBeforeTry,
         at: node.awaitKeyword,
         fixIts: [
           self.tidyRemovalFixIt(node.awaitKeyword),
@@ -456,7 +456,7 @@ extension ASTGenVisitor {
     // The temporary `_move` spelling is accepted with a warning.
     if node.consumeKeyword.rawText == "_move" {
       self.diagnose(
-        .move_consume_final_spelling,
+        .moveConsumeFinalSpelling,
         at: node.expression,
         fixIts: [.init(replace: self.generateCharSourceRange(node.consumeKeyword), with: "consume")]
       )
@@ -508,7 +508,7 @@ extension ASTGenVisitor {
       byteLength: 1
     )
     self.diagnose(
-      .escaped_parameter_name(text),
+      .escapedParameterName(text),
       at: label,
       fixIts: [.init(remove: openTick), .init(remove: closeTick)]
     )
@@ -600,8 +600,8 @@ extension ASTGenVisitor {
     guard newlines > 1 else {
       return
     }
-    self.diagnose(.trailing_closure_after_newlines, at: closure.leftBrace)
-    self.diagnose(.trailing_closure_callee_here, at: node.calledExpression)
+    self.diagnose(.trailingClosureAfterNewlines, at: closure.leftBrace)
+    self.diagnose(.trailingClosureCalleeHere, at: node.calledExpression)
 
     // A closure that uses only anonymous parameters would more likely be a
     // `do` statement.
@@ -609,7 +609,7 @@ extension ASTGenVisitor {
       $0.rawTokenKind == .dollarIdentifier
     }) {
       self.diagnose(
-        .brace_stmt_suggest_do,
+        .braceStmtSuggestDo,
         at: closure.leftBrace,
         fixIts: [
           .init(replace: CharSourceRange(start: self.generateSourceLoc(closure.leftBrace), byteLength: 0), with: "do ")
@@ -750,7 +750,7 @@ extension ASTGenVisitor {
     if idx < params.size, params.get(idx).hasName {
       let paramName = String(bridged: params.get(idx).nameStr)
       self.diagnose(
-        .anon_closure_arg_in_closure_with_args_typo(paramName),
+        .anonClosureArgInClosureWithArgsTypo(paramName),
         at: token,
         fixIts: [.init(replace: self.generateCharSourceRange(token), with: paramName)]
       )
@@ -762,7 +762,7 @@ extension ASTGenVisitor {
       ).asExpr
     }
 
-    self.diagnose(.anon_closure_arg_in_closure_with_args, at: token)
+    self.diagnose(.anonClosureArgInClosureWithArgs, at: token)
     return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(token)).asExpr
   }
 
@@ -1768,7 +1768,7 @@ extension ASTGenVisitor {
     // The legacy directive opens a '#sourceLocation' environment as well.
     self.inPoundSourceLocationEnvironment = true
     self.diagnose(
-      .line_directive_style_deprecated,
+      .lineDirectiveStyleDeprecated,
       at: node.pound,
       fixIts: [.init(replace: self.generateCharSourceRange(node.pound), with: "#sourceLocation")]
     )

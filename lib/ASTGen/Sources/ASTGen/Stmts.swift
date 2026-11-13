@@ -129,7 +129,7 @@ extension ASTGenVisitor {
       }
       let start = label.positionAfterSkippingLeadingTrivia
       self.diagnose(
-        .unexpected_label_yield,
+        .unexpectedLabelYield,
         at: label,
         fixIts: [
           .init(
@@ -262,7 +262,7 @@ extension ASTGenVisitor {
     if node.leftParen == nil {
       // The C++ parser points at the token after `#_hasSymbol`.
       self.diagnose(
-        .has_symbol_expected_lparen,
+        .hasSymbolExpectedLparen,
         at: node.macroName.nextToken(viewMode: .sourceAccurate) ?? node.macroName
       )
     }
@@ -272,14 +272,14 @@ extension ASTGenVisitor {
     if let arg = args.popFirst() {
       symbol = self.generate(expr: arg.expression)
       if let label = arg.label {
-        self.diagnose(.has_symbol_expected_rparen, at: label)
+        self.diagnose(.hasSymbolExpectedRparen, at: label)
       } else if let extra = args.first {
-        self.diagnose(.has_symbol_expected_rparen, at: extra)
+        self.diagnose(.hasSymbolExpectedRparen, at: extra)
       }
     } else {
       symbol = nil
       if node.leftParen != nil {
-        self.diagnose(.has_symbol_expected_expr, at: node.rightParen ?? node.macroName)
+        self.diagnose(.hasSymbolExpectedExpr, at: node.rightParen ?? node.macroName)
       }
     }
     return .createHasSymbol(
@@ -364,7 +364,7 @@ extension ASTGenVisitor {
           // Not a valid unwrap condition, e.g. `if let foo.bar { }` or
           // `if let (a, b) { }`.
           self.diagnose(
-            .conditional_var_valid_identifiers_only,
+            .conditionalVarValidIdentifiersOnly,
             at: node.pattern,
             fixIts: [
               .init(
@@ -530,7 +530,7 @@ extension ASTGenVisitor {
       // A 'throws' clause is only meaningful with a 'catch' to type. The C++
       // parser reports this and drops the clause, keeping a plain DoStmt.
       if let throwsClause = node.throwsClause {
-        self.diagnose(.do_throws_without_catch, at: throwsClause.throwsSpecifier)
+        self.diagnose(.doThrowsWithoutCatch, at: throwsClause.throwsSpecifier)
       }
       return BridgedDoStmt.createParsed(
         self.ctx,
@@ -577,7 +577,7 @@ extension ASTGenVisitor {
   func generate(guardStmt node: GuardStmtSyntax, labelInfo: BridgedLabeledStmtInfo = nil) -> BridgedGuardStmt {
     // See `generate(repeatStmt:)`.
     if node.conditions.firstToken(viewMode: .sourceAccurate)?.rawTokenKind == .leftBrace {
-      self.diagnose(.missing_condition_after_guard, at: node.guardKeyword)
+      self.diagnose(.missingConditionAfterGuard, at: node.guardKeyword)
     }
     return .createParsed(
       self.ctx,
@@ -660,7 +660,7 @@ extension ASTGenVisitor {
       return self.generate(forStmt: node, labelInfo: labelInfo).asStmt
     case .guardStmt(let node):
       // Labels are only valid on loops, 'if', 'switch' and 'do'.
-      self.diagnose(.invalid_label_on_stmt, at: labelNode)
+      self.diagnose(.invalidLabelOnStmt, at: labelNode)
       return self.generate(guardStmt: node, labelInfo: nil).asStmt
     case .repeatStmt(let node):
       return self.generate(repeatStmt: node, labelInfo: labelInfo).asStmt
@@ -671,7 +671,7 @@ extension ASTGenVisitor {
     }
 
     // 'return', 'throw', 'defer', 'then' and the like cannot be labeled.
-    self.diagnose(.invalid_label_on_stmt, at: labelNode)
+    self.diagnose(.invalidLabelOnStmt, at: labelNode)
     return self.generate(stmt: node.statement)
   }
 
@@ -679,7 +679,7 @@ extension ASTGenVisitor {
     // A condition cannot start with a brace: swift-syntax reads `{ true }()` as a
     // call of a closure, but to the C++ parser the brace begins no condition.
     if node.condition.firstToken(viewMode: .sourceAccurate)?.rawTokenKind == .leftBrace {
-      self.diagnose(.missing_condition_after_while, at: node.whileKeyword)
+      self.diagnose(.missingConditionAfterWhile, at: node.whileKeyword)
     }
     return .createParsed(
       self.ctx,
@@ -715,12 +715,12 @@ extension ASTGenVisitor {
       return
     }
     self.diagnose(diagnostic, at: expression)
-    self.diagnose(.indent_expression_to_silence, at: expression)
+    self.diagnose(.indentExpressionToSilence, at: expression)
   }
 
   func generate(returnStmt node: ReturnStmtSyntax) -> BridgedReturnStmt {
     self.diagnoseUnindentedExpression(
-      after: node.returnKeyword, node.expression, .unindented_code_after_return)
+      after: node.returnKeyword, node.expression, .unindentedCodeAfterReturn)
     return .createParsed(
       self.ctx,
       loc: self.generateSourceLoc(node.returnKeyword),
@@ -730,7 +730,7 @@ extension ASTGenVisitor {
 
   func generate(thenStmt node: ThenStmtSyntax) -> BridgedThenStmt {
     self.diagnoseUnindentedExpression(
-      after: node.thenKeyword, node.expression, .unindented_code_after_then)
+      after: node.thenKeyword, node.expression, .unindentedCodeAfterThen)
     return .createParsed(
       self.ctx,
       thenLoc: self.generateSourceLoc(node.thenKeyword),
@@ -759,10 +759,10 @@ extension ASTGenVisitor {
       if name == "unknown" {
         unknownAttrLoc = self.generateSourceLoc(attribute.atSign)
         if let leftParen = attribute.leftParen {
-          self.diagnose(.unexpected_lparen_in_attribute("unknown"), at: leftParen)
+          self.diagnose(.unexpectedLparenInAttribute("unknown"), at: leftParen)
         }
       } else {
-        self.diagnose(.unknown_attr_name(name), at: attribute.attributeName)
+        self.diagnose(.unknownAttrName(name), at: attribute.attributeName)
       }
     }
     let introducerLoc: SourceLoc
@@ -796,7 +796,7 @@ extension ASTGenVisitor {
         (isDefault, afterColon) = (true, label.colon.endPositionBeforeTrailingTrivia)
       }
       self.diagnose(
-        .case_stmt_without_body(isDefault),
+        .caseStmtWithoutBody(isDefault),
         at: introducerLoc,
         fixIts: [
           .init(
@@ -866,7 +866,7 @@ extension ASTGenVisitor {
         case .case(let label): introducer = label.caseKeyword
         case .default(let label): introducer = label.defaultKeyword
         }
-        self.diagnose(.case_after_default, at: introducer)
+        self.diagnose(.caseAfterDefault, at: introducer)
       }
       if case .default = caseNode.label {
         hasDefault = true
@@ -987,10 +987,10 @@ extension ASTGenVisitor {
     for pattern in patterns.dropFirst() {
       let repeated = pattern.boundVariables
       for variable in repeated where !first.contains(where: { $0.text == variable.text }) {
-        self.diagnose(.extra_var_in_multiple_pattern_list(self.generateIdentifier(variable)), at: variable)
+        self.diagnose(.extraVarInMultiplePatternList(self.generateIdentifier(variable)), at: variable)
       }
       for variable in first where !repeated.contains(where: { $0.text == variable.text }) {
-        self.diagnose(.extra_var_in_multiple_pattern_list(self.generateIdentifier(variable)), at: variable)
+        self.diagnose(.extraVarInMultiplePatternList(self.generateIdentifier(variable)), at: variable)
       }
     }
   }

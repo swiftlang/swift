@@ -155,13 +155,13 @@ extension ASTGenVisitor {
           continue
         }
         self.diagnose(
-          .parameter_specifier_as_attr_disallowed(name.text)
+          .parameterSpecifierAsAttrDisallowed(name.text)
             .warnUntilLanguageMode(6),
           at: name
         )
         if name.keywordKind == .isolated && hasIsolated || name.keywordKind == .sending && hasSending {
           self.diagnose(
-            .parameter_specifier_repeated,
+            .parameterSpecifierRepeated,
             at: name,
             fixIts: [self.tidyRemovalFixIt(name)]
           )
@@ -220,7 +220,7 @@ extension ASTGenVisitor {
         || (firstName.text == "inout" && self.ctx.langOpts.hasFeature(.ReferenceBindings))
     {
       self.diagnose(
-        .parameter_let_var_as_attr(firstName.text),
+        .parameterLetVarAsAttr(firstName.text),
         at: firstName,
         fixIts: [.init(replace: self.generateCharSourceRange(firstName), with: "`\(firstName.text)`")]
       )
@@ -248,7 +248,7 @@ extension ASTGenVisitor {
       // keeping the parameter name; leaving the argument label in place produces
       // a closure parameter with an API name, which Sema asserts against.
       self.diagnose(
-        .parameter_operator_keyword_argument(keywordArgumentlessContext!.rawValue),
+        .parameterOperatorKeywordArgument(keywordArgumentlessContext!.rawValue),
         at: argNameNode,
         fixIts: [
           .init(
@@ -272,7 +272,7 @@ extension ASTGenVisitor {
       // would have an argument label by default, complain.
       if argNameByDefault, self.generateIdentifier(argNameNode) != nil, argNameNode.text == paramNameNode.text {
         self.diagnose(
-          .parameter_extraneous_double_up(argName),
+          .parameterExtraneousDoubleUp(argName),
           at: argNameNode,
           fixIts: [
             .init(

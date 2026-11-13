@@ -58,7 +58,7 @@ extension ASTGenVisitor {
       // Only an enum can contain 'case' elements; the C++ parser builds no
       // declaration for one anywhere else.
       guard self.isDirectlyInEnumBody(node) else {
-        self.diagnose(.disallowed_enum_element, at: node.caseKeyword)
+        self.diagnose(.disallowedEnumElement, at: node.caseKeyword)
         return nil
       }
       return decl?.asDecl
@@ -127,7 +127,7 @@ extension ASTGenVisitor {
     // A where clause inside the angle brackets of a typealias's generic
     // parameter list is rejected, with a message that is about associated types.
     if let whereClause = node.genericParameterClause?.genericWhereClause {
-      self.diagnose(.associated_type_generic_parameter_list, at: whereClause.whereKeyword)
+      self.diagnose(.associatedTypeGenericParameterList, at: whereClause.whereKeyword)
     }
 
     let decl = BridgedTypeAliasDecl.createParsed(
@@ -293,7 +293,7 @@ extension ASTGenVisitor {
     // decl at all, rather than one the verifier will reject.
     guard self.declContext.isProtocolContext else {
       self.diagnose(
-        .associatedtype_outside_protocol,
+        .associatedtypeOutsideProtocol,
         at: node.associatedtypeKeyword,
         fixIts: [
           .init(
@@ -347,7 +347,7 @@ extension ASTGenVisitor {
     // e.g. through parser recovery, is diagnosed and marked invalid so that the
     // type checker leaves it alone.
     if !self.declContext.isModuleScopeContext {
-      self.diagnose(.decl_inner_scope, at: node.extensionKeyword)
+      self.diagnose(.declInnerScope, at: node.extensionKeyword)
       decl.asDecl.setInvalid()
     }
 
@@ -413,7 +413,7 @@ extension ASTGenVisitor {
       if !ctx.langOpts.hasFeature(.LiteralExpressions),
         !rawValueNode.isValidEnumRawValueLiteral
       {
-        self.diagnose(.nonliteral_enum_case_raw_value, at: rawValueNode)
+        self.diagnose(.nonliteralEnumCaseRawValue, at: rawValueNode)
         rawValue = nil
       }
     }
@@ -423,17 +423,17 @@ extension ASTGenVisitor {
       clause.leftParen.presence == .present, clause.rightParen.presence == .present
     {
       if ctx.langOpts.isLanguageModeAtLeast(major: 5, minor: 0) {
-        self.diagnose(.enum_element_empty_arglist, at: clause.leftParen, highlight: Syntax(clause))
+        self.diagnose(.enumElementEmptyArglist, at: clause.leftParen, highlight: Syntax(clause))
       } else {
-        self.diagnose(.enum_element_empty_arglist_swift4, at: clause.leftParen, highlight: Syntax(clause))
+        self.diagnose(.enumElementEmptyArglistSwift4, at: clause.leftParen, highlight: Syntax(clause))
       }
       self.diagnose(
-        .enum_element_empty_arglist_delete,
+        .enumElementEmptyArglistDelete,
         at: clause.leftParen,
         fixIts: [.init(replace: self.generateCharSourceRange(clause), with: "")]
       )
       self.diagnose(
-        .enum_element_empty_arglist_add_void,
+        .enumElementEmptyArglistAddVoid,
         at: clause.leftParen,
         fixIts: [
           .init(
@@ -513,10 +513,10 @@ extension ASTGenVisitor {
     case .`init`:
       return .Init
     case .read:
-      self.diagnose(.old_coroutine_accessor("borrow", "read"), at: specifier)
+      self.diagnose(.oldCoroutineAccessor("borrow", "read"), at: specifier)
       return .yielding_borrow
     case .modify:
-      self.diagnose(.old_coroutine_accessor("mutate", "modify"), at: specifier)
+      self.diagnose(.oldCoroutineAccessor("mutate", "modify"), at: specifier)
       return .yielding_mutate
     case .borrow:
       if modifiers.first(where: { $0.name.text == "yielding" }) != nil {
@@ -569,14 +569,14 @@ extension ASTGenVisitor {
       !self.ctx.langOpts.hasFeature(.CoroutineAccessors)
     {
       self.diagnose(
-        .accessor_requires_coroutine_accessors(String(bridged: kind.nameForDiagnostic)),
+        .accessorRequiresCoroutineAccessors(String(bridged: kind.nameForDiagnostic)),
         at: node.accessorSpecifier
       )
     }
     // 'borrow' and 'mutate' only make sense in a type.
     if (kind == .borrow || kind == .mutate), !self.declContext.isTypeContext {
       self.diagnose(
-        .borrow_mutate_accessor_not_supported_in_decl(
+        .borrowMutateAccessorNotSupportedInDecl(
           String(bridged: kind.diagnosticName(article: true, underscored: false))),
         at: node.accessorSpecifier
       )
@@ -590,7 +590,7 @@ extension ASTGenVisitor {
       let kindName = String(bridged: kind.name)
       for specifier in [asyncSpecifier, throwsClause?.throwsSpecifier].compactMap({ $0 }) {
         self.diagnose(
-          .invalid_accessor_specifier(kindName, String(syntaxText: specifier.rawText)),
+          .invalidAccessorSpecifier(kindName, String(syntaxText: specifier.rawText)),
           at: specifier
         )
       }
@@ -626,9 +626,9 @@ extension ASTGenVisitor {
       // `@_silgen_name` or in a module interface. The C++ parser diagnoses this at the next token.
       let name = String(bridged: kind.diagnosticName(article: false, underscored: false))
       if let next = node.lastToken(viewMode: .sourceAccurate)?.nextToken(viewMode: .sourceAccurate) {
-        self.diagnose(.expected_lbrace_accessor(name), at: next)
+        self.diagnose(.expectedLbraceAccessor(name), at: next)
       } else {
-        self.diagnose(.expected_lbrace_accessor(name), at: node)
+        self.diagnose(.expectedLbraceAccessor(name), at: node)
       }
     }
     return accessor
@@ -650,14 +650,14 @@ extension ASTGenVisitor {
   ) {
     let underscored = self.ctx.langOpts.hasFeature(.CoroutineAccessors)
     self.diagnose(
-      .duplicate_accessor(
+      .duplicateAccessor(
         isSubscript ? 1 : 0,
         String(bridged: kind.diagnosticName(article: true, underscored: underscored))
       ),
       at: node.accessorSpecifier
     )
     self.diagnose(
-      .previous_accessor(
+      .previousAccessor(
         String(bridged: kind.diagnosticName(article: false, underscored: underscored)),
         true
       ),
@@ -718,7 +718,7 @@ extension ASTGenVisitor {
         legacyKind(of: firstKind) == secondKind || legacyKind(of: secondKind) == firstKind
         || coroutineAccessors
       self.diagnose(
-        .conflicting_accessor(
+        .conflictingAccessor(
           isSubscript ? 1 : 0,
           name(secondKind, article: true, legacy: legacy),
           name(firstKind, article: true, legacy: legacy)
@@ -726,7 +726,7 @@ extension ASTGenVisitor {
         at: secondAccessor.node.accessorSpecifier
       )
       self.diagnose(
-        .previous_accessor(name(firstKind, article: false, legacy: legacy), false),
+        .previousAccessor(name(firstKind, article: false, legacy: legacy), false),
         at: firstAccessor.node.accessorSpecifier
       )
       secondAccessor.decl.asDecl.setInvalid()
@@ -736,7 +736,7 @@ extension ASTGenVisitor {
     if isSubscript {
       for (kind, index) in [(swift.AccessorKind.willSet, UInt(0)), (.didSet, UInt(1))] {
         if let observer = accessor(kind) {
-          self.diagnose(.observing_accessor_in_subscript(index), at: observer.node.accessorSpecifier)
+          self.diagnose(.observingAccessorInSubscript(index), at: observer.node.accessorSpecifier)
           observer.decl.asDecl.setInvalid()
         }
       }
@@ -771,18 +771,18 @@ extension ASTGenVisitor {
         if accessor(.unsafeMutableAddress) != nil || accessor(._modify) != nil
           || accessor(.yielding_mutate) != nil
         {
-          diagnostic = .missing_reading_accessor(isSubscript ? 1 : 0, mutatorName)
+          diagnostic = .missingReadingAccessor(isSubscript ? 1 : 0, mutatorName)
         } else if accessor(.mutate) != nil {
-          diagnostic = .missing_borrow_accessor(isSubscript ? 1 : 0, mutatorName)
+          diagnostic = .missingBorrowAccessor(isSubscript ? 1 : 0, mutatorName)
         } else {
-          diagnostic = .missing_getter(isSubscript ? 1 : 0, mutatorName)
+          diagnostic = .missingGetter(isSubscript ? 1 : 0, mutatorName)
         }
         self.diagnose(diagnostic, at: mutator.node.accessorSpecifier)
       }
     } else if isSubscript {
       // Subscripts always have to have some sort of accessor.
       if !isInvalid {
-        self.diagnose(.subscript_without_get, at: braceLoc)
+        self.diagnose(.subscriptWithoutGet, at: braceLoc)
       }
     }
 
@@ -807,9 +807,9 @@ extension ASTGenVisitor {
         enclosing = current.parent
       }
       if enclosing?.is(ExtensionDeclSyntax.self) == true {
-        self.diagnose(.init_accessor_is_not_in_the_primary_declaration, at: initAccessor.node.accessorSpecifier)
+        self.diagnose(.initAccessorIsNotInThePrimaryDeclaration, at: initAccessor.node.accessorSpecifier)
       } else if !self.declContext.isTypeContext || isSubscript {
-        self.diagnose(.init_accessor_is_not_on_property, at: initAccessor.node.accessorSpecifier)
+        self.diagnose(.initAccessorIsNotOnProperty, at: initAccessor.node.accessorSpecifier)
       }
     }
 
@@ -818,13 +818,13 @@ extension ASTGenVisitor {
       accessor(.set) != nil || accessor(._modify) != nil || accessor(.yielding_mutate) != nil
         || accessor(.unsafeMutableAddress) != nil
     {
-      self.diagnose(.borrow_mutate_pair_restrict("borrow", "mutate"), at: borrow.node.accessorSpecifier)
+      self.diagnose(.borrowMutatePairRestrict("borrow", "mutate"), at: borrow.node.accessorSpecifier)
     }
     if let mutate = accessor(.mutate),
       accessor(.get) != nil || accessor(._read) != nil || accessor(.yielding_borrow) != nil
         || accessor(.unsafeAddress) != nil
     {
-      self.diagnose(.borrow_mutate_pair_restrict("mutate", "borrow"), at: mutate.node.accessorSpecifier)
+      self.diagnose(.borrowMutatePairRestrict("mutate", "borrow"), at: mutate.node.accessorSpecifier)
     }
   }
 
@@ -906,21 +906,21 @@ extension ASTGenVisitor {
             case .get, .set, .yielding_borrow, .borrow, .mutate, .yielding_mutate:
               break
             default:
-              self.diagnose(.expected_getreadborrowsetmutate_in_protocol, at: node.accessorSpecifier)
+              self.diagnose(.expectedGetreadborrowsetmutateInProtocol, at: node.accessorSpecifier)
               return nil
             }
             if node.parameters != nil {
-              self.diagnose(.protocol_setter_name, at: node.accessorSpecifier)
+              self.diagnose(.protocolSetterName, at: node.accessorSpecifier)
             }
             if let body = node.body {
               self.diagnose(
-                .unexpected_getset_implementation_in_protocol(
+                .unexpectedGetsetImplementationInProtocol(
                   String(bridged: kind.diagnosticName(article: false, underscored: false))),
                 at: body.leftBrace
               )
               // The C++ parser does not skip the body, so it then fails to find
               // the next accessor at the brace.
-              self.diagnose(.expected_getreadborrowsetmutate_in_protocol, at: body.leftBrace)
+              self.diagnose(.expectedGetreadborrowsetmutateInProtocol, at: body.leftBrace)
               protocolBodyDiagnosed = true
               allowBody = false
             }
@@ -941,7 +941,7 @@ extension ASTGenVisitor {
               if !hasEffectfulGet {
                 for previous in nonGetSoFar {
                   self.diagnose(
-                    .invalid_accessor_with_effectful_get(String(bridged: previous.kind.name)),
+                    .invalidAccessorWithEffectfulGet(String(bridged: previous.kind.name)),
                     at: previous.node.accessorSpecifier
                   )
                 }
@@ -952,7 +952,7 @@ extension ASTGenVisitor {
             nonGetSoFar.append((kind, node))
             if hasEffectfulGet {
               self.diagnose(
-                .invalid_accessor_with_effectful_get(String(bridged: kind.name)),
+                .invalidAccessorWithEffectfulGet(String(bridged: kind.name)),
                 at: node.accessorSpecifier
               )
             }
@@ -978,7 +978,7 @@ extension ASTGenVisitor {
       // getter. The C++ parser diagnoses the first token and builds no accessor,
       // leaving the type checker to ask for an explicit '{ get }'.
       if inProtocol, let first = codeBlock.first, !accessorBlock.hasError {
-        self.diagnose(.expected_getreadborrowsetmutate_in_protocol, at: first)
+        self.diagnose(.expectedGetreadborrowsetmutateInProtocol, at: first)
         return BridgedAccessorRecord(
           lBraceLoc: leftBrace,
           accessors: .init(),
@@ -1003,7 +1003,7 @@ extension ASTGenVisitor {
       if codeBlock.isEmpty, let subscriptDecl = accessorBlock.parent?.as(SubscriptDeclSyntax.self),
         self.isProtocolMember(subscriptDecl), !accessorBlock.hasError
       {
-        self.diagnose(.subscript_without_get, at: leftBrace)
+        self.diagnose(.subscriptWithoutGet, at: leftBrace)
       }
       let accessor = BridgedAccessorDecl.createParsed(
         self.ctx,
@@ -1059,7 +1059,7 @@ extension ASTGenVisitor {
       if hasReadOrWriteAccessor {
         missingType = true
         self.diagnose(
-          .computed_property_missing_type,
+          .computedPropertyMissingType,
           at: identifier,
           fixIts: [
             .init(
@@ -1091,7 +1091,7 @@ extension ASTGenVisitor {
     {
       // A protocol requirement has no initial value. The C++ parser diagnoses
       // the initializer and drops it.
-      self.diagnose(.disallowed_init, at: initializer.equal)
+      self.diagnose(.disallowedInit, at: initializer.equal)
       initializerDisallowed = true
     } else if let initializer = binding.initializer,
       !(initializer.equal.presence == .missing
@@ -1120,7 +1120,7 @@ extension ASTGenVisitor {
         storage.setAccessors(generate(accessorBlock: accessors, for: storage))
 
       } else {
-        self.diagnose(.getset_nontrivial_pattern, at: binding.pattern)
+        self.diagnose(.getsetNontrivialPattern, at: binding.pattern)
         self.patternBindingIsInvalid = true
       }
     }
@@ -1250,8 +1250,8 @@ extension ASTGenVisitor {
       }
       let diagnostic: CompilerDiagnostic =
         observing
-        ? .let_cannot_be_observing_property
-        : addressed ? .let_cannot_be_addressed_property : .let_cannot_be_computed_property
+        ? .letCannotBeObservingProperty
+        : addressed ? .letCannotBeAddressedProperty : .letCannotBeComputedProperty
       self.diagnose(
         diagnostic,
         at: accessorBlock.leftBrace,
@@ -1275,12 +1275,12 @@ extension ASTGenVisitor {
         }
         // The C++ parser locates a parenthesized pattern at its contents.
         if isParenthesized {
-          self.diagnose(.getset_nontrivial_pattern, at: located)
+          self.diagnose(.getsetNontrivialPattern, at: located)
         }
       }
     }
     if hasAccessors, node.bindings.count > 1 {
-      self.diagnose(.disallowed_var_multiple_getset, at: node.bindingSpecifier)
+      self.diagnose(.disallowedVarMultipleGetset, at: node.bindingSpecifier)
     }
 
     let decl = BridgedPatternBindingDecl.createParsed(
@@ -1352,7 +1352,7 @@ extension ASTGenVisitor {
     let attrs = generateDeclAttributes(node, allowStatic: true)
     self.diagnoseProtocolDefaultArguments(
       in: node.parameterClause.parameters, of: node, at: node.subscriptKeyword,
-      .protocol_subscript_argument_init)
+      .protocolSubscriptArgumentInit)
 
     let subscriptDecl = BridgedSubscriptDecl.createParsed(
       self.ctx,
@@ -1371,7 +1371,7 @@ extension ASTGenVisitor {
     // A subscript is only valid in a type; the C++ parser still builds it, but
     // marks it invalid.
     if !self.declContext.isTypeContext {
-      self.diagnose(.subscript_decl_wrong_scope, at: node.subscriptKeyword)
+      self.diagnose(.subscriptDeclWrongScope, at: node.subscriptKeyword)
       subscriptDecl.asDecl.setInvalid()
     }
 
@@ -1387,7 +1387,7 @@ extension ASTGenVisitor {
       let location = next.map(Syntax.init) ?? Syntax(node.returnClause)
       if self.isProtocolMember(node) {
         self.diagnose(
-          .expected_lbrace_subscript_protocol,
+          .expectedLbraceSubscriptProtocol,
           at: location,
           fixIts: [
             .init(
@@ -1400,7 +1400,7 @@ extension ASTGenVisitor {
           ]
         )
       } else {
-        self.diagnose(.expected_lbrace_subscript, at: location)
+        self.diagnose(.expectedLbraceSubscript, at: location)
       }
     }
     return subscriptDecl
@@ -1424,14 +1424,14 @@ extension ASTGenVisitor {
         if existing.isValid {
           let underscored = self.ctx.langOpts.hasFeature(.CoroutineAccessors)
           self.diagnose(
-            .duplicate_accessor(
+            .duplicateAccessor(
               0,
               String(bridged: kind.diagnosticName(article: true, underscored: underscored))
             ),
             at: elem.accessorSpecifier
           )
           self.diagnose(
-            .previous_accessor(
+            .previousAccessor(
               String(bridged: kind.diagnosticName(article: false, underscored: underscored)),
               true
             ),
@@ -1507,7 +1507,7 @@ extension ASTGenVisitor {
     }
     self.diagnoseProtocolDefaultArguments(
       in: node.signature.parameterClause.parameters, of: node, at: node.funcKeyword,
-      .protocol_method_argument_init)
+      .protocolMethodArgumentInit)
 
     guard let (name, nameLoc) = self.generateIdentifierDeclNameAndLoc(node.name) else {
       return nil
@@ -1550,7 +1550,7 @@ extension ASTGenVisitor {
       if self.isProtocolMember(node) {
         // A protocol requirement has no body. The C++ parser diagnoses the
         // body and skips it.
-        self.diagnose(.protocol_method_with_body, at: body.leftBrace)
+        self.diagnose(.protocolMethodWithBody, at: body.leftBrace)
       } else {
         self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
           decl.setParsedBody($0)
@@ -1565,13 +1565,13 @@ extension ASTGenVisitor {
     var attrs = self.generateDeclAttributes(node, allowStatic: false)
     self.diagnoseProtocolDefaultArguments(
       in: node.signature.parameterClause.parameters, of: node, at: node.initKeyword,
-      .protocol_init_argument_init)
+      .protocolInitArgumentInit)
     // Initializers only exist in types. The C++ parser points at the token after
     // `init` and tells the type checker not to touch the declaration.
     let constructorsNotAllowed = !self.declContext.isTypeContext
     if constructorsNotAllowed {
       self.diagnose(
-        .initializer_decl_wrong_scope,
+        .initializerDeclWrongScope,
         at: node.initKeyword.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(node.initKeyword)
       )
     }
@@ -1608,14 +1608,14 @@ extension ASTGenVisitor {
       // `init() -> T`. The result type is ignored -- an initializer's result is
       // implicit -- but it has to be reported, or this is accepted where the C++
       // parser rejects it.
-      self.diagnose(.initializer_result_type, at: returnClause.type)
+      self.diagnose(.initializerResultType, at: returnClause.type)
     }
 
     if let body = node.body {
       if self.isProtocolMember(node) {
         // A protocol requirement has no body. The C++ parser diagnoses the
         // body and skips it.
-        self.diagnose(.protocol_init_with_body, at: body.leftBrace)
+        self.diagnose(.protocolInitWithBody, at: body.leftBrace)
       } else {
         self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
           decl.setParsedBody($0)
@@ -1638,7 +1638,7 @@ extension ASTGenVisitor {
 
     // The C++ parser reads `deinit async` as a deinitializer with a name.
     if let async = node.effectSpecifiers?.asyncSpecifier {
-      self.diagnose(.destructor_has_name, at: async)
+      self.diagnose(.destructorHasName, at: async)
     }
 
     // A 'deinit' is only allowed in a struct, enum, or class, or in an
@@ -1647,7 +1647,7 @@ extension ASTGenVisitor {
     // that, Sema dereferences a null nominal type.
     if !self.declContext.allowsDestructorDecl {
       self.diagnose(
-        .destructor_decl_outside_class_or_noncopyable,
+        .destructorDeclOutsideClassOrNoncopyable,
         at: node.deinitKeyword
       )
       decl.asDecl.setInvalid()
@@ -1757,7 +1757,7 @@ extension BridgedOperatorFixity {
 extension ASTGenVisitor {
   func generate(operatorDecl node: OperatorDeclSyntax) -> BridgedOperatorDecl? {
     guard self.declContext.isModuleScopeContext else {
-      self.diagnose(.operator_decl_inner_scope, at: node.operatorKeyword)
+      self.diagnose(.operatorDeclInnerScope, at: node.operatorKeyword)
       return nil
     }
     // An identifier or a stray operator character glued to the name (`--aa`,
@@ -1772,7 +1772,7 @@ extension ASTGenVisitor {
         if node.fixitySpecifier.keywordKind == .postfix,
           node.name.rawText.first == UInt8(ascii: "?") || node.name.rawText.first == UInt8(ascii: "!")
         {
-          self.diagnose(.postfix_operator_name_cannot_start_with_unwrap, at: node.name)
+          self.diagnose(.postfixOperatorNameCannotStartWithUnwrap, at: node.name)
         }
         return nil
       }
@@ -1791,14 +1791,14 @@ extension ASTGenVisitor {
 
     // A postfix operator cannot start like the built-in unwrapping operators.
     if fixity == .postfix, node.name.rawText.first == UInt8(ascii: "?") || node.name.rawText.first == UInt8(ascii: "!") {
-      self.diagnose(.postfix_operator_name_cannot_start_with_unwrap, at: node.name)
+      self.diagnose(.postfixOperatorNameCannotStartWithUnwrap, at: node.name)
     }
 
     // Designated types, `infix operator +++ : Group, Type`, are no longer
     // accepted: the C++ parser stops at the comma.
     if let comma = node.operatorPrecedenceAndTypes?.designatedTypes.first?.leadingComma {
-      self.diagnose(.statement_same_line_without_semi, at: comma)
-      self.diagnose(.expected_expr, at: comma)
+      self.diagnose(.statementSameLineWithoutSemi, at: comma)
+      self.diagnose(.expectedExpr, at: comma)
     }
 
     // Only an infix operator may declare a precedence group. A prefix or postfix
@@ -1806,7 +1806,7 @@ extension ASTGenVisitor {
     // violate an OperatorDecl invariant.
     var precedenceAndTypes = node.operatorPrecedenceAndTypes
     if fixity != .infix, let group = precedenceAndTypes {
-      self.diagnose(.precedencegroup_not_infix, at: group.colon)
+      self.diagnose(.precedencegroupNotInfix, at: group.colon)
       precedenceAndTypes = nil
     }
 
@@ -1862,7 +1862,7 @@ extension swift.Associativity {
 extension ASTGenVisitor {
   func generate(precedenceGroupDecl node: PrecedenceGroupDeclSyntax) -> BridgedPrecedenceGroupDecl? {
     guard self.declContext.isModuleScopeContext else {
-      self.diagnose(.decl_inner_scope, at: node.precedencegroupKeyword)
+      self.diagnose(.declInnerScope, at: node.precedencegroupKeyword)
       return nil
     }
     let attrs = self.generateDeclAttributes(node, allowStatic: false)
@@ -1879,7 +1879,7 @@ extension ASTGenVisitor {
 
     func diagnoseDuplicateAttribute(_ duplicate: some SyntaxProtocol, name: TokenSyntax) {
       self.diagnose(
-        .precedencegroup_attribute_redeclared(String(syntaxText: name.rawText)),
+        .precedencegroupAttributeRedeclared(String(syntaxText: name.rawText)),
         at: duplicate
       )
     }
@@ -1924,7 +1924,7 @@ extension ASTGenVisitor {
       if let value = swift.Associativity(from: token.keywordKind) {
         associativityValue = value
       } else {
-        self.diagnose(.expected_precedencegroup_associativity, at: token)
+        self.diagnose(.expectedPrecedencegroupAssociativity, at: token)
         associativityValue = .none
       }
     } else {
@@ -1939,7 +1939,7 @@ extension ASTGenVisitor {
       case .false:
         assignmentValue = false
       default:
-        self.diagnose(.expected_precedencegroup_assignment, at: token)
+        self.diagnose(.expectedPrecedencegroupAssignment, at: token)
         assignmentValue = false
       }
     } else {
@@ -1991,7 +1991,7 @@ extension ASTGenVisitor {
     // An import is only valid at file scope; the C++ parser builds nothing for
     // one that is not.
     guard self.declContext.isModuleScopeContext else {
-      self.diagnose(.decl_inner_scope, at: node.importKeyword)
+      self.diagnose(.declInnerScope, at: node.importKeyword)
       return nil
     }
     // `import` without a module name has been diagnosed by the parser, which
@@ -2016,7 +2016,7 @@ extension ASTGenVisitor {
     // 'import var Module.member'. The C++ parser reports this and builds no
     // ImportDecl; `ImportDecl::create` asserts the same invariant.
     if importKind != .module, node.path.count == 1, let first = node.path.first {
-      self.diagnose(.decl_expected_module_name, at: first.name)
+      self.diagnose(.declExpectedModuleName, at: first.name)
       return nil
     }
 
@@ -2027,7 +2027,7 @@ extension ASTGenVisitor {
       if aliasRef.count != 0 {
         let aliasText = String(decoding: UnsafeBufferPointer(start: aliasRef.data, count: aliasRef.count), as: UTF8.self)
         self.diagnose(
-          .expected_module_alias(name, self.ctx.getIdentifier(aliasRef)),
+          .expectedModuleAlias(name, self.ctx.getIdentifier(aliasRef)),
           at: first.name,
           fixIts: [.init(replace: self.generateCharSourceRange(first.name), with: aliasText)]
         )
@@ -2161,10 +2161,10 @@ extension ASTGenVisitor {
       }
       if !allowClassRequirement {
         dropped.insert(entry.id)
-        self.diagnose(.unexpected_class_constraint, at: classRequirement.classKeyword)
+        self.diagnose(.unexpectedClassConstraint, at: classRequirement.classKeyword)
         if allowAnyObject {
           self.diagnose(
-            .suggest_anyobject,
+            .suggestAnyobject,
             at: classRequirement.classKeyword,
             fixIts: [.init(replace: self.generateCharSourceRange(classRequirement.classKeyword), with: "AnyObject")]
           )
@@ -2172,12 +2172,12 @@ extension ASTGenVisitor {
       } else if firstClassRequirement != nil {
         // If we already saw a class requirement, complain.
         dropped.insert(entry.id)
-        self.diagnose(.redundant_class_requirement, at: classRequirement.classKeyword)
+        self.diagnose(.redundantClassRequirement, at: classRequirement.classKeyword)
       } else {
         firstClassRequirement = classRequirement
         // If the class requirement was not the first requirement, complain.
         if index != 0 {
-          self.diagnose(.late_class_requirement, at: classRequirement.classKeyword)
+          self.diagnose(.lateClassRequirement, at: classRequirement.classKeyword)
         }
       }
     }
@@ -2226,12 +2226,12 @@ extension ASTGenVisitor {
     guard let arguments = node.arguments else {
       // `#sourceLocation()` closes the directive opened earlier.
       if !wasInEnvironment, let next = node.rightParen.nextToken(viewMode: .sourceAccurate) {
-        self.diagnose(.unexpected_line_directive, at: next)
+        self.diagnose(.unexpectedLineDirective, at: next)
       }
       return
     }
     if let line = Int(arguments.lineNumber.text.filter { $0 != "_" }), line == 0 {
-      self.diagnose(.line_directive_line_zero, at: arguments.lineNumber)
+      self.diagnose(.lineDirectiveLineZero, at: arguments.lineNumber)
       return
     }
     self.inPoundSourceLocationEnvironment = true
@@ -2263,6 +2263,6 @@ extension ASTGenVisitor {
     if self.ctx.allowsDollarIdentifierDecls(at: self.generateSourceLoc(token), in: self.declContext) {
       return
     }
-    self.diagnose(.dollar_identifier_decl(self.generateIdentifier(token)), at: token)
+    self.diagnose(.dollarIdentifierDecl(self.generateIdentifier(token)), at: token)
   }
 }
