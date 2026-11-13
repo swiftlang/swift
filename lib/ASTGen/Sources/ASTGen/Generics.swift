@@ -90,7 +90,7 @@ extension ASTGenVisitor {
         )
       )
     }
-    self.diagnose(.where_inside_brackets, at: whereClause.whereKeyword, fixIts: fixIts)
+    self.diagnose(.whereInsideBrackets, at: whereClause.whereKeyword, fixIts: fixIts)
   }
 
   func generate(genericParameterClause node: GenericParameterClauseSyntax) -> BridgedGenericParamList {
@@ -179,7 +179,7 @@ extension ASTGenVisitor {
       // A missing or non-numeric size token is parser recovery output, e.g.
       // `_Trivial(, 8)`. Diagnose and carry on with 0 so the constraint is still
       // well-formed.
-      self.diagnose(.layout_size_should_be_positive, at: sizeToken)
+      self.diagnose(.layoutSizeShouldBePositive, at: sizeToken)
       size = 0
     }
 
@@ -189,7 +189,7 @@ extension ASTGenVisitor {
         alignment = parsed
       } else {
         // E.g. `_Trivial(64, )`: the alignment is missing or not a number.
-        self.diagnose(.layout_alignment_should_be_positive, at: alignmentToken)
+        self.diagnose(.layoutAlignmentShouldBePositive, at: alignmentToken)
         alignment = nil
       }
     } else {
@@ -207,7 +207,7 @@ extension ASTGenVisitor {
   func generate(genericWhereClause node: GenericWhereClauseSyntax) -> BridgedTrailingWhereClause {
     // A trailing comma leaves the C++ parser expecting another requirement.
     if !self.ctx.langOpts.hasFeature(.TrailingComma), let comma = node.requirements.last?.trailingComma {
-      self.diagnose(.expected_type, at: comma.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(comma))
+      self.diagnose(.expectedType, at: comma.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(comma))
     }
     let requirements  = node.requirements.lazy.map { elem -> BridgedRequirementRepr in
 
@@ -242,7 +242,7 @@ extension ASTGenVisitor {
         if !sequence(first: Syntax(layout).parent, next: { $0?.parent }).contains(where: {
           $0?.as(AttributeSyntax.self)?.attributeName.trimmedDescription == "_specialize"
         }) {
-          self.diagnose(.layout_constraints_only_inside_specialize_attr, at: layout.layoutSpecifier)
+          self.diagnose(.layoutConstraintsOnlyInsideSpecializeAttr, at: layout.layoutSpecifier)
         }
         let (isExpansionPattern, leftType) = generateIsExpansionPattern(type: layout.type)
         return .createLayoutConstraint(
@@ -334,7 +334,7 @@ extension ASTGenVisitor {
       return typeRepr
     }
 
-    self.diagnose(.expected_type, at: node)
+    self.diagnose(.expectedType, at: node)
     return BridgedErrorTypeRepr.create(self.ctx, range: self.generateSourceRange(node)).asTypeRepr
   }
 }

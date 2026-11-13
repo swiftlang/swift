@@ -61,14 +61,14 @@ extension ASTGenVisitor {
       let duplicate = attrs.checkDuplicate(self.ctx, attr)
       if duplicate.isDuplicate {
         if duplicate.hasDifferentAccessLevel {
-          self.diagnose(.multiple_access_level_modifiers, at: duplicate.newLoc, highlightRange: duplicate.newRange)
+          self.diagnose(.multipleAccessLevelModifiers, at: duplicate.newLoc, highlightRange: duplicate.newRange)
           self.diagnose(
-            .previous_access_level_modifier, at: duplicate.previousLoc, highlightRange: duplicate.previousRange)
+            .previousAccessLevelModifier, at: duplicate.previousLoc, highlightRange: duplicate.previousRange)
         } else {
           self.diagnose(
-            .duplicate_attribute(duplicate.isModifier), at: duplicate.newLoc, highlightRange: duplicate.newRange)
+            .duplicateAttribute(duplicate.isModifier), at: duplicate.newLoc, highlightRange: duplicate.newRange)
           self.diagnose(
-            .previous_attribute(duplicate.isModifier), at: duplicate.previousLoc, highlightRange: duplicate.previousRange)
+            .previousAttribute(duplicate.isModifier), at: duplicate.previousLoc, highlightRange: duplicate.previousRange)
         }
         return
       }
@@ -83,7 +83,7 @@ extension ASTGenVisitor {
       // Only the first 'static'/'class' modifier counts.
       if sawStatic {
         self.diagnose(
-          .decl_already_static(spelling),
+          .declAlreadyStatic(spelling),
           at: node,
           fixIts: [self.tidyRemovalFixIt(node)]
         )
@@ -107,7 +107,7 @@ extension ASTGenVisitor {
             .map(Syntax.init)
         }
         self.diagnose(
-          .decl_not_static(spelling),
+          .declNotStatic(spelling),
           at: declLoc ?? Syntax(node),
           fixIts: [self.tidyRemovalFixIt(node)]
         )
@@ -124,8 +124,8 @@ extension ASTGenVisitor {
       if !self.declContext.isTypeContext {
         let diagnostic: CompilerDiagnostic =
           node.parent?.parent?.is(FunctionDeclSyntax.self) == true
-          ? .static_func_decl_global_scope(spelling)
-          : .static_var_decl_global_scope(spelling)
+          ? .staticFuncDeclGlobalScope(spelling)
+          : .staticVarDeclGlobalScope(spelling)
         // The C++ parser reports this once the modifier list has been consumed,
         // so it points at the declaration's introducer keyword rather than at the
         // modifier -- the 'let' in 'static let x', say.
@@ -154,11 +154,11 @@ extension ASTGenVisitor {
         if container?.is(StructDeclSyntax.self) == true || container?.is(EnumDeclSyntax.self) == true || isProtocol {
           let diagnostic: CompilerDiagnostic?
           if declNode?.is(FunctionDeclSyntax.self) == true {
-            diagnostic = .class_func_not_in_class(isProtocol)
+            diagnostic = .classFuncNotInClass(isProtocol)
           } else if declNode?.is(VariableDeclSyntax.self) == true {
-            diagnostic = .class_var_not_in_class(isProtocol)
+            diagnostic = .classVarNotInClass(isProtocol)
           } else if declNode?.is(SubscriptDeclSyntax.self) == true {
-            diagnostic = .class_subscript_not_in_class(isProtocol)
+            diagnostic = .classSubscriptNotInClass(isProtocol)
           } else {
             diagnostic = nil
           }
@@ -200,14 +200,14 @@ extension ASTGenVisitor {
           let attr = BridgedDeclAttribute.createSimple(self.ctx, kind: kind, atLoc: nil, nameLoc: self.generateSourceLoc(node))
           if let firstFixity {
             self.diagnose(
-              .mutually_exclusive_decl_attrs(attr, firstFixity),
+              .mutuallyExclusiveDeclAttrs(attr, firstFixity),
               at: node,
               fixIts: [self.tidyRemovalFixIt(node)]
             )
             continue
           }
           if kind == .Infix {
-            self.diagnose(.invalid_infix_on_func, at: node, fixIts: [self.tidyRemovalFixIt(node)])
+            self.diagnose(.invalidInfixOnFunc, at: node, fixIts: [self.tidyRemovalFixIt(node)])
             continue
           }
           firstFixity = attr
@@ -221,7 +221,7 @@ extension ASTGenVisitor {
           ?? declSyntax.as(InitializerDeclSyntax.self)?.signature.parameterClause.rightParen
       {
         self.diagnose(
-          .async_func_modifier,
+          .asyncFuncModifier,
           at: node,
           fixIts: [
             self.tidyRemovalFixIt(node),
@@ -304,7 +304,7 @@ extension ASTGenVisitor {
         BridgedDeclAttribute.isDeclModifier(attrKind)
       {
         self.diagnose(
-          .cskeyword_not_attribute(String(syntaxText: attrName)),
+          .cskeywordNotAttribute(String(syntaxText: attrName)),
           at: node.atSign,
           fixIts: [.init(remove: self.generateCharSourceRange(node.atSign))]
         )
@@ -315,12 +315,12 @@ extension ASTGenVisitor {
       // list; the cases it diagnoses itself have an error in the tree.
       if attrKind != nil, !self.ctx.langOpts.hasFeature(.TrailingComma), !node.hasError {
         if let trailingComma = node.arguments?.as(LabeledExprListSyntax.self)?.last?.trailingComma {
-          self.diagnose(.attr_expected_rparen(String(syntaxText: attrName), false), at: trailingComma)
+          self.diagnose(.attrExpectedRparen(String(syntaxText: attrName), false), at: trailingComma)
           return
         }
         if let trailingComma = node.arguments?.as(AvailabilityArgumentListSyntax.self)?.last?.trailingComma {
           self.diagnose(
-            .avail_query_expected_platform_name,
+            .availQueryExpectedPlatformName,
             at: trailingComma.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(trailingComma)
           )
           return
@@ -482,7 +482,7 @@ extension ASTGenVisitor {
         let start = node.atSign.positionAfterSkippingLeadingTrivia
         let end = node.attributeName.endPositionBeforeTrailingTrivia
         self.diagnose(
-          .macro_expression_attribute_removed,
+          .macroExpressionAttributeRemoved,
           at: node.attributeName,
           fixIts: [
             .init(
@@ -507,7 +507,7 @@ extension ASTGenVisitor {
       // Removed attributes. The C++ parser diagnoses and drops them.
       case nil where attrName == "_unsafeSendable" || attrName == "_unsafeMainActor":
         self.diagnose(
-          .warn_attr_unsafe_removed(String(syntaxText: attrName)),
+          .warnAttrUnsafeRemoved(String(syntaxText: attrName)),
           at: node.atSign,
           fixIts: [self.tidyRemovalFixIt(node)]
         )
@@ -516,7 +516,7 @@ extension ASTGenVisitor {
         // The behavior is now the default, so drop the attribute, with its
         // arguments if it has any.
         self.diagnose(
-          .attr_warn_unused_result_removed,
+          .attrWarnUnusedResultRemoved,
           at: node.atSign,
           fixIts: [self.tidyRemovalFixIt(node)]
         )
@@ -673,11 +673,11 @@ extension ASTGenVisitor {
         // declaration, and drops the attribute.
         if node.attributeName.as(IdentifierTypeSyntax.self)?.moduleSelector == nil {
           if BridgedOptionalTypeAttrKind(from: attrName.bridged).hasValue {
-            self.diagnose(.type_attribute_applied_to_decl, at: node.attributeName)
+            self.diagnose(.typeAttributeAppliedToDecl, at: node.attributeName)
             return
           }
           if attrName == "unknown" {
-            self.diagnose(.unknown_attr_name("unknown"), at: node.attributeName)
+            self.diagnose(.unknownAttrName("unknown"), at: node.attributeName)
             return
           }
         }
@@ -693,7 +693,7 @@ extension ASTGenVisitor {
   /// Diagnose an attribute that does not make sense in a local scope.
   func diagnoseNonLocalAttribute(_ node: AttributeSyntax, attrName: SyntaxText) {
     if self.declContext.isLocalContext {
-      self.diagnose(.attr_name_only_at_non_local_scope("@" + String(syntaxText: attrName)), at: node.attributeName)
+      self.diagnose(.attrNameOnlyAtNonLocalScope("@" + String(syntaxText: attrName)), at: node.attributeName)
     }
   }
 
@@ -717,11 +717,11 @@ extension ASTGenVisitor {
     let oldName = node.attributeName.trimmedDescription
     let diagnostic: CompilerDiagnostic =
       if closeMatch {
-        .attr_name_close_match(oldName, newName)
+        .attrNameCloseMatch(oldName, newName)
       } else if warning {
-        .attr_renamed_warning(oldName, newName)
+        .attrRenamedWarning(oldName, newName)
       } else {
-        .attr_renamed(oldName, newName)
+        .attrRenamed(oldName, newName)
       }
     self.diagnose(
       diagnostic,
@@ -836,7 +836,7 @@ extension ASTGenVisitor {
       }
       // Zero is accepted here; Sema diagnoses a value that is not a power of two.
       guard let value, value >= 0, value <= Int(UInt32.max) else {
-        self.diagnose(.alignment_must_be_positive_integer, at: node.attributeName)
+        self.diagnose(.alignmentMustBePositiveInteger, at: node.attributeName)
         return nil
       }
 
@@ -939,7 +939,7 @@ extension ASTGenVisitor {
       return []
     }
     if platformVersions.needsPlatformVersionDiagnostic {
-      self.diagnose(.attr_availability_need_platform_version("@backDeployed"), at: node.attributeName)
+      self.diagnose(.attrAvailabilityNeedPlatformVersion("@backDeployed"), at: node.attributeName)
       return []
     }
     var result: [BridgedBackDeployedAttr] = []
@@ -982,7 +982,7 @@ extension ASTGenVisitor {
         // `@c("name")`, `@c()` and `@c(42)` have well-formed arguments of the
         // wrong kind; anything else was diagnosed by the parser.
         if !underscored, !node.hasError, let attrName {
-          self.diagnose(.attr_expected_cname(attrName), at: node.attributeName)
+          self.diagnose(.attrExpectedCname(attrName), at: node.attributeName)
         }
         return nil
       }
@@ -1009,7 +1009,7 @@ extension ASTGenVisitor {
       if arguments.trimmedDescription.hasPrefix("operator"),
         !arguments.trimmedDescription.hasPrefix("operator:")
       {
-        self.diagnose(.attr_cxx_operator_name_backticks("cxx"), at: node.attributeName)
+        self.diagnose(.attrCxxOperatorNameBackticks("cxx"), at: node.attributeName)
         return nil
       }
       // The name is a single bare identifier: not empty, not a string literal,
@@ -1026,7 +1026,7 @@ extension ASTGenVisitor {
         return true
       }()
       guard isPlainName else {
-        self.diagnose(.attr_expected_cxx_name("cxx"), at: node.attributeName)
+        self.diagnose(.attrExpectedCxxName("cxx"), at: node.attributeName)
         return nil
       }
       guard let parsed = self.generateWithLabeledExprListArguments(attribute: node, { args in
@@ -1162,20 +1162,20 @@ extension ASTGenVisitor {
     for argument in arguments
     where argument.argument.presence == .present && argument.argument.rawTokenKind == .identifier && !allowNamedParameters
   {
-      self.diagnose(.diff_params_clause_expected_parameter_unnamed, at: argument.argument)
+      self.diagnose(.diffParamsClauseExpectedParameterUnnamed, at: argument.argument)
       break
     }
     if let last = arguments.last, let comma = last.trailingComma {
       let next = comma.nextToken(viewMode: .sourceAccurate) ?? comma
       if attrName == "differentiable" {
         self.diagnose(
-          .unexpected_separator(","),
+          .unexpectedSeparator(","),
           at: next,
           fixIts: [.init(remove: self.generateCharSourceRange(comma))]
         )
       } else {
-        self.diagnose(.attr_expected_rparen(attrName, false), at: next)
-        self.diagnose(.expected_decl, at: next)
+        self.diagnose(.attrExpectedRparen(attrName, false), at: next)
+        self.diagnose(.expectedDecl, at: next)
       }
     }
 
@@ -1214,7 +1214,7 @@ extension ASTGenVisitor {
           var threading: BridgedCOMThreadingModel? = .apartment
 
           if arguments.isEmpty {
-            self.diagnose(.attr_com_expected_label, at: node.attributeName)
+            self.diagnose(.attrComExpectedLabel, at: node.attributeName)
             return nil
           }
 
@@ -1252,17 +1252,17 @@ extension ASTGenVisitor {
               if threading == nil {
                 if let member = argument.expression.as(MemberAccessExprSyntax.self) {
                   self.diagnose(
-                    .attr_com_unknown_threading_model(member.declName.baseName.text),
+                    .attrComUnknownThreadingModel(member.declName.baseName.text),
                     at: node.attributeName)
                 } else {
-                  self.diagnose(.attr_com_expected_threading_model, at: node.attributeName)
+                  self.diagnose(.attrComExpectedThreadingModel, at: node.attributeName)
                 }
               }
             case nil:
-              self.diagnose(.attr_com_expected_label, at: node.attributeName)
+              self.diagnose(.attrComExpectedLabel, at: node.attributeName)
               return nil
             case let label?:
-              self.diagnose(.attr_com_unknown_label(String(syntaxText: label)), at: node.attributeName)
+              self.diagnose(.attrComUnknownLabel(String(syntaxText: label)), at: node.attributeName)
               return nil
             }
           }
@@ -1382,7 +1382,7 @@ extension ASTGenVisitor {
       if let first = node.leftParen?.nextToken(viewMode: .sourceAccurate) {
         let insertion = first.tokenKind == .rightParen ? "reverse" : "reverse, "
         self.diagnose(
-          .attr_differentiable_expected_reverse,
+          .attrDifferentiableExpectedReverse,
           at: first,
           fixIts: [
             .init(
@@ -1397,7 +1397,7 @@ extension ASTGenVisitor {
       // E.g. '@differentiable(_forward)'. Only 'reverse' (and the SIL-only
       // '_linear') are supported.
       self.diagnose(
-        .attr_differentiable_kind_not_supported(
+        .attrDifferentiableKindNotSupported(
           args.kindSpecifier.map { String(syntaxText: $0.rawText) } ?? ""
         ),
         at: args.kindSpecifier.map(Syntax.init) ?? Syntax(node.attributeName)
@@ -1654,14 +1654,14 @@ extension ASTGenVisitor {
         }
       }
       guard let kind else {
-        self.diagnose(.attr_expected_option_such_as("_expose", "Cxx"), at: optionLoc)
+        self.diagnose(.attrExpectedOptionSuchAs("_expose", "Cxx"), at: optionLoc)
         return nil
       }
 
       // A declaration cannot have two '@_expose' attributes with the same
       // exposure kind.
       if self.seenExposureKinds.contains(kind.rawValue) {
-        self.diagnose(.duplicate_attribute(false), at: node.attributeName)
+        self.diagnose(.duplicateAttribute(false), at: node.attributeName)
       }
       self.seenExposureKinds.append(kind.rawValue)
 
@@ -1709,18 +1709,18 @@ extension ASTGenVisitor {
     /// Parse `, [label:] "string"`; returns `nil` after diagnosing a problem.
     func parseStringArgument(field: String?) -> BridgedStringRef? {
       guard current?.tokenKind == .comma else {
-        self.diagnose(.attr_expected_comma(attrName, false), at: node.attributeName)
+        self.diagnose(.attrExpectedComma(attrName, false), at: node.attributeName)
         return nil
       }
       index += 1
       if let field {
         guard let label = current, label.rawTokenKind == .identifier, label.text == field else {
-          self.diagnose(.attr_extern_expected_label(field), at: node.attributeName)
+          self.diagnose(.attrExternExpectedLabel(field), at: node.attributeName)
           return nil
         }
         index += 1
         guard current?.tokenKind == .colon else {
-          self.diagnose(.attr_expected_colon_after_label(field), at: currentOrEnd)
+          self.diagnose(.attrExpectedColonAfterLabel(field), at: currentOrEnd)
           return nil
         }
         index += 1
@@ -1728,7 +1728,7 @@ extension ASTGenVisitor {
       guard let literal = current.flatMap({ Syntax($0).ancestorOrSelf(mapping: { $0.as(StringLiteralExprSyntax.self) }) }),
         literal.openingQuote.id == current?.id || literal.openingPounds?.id == current?.id
       else {
-        self.diagnose(.attr_expected_string_literal(attrName), at: node.attributeName)
+        self.diagnose(.attrExpectedStringLiteral(attrName), at: node.attributeName)
         return nil
       }
       // Skip the whole literal.
@@ -1741,7 +1741,7 @@ extension ASTGenVisitor {
     }
 
     guard let kindToken = current, kindToken.rawTokenKind == .identifier else {
-      self.diagnose(.attr_expected_option_such_as(attrName, "c"), at: currentOrEnd)
+      self.diagnose(.attrExpectedOptionSuchAs(attrName, "c"), at: currentOrEnd)
       return nil
     }
     index += 1
@@ -1764,20 +1764,20 @@ extension ASTGenVisitor {
         discard = symbolName == nil
       }
     default:
-      self.diagnose(.attr_expected_option_such_as(attrName, "c"), at: currentOrEnd)
+      self.diagnose(.attrExpectedOptionSuchAs(attrName, "c"), at: currentOrEnd)
       return nil
     }
 
     // Anything left over is not the closing parenthesis.
     if current != nil {
-      self.diagnose(.attr_expected_rparen(attrName, false), at: node.attributeName)
+      self.diagnose(.attrExpectedRparen(attrName, false), at: node.attributeName)
       return nil
     }
 
     // A declaration cannot have two '@_extern' attributes of the same kind.
     if !discard {
       if self.seenExternKinds.contains(kind.rawValue) {
-        self.diagnose(.duplicate_attribute(false), at: node.attributeName)
+        self.diagnose(.duplicateAttribute(false), at: node.attributeName)
         discard = true
       }
       self.seenExternKinds.append(kind.rawValue)
@@ -1997,7 +1997,7 @@ extension ASTGenVisitor {
     // Not a name, 'self', or an index, e.g. '@_lifetime(a: inout a)' where the
     // 'inout' has nothing to apply to.
     self.diagnose(
-      .expected_identifier_or_index_or_self_after_lifetime_dependence(allowIndices),
+      .expectedIdentifierOrIndexOrSelfAfterLifetimeDependence(allowIndices),
       at: descriptorExpr
     )
     return nil
@@ -2011,7 +2011,7 @@ extension ASTGenVisitor {
       guard !args.isEmpty else {
         // `@_lifetime()`. The C++ parser reports the missing specifier here.
         self.diagnose(
-          .expected_identifier_or_index_or_self_after_lifetime_dependence(allowIndices),
+          .expectedIdentifierOrIndexOrSelfAfterLifetimeDependence(allowIndices),
           at: node.rightParen.map(Syntax.init) ?? Syntax(node.attributeName)
         )
         return nil
@@ -2131,14 +2131,14 @@ extension ASTGenVisitor {
       kindExpr = ref
       arguments = call.arguments
     } else {
-      self.diagnose(.macro_attribute_unknown_argument_form, at: node)
+      self.diagnose(.macroAttributeUnknownArgumentForm, at: node)
       return nil
     }
 
     // The C++ parser reads `Swift::deinit` as a name kind of `Swift`.
     if let selector = kindExpr.moduleSelector {
       self.diagnose(
-        .macro_attribute_unknown_name_kind(self.generateIdentifier(selector.moduleName)),
+        .macroAttributeUnknownNameKind(self.generateIdentifier(selector.moduleName)),
         at: self.generateSourceLoc(selector.moduleName)
       )
       return nil
@@ -2148,7 +2148,7 @@ extension ASTGenVisitor {
       let kind = self.generateMacroIntroducedDeclNameKind(declReferenceExpr: kindExpr)
     else {
       self.diagnose(
-        .macro_attribute_unknown_name_kind(self.generateIdentifier(kindExpr.baseName)),
+        .macroAttributeUnknownNameKind(self.generateIdentifier(kindExpr.baseName)),
         at: self.generateSourceLoc(kindExpr.baseName)
       )
       return nil
@@ -2160,13 +2160,13 @@ extension ASTGenVisitor {
     case .named, .prefixed, .suffixed:
       guard let call else {
         self.diagnose(
-          .macro_attribute_introduced_name_requires_argument(kindName),
+          .macroAttributeIntroducedNameRequiresArgument(kindName),
           at: kindExpr.baseName.nextToken(viewMode: .sourceAccurate) ?? kindExpr.baseName
         )
         return nil
       }
       guard var arg = arguments?.first?.expression else {
-        self.diagnose(.macro_attribute_unknown_argument_form, at: call.rightParen ?? kindExpr.baseName)
+        self.diagnose(.macroAttributeUnknownArgumentForm, at: call.rightParen ?? kindExpr.baseName)
         return nil
       }
       if let argCall = arg.as(FunctionCallExprSyntax.self), argCall.arguments.isEmpty {
@@ -2183,18 +2183,18 @@ extension ASTGenVisitor {
           baseName: .init(self.ctx.getIdentifier("_"))
         )
       } else {
-        self.diagnose(.macro_attribute_unknown_argument_form, at: arg)
+        self.diagnose(.macroAttributeUnknownArgumentForm, at: arg)
         return nil
       }
 
       if let extra = arguments?.dropFirst().first {
-        self.diagnose(.attr_expected_rparen(attrName, false), at: extra)
+        self.diagnose(.attrExpectedRparen(attrName, false), at: extra)
       }
 
     case .overloaded, .arbitrary:
       // The C++ parser diagnoses an argument here but keeps the name.
       if let call {
-        self.diagnose(.macro_attribute_introduced_name_requires_no_argument(kindName), at: call.leftParen ?? kindExpr.baseName)
+        self.diagnose(.macroAttributeIntroducedNameRequiresNoArgument(kindName), at: call.leftParen ?? kindExpr.baseName)
       }
       name = BridgedDeclNameRef()
     }
@@ -2217,7 +2217,7 @@ extension ASTGenVisitor {
     if node.arguments == nil {
       // Unlike other attributes, the C++ parser points at the token after the
       // attribute name.
-      let diagnostic = CompilerDiagnostic.attr_expected_lparen(String(syntaxText: attrName), false)
+      let diagnostic = CompilerDiagnostic.attrExpectedLparen(String(syntaxText: attrName), false)
       if let next = node.attributeName.lastToken(viewMode: .sourceAccurate)?.nextToken(viewMode: .sourceAccurate) {
         self.diagnose(diagnostic, at: next)
       } else {
@@ -2229,7 +2229,7 @@ extension ASTGenVisitor {
     return self.generateWithLabeledExprListArguments(attribute: node) { args in
       // Macro role. Without a usable one there is no attribute.
       guard let roleArg = args.first, roleArg.label == nil else {
-        let diagnostic = CompilerDiagnostic.macro_role_attr_expected_kind(isAttached)
+        let diagnostic = CompilerDiagnostic.macroRoleAttrExpectedKind(isAttached)
         if let leftParen = node.leftParen {
           self.diagnose(diagnostic, at: leftParen)
         } else {
@@ -2240,26 +2240,26 @@ extension ASTGenVisitor {
       args.removeFirst()
       guard let roleToken = roleArg.expression.as(DeclReferenceExprSyntax.self)?.baseName else {
         self.diagnose(
-          isAttached ? .macro_role_attr_expected_attached_kind : .macro_role_attr_expected_freestanding_kind,
+          isAttached ? .macroRoleAttrExpectedAttachedKind : .macroRoleAttrExpectedFreestandingKind,
           at: roleArg
         )
         return nil
       }
       let role = BridgedMacroRole(from: roleToken.rawText.bridged)
       guard role != .none else {
-        self.diagnose(.macro_role_attr_expected_kind(isAttached), at: self.generateSourceLoc(roleToken))
+        self.diagnose(.macroRoleAttrExpectedKind(isAttached), at: self.generateSourceLoc(roleToken))
         return nil
       }
       // Like the C++ parser, diagnose a role that is unsupported or of the wrong
       // syntax but still build the attribute; Sema then rejects it.
       if !role.isSupported(in: self.ctx) {
         self.diagnose(
-          .macro_experimental(roleToken.text, ""),
+          .macroExperimental(roleToken.text, ""),
           at: self.generateSourceLoc(roleToken)
         )
       } else if role.isAttached != isAttached {
         self.diagnose(
-          .macro_role_syntax_mismatch(isAttached, self.generateIdentifier(roleToken)),
+          .macroRoleSyntaxMismatch(isAttached, self.generateIdentifier(roleToken)),
           at: self.generateSourceLoc(roleToken)
         )
       }
@@ -2280,24 +2280,24 @@ extension ASTGenVisitor {
           switch label.tokenKind {
           case .identifier("names"):
             if argState.hasSeen(.names) {
-              self.diagnose(.macro_attribute_duplicate_label(isAttached, "names"), at: self.generateSourceLoc(label))
+              self.diagnose(.macroAttributeDuplicateLabel(isAttached, "names"), at: self.generateSourceLoc(label))
             }
             argState.current = .names
           case .identifier("conformances"):
             if argState.hasSeen(.conformances) {
-              self.diagnose(.macro_attribute_duplicate_label(isAttached, "conformances"), at: self.generateSourceLoc(label))
+              self.diagnose(.macroAttributeDuplicateLabel(isAttached, "conformances"), at: self.generateSourceLoc(label))
             }
             argState.current = .conformances
           default:
             self.diagnose(
-              .macro_attribute_unknown_label(isAttached, self.generateIdentifier(label)),
+              .macroAttributeUnknownLabel(isAttached, self.generateIdentifier(label)),
               at: self.generateSourceLoc(label)
             )
             continue
           }
         } else if argState.current == .names && !argState.hasSeen(.names) {
           // E.g. `@attached(member, named(foo))` this is missing 'names:'
-          self.diagnose(.macro_attribute_missing_label(isAttached, "names"), at: arg)
+          self.diagnose(.macroAttributeMissingLabel(isAttached, "names"), at: arg)
           argState.current = .names
         }
 
@@ -2431,7 +2431,7 @@ extension ASTGenVisitor {
     else {
       // '@objc()' - invalid. Recover as '@objc'
       if let leftParen = node.leftParen, !arguments.hasError {
-        self.diagnose(.attr_objc_empty_name, at: leftParen)
+        self.diagnose(.attrObjcEmptyName, at: leftParen)
       }
       return .createParsedUnnamed(
         self.ctx,
@@ -2576,7 +2576,7 @@ extension ASTGenVisitor {
     }
     if platformVersions.needsPlatformVersionDiagnostic {
       self.diagnose(
-        .attr_availability_need_platform_version("@_originallyDefinedIn"),
+        .attrAvailabilityNeedPlatformVersion("@_originallyDefinedIn"),
         at: node.attributeName
       )
       return []
@@ -2660,13 +2660,13 @@ extension ASTGenVisitor {
 
     return self.generateWithLabeledExprListArguments(attribute: node) { args in
       guard let arg = args.popFirst(), arg.label?.rawText == "except" else {
-        self.diagnose(.attr_pre_inverse_generics_expected_except, at: node.attributeName)
+        self.diagnose(.attrPreInverseGenericsExpectedExcept, at: node.attributeName)
         return nil
       }
       // The 'except:' argument is a type, e.g. '~Copyable', which the parser
       // gives us in expression position.
       guard let exceptType = self.generateTypeRepr(expr: arg.expression) else {
-        self.diagnose(.expected_type, at: arg.expression)
+        self.diagnose(.expectedType, at: arg.expression)
         return nil
       }
       // Whether this form requires the PreInverseGenericsExcept feature is
@@ -2693,7 +2693,7 @@ extension ASTGenVisitor {
       default:
         // The C++ parser reports this at the attribute name, not at the label.
         self.diagnose(
-          .attr_rawlayout_expected_label("'size', 'like', or 'likeArrayOf'"),
+          .attrRawlayoutExpectedLabel("'size', 'like', or 'likeArrayOf'"),
           at: node.attributeName
         )
         return nil
@@ -2707,7 +2707,7 @@ extension ASTGenVisitor {
         guard !args.isEmpty else {
           // '@_rawLayout(size: 4)' with no 'alignment:'.
           self.diagnose(
-            .attr_rawlayout_expected_params("size", "alignment"),
+            .attrRawlayoutExpectedParams("size", "alignment"),
             at: node.attributeName
           )
           return nil
@@ -2757,7 +2757,7 @@ extension ASTGenVisitor {
         guard !args.isEmpty else {
           // '@_rawLayout(likeArrayOf: T)' with no 'count:'.
           self.diagnose(
-            .attr_rawlayout_expected_params("likeArrayOf", "count"),
+            .attrRawlayoutExpectedParams("likeArrayOf", "count"),
             at: node.attributeName
           )
           return nil
@@ -2791,8 +2791,8 @@ extension ASTGenVisitor {
           // the one matching the label.
           let diagnostic: CompilerDiagnostic =
             label == "alignment"
-            ? .attr_rawlayout_expected_integer_alignment
-            : .attr_rawlayout_expected_integer_size
+            ? .attrRawlayoutExpectedIntegerAlignment
+            : .attrRawlayoutExpectedIntegerSize
           guard let integerExpr = expr.as(IntegerLiteralExprSyntax.self),
             let value = integerExpr.representedLiteralValue
           else {
@@ -3017,7 +3017,7 @@ extension ASTGenVisitor {
     else {
       // `@_specialize()`: nothing, not even a 'where' clause.
       if !node.hasError {
-        self.diagnose(.attr_specialize_missing_parameter_label_or_where_clause, at: rightParenOrName)
+        self.diagnose(.attrSpecializeMissingParameterLabelOrWhereClause, at: rightParenOrName)
       }
       return nil
     }
@@ -3054,7 +3054,7 @@ extension ASTGenVisitor {
         // FIXME: Can be 'LabeledExprSyntax'.
         let label = String(syntaxText: arg.label.rawText)
         func diagnoseAlreadyDefined() {
-          self.diagnose(.attr_specialize_parameter_already_defined(label, isPublic), at: arg.value)
+          self.diagnose(.attrSpecializeParameterAlreadyDefined(label, isPublic), at: arg.value)
         }
         switch arg.label.rawText {
         case "kind":
@@ -3068,7 +3068,7 @@ extension ASTGenVisitor {
             kind = .full
           default:
             if !parserDiagnosed {
-              self.diagnose(.attr_specialize_expected_partial_or_full, at: arg.value)
+              self.diagnose(.attrSpecializeExpectedPartialOrFull, at: arg.value)
             }
           }
 
@@ -3083,7 +3083,7 @@ extension ASTGenVisitor {
             exported = false
           default:
             if !parserDiagnosed {
-              self.diagnose(.attr_specialize_expected_bool_value(isPublic), at: arg.value)
+              self.diagnose(.attrSpecializeExpectedBoolValue(isPublic), at: arg.value)
             }
           }
 
@@ -3093,7 +3093,7 @@ extension ASTGenVisitor {
           }
           guard arg.value.rawTokenKind == .identifier || arg.value.rawTokenKind == .wildcard else {
             if !parserDiagnosed {
-              self.diagnose(.attr_specialize_expected_spi_name, at: arg.value)
+              self.diagnose(.attrSpecializeExpectedSpiName, at: arg.value)
             }
             break
           }
@@ -3101,14 +3101,14 @@ extension ASTGenVisitor {
 
         default:
           if !parserDiagnosed {
-            self.diagnose(.attr_specialize_unknown_parameter_name(label, isPublic), at: arg.label)
+            self.diagnose(.attrSpecializeUnknownParameterName(label, isPublic), at: arg.label)
           }
         }
 
         // Each parameter other than the last is followed by a comma.
         if arg.trailingComma == nil, let next = args.first, !parserDiagnosed {
           self.diagnose(
-            .attr_specialize_missing_comma(isPublic),
+            .attrSpecializeMissingComma(isPublic),
             at: next.firstToken(viewMode: .sourceAccurate).map(Syntax.init) ?? rightParenOrName
           )
         }
@@ -3118,7 +3118,7 @@ extension ASTGenVisitor {
     // The list ends with a 'where' clause.
     if whereClause == nil, !parserDiagnosed {
       self.diagnose(
-        isPublic ? .attr_specialized_missing_where_clause : .attr_specialize_missing_parameter_label_or_where_clause,
+        isPublic ? .attrSpecializedMissingWhereClause : .attrSpecializeMissingParameterLabelOrWhereClause,
         at: rightParenOrName
       )
       return nil
@@ -3165,7 +3165,7 @@ extension ASTGenVisitor {
         let loc = node.leftParen.map {
           SourceLoc(at: $0.endPositionBeforeTrailingTrivia, in: self.base)
         } ?? self.generateSourceLoc(node.attributeName)
-        self.diagnose(.attr_access_expected_spi_name, at: loc)
+        self.diagnose(.attrAccessExpectedSpiName, at: loc)
       }
       return nil
     }
@@ -3189,7 +3189,7 @@ extension ASTGenVisitor {
       // The first argument has to be labeled.
       guard let first = args.first, first.label != nil else {
         if !node.hasError {
-          self.diagnose(.missing_storage_restrictions_attr_label, at: node.attributeName)
+          self.diagnose(.missingStorageRestrictionsAttrLabel, at: node.attributeName)
         }
         return nil
       }
@@ -3208,12 +3208,12 @@ extension ASTGenVisitor {
         switch arg.label?.rawText {
         case "initializes":
           if argState.hasSeen(.initializes), let label = arg.label {
-            self.diagnose(.duplicate_storage_restrictions_attr_label(self.generateIdentifier(label)), at: label)
+            self.diagnose(.duplicateStorageRestrictionsAttrLabel(self.generateIdentifier(label)), at: label)
           }
           argState.current = .initializes
         case "accesses":
           if argState.hasSeen(.accesses), let label = arg.label {
-            self.diagnose(.duplicate_storage_restrictions_attr_label(self.generateIdentifier(label)), at: label)
+            self.diagnose(.duplicateStorageRestrictionsAttrLabel(self.generateIdentifier(label)), at: label)
           }
           argState.current = .accesses
         case nil:
@@ -3222,7 +3222,7 @@ extension ASTGenVisitor {
           break
         default:
           if let label = arg.label {
-            self.diagnose(.invalid_storage_restrictions_attr_label(self.generateIdentifier(label)), at: label)
+            self.diagnose(.invalidStorageRestrictionsAttrLabel(self.generateIdentifier(label)), at: label)
           }
           argState.current = .invalid
         }
@@ -3235,7 +3235,7 @@ extension ASTGenVisitor {
             node.moduleSelector == nil
           else {
             if !arg.hasError {
-              self.diagnose(.storage_restrictions_attr_expected_name, at: node)
+              self.diagnose(.storageRestrictionsAttrExpectedName, at: node)
             }
             return nil
           }
@@ -3310,7 +3310,7 @@ extension ASTGenVisitor {
       let groupIsKnown = BridgedDiagnoseAttr_isKnownGroup(diagGroupIdentifier)
       if !groupIsKnown {
         self.diagnose(
-          .attr_diagnose_unknown_diagnostic_group_identifier(groupText),
+          .attrDiagnoseUnknownDiagnosticGroupIdentifier(groupText),
           at: node.attributeName
         )
       }
@@ -3326,7 +3326,7 @@ extension ASTGenVisitor {
             case "ignored": return swift.WarningGroupBehavior.ignored
             default:
               self.diagnose(
-                .attr_diagnose_expected_known_behavior(declRefExpr.baseName.text), at: node.attributeName)
+                .attrDiagnoseExpectedKnownBehavior(declRefExpr.baseName.text), at: node.attributeName)
               return nil
             }
           })
@@ -3399,11 +3399,11 @@ extension ASTGenVisitor {
     // FIXME: Error handling
     if let args = node.arguments?.as(LabeledExprListSyntax.self), let rightParen = node.rightParen {
       if args.isEmpty {
-        self.diagnose(.attr_type_eraser_expected_type_name, at: rightParen)
+        self.diagnose(.attrTypeEraserExpectedTypeName, at: rightParen)
         return nil
       }
       if args.count > 1, let comma = args.first?.trailingComma {
-        self.diagnose(.attr_type_eraser_expected_rparen, at: comma)
+        self.diagnose(.attrTypeEraserExpectedRparen, at: comma)
         return nil
       }
     }
@@ -3478,7 +3478,7 @@ extension ASTGenVisitor {
         // `@_unavailableFromAsync()`: the message is missing.
         if let rightParen = node.rightParen {
           self.diagnose(
-            .attr_expected_string_literal(attrName),
+            .attrExpectedStringLiteral(attrName),
             at: rightParen,
             fixIts: [
               .init(
@@ -3501,7 +3501,7 @@ extension ASTGenVisitor {
         let assignment = sequence.elements.dropFirst().first?.as(AssignmentExprSyntax.self)
       {
         self.diagnose(
-          .replace_equal_with_colon_for_value,
+          .replaceEqualWithColonForValue,
           at: assignment,
           fixIts: [.init(replace: self.generateCharSourceRange(assignment), with: ": ")]
         )
@@ -3513,13 +3513,13 @@ extension ASTGenVisitor {
           if label.rawText == "_" {
             // The user wrote an explicitly omitted label (`_:`).
             self.diagnose(
-              .attr_expected_label("message", attrName),
+              .attrExpectedLabel("message", attrName),
               at: label,
               fixIts: [.init(replace: self.generateCharSourceRange(label), with: "message")]
             )
           } else {
             self.diagnose(
-              .attr_unknown_option(String(syntaxText: label.rawText), attrName),
+              .attrUnknownOption(String(syntaxText: label.rawText), attrName),
               at: label,
               fixIts: [.init(replace: self.generateCharSourceRange(label), with: "message")]
             )
@@ -3528,7 +3528,7 @@ extension ASTGenVisitor {
         }
       } else {
         self.diagnose(
-          .attr_expected_label("message", attrName),
+          .attrExpectedLabel("message", attrName),
           at: arg.expression,
           fixIts: [
             .init(
@@ -3545,7 +3545,7 @@ extension ASTGenVisitor {
       let isStringLiteral = arg.expression.is(StringLiteralExprSyntax.self) || arg.expression.is(SimpleStringLiteralExprSyntax.self)
       guard isStringLiteral else {
         self.diagnose(
-          .attr_expected_string_literal(attrName),
+          .attrExpectedStringLiteral(attrName),
           at: arg.expression,
           fixIts: [.init(replace: self.generateCharSourceRange(arg.expression), with: "\"<#error message#>\"")]
         )
@@ -3693,7 +3693,7 @@ extension ASTGenVisitor {
       return rawStringLiteralContent(open: literal.openingQuote, close: literal.closingQuote)
     }
     if let attributeName {
-      self.diagnose(.attr_expected_string_literal(attributeName), at: node)
+      self.diagnose(.attrExpectedStringLiteral(attributeName), at: node)
     } else {
       self.diagnose(.expectedStringLiteralArgument(node))
     }
@@ -3805,12 +3805,12 @@ extension ASTGenVisitor {
       if !options.isEmpty {
         if result == nil {
           if let written {
-            self.diagnose(.attr_unknown_option(written.text, attrName), at: node.attributeName)
+            self.diagnose(.attrUnknownOption(written.text, attrName), at: node.attributeName)
           } else {
-            self.diagnose(.attr_expected_option_such_as(attrName, options[0]), at: node.attributeName)
+            self.diagnose(.attrExpectedOptionSuchAs(attrName, options[0]), at: node.attributeName)
           }
         } else if !args.isEmpty {
-          self.diagnose(.attr_expected_rparen(attrName, false), at: node.attributeName)
+          self.diagnose(.attrExpectedRparen(attrName, false), at: node.attributeName)
           return nil
         }
       }
@@ -3930,7 +3930,7 @@ extension ASTGenVisitor {
         // one to reject it -- otherwise this would be accepted where the C++
         // parser rejects it.
         self.diagnose(
-          .attr_unknown_option(String(syntaxText: text), "unowned"),
+          .attrUnknownOption(String(syntaxText: text), "unowned"),
           at: node.name
         )
         kind = .unowned

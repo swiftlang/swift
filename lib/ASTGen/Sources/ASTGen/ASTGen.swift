@@ -105,7 +105,7 @@ struct ASTGenVisitor {
     if let shebang = node.shebang, self.declContext.isModuleScopeContext,
       !self.declContext.parentSourceFile.isScriptMode
     {
-      self.diagnose(.lex_hashbang_not_allowed, at: shebang)
+      self.diagnose(.lexHashbangNotAllowed, at: shebang)
     }
 
     // If not top-level, no need for 'TopLevelCodeDecl' treatment.
@@ -178,7 +178,7 @@ struct ASTGenVisitor {
         let first = node.firstToken(viewMode: .sourceAccurate), first.rawTokenKind == .leftBrace,
         first.parent?.is(ClosureExprSyntax.self) == true, !node.hasError
       {
-        self.diagnose(.statement_begins_with_closure, at: first)
+        self.diagnose(.statementBeginsWithClosure, at: first)
       }
       return maybeTopLevelCodeDecl {
         if let node = node.as(MacroExpansionExprSyntax.self) {
@@ -867,7 +867,7 @@ extension ASTGenVisitor {
     finder.walk(root)
     for directive in finder.directives {
       self.diagnose(
-        .incomplete_conditional_compilation_directive,
+        .incompleteConditionalCompilationDirective,
         at: SourceLoc(at: directive.endPositionBeforeTrailingTrivia, in: self.base)
       )
     }

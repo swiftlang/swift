@@ -156,7 +156,7 @@ extension ASTGenVisitor {
 
     // The platfrom.
     guard let platformToken = args.popFirst()?.argument.as(TokenSyntax.self) else {
-      self.diagnose(.attr_availability_expected_platform(attrNameText), at: range.start)
+      self.diagnose(.attrAvailabilityExpectedPlatform(attrNameText), at: range.start)
       return nil
     }
     let domain = self.generateIdentifierAndSourceLoc(platformToken)
@@ -191,7 +191,7 @@ extension ASTGenVisitor {
     func setAttrKind(_ newKind: BridgedAvailableAttrKind, _ spelling: String, at token: TokenSyntax) {
       guard attrKind == .default else {
         self.diagnose(
-          .attr_availability_multiple_kinds(attrNameText, spelling, attrKindSpelling(attrKind)),
+          .attrAvailabilityMultipleKinds(attrNameText, spelling, attrKindSpelling(attrKind)),
           at: token
         )
         return
@@ -204,14 +204,14 @@ extension ASTGenVisitor {
         let versionSytnax = arg.value.as(VersionTupleSyntax.self),
         let version = VersionTuple(parsing: versionSytnax.trimmedDescription)
       else {
-        self.diagnose(.attr_availability_expected_version(attrNameText), at: arg.value)
+        self.diagnose(.attrAvailabilityExpectedVersion(attrNameText), at: arg.value)
         anyArgumentInvalid = true
         return
       }
       // A version cannot be empty (`0`, `0.0`): warn, until Swift 6.
       if version.components.allSatisfy({ $0 == 0 }) {
         self.diagnose(
-          CompilerDiagnostic.attr_availability_expected_version(attrNameText).warnUntilLanguageMode(6),
+          CompilerDiagnostic.attrAvailabilityExpectedVersion(attrNameText).warnUntilLanguageMode(6),
           at: versionSytnax
         )
         anyArgumentInvalid = true
@@ -219,7 +219,7 @@ extension ASTGenVisitor {
       }
       if target != nil {
         self.diagnose(
-          .attr_availability_invalid_duplicate(String(syntaxText: arg.label.rawText)),
+          .attrAvailabilityInvalidDuplicate(String(syntaxText: arg.label.rawText)),
           at: arg.label
         )
         return
@@ -236,7 +236,7 @@ extension ASTGenVisitor {
     ) {
       let label = String(syntaxText: arg.label.rawText)
       guard let literal = arg.value.as(SimpleStringLiteralExprSyntax.self) else {
-        self.diagnose(.attr_expected_string_literal(attrNameText), at: arg.value)
+        self.diagnose(.attrExpectedStringLiteral(attrNameText), at: arg.value)
         anyArgumentInvalid = true
         return
       }
@@ -247,12 +247,12 @@ extension ASTGenVisitor {
       }
       // The replacement named by 'renamed:' has to be a declaration name.
       if label == "renamed", !isParsableDeclName(text) {
-        self.diagnose(.attr_availability_invalid_renamed(attrNameText), at: range.start)
+        self.diagnose(.attrAvailabilityInvalidRenamed(attrNameText), at: range.start)
         anyArgumentInvalid = true
         return
       }
       guard target == nil else {
-        self.diagnose(.attr_availability_invalid_duplicate(label), at: arg.label)
+        self.diagnose(.attrAvailabilityInvalidDuplicate(label), at: arg.label)
         return
       }
       target = text
@@ -266,7 +266,7 @@ extension ASTGenVisitor {
         // E.g. `@available(EnabledDomain, macOS 10.10, *)`: shorthand
         // specifications cannot follow a platform given in the extended form.
         self.diagnose(
-          .attr_availability_expected_option(attrNameText),
+          .attrAvailabilityExpectedOption(attrNameText),
           at: platformVersion
         )
 
@@ -282,9 +282,9 @@ extension ASTGenVisitor {
         case "*":
           // A wildcard is only meaningful in the shorthand form; the C++ parser
           // reports it as an unexpected option here.
-          self.diagnose(.attr_availability_expected_option(attrNameText), at: arg)
+          self.diagnose(.attrAvailabilityExpectedOption(attrNameText), at: arg)
         default:
-          self.diagnose(.attr_availability_expected_option(attrNameText), at: arg)
+          self.diagnose(.attrAvailabilityExpectedOption(attrNameText), at: arg)
         }
 
       case .availabilityLabeledArgument(let arg):
@@ -315,7 +315,7 @@ extension ASTGenVisitor {
         case .renamed:
           generateStringArgument(arg: arg, into: &renamed)
         case .invalid:
-          self.diagnose(.attr_availability_expected_option(attrNameText), at: arg.label)
+          self.diagnose(.attrAvailabilityExpectedOption(attrNameText), at: arg.label)
         }
       }
     }
@@ -326,7 +326,7 @@ extension ASTGenVisitor {
 
     // The platform has to be followed by at least one annotation.
     if !sawArgument, !self.ctx.langOpts.hasFeature(.CustomAvailability) {
-      self.diagnose(.attr_expected_comma(attrNameText, false), at: Syntax(platformToken).nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(platformToken))
+      self.diagnose(.attrExpectedComma(attrNameText, false), at: Syntax(platformToken).nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(platformToken))
     }
 
     return BridgedAvailableAttr.createParsed(
@@ -364,7 +364,7 @@ extension ASTGenVisitor {
     if specs.count > 1 {
       for arg in node.specs {
         if case .token(let tok) = arg.argument, tok.rawText == "*" {
-          self.diagnose(.attr_availability_wildcard_in_macro, at: tok)
+          self.diagnose(.attrAvailabilityWildcardInMacro, at: tok)
         }
       }
     }
@@ -397,7 +397,7 @@ extension ASTGenVisitor {
       // Swift 6, and drops the whole specification.
       if let versionNode, let version, version.components.allSatisfy({ $0 == 0 }) {
         self.diagnose(
-          CompilerDiagnostic.avail_query_expected_version_number.warnUntilLanguageMode(6),
+          CompilerDiagnostic.availQueryExpectedVersionNumber.warnUntilLanguageMode(6),
           at: versionNode
         )
         self.availabilitySpecListIsInvalid = true
@@ -434,7 +434,7 @@ extension ASTGenVisitor {
             return
           }
           self.diagnose(
-            .attr_availability_unknown_version(
+            .attrAvailabilityUnknownVersion(
               versionNode?.trimmedDescription ?? "0",
               String(syntaxText: domainNode.rawText)
             ),
@@ -511,7 +511,7 @@ extension ASTGenVisitor {
           fixIts.append(.init(replace: insertion, with: ", introduced:"))
         }
         self.diagnose(
-          .avail_query_argument_and_shorthand_mix_not_allowed(
+          .availQueryArgumentAndShorthandMixNotAllowed(
             label,
             lastShorthand.trimmedDescription
           ),
@@ -520,7 +520,7 @@ extension ASTGenVisitor {
         if !fixIts.isEmpty {
           // The C++ parser attaches this note to the shorthand specification,
           // not to the offending label.
-          self.diagnose(.avail_query_meant_introduced, at: lastShorthand, fixIts: fixIts)
+          self.diagnose(.availQueryMeantIntroduced, at: lastShorthand, fixIts: fixIts)
         }
       }
     }
@@ -569,7 +569,7 @@ extension ASTGenVisitor {
       if corrected.count > 0 {
         let correctedText = String(bridged: corrected)
         self.diagnose(
-          .attr_availability_suggest_platform(
+          .attrAvailabilitySuggestPlatform(
             String(syntaxText: platformName),
             attrName,
             correctedText
@@ -581,7 +581,7 @@ extension ASTGenVisitor {
         )
       } else {
         self.diagnose(
-          .attr_availability_unknown_platform(String(syntaxText: platformName), attrName),
+          .attrAvailabilityUnknownPlatform(String(syntaxText: platformName), attrName),
           at: platformToken
         )
       }
@@ -607,14 +607,14 @@ extension ASTGenVisitor {
       // matching the C++ parser, which still reports an otherwise-empty list as
       // needing a platform version.
       if platformName == "*" {
-        self.diagnose(.attr_availability_wildcard_ignored(attrName), at: platformToken)
+        self.diagnose(.attrAvailabilityWildcardIgnored(attrName), at: platformToken)
         continue
       }
 
       // Only the major and minor version numbers are used.
       if let versionNode = platformVersionNode.version, versionNode.components.count > 1 {
         self.diagnose(
-          .attr_availability_platform_version_major_minor_only(attrName),
+          .attrAvailabilityPlatformVersionMajorMinorOnly(attrName),
           at: versionNode
         )
       }
@@ -627,7 +627,7 @@ extension ASTGenVisitor {
       )
       if expanded.isEmpty, ctx.availabilityMacroMap.has(name: platformName.bridged) {
         self.diagnose(
-          .attr_availability_unknown_version(
+          .attrAvailabilityUnknownVersion(
             platformVersionNode.version?.trimmedDescription ?? "0",
             String(syntaxText: platformName)
           ),
@@ -644,7 +644,7 @@ extension ASTGenVisitor {
         parsed.components.allSatisfy({ $0 == 0 })
       {
         self.diagnose(
-          CompilerDiagnostic.attr_availability_expected_version(attrName).warnUntilLanguageMode(6),
+          CompilerDiagnostic.attrAvailabilityExpectedVersion(attrName).warnUntilLanguageMode(6),
           at: versionNode
         )
         result.hadError = true
@@ -658,7 +658,7 @@ extension ASTGenVisitor {
           diagnoseUnknownPlatform(platformToken)
         }
         self.diagnose(
-          .attr_availability_expected_version(attrName),
+          .attrAvailabilityExpectedVersion(attrName),
           at: platformToken.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(platformToken)
         )
         result.hadError = true

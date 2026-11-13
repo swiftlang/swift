@@ -150,7 +150,7 @@ extension ASTGenVisitor {
         // recognize SIL-only type attributes outside SIL either, and reports them
         // as unknown at the '@'.
         self.diagnose(
-          .unknown_attr_name(node.attributeName.trimmedDescription),
+          .unknownAttrName(node.attributeName.trimmedDescription),
           at: node.atSign
         )
         return nil
@@ -161,7 +161,7 @@ extension ASTGenVisitor {
         // unknown type attribute or a missing custom attribute.
         if BridgedOptionalDeclAttrKind(from: attrName.bridged).hasValue {
           self.diagnose(
-            .decl_attribute_applied_to_type,
+            .declAttributeAppliedToType,
             at: node.attributeName,
             fixIts: [self.tidyRemovalFixIt(node)]
           )
@@ -199,13 +199,13 @@ extension ASTGenVisitor {
     if let all = node.arguments?.as(LabeledExprListSyntax.self), let rightParen = node.rightParen {
       if all.count == 1, let comma = all.first?.trailingComma {
         let next = comma.nextToken(viewMode: .sourceAccurate) ?? rightParen
-        self.diagnose(.convention_attribute_ctype_expected_label, at: next)
+        self.diagnose(.conventionAttributeCtypeExpectedLabel, at: next)
         return nil
       }
       if all.count == 2, let second = all.last, second.label == nil,
         second.expression.as(DeclReferenceExprSyntax.self)?.baseName.text == "cType"
       {
-        self.diagnose(.convention_attribute_ctype_expected_colon, at: rightParen)
+        self.diagnose(.conventionAttributeCtypeExpectedColon, at: rightParen)
         return nil
       }
     }
@@ -265,7 +265,7 @@ extension ASTGenVisitor {
       // The kind is the only argument: a comma, trailing or not, is not
       // expected.
       if let comma = args.kindSpecifierComma, !node.hasError {
-        self.diagnose(.attr_expected_rparen(node.attributeName.trimmedDescription, false), at: comma)
+        self.diagnose(.attrExpectedRparen(node.attributeName.trimmedDescription, false), at: comma)
         return nil
       }
 
@@ -280,7 +280,7 @@ extension ASTGenVisitor {
       switch differentiability {
       case .nonDifferentiable:
         self.diagnose(
-          .attr_differentiable_unknown_kind(kindText),
+          .attrDifferentiableUnknownKind(kindText),
           at: kindSpecifier,
           fixIts: [replaceWithReverse]
         )
@@ -289,7 +289,7 @@ extension ASTGenVisitor {
         // Only 'reverse' is formally supported today. '_linear' works for
         // testing purposes. '_forward' is rejected.
         self.diagnose(
-          .attr_differentiable_kind_not_supported(kindText),
+          .attrDifferentiableKindNotSupported(kindText),
           at: kindSpecifier,
           fixIts: [replaceWithReverse]
         )
@@ -313,7 +313,7 @@ extension ASTGenVisitor {
         with: "(reverse)"
       )
       self.diagnose(
-        .attr_differentiable_expected_reverse,
+        .attrDifferentiableExpectedReverse,
         at: node.attributeName,
         fixIts: [insertReverse]
       )
@@ -353,7 +353,7 @@ extension ASTGenVisitor {
         case "any": return .dynamicIsolation
         default:
           self.diagnose(
-            .attr_isolated_expected_kind,
+            .attrIsolatedExpectedKind,
             at: $0,
             fixIts: [.init(replace: self.generateCharSourceRange($0), with: "any")]
           )
@@ -584,9 +584,9 @@ extension ASTGenVisitor {
         text != "immortal"
       else {
         if arg.expression.as(DeclReferenceExprSyntax.self)?.baseName.text == "immortal" {
-          self.diagnose(.immortal_scope_param, at: arg.expression)
+          self.diagnose(.immortalScopeParam, at: arg.expression)
         } else {
-          self.diagnose(.expected_scope_param, at: arg)
+          self.diagnose(.expectedScopeParam, at: arg)
         }
         return nil
       }
