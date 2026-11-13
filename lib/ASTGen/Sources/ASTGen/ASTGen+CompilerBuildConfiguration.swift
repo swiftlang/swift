@@ -87,7 +87,7 @@ extension ASTGenVisitor {
     var sawElse = false
     for clause in node.clauses {
       if sawElse {
-        self.diagnose(.expected_close_after_else_directive, at: clause.poundKeyword)
+        self.diagnose(.expectedCloseAfterElseDirective, at: clause.poundKeyword)
       }
       if clause.poundKeyword.tokenKind == .poundElse {
         sawElse = true

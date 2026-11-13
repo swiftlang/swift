@@ -472,7 +472,7 @@ extension ASTGenVisitor {
         case .isolated:
           if isolatedLoc.isValid {
             self.diagnose(
-              .parameter_specifier_repeated,
+              .parameterSpecifierRepeated,
               at: token,
               fixIts: [self.tidyRemovalFixIt(token)]
             )
@@ -486,14 +486,14 @@ extension ASTGenVisitor {
           // Only allow 'sending' to be written once.
           if sendingLoc.isValid {
             self.diagnose(
-              .sending_repeated,
+              .sendingRepeated,
               at: token,
               fixIts: [.init(remove: self.generateCharSourceRange(token))]
             )
           }
           // 'sending' cannot be combined with 'borrowing'.
           if ownershipLoc.isValid && ownership == .borrowing {
-            self.diagnose(.sending_cannot_be_used_with_borrowing("sending"), at: token)
+            self.diagnose(.sendingCannotBeUsedWithBorrowing("sending"), at: token)
           }
           sendingLoc = loc
           continue
@@ -506,7 +506,7 @@ extension ASTGenVisitor {
           // Only one of 'inout', 'borrowing' and 'consuming' is allowed. The
           // first one wins, as in the C++ parser.
           self.diagnose(
-            .parameter_specifier_repeated,
+            .parameterSpecifierRepeated,
             at: token,
             // A specifier synthesized by recovery has no text to remove.
             fixIts: ownershipSpecifier!.presence == .present ? [self.tidyRemovalFixIt(ownershipSpecifier!)] : []
@@ -516,7 +516,7 @@ extension ASTGenVisitor {
           // A specifier must come before 'sending'.
           if sendingLoc.isValid {
             self.diagnose(
-              .sending_before_parameter_specifier(String(syntaxText: token.rawText)),
+              .sendingBeforeParameterSpecifier(String(syntaxText: token.rawText)),
               at: token
             )
           }
@@ -626,7 +626,7 @@ extension ASTGenVisitor {
       if element.secondName != nil {
         // `(a b: Int)`: remove the second label.
         self.diagnose(
-          .tuple_type_multiple_labels,
+          .tupleTypeMultipleLabels,
           at: firstName,
           fixIts: [.init(remove: self.labelRemovalRange(element, firstName: firstName, hasFirstLabel: hasFirstLabel))]
         )
@@ -646,7 +646,7 @@ extension ASTGenVisitor {
         fixIt = .init(replace: self.generateCharSourceRange(firstName), with: "_")
       }
       self.diagnose(
-        .function_type_argument_label(self.generateIdentifier(firstName)),
+        .functionTypeArgumentLabel(self.generateIdentifier(firstName)),
         at: firstName,
         fixIts: [fixIt]
       )

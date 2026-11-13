@@ -34,7 +34,7 @@ extension ASTGenVisitor {
       // reports that, but still evaluates the directive, so keep the generated
       // node rather than dropping it.
       if !node.attributes.isEmpty || !node.modifiers.isEmpty {
-        self.diagnose(.expected_decl, at: node.pound)
+        self.diagnose(.expectedDecl, at: node.pound)
       }
       break
     case .ignored:
@@ -101,7 +101,7 @@ extension ASTGenVisitor {
       // (`Parser::parseExprPrimary`) parses them here anyway for better
       // recovery, rejects them, and yields an ErrorExpr; do the same.
       self.diagnose(
-        .special_condition_outside_if_stmt_guard(
+        .specialConditionOutsideIfStmtGuard(
           "#" + String(syntaxText: node.macroName.rawText)
         ),
         at: node.macroName
@@ -158,7 +158,7 @@ extension ASTGenVisitor {
     if let decl = node.as(MacroExpansionDeclSyntax.self), node.parent?.kind != .memberBlockItem,
       !decl.attributes.isEmpty || !decl.modifiers.isEmpty
     {
-      self.diagnose(.expected_decl, at: decl.pound)
+      self.diagnose(.expectedDecl, at: decl.pound)
     }
 
     // Check the shape of the directive the way `Parser::parseDeclPoundDiagnostic`
@@ -181,7 +181,7 @@ extension ASTGenVisitor {
       // E.g. `#warning` alone on its line.
       let next = nameToken.nextToken(viewMode: .sourceAccurate) ?? nameToken
       self.diagnose(
-        .pound_diagnostic_expected_parens(isError),
+        .poundDiagnosticExpectedParens(isError),
         at: next,
         fixIts: [insertion("(\"<#message#>\")", at: nameToken.endPositionBeforeTrailingTrivia)]
       )
@@ -221,7 +221,7 @@ extension ASTGenVisitor {
         fixIts.append(insertion(stopper.rawTokenKind == .rightParen ? "\"" : "\")", at: wordsEndPosition))
       }
       self.diagnose(
-        .pound_diagnostic_expected_string(isError),
+        .poundDiagnosticExpectedString(isError),
         at: SourceLoc(at: wordsStartPosition, in: self.base),
         fixIts: fixIts
       )
@@ -246,14 +246,14 @@ extension ASTGenVisitor {
     }
 
     if let after, after.rawTokenKind != .endOfFile, !atStartOfLine(after) {
-      self.diagnose(.extra_tokens_pound_diagnostic_directive(isError), at: after)
+      self.diagnose(.extraTokensPoundDiagnosticDirective(isError), at: after)
       return
     }
 
     if !hadLParen && !hadRParen {
       // E.g. `#warning "foo"`.
       self.diagnose(
-        .pound_diagnostic_expected_parens(isError),
+        .poundDiagnosticExpectedParens(isError),
         at: lParen,
         highlight: Syntax(literal),
         fixIts: [
@@ -265,7 +265,7 @@ extension ASTGenVisitor {
     } else if hadRParen && !hadLParen {
       // E.g. `#warning "foo")`.
       self.diagnose(
-        .pound_diagnostic_expected("(", isError),
+        .poundDiagnosticExpected("(", isError),
         at: literal,
         fixIts: [insertion("(", at: literal.positionAfterSkippingLeadingTrivia)]
       )
@@ -273,7 +273,7 @@ extension ASTGenVisitor {
     } else if hadLParen && !hadRParen {
       // E.g. `#warning("foo"`.
       self.diagnose(
-        .pound_diagnostic_expected(")", isError),
+        .poundDiagnosticExpected(")", isError),
         at: literalLast,
         fixIts: [insertion(")", at: literal.endPositionBeforeTrailingTrivia)]
       )
@@ -281,7 +281,7 @@ extension ASTGenVisitor {
     }
 
     guard literal.segments.allSatisfy({ $0.is(StringSegmentSyntax.self) }) else {
-      self.diagnose(.pound_diagnostic_interpolation(isError), at: literal, highlight: Syntax(literal))
+      self.diagnose(.poundDiagnosticInterpolation(isError), at: literal, highlight: Syntax(literal))
       return
     }
 
@@ -410,7 +410,7 @@ extension ASTGenVisitor {
       // C++ parser has no grammar for either, so it fails looking for the '('
       // that should have followed the keyword.
       self.diagnose(
-        .expr_selector_expected_lparen,
+        .exprSelectorExpectedLparen,
         at: self.poundArgumentListMismatchLoc(node)
       )
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
@@ -422,7 +422,7 @@ extension ASTGenVisitor {
       // recovers with an ErrorExpr; nothing here needs the argument. It points
       // at the ')', so fall back to the pound if recovery synthesized one.
       self.diagnose(
-        .expr_selector_expected_method_expr,
+        .exprSelectorExpectedMethodExpr,
         at: self.generateSourceLoc(node.rightParen, orPoundOf: node)
       )
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
@@ -436,14 +436,14 @@ extension ASTGenVisitor {
       // Only 'getter:' and 'setter:' are labels here. The C++ parser has no
       // grammar for any other label: it parses the label as the method
       // expression and then fails looking for the ')' at the colon.
-      self.diagnose(.expr_selector_expected_rparen, at: self.generateSourceLoc(arg.colon, orPoundOf: node))
+      self.diagnose(.exprSelectorExpectedRparen, at: self.generateSourceLoc(arg.colon, orPoundOf: node))
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
     }
     let expr = self.generate(expr: arg.expression)
     guard args.isEmpty else {
       // `#selector` takes exactly one argument; the C++ parser stops after it
       // and fails looking for the ')' at the comma.
-      self.diagnose(.expr_selector_expected_rparen, at: self.generateSourceLoc(arg.trailingComma, orPoundOf: node))
+      self.diagnose(.exprSelectorExpectedRparen, at: self.generateSourceLoc(arg.trailingComma, orPoundOf: node))
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
     }
     return BridgedObjCSelectorExpr.createParsed(
@@ -466,7 +466,7 @@ extension ASTGenVisitor {
       // As with `#selector`, neither form has a grammar, so the C++ parser fails
       // looking for the '(' that should have followed the keyword.
       self.diagnose(
-        .expr_keypath_expected_lparen,
+        .exprKeypathExpectedLparen,
         at: self.poundArgumentListMismatchLoc(node)
       )
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
@@ -488,7 +488,7 @@ extension ASTGenVisitor {
         guard let base = memberExpr.base else {
           // An implicit member reference such as `#keyPath(.p)`: there is no
           // base to walk into.
-          self.diagnose(.expr_keypath_expected_property_or_type, at: memberExpr)
+          self.diagnose(.exprKeypathExpectedPropertyOrType, at: memberExpr)
           return true
         }
         if collectNames(expr: base) {
@@ -501,7 +501,7 @@ extension ASTGenVisitor {
       }
       // Anything else -- an operator expression, a parenthesized one, a literal.
       // The C++ parser reports this at the start of the offending expression.
-      self.diagnose(.expr_keypath_expected_property_or_type, at: node)
+      self.diagnose(.exprKeypathExpectedPropertyOrType, at: node)
       return true
     }
 
@@ -510,7 +510,7 @@ extension ASTGenVisitor {
       // `#keyPath()`. As with `#selector()`, the C++ parser reports the missing
       // name at the ')' and recovers with an ErrorExpr.
       self.diagnose(
-        .expr_keypath_expected_property_or_type,
+        .exprKeypathExpectedPropertyOrType,
         at: self.generateSourceLoc(node.rightParen, orPoundOf: node)
       )
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
@@ -518,7 +518,7 @@ extension ASTGenVisitor {
     guard arg.label == nil else {
       // `#keyPath` takes no labels; the C++ parser parses the label as the first
       // name and then fails looking for the ')' at the colon.
-      self.diagnose(.expr_keypath_expected_rparen, at: self.generateSourceLoc(arg.colon, orPoundOf: node))
+      self.diagnose(.exprKeypathExpectedRparen, at: self.generateSourceLoc(arg.colon, orPoundOf: node))
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
     }
     if /*hadError=*/collectNames(expr: arg.expression) {
@@ -528,7 +528,7 @@ extension ASTGenVisitor {
     guard args.isEmpty else {
       // `#keyPath` takes exactly one argument; the C++ parser stops after it and
       // fails looking for the ')' at the comma.
-      self.diagnose(.expr_keypath_expected_rparen, at: self.generateSourceLoc(arg.trailingComma, orPoundOf: node))
+      self.diagnose(.exprKeypathExpectedRparen, at: self.generateSourceLoc(arg.trailingComma, orPoundOf: node))
       return BridgedErrorExpr.create(self.ctx, loc: self.generateSourceRange(node)).asExpr
     }
 
