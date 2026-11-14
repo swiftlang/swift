@@ -2975,24 +2975,6 @@ private:
         }
       }
 
-      DeclContext *D = nullptr;
-      if (auto *TAT = llvm::dyn_cast<TypeAliasType>(T.getPointer()))
-        D = TAT->getDecl()->getDeclContext();
-      else if (auto *ND = T->getNominalDecl())
-        D = ND->getDeclContext();
-
-      // A type inside a function uses that function's signature as part of
-      // its mangling, so check if any types in the generic signature are
-      // annotated with @_originallyDefinedIn.
-      if (auto AFD = llvm::dyn_cast_or_null<AbstractFunctionDecl>(D)) {
-        OriginallyDefinedInFinder InnerWalker;
-        AFD->getInterfaceType().walk(InnerWalker);
-        if (InnerWalker.visitedOriginallyDefinedIn) {
-          visitedOriginallyDefinedIn = true;
-          return TypeWalker::Action::Stop;
-        }
-      }
-
       auto *TypeDecl = T->getNominalDecl();
       if (!TypeDecl)
         return TypeWalker::Action::Continue;
