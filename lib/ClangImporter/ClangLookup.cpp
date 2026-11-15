@@ -367,23 +367,22 @@ void importer::forEachCXXNamespaceMember(
   }
 }
 
-bool ClangImporter::Implementation::defineConstructorIfNeeded(
+void ClangImporter::Implementation::defineConstructorIfNeeded(
     const clang::CXXConstructorDecl *ctor) {
-  if (!ctor->isDeleted() && !ctor->isInvalidDecl()) {
-    auto *mutableCtor = const_cast<clang::CXXConstructorDecl *>(ctor);
-    // Note: we check doesThisDeclarationHaveABody() here because that's what
-    // DefineImplicitDefaultConstructor() checks.
-    if (ctor->isDefaultConstructor() && ctor->isDefaulted() &&
-        !ctor->doesThisDeclarationHaveABody()) {
-      getClangSema().DefineImplicitDefaultConstructor(ctor->getLocation(),
-                                                      mutableCtor);
-    } else if (ctor->isInheritingConstructor() && !ctor->isDefined()) {
-      getClangSema().DefineInheritingConstructor(
-          ctor->getInheritedConstructor().getShadowDecl()->getLocation(),
-          mutableCtor);
-    }
+  if (ctor->isDeleted() || ctor->isInvalidDecl())
+    return;
+  auto *mutableCtor = const_cast<clang::CXXConstructorDecl *>(ctor);
+  // Note: we check doesThisDeclarationHaveABody() here because that's what
+  // DefineImplicitDefaultConstructor() checks.
+  if (ctor->isDefaultConstructor() && ctor->isDefaulted() &&
+      !ctor->doesThisDeclarationHaveABody()) {
+    getClangSema().DefineImplicitDefaultConstructor(ctor->getLocation(),
+                                                    mutableCtor);
+  } else if (ctor->isInheritingConstructor() && !ctor->isDefined()) {
+    getClangSema().DefineInheritingConstructor(
+        ctor->getInheritedConstructor().getShadowDecl()->getLocation(),
+        mutableCtor);
   }
-  return !ctor->isInvalidDecl();
 }
 
 void ClangImporter::Implementation::declareImplicitConstructors(
@@ -545,8 +544,7 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
     if (skipIfNonPublic && nonPublic)
       continue;
 
-    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method);
-        ctor && !Impl.defineConstructorIfNeeded(ctor))
+    if (method->isInvalidDecl())
       continue;
 
     if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
@@ -717,7 +715,7 @@ createFRTFactoryDecl(ClangImporter::Implementation &Impl,
 static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
                                 clang::CXXMethodDecl *factory,
                                 clang::CXXConstructorDecl *ctor) {
-  if (!Impl.defineConstructorIfNeeded(ctor))
+  if (ctor->isInvalidDecl())
     return false;
 
   clang::ASTContext &clangCtx = factory->getASTContext();
@@ -732,9 +730,10 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
                                 ctorArgsToAdd))
     return false;
 
+  // Clang defines ctor here if needed, so pass a valid location for diagnostics
   clang::ExprResult ctorExpr = S.BuildCXXConstructExpr(
-      clang::SourceLocation(), recordTy, ctor, /*Elidable=*/false,
-      ctorArgsToAdd, /*HadMultipleCandidates=*/false,
+      ctor->getLocation(), recordTy, ctor, /*Elidable=*/false, ctorArgsToAdd,
+      /*HadMultipleCandidates=*/false,
       /*IsListInitialization=*/false, /*IsStdInitListInitialization=*/false,
       /*RequiresZeroInit=*/false, clang::CXXConstructionKind::Complete,
       clang::SourceRange());
