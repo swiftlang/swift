@@ -948,6 +948,10 @@ public:
   /// e.g., because defining it failed.
   bool defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor);
 
+  /// Declare the constructors of \a record that Clang only declares when they
+  /// are needed, so that they are among \a record's members.
+  void declareImplicitConstructors(const clang::CXXRecordDecl *record);
+
   /// Info about a Clang record decl possibly annotated with REFCOUNTED_PTR.
   ///
   /// Records three pieces of information: the name of the toRawPtr operation,
@@ -2854,6 +2858,10 @@ Identifier getOperatorName(ASTContext &ctx, Identifier op);
 /// which does not load (and hence deserialize) extensions of \p decl.
 TinyPtrVector<ValueDecl *> lookupDirectWithoutExtensions(NominalTypeDecl *decl,
                                                          DeclName name);
+
+/// Whether Clang can declare the implicit special members of \a record.
+/// Requires that \a record is complete and not dependent.
+bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record);
 
 bool hasSwiftAttribute(const clang::Decl *decl, ArrayRef<StringRef> attrs);
 bool hasOwnedValueAttr(const clang::RecordDecl *decl);

@@ -1008,6 +1008,10 @@ static bool areRecordFieldsComplete(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
+  return !record->isDependentContext() && areRecordFieldsComplete(record);
+}
+
 static bool hasComputedPropertyAttr(const clang::Decl *decl) {
   return hasSwiftAttribute(decl, {"import_computed_property"});
 }
@@ -3807,33 +3811,10 @@ namespace {
         return nullptr;
 
       auto &clangSema = Impl.getClangSema();
-      // Clang declares implicit special members lazily, but we look for them
-      // among the record's members, so declare them now (if the record is
-      // complete enough for Clang to do so). Constructors are only defined once
-      // they are needed, by defineConstructorIfNeeded().
+      // Declare the implicit special members we look for among the record's
+      // members, which Clang only declares lazily.
       assert(!decl->isBeingDefined() && "can only import fully defined decls");
       if (!decl->isDependentContext() && areRecordFieldsComplete(decl)) {
-        if (decl->hasInheritedConstructor()) {
-          for (auto member : decl->decls()) {
-            if (auto usingDecl = dyn_cast<clang::UsingDecl>(member)) {
-              for (auto usingShadowDecl : usingDecl->shadows()) {
-                if (auto ctorUsingShadowDecl =
-                        dyn_cast<clang::ConstructorUsingShadowDecl>(
-                            usingShadowDecl)) {
-                  auto baseCtorDecl = dyn_cast<clang::CXXConstructorDecl>(
-                      ctorUsingShadowDecl->getTargetDecl());
-                  if (!baseCtorDecl || baseCtorDecl->isDeleted() ||
-                      baseCtorDecl->isCopyConstructor() ||
-                      baseCtorDecl->isMoveConstructor())
-                    continue;
-                  clangSema.findInheritingConstructor(
-                      ctorUsingShadowDecl->getLocation(), baseCtorDecl,
-                      ctorUsingShadowDecl);
-                }
-              }
-            }
-          }
-        }
         if (decl->needsImplicitDefaultConstructor()) {
           clangSema.DeclareImplicitDefaultConstructor(
               const_cast<clang::CXXRecordDecl *>(decl));
@@ -12168,6 +12149,11 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
                              Feature::ImportNonPublicCxxMembers) &&
                          baseRecord &&
                          importer::getPrivateFileIDAttrs(baseRecord).empty();
+
+  // A value type's C++ constructors are among its members (unlike an FRT's).
+  if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(clangRecord);
+      cxxRecord && isa<StructDecl>(swiftDecl) && !storage && !inheritance)
+    Impl.declareImplicitConstructors(cxxRecord);
 
   // Import all of the members.
   llvm::SmallVector<Decl *, 16> members;

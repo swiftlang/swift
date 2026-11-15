@@ -386,6 +386,35 @@ bool ClangImporter::Implementation::defineConstructorIfNeeded(
   return !ctor->isInvalidDecl();
 }
 
+void ClangImporter::Implementation::declareImplicitConstructors(
+    const clang::CXXRecordDecl *record) {
+  record = record->getDefinition();
+  if (!record || !record->hasInheritedConstructor())
+    return;
+
+  if (!importer::canDeclareSpecialMembers(record))
+    return;
+
+  llvm::SmallVector<clang::ConstructorUsingShadowDecl *, 4> shadows;
+  for (auto *member : record->decls()) {
+    auto *shadow = dyn_cast<clang::ConstructorUsingShadowDecl>(member);
+    if (!shadow)
+      continue;
+    auto *tgt = dyn_cast<clang::CXXConstructorDecl>(shadow->getTargetDecl());
+    if (tgt && !tgt->isDeleted() && !tgt->isCopyConstructor() &&
+        !tgt->isMoveConstructor()) {
+      shadows.push_back(shadow);
+    }
+  }
+
+  for (auto *shadow : shadows) {
+    // Declares the inherited constructor, or returns the existing one.
+    (void)getClangSema().findInheritingConstructor(
+        shadow->getLocation(),
+        cast<clang::CXXConstructorDecl>(shadow->getTargetDecl()), shadow);
+  }
+}
+
 /// Look up the static member functions of \a cxxRecordDecl, a foreign reference
 /// type, that are imported as its initializers, adding them to \a collector.
 ///
@@ -462,6 +491,8 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
     return result;
   }
 
+  Impl.declareImplicitConstructors(cxxRecordDecl);
+
   for (const auto *member : cxxRecordDecl->decls()) {
     if (isa<clang::FriendDecl>(member))
       // SWIFT_NAME("init(...)") on a friend function is not supported
@@ -524,6 +555,8 @@ getFRTFactoryCandidates(ClangImporter::Implementation &Impl,
                         const clang::CXXRecordDecl *record) {
   if (!record->isCompleteDefinition() || record->isAbstract())
     return {};
+
+  Impl.declareImplicitConstructors(record);
 
   SmallVector<clang::CXXConstructorDecl *, 4> candidates;
   for (auto *ctor : record->ctors())
