@@ -1012,6 +1012,17 @@ bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
   return !record->isDependentContext() && areRecordFieldsComplete(record);
 }
 
+/// Whether \a record's C++ default constructor is imported, including an
+/// implicit one that is not declared yet (see declareImplicitConstructors()).
+static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
+  if (!record->hasDefaultConstructor())
+    return false;
+  if (!record->ctors().empty())
+    return true;
+  return record->needsImplicitDefaultConstructor() &&
+         canDeclareSpecialMembers(record);
+}
+
 static bool hasComputedPropertyAttr(const clang::Decl *decl) {
   return hasSwiftAttribute(decl, {"import_computed_property"});
 }
@@ -3475,11 +3486,10 @@ namespace {
       }
 
       bool needsEmptyInitializer = true;
-      if (cxxRecordDecl) {
+      if (cxxRecordDecl && Impl.SwiftContext.LangOpts.EnableCXXInterop) {
         needsEmptyInitializer = cxxRecordDecl->isCompleteDefinition() &&
                                 !cxxRecordDecl->isAbstract() &&
-                                (!cxxRecordDecl->hasDefaultConstructor() ||
-                                 cxxRecordDecl->ctors().empty());
+                                !hasImportedDefaultConstructor(cxxRecordDecl);
       }
 
       // TODO: builtin "zeroInitializer" does not work with non-escapable
@@ -3814,12 +3824,7 @@ namespace {
       // Declare the implicit special members we look for among the record's
       // members, which Clang only declares lazily.
       assert(!decl->isBeingDefined() && "can only import fully defined decls");
-      if (!decl->isDependentContext() && areRecordFieldsComplete(decl)) {
-        if (decl->needsImplicitDefaultConstructor()) {
-          clangSema.DeclareImplicitDefaultConstructor(
-              const_cast<clang::CXXRecordDecl *>(decl));
-        }
-
+      if (canDeclareSpecialMembers(decl)) {
         // If the C++ struct is annotated as non-copyable, we should not try to
         // instantiate its copy constructor.
         bool isExplicitlyNonCopyable = hasNonCopyableAttr(decl);
