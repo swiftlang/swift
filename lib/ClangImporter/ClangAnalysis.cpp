@@ -1979,7 +1979,7 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
         continue;
       }
 
-      if (!defineConstructorIfNeeded(clangCtor))
+      if (clangCtor->isInvalidDecl())
         continue;
 
       auto *ctor = dyn_cast_or_null<ConstructorDecl>(

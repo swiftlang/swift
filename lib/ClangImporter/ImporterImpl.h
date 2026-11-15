@@ -942,10 +942,7 @@ public:
   /// has declared but not defined, so that it can be called from Swift.
   ///
   /// Clang only defines these by itself when they are ODR-used from C++.
-  ///
-  /// Returns false if \a ctor is invalid and should not be imported,
-  /// e.g., because defining it failed.
-  bool defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor);
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor);
 
   /// Declare the constructors of \a record that Clang only declares when they
   /// are needed, so that they are among \a record's members.
