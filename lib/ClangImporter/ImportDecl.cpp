@@ -3420,10 +3420,6 @@ namespace {
             // but we're still able to define a memberwise initializer.
             hasUnreferenceableStorage = true;
             isBitField = true;
-
-            synthesizer.makeBitFieldAccessors(
-                const_cast<clang::RecordDecl *>(decl), result,
-                const_cast<clang::FieldDecl *>(field), member);
           }
         }
 
@@ -5782,6 +5778,14 @@ namespace {
       result->setInterfaceType(type);
       ClangImporter::Implementation::recordImplicitUnwrapForDecl(
           result, importedType.isImplicitlyUnwrapped());
+
+      if (decl->isBitField()) {
+        // Bitfields are imported as computed properties.
+        synthesizer.makeBitFieldAccessors(
+            const_cast<clang::RecordDecl *>(decl->getParent()),
+            cast<NominalTypeDecl>(dc), const_cast<clang::FieldDecl *>(decl),
+            result);
+      }
 
       // Union fields should only be available indirectly via a computed
       // property. Since the union is made of all of the fields at once, this
