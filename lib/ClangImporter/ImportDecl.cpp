@@ -3456,17 +3456,13 @@ namespace {
         }
 
         auto nd = cast<clang::NamedDecl>(member->getClangDecl());
-        // Bitfields are imported as computed properties with Clang-generated
-        // accessors.
-        bool isBitField = false;
-        if (auto field = dyn_cast<clang::FieldDecl>(nd)) {
-          if (field->isBitField()) {
-            // We can't represent this struct completely in SIL anymore,
-            // but we're still able to define a memberwise initializer.
-            hasUnreferenceableStorage = true;
-            isBitField = true;
-          }
-        }
+        // Bitfields are imported as computed properties, so we can't represent
+        // this struct completely in SIL anymore, but we're still able to define
+        // a memberwise initializer.
+        auto *field = dyn_cast<clang::FieldDecl>(nd);
+        bool isBitField = field && field->isBitField();
+        if (isBitField)
+          hasUnreferenceableStorage = true;
 
         if (!isa<clang::IndirectFieldDecl>(nd) && decl->isUnion() &&
                 !isBitField) {
@@ -5813,16 +5809,12 @@ namespace {
 
       if (decl->isBitField()) {
         // Bitfields are imported as computed properties.
-        synthesizer.makeBitFieldAccessors(
-            const_cast<clang::RecordDecl *>(decl->getParent()),
-            cast<NominalTypeDecl>(dc), const_cast<clang::FieldDecl *>(decl),
-            result);
-      }
-
-      // Union fields should only be available indirectly via a computed
-      // property. Since the union is made of all of the fields at once, this
-      // is a trivial accessor that casts self to the correct field type.
-      if (decl->getParent()->isUnion() && !decl->isBitField()) {
+        synthesizer.makeBitFieldAccessors(cast<NominalTypeDecl>(dc), result);
+      } else if (decl->getParent()->isUnion()) {
+        // Union fields should only be available indirectly via a computed
+        // property. Since the union is made of all of the fields at once,
+        // this is a trivial accessor that casts self to the correct field
+        // type.
         synthesizer.makeUnionFieldAccessors(cast<NominalTypeDecl>(dc), result);
 
         // Union accessors are always unsafe.

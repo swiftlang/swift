@@ -1176,8 +1176,7 @@ synthesizeUnionFieldSetterBody(AbstractFunctionDecl *afd, void *context) {
   return {body, /*isTypeChecked*/ true};
 }
 
-std::pair<AccessorDecl *, AccessorDecl *>
-SwiftDeclSynthesizer::makeUnionFieldAccessors(
+void SwiftDeclSynthesizer::makeUnionFieldAccessors(
     NominalTypeDecl *importedUnionDecl, VarDecl *importedFieldDecl) {
   auto &C = ImporterImpl.SwiftContext;
 
@@ -1195,7 +1194,6 @@ SwiftDeclSynthesizer::makeUnionFieldAccessors(
 
   ClangImporter::Implementation::makeComputed(importedFieldDecl, getterDecl,
                                               setterDecl);
-  return {getterDecl, setterDecl};
 }
 
 static clang::DeclarationName
@@ -1210,10 +1208,12 @@ getAccessorDeclarationName(clang::ASTContext &Ctx, NominalTypeDecl *structDecl,
   return clang::DeclarationName(&Ctx.Idents.get(IdStream.str()));
 }
 
-std::pair<FuncDecl *, FuncDecl *> SwiftDeclSynthesizer::makeBitFieldAccessors(
-    clang::RecordDecl *structDecl, NominalTypeDecl *importedStructDecl,
-    clang::FieldDecl *fieldDecl, VarDecl *importedFieldDecl) {
+void SwiftDeclSynthesizer::makeBitFieldAccessors(
+    NominalTypeDecl *importedStructDecl, VarDecl *importedFieldDecl) {
   clang::ASTContext &Ctx = ImporterImpl.getClangASTContext();
+  auto *fieldDecl = const_cast<clang::FieldDecl *>(
+      cast<clang::FieldDecl>(importedFieldDecl->getClangDecl()));
+  auto *structDecl = fieldDecl->getParent();
 
   // Getter: static inline FieldType get(RecordType self);
   // C++ records that are move-only or can't be passed in registers are taken
@@ -1309,8 +1309,6 @@ std::pair<FuncDecl *, FuncDecl *> SwiftDeclSynthesizer::makeBitFieldAccessors(
 
     cSetterDecl->setBody(cSetterExpr);
   }
-
-  return {getterDecl, setterDecl};
 }
 
 /// Find the anonymous inner field declaration for the given anonymous field.
@@ -1400,10 +1398,8 @@ synthesizeIndirectFieldSetterBody(AbstractFunctionDecl *afd, void *context) {
   return {body, /*isTypeChecked=*/true};
 }
 
-std::pair<AccessorDecl *, AccessorDecl *>
-SwiftDeclSynthesizer::makeIndirectFieldAccessors(
-    NominalTypeDecl *importedStructDecl,
-    VarDecl *importedFieldDecl,
+void SwiftDeclSynthesizer::makeIndirectFieldAccessors(
+    NominalTypeDecl *importedStructDecl, VarDecl *importedFieldDecl,
     VarDecl *anonymousStorageDecl) {
   auto &C = ImporterImpl.SwiftContext;
 
@@ -1422,8 +1418,6 @@ SwiftDeclSynthesizer::makeIndirectFieldAccessors(
                                  anonymousStorageDecl);
   setterDecl->setBodySynthesizer(synthesizeIndirectFieldSetterBody,
                                  anonymousStorageDecl);
-
-  return {getterDecl, setterDecl};
 }
 
 // MARK: C array projections
