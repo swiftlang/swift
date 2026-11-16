@@ -652,4 +652,16 @@ func dropAtMostOnce(_ body: @callable(once) () -> Bool) -> Bool {
 func testDroppedAtMostOnceClosureInCallee(_ x: Int) -> Bool {
   dropAtMostOnce { x > 0 } // expected-once-note {{called from here}}
 }
+
+final class OnceBox {
+  let value: Int
+  init(_ value: Int) { self.value = value }
+}
+
+// The closure's context retains a nontrivial capture, and releases it when the
+// closure is dropped.
+@_noLocks
+func testDroppedAtMostOnceClosureWithNontrivialCapture(_ x: Int, _ b: OnceBox) -> Bool {
+  and(x > 0, b.value > 0) // expected-once-error {{this code performs reference counting operations which can cause locking}}
+}
 #endif
