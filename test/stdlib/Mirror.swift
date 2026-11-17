@@ -21,6 +21,14 @@
 // RUN: %target-codesign %t/Mirror
 // RUN: %target-run %t/Mirror
 
+// RUN: %if objc_interop %{ \
+// RUN:   %target-build-swift -language-mode 4 -module-name Mirror %t/main.swift %S/Inputs/Mirror/MirrorOther.swift -I %S/Inputs/Mirror/ -Xlinker %t/Mirror.mm.o -o %t/Mirror4 \
+// RUN: %} %else %{ \
+// RUN:   %target-build-swift -language-mode 4 -module-name Mirror %t/main.swift %S/Inputs/Mirror/MirrorOther.swift -o %t/Mirror4 \
+// RUN: %}
+// RUN: %target-codesign %t/Mirror4
+// RUN: %target-run %t/Mirror4
+
 // REQUIRES: executable_test
 // REQUIRES: reflection
 
@@ -1039,6 +1047,7 @@ mirrors.test("Invalid Path Type")
   _ = m.descendant(X())
 }
 
+#if swift(<5)
 mirrors.test("PlaygroundQuickLook") {
   // Customization works.
   struct CustomQuickie : CustomPlaygroundQuickLookable {
@@ -1106,6 +1115,7 @@ mirrors.test("_DefaultCustomPlaygroundQuickLookable") {
   default: expectUnreachable("FancyChild custom quicklookable was expected")
   }
 }
+#endif
 
 mirrors.test("String.init") {
   expectEqual("42", String(42))

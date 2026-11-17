@@ -2,6 +2,7 @@
 // RUN: %target-swift-frontend -emit-module -o %t %S/Inputs/def_struct.swift
 // RUN: %llvm-bcanalyzer %t/def_struct.swiftmodule | %FileCheck %s
 // RUN: %target-swift-frontend -emit-silgen -I %t %s -o /dev/null
+// RUN: %target-swift-frontend -emit-silgen -I %t %s -o /dev/null -language-mode 4
 
 // CHECK-NOT: UnknownCode
 
@@ -86,6 +87,7 @@ struct TestLetProperties {
   }
 }
 
+#if swift(<5)
 // <rdar://problem/21933630> - setting let stored property in extension
 // constructor
 extension Burger {
@@ -93,3 +95,4 @@ extension Burger {
     self.pattyCount = pattyCount * 2
   }
 }
+#endif
