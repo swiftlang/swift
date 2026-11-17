@@ -1630,12 +1630,7 @@ protected:
     if (!isImplicitOrSIL() && !useLazyInference())
       return;
 
-    // Infer the result dependency of the result or yielded value on 'self'
-    // based on the kind of accessor called by this wrapper accessor.
-    if (auto dependenceKind = getImplicitAccessorResultDependence(accessor)) {
-      depBuilder.inferDependency(resultIndex, implicitSelfParamInfo->index,
-                                 *dependenceKind);
-    }
+    inferImplicitAccessorResultDependence(accessor);
   }
 
   // Infer a mutating accessor's non-Escapable 'self' dependencies.
@@ -1692,64 +1687,88 @@ protected:
   }
 
   // Implicit accessors must be consistent with the accessor that they
-  // wrap. Otherwise, the sythesized implementation will report a diagnostic
+  // wrap. Otherwise, the synthesized implementation will report a diagnostic
   // error.
-  std::optional<LifetimeDependenceKind>
-  getImplicitAccessorResultDependence(AccessorDecl *accessor) {
+  void inferImplicitAccessorResultDependence(AccessorDecl *accessor) {
     if (!isDiagnosedNonEscapable(resultTy))
-      return std::nullopt;
+      return;
 
     auto *storage = accessor->getStorage();
-    std::optional<AccessorKind> wrappedAccessorKind = std::nullopt;
     switch (accessor->getAccessorKind()) {
+    case AccessorKind::Get:
     case AccessorKind::Read:
     case AccessorKind::YieldingBorrow:
-      // A read wrapping an 'unsafeAddress' accessor yields an address projected
-      // out of the borrowed 'self'.
-      if (storage->getReadImpl() == ReadImplKind::Address)
-        return LifetimeDependenceKind::Scope;
-      // Other reads are synthesized as calls to the getter.
-      wrappedAccessorKind = AccessorKind::Get;
+      // A getter or read wrapping an 'unsafeAddress' accessor accesses an
+      // address projected out of the borrowed 'self'.
+      if (storage->getReadImpl() == ReadImplKind::Address) {
+        depBuilder.inferDependency(resultIndex, implicitSelfParamInfo->index,
+                                   LifetimeDependenceKind::Scope);
+        return;
+      }
       break;
     case AccessorKind::Modify:
     case AccessorKind::YieldingMutate:
-      // modify is synthesized as a call to the getter.
-      wrappedAccessorKind = AccessorKind::Get;
-      break;
-    case AccessorKind::Get:
-      // A getter wrapping an 'unsafeAddress' accessor loads from an address
-      // projected out of the borrowed 'self'.
-      if (storage->getReadImpl() == ReadImplKind::Address)
-        return LifetimeDependenceKind::Scope;
-      // Other getters are synthesized as access to a stored property.
       break;
     default:
       // Unknown synthesized accessor.
       // Setters are handled in inferMutatingAccessor() because they don't
       // return a value.
-      return std::nullopt;
+      return;
     }
-    if (wrappedAccessorKind) {
-      for (auto *wrappedAccessor : storage->getAllAccessors()) {
-        if (wrappedAccessor->isImplicit())
-          continue;
-        if (wrappedAccessor->getAccessorKind() == wrappedAccessorKind) {
-          if (auto deps = wrappedAccessor->getLifetimeDependencies()) {
-            for (auto &dep : *deps) {
-              if (dep.getTargetIndex() != resultIndex)
-                continue;
-              if (dep.checkInherit(implicitSelfParamInfo->index))
-                return LifetimeDependenceKind::Inherit;
-              if (dep.checkScope(implicitSelfParamInfo->index))
-                return LifetimeDependenceKind::Scope;
-            }
-          }
+    // A synthesized accessor has the same parameters as the accessor it wraps,
+    // so it has the same result dependence.
+    if (auto *wrappedAccessor = getWrappedAccessor(accessor)) {
+      if (auto deps = wrappedAccessor->getLifetimeDependencies()) {
+        if (auto resultDep = getLifetimeDependenceFor(*deps, resultIndex)) {
+          inferResultDependence(*resultDep);
+          return;
         }
       }
     }
-    // Either a Get or Modify without any wrapped accessor. Handle these like a
-    // read of the stored property.
-    return inferLifetimeDependenceKind(*implicitSelfParamInfo);
+    // Without a wrapped accessor, handle this like a read of the stored
+    // property.
+    if (auto kind = inferLifetimeDependenceKind(*implicitSelfParamInfo)) {
+      depBuilder.inferDependency(resultIndex, implicitSelfParamInfo->index,
+                                 *kind);
+    }
+  }
+
+  // Return the parsed accessor that a synthesized 'accessor' is implemented
+  // with, or nullptr if there is none.
+  //
+  // This is normally the accessor for the storage's read implementation. A
+  // protocol requirement's read implementation follows its opaque read
+  // ownership (see getOpaqueReadImpl), so it may have no parsed accessor. Then
+  // the synthesized accessor has the dependence of the requirement's 'get'.
+  static AccessorDecl *getWrappedAccessor(AccessorDecl *accessor) {
+    auto *storage = accessor->getStorage();
+    if (auto readKind = getAccessorKindForReadImpl(storage->getReadImpl())) {
+      auto *wrapped = storage->getParsedAccessor(*readKind);
+      if (wrapped && wrapped != accessor)
+        return wrapped;
+    }
+    auto *getter = storage->getParsedAccessor(AccessorKind::Get);
+    if (getter && getter != accessor)
+      return getter;
+    return nullptr;
+  }
+
+  // Infer the result dependence 'dep' of an accessor with the same parameters.
+  void inferResultDependence(const LifetimeDependenceInfo &dep) {
+    if (dep.isImmortal()) {
+      depBuilder.inferImmortalResult();
+      return;
+    }
+    if (auto *inheritIndices = dep.getInheritIndices()) {
+      for (unsigned index : inheritIndices->getIndices())
+        depBuilder.inferDependency(resultIndex, index,
+                                   LifetimeDependenceKind::Inherit);
+    }
+    if (auto *scopeIndices = dep.getScopeIndices()) {
+      for (unsigned index : scopeIndices->getIndices())
+        depBuilder.inferDependency(resultIndex, index,
+                                   LifetimeDependenceKind::Scope);
+    }
   }
 
   // Infer implicit initialization. A non-Escapable initializer parameter can

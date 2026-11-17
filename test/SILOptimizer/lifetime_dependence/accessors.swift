@@ -120,3 +120,32 @@ struct NCNEAddressed<T>: ~Copyable, ~Escapable, NCNEProjecting {
     unsafeAddress { fatalError() }
   }
 }
+
+protocol NCNEParamProjecting: ~Copyable, ~Escapable {
+  associatedtype Projected: ~Copyable, ~Escapable
+
+  subscript(copy ne: NE) -> Projected {
+    @_lifetime(copy ne)
+    get
+  }
+
+  var immortal: Projected {
+    @_lifetime(immortal)
+    get
+  }
+}
+
+// A requirement that declares only a 'get' but has a ~Copyable result is read
+// through a synthesized 'read', which has the getter's dependence.
+// CHECK-LABEL: sil hidden @$s9accessors16readParamProjectyyx_AA2NEVtAA19NCNEParamProjectingRzRi_zRi0_zlF :
+// CHECK: witness_method $T, #NCNEParamProjecting.subscript!read : {{.*}} -> @lifetime(copy 0) @yields @in_guaranteed
+// CHECK: witness_method $T, #NCNEParamProjecting.immortal!read : {{.*}} -> @lifetime(immortal) @yields @in_guaranteed
+// CHECK-LABEL: } // end sil function '$s9accessors16readParamProjectyyx_AA2NEVtAA19NCNEParamProjectingRzRi_zRi0_zlF'
+func readParamProject<T: NCNEParamProjecting & ~Copyable & ~Escapable>(
+  _ t: borrowing T, _ ne: NE
+) {
+  borrowValue(t[copy: ne])
+  borrowValue(t.immortal)
+}
+
+func borrowValue<T: ~Copyable & ~Escapable>(_: borrowing T) {}

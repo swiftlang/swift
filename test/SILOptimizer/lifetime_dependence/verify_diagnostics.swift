@@ -266,6 +266,38 @@ class ClassStorage {
   }
 }
 
+struct AddressOnlyNE<T>: ~Copyable, ~Escapable {
+  let ne: NEInt
+  let t: T
+
+  @_lifetime(copy ne)
+  init(ne: NEInt, t: T) {
+    self.ne = ne
+    self.t = t
+  }
+
+  @_lifetime(copy self)
+  borrowing func getNE() -> NEInt { ne }
+}
+
+struct AddressOnlyNEReader<T>: ~Copyable {
+  let t: T
+
+  subscript(copy ne: NEInt) -> AddressOnlyNE<T> {
+    @_lifetime(copy ne)
+    _read { yield AddressOnlyNE(ne: ne, t: t) }
+  }
+}
+
+// FIXME: rdar://195575837 The result depends on 'ne', so this should be
+// diagnosed as an escape. The 'copy' dependence of an address-only yield on an
+// argument is lost.
+@_lifetime(immortal)
+func testAddressOnlyYieldEscape<T>(_ reader: borrowing AddressOnlyNEReader<T>,
+                                   _ ne: NEInt) -> NEInt {
+  reader[copy: ne].getNE()
+}
+
 // =============================================================================
 // Immortal
 // =============================================================================
