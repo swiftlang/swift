@@ -2044,6 +2044,27 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
       return true;
     }
 
+    // Don't request the override's own opaque read ownership: this runs while
+    // computing its overridden declaration.
+    if (takesOverriddenOpaqueReadOwnership(overrideASD)) {
+      auto baseOwnership = baseASD->getOpaqueReadOwnership();
+      if (!canProvideOpaqueRead(overrideASD, baseOwnership)) {
+        if (baseOwnership == OpaqueReadOwnership::Borrow) {
+          diags.diagnose(overrideASD, diag::override_needs_borrow_accessor,
+                         overrideASD);
+        } else {
+          bool hasBorrowAccessor =
+              overrideASD->getAccessor(AccessorKind::Borrow) != nullptr;
+          ASSERT(hasBorrowAccessor ||
+                 hasScopedReadCoroutineDependence(overrideASD));
+          diags.diagnose(overrideASD, diag::override_needs_getter, overrideASD,
+                         hasBorrowAccessor);
+        }
+        diags.diagnose(baseASD, diag::overridden_here);
+        return true;
+      }
+    }
+
     // Make sure that if we're overriding a `@dynamicMemberLookup` subscript, it
     // remains as valid as its parent. `@dynamicMemberLookup`-annotated types
     // normally go through `AttributeChecker` for validation, but if

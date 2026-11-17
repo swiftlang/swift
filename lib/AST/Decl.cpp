@@ -4313,12 +4313,9 @@ bool AbstractStorageDecl::requiresOpaqueYieldingBorrowCoroutine() const {
     return true;
   }
   
-  // If a borrow accessor is present, we don't need a read coroutine.
-  if (getParsedAccessor(AccessorKind::Borrow)) {
-    return false;
-  }
-
-  return getOpaqueReadOwnership() !=  OpaqueReadOwnership::Owned;
+  auto ownership = getOpaqueReadOwnership();
+  return ownership == OpaqueReadOwnership::YieldingBorrow ||
+         ownership == OpaqueReadOwnership::OwnedOrBorrowed;
 }
 
 bool AbstractStorageDecl::requiresOpaqueBorrowAccessor() const {
