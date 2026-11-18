@@ -1,6 +1,7 @@
 // RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes) | %FileCheck %s
 // RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes -O) | %FileCheck %s
 // RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes -enable-experimental-feature CoroutineAccessors) | %FileCheck %s
+// RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes -enable-library-evolution) | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_Lifetimes
@@ -57,6 +58,12 @@ class Derived_BorrowedGet_Borrow: Base_BorrowedGet_Borrow {
   let one = 1
   override var p: Int { borrow { return one } }
 }
+
+// Under library evolution, a public override also keeps its own opaque read
+// accessors. A second override must replace both, and returns 2.
+public class Base_Public_BorrowedGet_Get { @_borrowed public var p: Int { get { 0 } } }
+public class Derived_Public_BorrowedGet_Get: Base_Public_BorrowedGet_Get { public override var p: Int { get { 1 } } }
+public class Derived2_Public_BorrowedGet_Get: Derived_Public_BorrowedGet_Get { public override var p: Int { get { 2 } } }
 
 // A non-Escapable property whose override is implemented with a different
 // accessor, with the same lifetime dependence.
@@ -126,6 +133,10 @@ print("Stored_GetSet: \((Derived_Stored_GetSet() as Base_Stored_GetSet).p)")
 print("BorrowedStored_GetSet: \((Derived_BorrowedStored_GetSet() as Base_BorrowedStored_GetSet).p)")
 // CHECK: BorrowedGet_Borrow: 1
 print("BorrowedGet_Borrow: \((Derived_BorrowedGet_Borrow() as Base_BorrowedGet_Borrow).p)")
+// CHECK: Public_BorrowedGet_Get: 1 1
+print("Public_BorrowedGet_Get: \((Derived_Public_BorrowedGet_Get() as Base_Public_BorrowedGet_Get).p) \(Derived_Public_BorrowedGet_Get().p)")
+// CHECK: Public2_BorrowedGet_Get: 2 2 2
+print("Public2_BorrowedGet_Get: \((Derived2_Public_BorrowedGet_Get() as Base_Public_BorrowedGet_Get).p) \((Derived2_Public_BorrowedGet_Get() as Derived_Public_BorrowedGet_Get).p) \(Derived2_Public_BorrowedGet_Get().p)")
 // CHECK: ScopedRead_ScopedGet: 1
 print("ScopedRead_ScopedGet: \((Derived_ScopedRead_ScopedGet() as Base_ScopedRead_ScopedGet).p.value)")
 // CHECK: BorrowedImmortalGet_ImmortalGet: 1

@@ -1031,6 +1031,21 @@ bool swift::takesOverriddenOpaqueReadOwnership(AbstractStorageDecl *storage) {
          storage->getReadImpl() != ReadImplKind::Inherited;
 }
 
+/// Returns true if the storage is in a resilient module and visible outside it:
+/// public, `@usableFromInline`, or package. Another module in the same package
+/// can call package storage across a resilience boundary.
+static bool hasStableABI(const AbstractStorageDecl *storage) {
+  if (storage->getModuleContext()->getResilienceStrategy() !=
+      ResilienceStrategy::Resilient)
+    return false;
+
+  return isExported(storage) == ExportedLevel::Exported ||
+         storage
+             ->getFormalAccessScope(/*useDC=*/nullptr,
+                                    /*treatUsableFromInlineAsPublic=*/true)
+             .isPackage();
+}
+
 bool swift::canProvideOpaqueRead(AbstractStorageDecl *storage,
                                 OpaqueReadOwnership required) {
   switch (required) {
@@ -1072,7 +1087,17 @@ OpaqueReadOwnershipRequest::evaluate(Evaluator &evaluator,
   auto baseOwnership = base->getOpaqueReadOwnership();
   if (!canProvideOpaqueRead(storage, baseOwnership))
     return ownership;
-  return baseOwnership;
+
+  // Compilers before rdar://192958686 gave a stable-ABI override vtable entries
+  // for its own accessors, so keep those too.
+  //
+  // FIXME: Except a borrow accessor. No OpaqueReadOwnership has both a read
+  // coroutine and a borrow accessor.
+  if (!hasStableABI(storage) || ownership == baseOwnership ||
+      ownership == OpaqueReadOwnership::Borrow)
+    return baseOwnership;
+  ASSERT(canProvideOpaqueRead(storage, OpaqueReadOwnership::OwnedOrBorrowed));
+  return OpaqueReadOwnership::OwnedOrBorrowed;
 }
 
 static OpaqueReadOwnership
@@ -3071,22 +3096,8 @@ static bool requiresCorrespondingLegacyCoroutineAccessorImpl(
     }
   }
 
-  // If this module is not resilient, we don't need to preserve a stable ABI,
-  // so emit only the new (yield_once_2) ABI.
-  if (storage->getModuleContext()->getResilienceStrategy() !=
-      ResilienceStrategy::Resilient)
-    return false;
-
-  // Storage that isn't visible outside its module has no ABI to keep stable.
-  // "Visible outside the module" means public/`@usableFromInline` (which
-  // isExported reports as Exported) or package: a separately-compiled module in
-  // the same package can call it across a resilience boundary, so it needs the
-  // stable (underscored) ABI too.
-  if (isExported(storage) != ExportedLevel::Exported &&
-      !storage
-           ->getFormalAccessScope(/*useDC=*/nullptr,
-                                  /*treatUsableFromInlineAsPublic=*/true)
-           .isPackage())
+  // Emit only the new (yield_once_2) ABI if there's no ABI to keep stable.
+  if (!hasStableABI(storage))
     return false;
 
   // The yielding accessor is not present, so we won't emit a legacy

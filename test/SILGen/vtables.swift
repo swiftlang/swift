@@ -1,5 +1,6 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen -enable-library-evolution %s | %FileCheck %s --check-prefix=RESILIENT
 
 // Test for compilation order independence
 class C : B {
@@ -136,21 +137,45 @@ class DeinitAsFunction {
 
 // An override has the same opaque read accessors as the property it
 // overrides, so that dispatch through the base reaches the override
-// (rdar://192958686).
+// (rdar://192958686). Under library evolution, it also keeps its own opaque
+// read accessors, which had vtable entries before.
 
-class OpaqueReadBase {
-  @_borrowed var borrowed: Int { get { 0 } }
-  var owned: Int { get { 0 } }
+public class OpaqueReadBase {
+  public let s = 0
+  @_borrowed public var borrowed: Int { get { 0 } }
+  public var owned: Int { get { 0 } }
+  @_borrowed public var borrowAccessor: Int { get { 0 } }
 }
 
-class OpaqueReadDerived: OpaqueReadBase {
-  override var borrowed: Int { get { 1 } }
-  @_borrowed override var owned: Int { get { 1 } }
+public class OpaqueReadDerived: OpaqueReadBase {
+  public override var borrowed: Int { get { 1 } }
+  @_borrowed public override var owned: Int { get { 1 } }
+  public override var borrowAccessor: Int { borrow { return s } }
 }
 
-// CHECK-LABEL: sil_vtable OpaqueReadDerived {
+public class OpaqueReadDerived2: OpaqueReadDerived {
+  public override var borrowed: Int { get { 2 } }
+}
+
+// CHECK-LABEL: sil_vtable [serialized] OpaqueReadDerived {
 // CHECK-NEXT:    #OpaqueReadBase.borrowed!read: {{.*}} : @$s7vtables17OpaqueReadDerivedC8borrowedSivr [override]
 // CHECK-NEXT:    #OpaqueReadBase.owned!getter: {{.*}} : @$s7vtables17OpaqueReadDerivedC5ownedSivg [override]
+// CHECK-NEXT:    #OpaqueReadBase.borrowAccessor!read: {{.*}} : @$s7vtables17OpaqueReadDerivedC14borrowAccessorSivr [override]
 // CHECK-NEXT:    #OpaqueReadBase.init!allocator: {{.*}} [override]
 // CHECK-NEXT:    #OpaqueReadDerived.deinit!deallocator:
 // CHECK-NEXT:  }
+
+// RESILIENT-LABEL: sil_vtable OpaqueReadDerived {
+// RESILIENT-NEXT:    #OpaqueReadBase.borrowed!read: {{.*}} : @$s7vtables17OpaqueReadDerivedC8borrowedSivr [override]
+// RESILIENT-NEXT:    #OpaqueReadBase.owned!getter: {{.*}} : @$s7vtables17OpaqueReadDerivedC5ownedSivg [override]
+// RESILIENT-NEXT:    #OpaqueReadBase.borrowAccessor!read: {{.*}} : @$s7vtables17OpaqueReadDerivedC14borrowAccessorSivr [override]
+// RESILIENT-NEXT:    #OpaqueReadBase.init!allocator: {{.*}} [override]
+// RESILIENT-NEXT:    #OpaqueReadDerived.borrowed!getter: {{.*}} : @$s7vtables17OpaqueReadDerivedC8borrowedSivg
+// RESILIENT-NEXT:    #OpaqueReadDerived.owned!read: {{.*}} : @$s7vtables17OpaqueReadDerivedC5ownedSivr
+// FIXME: Keep #OpaqueReadDerived.borrowAccessor!borrow.
+// RESILIENT-NEXT:    #OpaqueReadDerived.deinit!deallocator:
+// RESILIENT-NEXT:  }
+
+// RESILIENT-LABEL: sil_vtable OpaqueReadDerived2 {
+// RESILIENT-NEXT:    #OpaqueReadBase.borrowed!read: {{.*}} : @$s7vtables18OpaqueReadDerived2C8borrowedSivr [override]
+// RESILIENT:         #OpaqueReadDerived.borrowed!getter: {{.*}} : @$s7vtables18OpaqueReadDerived2C8borrowedSivg [override]
