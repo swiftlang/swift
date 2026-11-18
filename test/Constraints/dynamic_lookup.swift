@@ -1,8 +1,8 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module %S/Inputs/PrivateObjC.swift -o %t
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 4 -I %t -verify-ignore-unknown \
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-ignore-unknown -swift-version 4 \
 // RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -I %t -verify-ignore-unknown \
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-ignore-unknown \
 // RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
 
 // REQUIRES: objc_interop
