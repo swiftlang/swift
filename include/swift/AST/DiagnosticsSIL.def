@@ -961,6 +961,12 @@ ERROR(sil_movechecking_not_reinitialized_before_end_of_coroutine, none,
 ERROR(sil_movechecking_not_reinitialized_before_end_of_access, none,
       "missing reinitialization of %select{inout parameter|closure capture}1 '%0' "
       "after consume while accessing memory", (StringRef, bool))
+ERROR(sil_lifetimeresolution_not_reinitialized_before_end_of_function, none,
+      "missing reinitialization of %select{inout parameter|closure capture|global variable}1 '%0' "
+      "after consume", (StringRef, unsigned))
+ERROR(sil_lifetimeresolution_not_reinitialized_before_end_of_access, none,
+      "missing reinitialization of %select{inout parameter|closure capture|global variable}1 '%0' "
+      "after consume while accessing memory", (StringRef, unsigned))
 ERROR(sil_movechecking_value_consumed_in_a_loop, none,
       "'%0' consumed in a loop", (StringRef))
 ERROR(sil_movechecking_value_called_in_a_loop, none,

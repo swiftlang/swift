@@ -92,9 +92,10 @@ private struct Storage {
   let root: ResolvableRoot
 
   var space: StateIndexSpace { root.space }
-  var allocation: Value { root.storage }
-  var function: Function { root.address.parentFunction }
-  var type: Type { root.address.type.objectType }
+  var identity: ResolvableRoot.Identity { root.identity }
+  var allocation: Value? { root.storage }
+  var function: Function { root.function }
+  var type: Type { root.type.objectType }
 
   var rootName: String {
     if root.isSelf {
@@ -103,9 +104,20 @@ private struct Storage {
     return root.varDecl?.userFacingName.string ?? ""
   }
 
+  var reinitializedStorage: ReinitializedStorage {
+    if root.global != nil {
+      return .globalVariable
+    }
+    if (allocation as? FunctionArgument)?.isClosureCapture ?? false {
+      return .closureCapture
+    }
+    return .inoutParameter
+  }
+
   /// Where the storage was declared, for "defined here" notes.
   var definitionLocation: Location {
-    root.markUninitialized?.location ?? allocation.definingInstruction?.location ?? function.location
+    root.markUninitialized?.location ?? allocation?.definingInstruction?.location ?? root.globalAllocation?.location
+      ?? function.location
   }
 
   /// The user-facing name of the subelement at `path`, e.g. `p.a`, `t.1`, or `self.b`.
@@ -179,6 +191,7 @@ private enum UseKind {
   case addressTaken     // converted to a pointer
   case returnFromInit   // `self` returned from an initializer
   case functionExit     // the end of an `inout` parameter's scope, where it must be initialized
+  case accessEnd        // the end of an access to a global, after which other code may observe it
   case superInit        // `self` passed to `super.init`, which needs its own stored properties
 }
 
@@ -568,6 +581,13 @@ private func userInstruction(of use: Instruction) -> Instruction {
   }
 }
 
+/// The storage that "missing reinitialization" errors distinguish, in the order of their `%select`.
+private enum ReinitializedStorage: Int {
+  case inoutParameter
+  case closureCapture
+  case globalVariable
+}
+
 /// How a use-after-consume is reported.
 private enum ConsumeViolation: Equatable {
   case usedAfterConsume
@@ -576,13 +596,15 @@ private enum ConsumeViolation: Equatable {
   case consumedInLoop
   case consumedAndUsedAtOnce
   case notReinitialized
+  case notReinitializedInAccess
+  case consumedImmutableGlobal
   case usedAfterFailedSuperInit
   case unknownUse
 
   /// Whether the error is located at the consume, rather than at a use shared by several consumes.
   var isReportedAtConsume: Bool {
     switch self {
-    case .consumedInLoop, .notReinitialized, .unknownUse: true
+    case .consumedInLoop, .notReinitialized, .notReinitializedInAccess, .consumedImmutableGlobal, .unknownUse: true
     default: false
     }
   }
@@ -680,15 +702,16 @@ private struct Diagnoser {
   let unrecognizedConsumes: [DiagnoseInst]
   let demotedConsumes: Set<Instruction>
 
-  /// The uses of each storage allocation or owned value, computed on demand.
-  private var storages: [HashableValue: Storage] = [:]
-  private var useMaps: [HashableValue: UseMap] = [:]
+  /// Each storage and its uses, and the uses of each owned value, computed on demand.
+  private var storages: [ResolvableRoot.Identity: Storage] = [:]
+  private var storageUseMaps: [ResolvableRoot.Identity: UseMap] = [:]
+  private var valueUseMaps: [HashableValue: UseMap] = [:]
 
   /// Like DefiniteInitialization, report at most one error per storage and source location.
-  private var emittedErrors: [(storage: Value, location: Location)] = []
+  private var emittedErrors: [(storage: ResolvableRoot.Identity, location: Location)] = []
 
   /// Explanatory notes that are only worth seeing once: per variable, or per callee parameter.
-  private var explainedStorage: [Value] = []
+  private var explainedStorage: Set<ResolvableRoot.Identity> = []
   private var explainedBorrows: [Value] = []
   private var suggestedParameters: Set<ParamDecl> = []
 
@@ -717,7 +740,7 @@ private struct Diagnoser {
     location.getSourceLocation(diagnosticEngine: diagnostics)
   }
 
-  mutating func shouldEmitError(for storage: Value, at location: Location) -> Bool {
+  mutating func shouldEmitError(for storage: ResolvableRoot.Identity, at location: Location) -> Bool {
     if emittedErrors.contains(where: { $0.storage == storage && $0.location.hasSameSourceLocation(as: location) }) {
       return false
     }
@@ -726,23 +749,39 @@ private struct Diagnoser {
   }
 
   mutating func storage(backing address: Value) -> Storage? {
+    if let global = ResolvableRoot.Global(backing: address) {
+      return storage(of: global)
+    }
     guard let allocation = ResolvableRoot.allocation(backing: address) else {
       return nil
     }
-    if let storage = storages[allocation.hashable] {
+    if let storage = storages[.value(allocation.hashable)] {
       return storage
     }
     guard let root = ResolvableRoot(allocation, &indexCache) else {
       return nil
     }
     let storage = Storage(root: root)
-    storages[allocation.hashable] = storage
+    storages[storage.identity] = storage
+    return storage
+  }
+
+  /// The global variable as LifetimeResolution resolved it, if it did.
+  private mutating func storage(of global: ResolvableRoot.Global) -> Storage? {
+    if let storage = storages[.global(global)] {
+      return storage
+    }
+    guard let addresses = ResolvableRoot.GlobalAddresses(of: global, in: function) else {
+      return nil
+    }
+    let storage = Storage(root: ResolvableRoot(addresses, &indexCache))
+    storages[storage.identity] = storage
     return storage
   }
 
   /// Classifies every use of `storage`.
   mutating func uses(of storage: Storage) -> UseMap {
-    if let uses = useMaps[storage.allocation.hashable] {
+    if let uses = storageUseMaps[storage.identity] {
       return uses
     }
     var classifier = AddressUseClassifier(demotedConsumes: demotedConsumes,
@@ -751,8 +790,8 @@ private struct Diagnoser {
     var uses = classifier.uses
 
     // A box captured by a closure, rather than its projected address.
-    if storage.allocation is AllocBoxInst {
-      var worklist = Array(storage.allocation.uses)
+    if let box = storage.allocation as? AllocBoxInst {
+      var worklist = Array(box.uses)
       while let use = worklist.popLast() {
         switch use.instruction {
         case is PartialApplyInst:
@@ -772,22 +811,24 @@ private struct Diagnoser {
       switch extraUse {
       case .functionExit(let exit):
         uses.record(exit, .functionExit)
+      case .accessEnd(let end):
+        uses.record(end, .accessEnd)
       case .boxLifetimeEnd:
         break  // TODO: not yet diagnosed
       }
     }
-    useMaps[storage.allocation.hashable] = uses
+    storageUseMaps[storage.identity] = uses
     return uses
   }
 
   /// Classifies every use of the owned `value`.
   mutating func uses(of value: Value) -> UseMap {
-    if let uses = useMaps[value.hashable] {
+    if let uses = valueUseMaps[value.hashable] {
       return uses
     }
     var classifier = ValueUseClassifier(demotedConsumes: demotedConsumes)
     _ = classifier.walkDownUses(ofValue: value, path: SmallProjectionPath(.anyValueFields))
-    useMaps[value.hashable] = classifier.uses
+    valueUseMaps[value.hashable] = classifier.uses
     return classifier.uses
   }
 
@@ -800,7 +841,7 @@ private struct Diagnoser {
     // Group the uninitialized elements of each storage by the use that first observes them.
     var reports: [(storage: Storage, use: OffendingUse?, leaves: Set<Int>)] = []
     func report(_ storage: Storage, _ use: OffendingUse?, _ leaves: StateIndexSpace.IndexRange) {
-      if let i = reports.firstIndex(where: { $0.storage.allocation == storage.allocation &&
+      if let i = reports.firstIndex(where: { $0.storage.identity == storage.identity &&
                                              $0.use?.instruction == use?.instruction }) {
         reports[i].leaves.formUnion(leaves)
       } else {
@@ -844,7 +885,7 @@ private struct Diagnoser {
       if isReturn, let use {
         let returnLocation = explicitReturnLocation(of: use)
         let location = returnLocation ?? useLocation
-        guard shouldEmitError(for: storage.allocation, at: location) else { return }
+        guard shouldEmitError(for: storage.identity, at: location) else { return }
         if let returnLocation, (function.location.decl as? ConstructorDecl)?.isFailable ?? false,
            let returnLoc = sourceLoc(returnLocation) {
           diagnostics.diagnose(.return_from_failable_init_without_nil, [], at: returnLoc,
@@ -856,14 +897,14 @@ private struct Diagnoser {
         emitUseBeforeStoredPropertiesInit(of: storage, at: use, leaves)
         return
       } else {
-        guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+        guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
         diagnostics.diagnose(.use_of_self_before_fully_init, at: useLocation)
       }
       noteUninitializedStoredProperties(of: storage, leaves, fallback: useLocation)
       return
     }
 
-    guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+    guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
 
     if storage.root.initSelfKind != nil {
       // `self` of a delegating initializer, which must be initialized by `self.init` or assignment.
@@ -895,7 +936,7 @@ private struct Diagnoser {
   private mutating func emitUseBeforeStoredPropertiesInit(of storage: Storage, at use: OffendingUse?,
                                                           _ leaves: Set<Int>) {
     let useLocation = use?.instruction.location ?? storage.definitionLocation
-    guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+    guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
     if use?.kind == .closureCapture {
       diagnostics.diagnose(.self_closure_use_uninit, at: useLocation)
     } else if let method = use.flatMap({ calledMethod(by: $0.instruction) }) {
@@ -921,7 +962,7 @@ private struct Diagnoser {
       // An implicit `super.init` has no location of its own.
       let isImplicit = use.instruction.location.sourceLoc == nil
       let location = isImplicit ? function.location : use.instruction.location
-      guard shouldEmitError(for: storage.allocation, at: location) else { return }
+      guard shouldEmitError(for: storage.identity, at: location) else { return }
       let id: DiagID = isImplicit ? .ivar_not_initialized_at_implicit_superinit : .ivar_not_initialized_at_superinit
       diagnostics.diagnose(id, storage.name(of: storage.firstPath(of: leaves)), 0, at: location)
       return
@@ -930,21 +971,21 @@ private struct Diagnoser {
     let useLocation = use?.instruction.location ?? storage.definitionLocation
     if let use, use.kind == .returnFromInit {
       let location = explicitReturnLocation(of: use) ?? useLocation
-      guard shouldEmitError(for: storage.allocation, at: location) else { return }
+      guard shouldEmitError(for: storage.identity, at: location) else { return }
       diagnostics.diagnose(.superselfinit_not_called_before_return, 0, at: location)
     } else if use?.kind == .closureCapture {
-      guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+      guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
       diagnostics.diagnose(.self_closure_use_uninit, at: useLocation)
     } else if let upcast = use?.instruction as? UpcastInst,
               let (name, isAccessor, location) = inheritedMember(of: upcast) {
-      guard shouldEmitError(for: storage.allocation, at: location) else { return }
+      guard shouldEmitError(for: storage.identity, at: location) else { return }
       diagnostics.diagnose(.self_use_before_fully_init, name, isAccessor ? 1 : 0, 1, at: location)
     } else if let method = use.flatMap({ calledMethod(by: $0.instruction) }) {
-      guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+      guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
       let (name, isAccessor) = diagnosticName(of: method)
       diagnostics.diagnose(.self_use_before_fully_init, name, isAccessor ? 1 : 0, 1, at: useLocation)
     } else {
-      guard shouldEmitError(for: storage.allocation, at: useLocation) else { return }
+      guard shouldEmitError(for: storage.identity, at: useLocation) else { return }
       diagnostics.diagnose(.self_before_superinit, at: useLocation)
     }
   }
@@ -1011,12 +1052,12 @@ private struct Diagnoser {
       if storage.root.mode == .derivedClassSelf && path.isEmpty {
         let superInit = (marker.next as? LoadInst).flatMap { DerivedSelfUse($0.addressOperand).superInitCall }
         let location = superInit?.location ?? marker.location
-        guard shouldEmitError(for: storage.allocation, at: location) else { continue }
+        guard shouldEmitError(for: storage.identity, at: location) else { continue }
         diagnostics.diagnose(.selfinit_multiple_times, 0, at: location)
         continue
       }
 
-      guard shouldEmitError(for: storage.allocation, at: marker.location) else { continue }
+      guard shouldEmitError(for: storage.identity, at: marker.location) else { continue }
       diagnostics.diagnose(.immutable_property_already_initialized, storage.name(of: path), at: marker.location)
 
       let decl = storage.root.isSelf ? storage.storedProperty(at: path) : storage.root.varDecl
@@ -1037,7 +1078,8 @@ private struct Diagnoser {
     let violation: ConsumeViolation
     let use: OffendingUse?
     let name: String
-    let storage: Value
+    let storage: ResolvableRoot.Identity
+    let reinitializedStorage: ReinitializedStorage?
     let consumedType: Type
     let declaration: (name: String, type: Type, location: SourceLoc?)?
     var consumes: [ConsumeSite]
@@ -1071,21 +1113,23 @@ private struct Diagnoser {
   }
 
   private mutating func analyze(_ consume: ConsumeSite) -> UseAfterConsume? {
-    let storageValue: Value
+    let identity: ResolvableRoot.Identity
     let consumedType: Type
     var storage: Storage? = nil
+    var copiedValue: Value? = nil
     var consumedPath: AccessPath? = nil
     let uses: UseMap
 
     if let copy = consume.instruction as? CopyValueInst {
-      storageValue = copy.fromValue
+      identity = .value(copy.fromValue.hashable)
+      copiedValue = copy.fromValue
       consumedType = copy.fromValue.type
       uses = self.uses(of: copy.fromValue)
     } else {
       let address = consume.address!
       guard let s = self.storage(backing: address) else { return nil }
       storage = s
-      storageValue = s.allocation
+      identity = s.identity
       consumedType = address.type.objectType
       consumedPath = address.accessPath
       uses = self.uses(of: s)
@@ -1096,17 +1140,23 @@ private struct Diagnoser {
        let superInit = DerivedSelfUse(load.addressOperand).superInitCall {
       let use = findOffendingUse(of: .path(nil), in: uses, after: superInit, context)
       return UseAfterConsume(violation: use != nil ? .usedAfterFailedSuperInit : .unknownUse, use: use,
-                             name: storage.rootName, storage: storageValue, consumedType: consumedType,
+                             name: storage.rootName, storage: identity,
+                             reinitializedStorage: storage.reinitializedStorage, consumedType: consumedType,
                              declaration: nil, consumes: [consume])
     }
 
     let use = findOffendingUse(of: .path(consumedPath), in: uses, after: consume.instruction, context)
     let violation: ConsumeViolation
-    if let use {
+    if let root = storage?.root, root.global != nil && root.isLet {
+      // An immutable global can never be reinitialized, so it can't be consumed at all.
+      violation = .consumedImmutableGlobal
+    } else if let use {
       if use.isLoop {
         violation = .consumedInLoop
       } else if use.kind == .functionExit {
         violation = .notReinitialized
+      } else if use.kind == .accessEnd {
+        violation = .notReinitializedInAccess
       } else if userInstruction(of: use.instruction) == consume.consumingInstruction {
         violation = .consumedAndUsedAtOnce
       } else if use.kind == .consume {
@@ -1135,13 +1185,15 @@ private struct Diagnoser {
       declaration = storage.root.isSelf ? nil
                                         : storage.root.varDecl.map { (storage.rootName, storage.type, $0.nameLoc) }
     } else {
-      let varDecl = storageValue.findVarDecl()
+      let copiedValue = copiedValue!
+      let varDecl = copiedValue.findVarDecl()
       name = varDecl?.userFacingName.string ?? ""
-      declaration = varDecl.map { ($0.userFacingName.string, storageValue.type, $0.nameLoc) }
+      declaration = varDecl.map { ($0.userFacingName.string, copiedValue.type, $0.nameLoc) }
     }
 
-    return UseAfterConsume(violation: violation, use: use, name: name, storage: storageValue,
-                           consumedType: consumedType, declaration: declaration, consumes: [consume])
+    return UseAfterConsume(violation: violation, use: use, name: name, storage: identity,
+                           reinitializedStorage: storage?.reinitializedStorage, consumedType: consumedType,
+                           declaration: declaration, consumes: [consume])
   }
 
   private mutating func emit(_ report: UseAfterConsume) {
@@ -1161,11 +1213,15 @@ private struct Diagnoser {
     case .consumedAndUsedAtOnce:
       diagnostics.diagnose(.sil_movechecking_owned_value_consumed_and_used_at_same_time, report.name,
                            at: errorLocation)
+    case .consumedImmutableGlobal:
+      diagnostics.diagnose(.sil_movechecking_guaranteed_value_consumed, report.name, at: errorLocation)
     case .notReinitialized:
-      let isClosureCapture = (report.storage as? FunctionArgument)?.isClosureCapture ?? false
-      diagnostics.diagnose(.sil_movechecking_not_reinitialized_before_end_of_function, report.name,
-                           isClosureCapture ? 1 : 0, at: errorLocation)
+      diagnostics.diagnose(.sil_lifetimeresolution_not_reinitialized_before_end_of_function, report.name,
+                           report.reinitializedStorage!.rawValue, at: errorLocation)
       noteExit(report.use!, report.name)
+    case .notReinitializedInAccess:
+      diagnostics.diagnose(.sil_lifetimeresolution_not_reinitialized_before_end_of_access, report.name,
+                           report.reinitializedStorage!.rawValue, at: errorLocation)
     case .usedAfterFailedSuperInit:
       diagnostics.diagnose(.self_inside_catch_superselfinit, 0, at: errorLocation)
       return
@@ -1189,8 +1245,7 @@ private struct Diagnoser {
     // Explain that the value cannot be implicitly copied, and suggest borrowing instead.
     guard report.consumedType.isMoveOnly else { return }
     if let declaration = report.declaration, let loc = declaration.location,
-       !explainedStorage.contains(where: { $0 == report.storage }) {
-      explainedStorage.append(report.storage)
+       explainedStorage.insert(report.storage).inserted {
       diagnostics.diagnose(.sil_movechecking_noncopyable_declared_here, declaration.name, declaration.type, at: loc)
     }
     for consume in report.consumes {
@@ -1209,7 +1264,7 @@ private struct Diagnoser {
       let copy = consume.instruction as! CopyValueInst
       let root = BorrowedRoot(of: copy.fromValue)
       let location = copy.location
-      guard shouldEmitError(for: root.value, at: location) else { continue }
+      guard shouldEmitError(for: .value(root.value.hashable), at: location) else { continue }
 
       let name = root.consumedName(in: function)
       let isNoncopyable = !consume.isCopyable

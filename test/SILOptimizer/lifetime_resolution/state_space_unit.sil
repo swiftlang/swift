@@ -44,6 +44,9 @@ class EmptyDerived : Base {
 // As in DefiniteInitialization, a function named `superinit` stands in for `super.init` in SIL tests.
 sil @superinit : $@convention(method) (@owned Base) -> @owned Base
 sil @takeBase : $@convention(thin) (@owned Base) -> ()
+sil @getTwo : $@convention(thin) () -> @owned Two
+
+sil_global hidden @gTwo : $Two
 
 // CHECK-LABEL: begin running test {{.*}} on local_var: lifetime_resolution_state_space
 // CHECK:      mode: storage
@@ -289,6 +292,48 @@ sil [ossa] @borrowed_box : $@convention(thin) (@guaranteed { var Two }) -> () {
 bb0(%0 : @closureCapture @guaranteed ${ var Two }):
   specify_test "lifetime_resolution_state_space @argument[0]"
   %1 = project_box %0, 0
+  %t = tuple ()
+  return %t
+}
+
+// A global variable starts initialized, and must be initialized again when the function exits and
+// when an access to it that others may observe ends.
+// CHECK-LABEL: begin running test {{.*}} on global: lifetime_resolution_state_space
+// CHECK:      mode: storage
+// CHECK-NEXT: count: 2
+// CHECK-NEXT: elements:
+// CHECK-NEXT:   0: field s0
+// CHECK-NEXT:   1: field s1
+// CHECK-NEXT: initiallyInitialized: 0..<2
+// CHECK:      immutableLeaves: []
+// CHECK-NEXT: extraLivenessUse: return
+// CHECK-NEXT: extraLivenessUse: end_access
+// CHECK-LABEL: end running test {{.*}} on global: lifetime_resolution_state_space
+sil [ossa] @global : $@convention(thin) () -> () {
+bb0:
+  %0 = global_addr @gTwo : $*Two
+  %1 = begin_access [read] [static] %0
+  end_access %1
+  %3 = global_addr @gTwo : $*Two
+  specify_test "lifetime_resolution_state_space %3"
+  %4 = begin_access [read] [dynamic] %3
+  end_access %4
+  %t = tuple ()
+  return %t
+}
+
+// Where the function allocates the global, it starts uninitialized.
+// CHECK-LABEL: begin running test {{.*}} on allocated_global: lifetime_resolution_state_space
+// CHECK:      initiallyInitialized: 0..<0
+// CHECK-LABEL: end running test {{.*}} on allocated_global: lifetime_resolution_state_space
+sil [ossa] @allocated_global : $@convention(thin) () -> () {
+bb0:
+  alloc_global @gTwo
+  %1 = global_addr @gTwo : $*Two
+  specify_test "lifetime_resolution_state_space %1"
+  %3 = function_ref @getTwo : $@convention(thin) () -> @owned Two
+  %4 = apply %3() : $@convention(thin) () -> @owned Two
+  store %4 to [init] %1
   %t = tuple ()
   return %t
 }
