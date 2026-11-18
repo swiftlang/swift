@@ -6458,12 +6458,71 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
     for (unsigned paramIdx : range(toType->getNumParameters())) {
       arguments.push_back(thunkArguments[paramIdx].getValue());
     }
-    auto *apply =
-        thunkSGF.B.createApply(loc, linearMapArg, SubstitutionMap(), arguments);
 
     // Get return elements.
     SmallVector<SILValue, 4> results;
-    extractAllElements(apply, loc, thunkSGF.B, results);
+
+    if (fromType->isCoroutine()) {
+      SmallVector<SILValue, 1> yields;
+      // Start inner coroutine execution till the suspend point
+      SubstitutionMap subs = thunk->getForwardingSubstitutionMap();
+      SILType substFnType = linearMapArg->getType().substGenericArgs(
+          thunkSGF.getModule(), subs, thunk->getTypeExpansionContext());
+      auto tokenAndCleanups = thunkSGF.emitBeginApplyWithRethrow(
+          loc, linearMapArg, substFnType, /* canUnwind */ false,
+          SubstitutionMap(), arguments, yields);
+      auto token = std::get<0>(tokenAndCleanups);
+      auto abortCleanup = std::get<1>(tokenAndCleanups);
+      auto allocation = std::get<2>(tokenAndCleanups);
+      auto deallocCleanup = std::get<3>(tokenAndCleanups);
+
+      {
+        SmallVector<ManagedValue, 1> yieldMVs;
+
+        // Prepare a destination for the unwind; use the current cleanup stack
+        // as the depth so that we branch right to it.
+        SILBasicBlock *unwindBB =
+            thunkSGF.createBasicBlock(FunctionSection::Postmatter);
+        JumpDest unwindDest(unwindBB, thunkSGF.Cleanups.getCleanupsDepth(),
+                            CleanupLocation(loc));
+
+        manageYields(thunkSGF, yields,
+                     substFnType.castTo<SILFunctionType>()->getYields(),
+                     yieldMVs);
+
+        // Emit the yield.
+        thunkSGF.emitRawYield(loc, yieldMVs, unwindDest, /*unique*/ true);
+
+        // Emit the unwind block.
+        {
+          SILGenSavedInsertionPoint savedIP(thunkSGF, unwindBB,
+                                            FunctionSection::Postmatter);
+
+          // Emit all active cleanups.
+          thunkSGF.Cleanups.emitCleanupsForReturn(CleanupLocation(loc),
+                                                  IsForUnwind);
+
+          thunkSGF.B.createUnwind(loc);
+        }
+      }
+
+      // Kill the normal abort cleanup without emitting it.
+      thunkSGF.Cleanups.setCleanupState(abortCleanup, CleanupState::Dead);
+      if (allocation)
+        thunkSGF.Cleanups.setCleanupState(deallocCleanup, CleanupState::Dead);
+
+      // End the inner coroutine normally.
+      auto resultTy =
+          thunk->mapTypeIntoEnvironment(fromType->getAllResultsSubstType(
+              thunkSGF.getModule(), thunkSGF.getTypeExpansionContext()));
+      auto endApply =
+          thunkSGF.emitEndApplyWithRethrow(loc, token, allocation, resultTy);
+      extractAllElements(endApply, loc, thunkSGF.B, results);
+    } else {
+      auto *apply = thunkSGF.B.createApply(loc, linearMapArg, SubstitutionMap(),
+                                           arguments);
+      extractAllElements(apply, loc, thunkSGF.B, results);
+    }
 
     // Handle self reordering.
     // For pullbacks: rotate direct results if self is direct.
@@ -6630,8 +6689,8 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
     SILType substFnType = linearMapArg->getType().substGenericArgs(
         thunkSGF.getModule(), subs, thunk->getTypeExpansionContext());
     auto tokenAndCleanups = thunkSGF.emitBeginApplyWithRethrow(
-        loc, linearMapArg, substFnType, /* canUnwind */ true, SubstitutionMap(),
-        arguments, yields);
+        loc, linearMapArg, substFnType, /* canUnwind */ false,
+        SubstitutionMap(), arguments, yields);
     auto token = std::get<0>(tokenAndCleanups);
     auto abortCleanup = std::get<1>(tokenAndCleanups);
     auto allocation = std::get<2>(tokenAndCleanups);
@@ -6919,9 +6978,10 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
            "only support VJP custom coroutine derivatives");
 
     SmallVector<SILValue, 1> yields;
-    // Start inner coroutine execution till the suspend point
+    // Start inner coroutine execution till the suspend point.
+    // Custom coroutine VJPs never unwind, always run till completion.
     auto tokenAndCleanups = thunkSGF.emitBeginApplyWithRethrow(
-        loc, fnRef, substFnType /*fnRef->getType()*/, /* canUnwind */ true,
+        loc, fnRef, substFnType /*fnRef->getType()*/, /* canUnwind */ false,
         subs, arguments, yields);
     auto token = std::get<0>(tokenAndCleanups);
     auto abortCleanup = std::get<1>(tokenAndCleanups);
