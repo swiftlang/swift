@@ -2036,7 +2036,8 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // We walk down from our ancestor to our projection, emitting an error if
   // any of our types have a deinit.
   auto iterType = useState.address->getType();
-  if (iterType.isMoveOnlyWrapped())
+  bool isCopyablePart = !useType.isMoveOnly(/*orWrapped=*/false);
+  if (iterType.isMoveOnlyWrapped() && isCopyablePart)
     return {};
 
   TypeOffsetSizePair pair(usedBits);
@@ -2082,9 +2083,9 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
   // Otherwise, walk the type looking for the deinit and visibility.
   while (iterType != targetType) {
     // If we have a nominal type as our parent type, see if it has a
-    // deinit. We know that it must be non-copyable since copyable types
-    // cannot contain non-copyable types and that our parent root type must be
-    // an enum, tuple, or struct.
+    // deinit. It must be non-copyable, unless it's a copyable C++ record with
+    // a non-copyable field, and our parent root type must be an enum, tuple, or
+    // struct.
     if (auto *nom = iterType.getNominalDecl()) {
       if (auto error = shouldEmitPartialMutationErrorForType(
               iterType, nom, user->getFunction())) {
@@ -2649,7 +2650,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       if (moveChecker.canonicalizer.foundAnyConsumingUses()) {
         LLVM_DEBUG(llvm::dbgs()
                    << "Found mark must check [nocopy] error: " << *user);
-        auto operand = stripAccessAndIdentityCasts(markedValue->getOperand());
+        auto operand =
+            stripAccessAndIdentityCasts(unwrapMarkedAddrOperand(markedValue));
         auto *fArg = dyn_cast<SILFunctionArgument>(operand);
         auto *ptrToAddr = dyn_cast<PointerToAddressInst>(operand);
 
