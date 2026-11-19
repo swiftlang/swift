@@ -951,8 +951,7 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
     if (name.isSimpleName("pointee")) {
       if (auto *pointee = Importer.Impl.lookupAndImportPointee(inheritingDecl)){
         result.push_back(pointee);
-        if (auto *legacyPointee =
-                importer::getDeclForCounterpartCArrayProjection(pointee))
+        if (auto legacyPointee = getDeclForCounterpartCArrayProjection(pointee))
           result.push_back(legacyPointee);
       }
     } else if (name.getBaseName() == "successor" &&
@@ -1251,10 +1250,8 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
       (getter ? getter : setter)->getAttrs()
                                     .hasAttribute<CArrayProjectionAttr>(),
       [&](CArrayProjection projection) -> VarDecl * {
-        FuncDecl *projectedGetter = importer::getDeclForCArrayProjection(
-                     getter, projection),
-                 *projectedSetter = importer::getDeclForCArrayProjection(
-                     setter, projection);
+        auto *projectedGetter = getDeclForCArrayProjection(getter, projection),
+             *projectedSetter = getDeclForCArrayProjection(setter, projection);
         if ((getter && !projectedGetter) || (setter && !projectedSetter))
           return nullptr;
 
@@ -1275,8 +1272,7 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
 
   auto *clangOperator = CXXGetter ? CXXGetter.method : CXXSetter.method;
   importAttributes(clangOperator, pointee);
-  if (auto *legacyPointee =
-          importer::getDeclForCounterpartCArrayProjection(pointee))
+  if (auto *legacyPointee = getDeclForCounterpartCArrayProjection(pointee))
     importAttributes(clangOperator, legacyPointee);
 
   auto pointeeAndOpStar =
@@ -1537,10 +1533,8 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
     SubscriptDecl *legacySubscript = nullptr;
     if ((getter && getter->getAttrs().hasAttribute<CArrayProjectionAttr>()) ||
         (setter && setter->getAttrs().hasAttribute<CArrayProjectionAttr>())) {
-      FuncDecl *legacyGetter =
-                   importer::getDeclForCounterpartCArrayProjection(getter),
-               *legacySetter =
-                   importer::getDeclForCounterpartCArrayProjection(setter);
+      FuncDecl *legacyGetter = getDeclForCounterpartCArrayProjection(getter),
+               *legacySetter = getDeclForCounterpartCArrayProjection(setter);
       bool hasLegacy = (!getter || legacyGetter) && (!setter || legacySetter);
 
       if (hasLegacy) {

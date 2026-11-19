@@ -20,9 +20,15 @@
 #define SWIFT_AST_CARRAYPROJECTION_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Casting.h"
 #include <cstdint>
 
 namespace swift {
+
+class Decl;
+class ValueDecl;
+
+// MARK: - Projection taxonomy
 
 /// Which of the C array projections the declaration in question belongs to.
 ///
@@ -43,6 +49,55 @@ enum class CArrayProjection : uint8_t {
 };
 
 llvm::StringRef getCArrayProjectionSpelling(CArrayProjection value);
+
+// MARK: - Looking up other projections
+
+namespace detail {
+/// Non-template implementations of the helpers below; use those instead.
+Decl *getCounterpartCArrayProjectionImpl(const Decl *decl);
+Decl *getCArrayProjectionImpl(Decl *decl, CArrayProjection projection);
+Decl *getCArrayProjectionMatchingImpl(Decl *decl, const Decl *reference);
+} // end namespace detail
+
+/// The other C array projection of \p decl, or null if \p decl has none (or
+/// has no projections at all). To tell a declaration with no projections apart
+/// from one with a modern projection only, check for a
+/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
+/// projection, use \c getDeclForCArrayProjection() .
+template <typename DeclTy>
+DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
+  return llvm::dyn_cast_or_null<DeclTy>(
+      detail::getCounterpartCArrayProjectionImpl(decl));
+}
+
+/// Switch to the C array projection of \p decl that is \p projection.
+///
+/// \returns \p decl if it has no C array projections or is already the
+///          requested one; otherwise its counterpart if that is the requested
+///          projection, or null if the requested projection doesn't exist.
+template <typename DeclTy>
+DeclTy *getDeclForCArrayProjection(DeclTy *decl, CArrayProjection projection) {
+  return llvm::dyn_cast_or_null<DeclTy>(
+      detail::getCArrayProjectionImpl(decl, projection));
+}
+
+/// Switch to the C array projection of \p decl that is the same as the
+/// projection of \p reference.
+///
+/// \returns \p decl if \p reference has no C array projections; otherwise the
+///          same thing as \c getDeclForCArrayProjection() .
+template <typename DeclTy>
+DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
+                                           const ValueDecl *reference) {
+  return llvm::dyn_cast_or_null<DeclTy>(
+      detail::getCArrayProjectionMatchingImpl(decl, reference));
+}
+
+// MARK: - Checking projection visibility
+
+/// True if \p decl is a C array projection that isn't visible in the current
+/// mode (e.g. it's a legacy projection and the modern projection is visible).
+bool isHiddenCArrayProjection(const Decl *decl);
 
 } // end namespace swift
 

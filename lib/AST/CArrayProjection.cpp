@@ -16,6 +16,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/CArrayProjection.h"
+#include "swift/AST/ASTContext.h"
+#include "swift/AST/Attr.h"
+#include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/Decl.h"
 #include "swift/Basic/LLVM.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -28,4 +32,44 @@ StringRef swift::getCArrayProjectionSpelling(CArrayProjection value) {
   case CArrayProjection::HiddenStorage: return "hiddenStorage";
   }
   llvm_unreachable("unknown CArrayProjection");
+}
+
+Decl *swift::detail::getCounterpartCArrayProjectionImpl(const Decl *decl) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
+  return attr ? attr->getCounterpart() : nullptr;
+}
+
+Decl *swift::detail::getCArrayProjectionImpl(Decl *decl,
+                                             CArrayProjection projection) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
+  if (!attr || attr->getProjection() == projection)
+    return decl;
+
+  auto *counterpart = attr->getCounterpart();
+  if (!counterpart)
+    return nullptr;
+  auto *counterpartAttr =
+      counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
+  return counterpartAttr && counterpartAttr->getProjection() == projection
+             ? counterpart : nullptr;
+}
+
+Decl *swift::detail::getCArrayProjectionMatchingImpl(Decl *decl,
+                                                     const Decl *reference) {
+  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
+  return attr ? getCArrayProjectionImpl(decl, attr->getProjection())
+              : decl;
+}
+
+bool swift::isHiddenCArrayProjection(const Decl *decl) {
+  auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
+  if (!attr)
+    return false;
+
+  auto *clangLoader = decl->getASTContext().getClangModuleLoader();
+  return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
 }

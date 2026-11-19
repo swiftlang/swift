@@ -3384,8 +3384,8 @@ namespace {
 
         if (!cArrayAttr) {
           legacyMembers.push_back(member);
-        } else if (auto *legacyMember = importer::getDeclForCArrayProjection(
-                       member, CArrayProjection::Legacy)) {
+        } else if (auto *legacyMember = getDeclForCArrayProjection(
+                                            member, CArrayProjection::Legacy)) {
           legacyMembers.push_back(legacyMember);
           if (!isIndirectField)
             needsLegacyMemberwiseCtor = true;
@@ -3447,8 +3447,7 @@ namespace {
         // can find members in unnamed contexts.
         if (!decl->hasNameForLinkage()) {
           result->addMemberToLookupTable(member);
-          if (auto *legacyMember =
-                  importer::getDeclForCounterpartCArrayProjection(member))
+          if (auto legacyMember = getDeclForCounterpartCArrayProjection(member))
             result->addMemberToLookupTable(legacyMember);
         }
       }
@@ -7436,8 +7435,7 @@ namespace {
 
       // The original's other projection (if it has one) is also redeclared. A
       // setter for it has to be imported as that projection.
-      auto *counterpart =
-          importer::getDeclForCounterpartCArrayProjection(original);
+      auto *counterpart = getDeclForCounterpartCArrayProjection(original);
       if (counterpart) {
         auto *attr =
             counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
@@ -9745,8 +9743,7 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
                 Impl.importMirroredDecl(objcProp, dc,
                                         getVersionWithoutProjection(), proto)) {
           members.push_back(imported);
-          if (auto *legacy =
-                  importer::getDeclForCounterpartCArrayProjection(imported))
+          if (auto *legacy = getDeclForCounterpartCArrayProjection(imported))
             if (legacy->getDeclContext() == dc)
               members.push_back(legacy);
           // FIXME: We should mirror properties of the root class onto the
@@ -9938,8 +9935,7 @@ static void importImplicitConstructorAttributes(
     const clang::ObjCMethodDecl *objcMethod, ConstructorDecl *ctor,
     const clang::ObjCInterfaceDecl *curObjCClass) {
   impl.importAttributes(objcMethod, ctor, curObjCClass);
-  if (auto *counterpart =
-          importer::getDeclForCounterpartCArrayProjection(ctor))
+  if (auto *counterpart = getDeclForCounterpartCArrayProjection(ctor))
     impl.importAttributes(objcMethod, counterpart, curObjCClass);
 }
 
@@ -11677,15 +11673,13 @@ Decl *ClangImporter::Implementation::importDeclAndCacheImpl(
               ClangDecl,
               version.withCArrayProjection(CArrayProjection::Legacy),
               UseCanonicalDecl),
-          importer::getDeclForCArrayProjection(Result,
-                                               CArrayProjection::Legacy));
+          getDeclForCArrayProjection(Result, CArrayProjection::Legacy));
       cacheImportedDeclIfAbsent(
           getImportedDeclsKey(
               ClangDecl,
               version.withCArrayProjection(CArrayProjection::HiddenStorage),
               UseCanonicalDecl),
-          importer::getDeclForCArrayProjection(
-              Result, CArrayProjection::HiddenStorage));
+          getDeclForCArrayProjection(Result, CArrayProjection::HiddenStorage));
     }
 
     if (CONDITIONAL_ASSERT_enabled() && cachedDifferentDecl) {
@@ -12157,8 +12151,7 @@ static size_t getImportedBaseMemberDeclArity(const ValueDecl *valueDecl) {
 static bool isCloneOfCArrayCounterpart(ClangImporter::Implementation &impl,
                                       const ValueDecl *baseMember,
                                       const ValueDecl *existingMember) {
-  auto *counterpart =
-      importer::getDeclForCounterpartCArrayProjection(baseMember);
+  auto *counterpart = getDeclForCounterpartCArrayProjection(baseMember);
   return counterpart &&
          impl.getOriginalForClonedMember(existingMember) == counterpart;
 }

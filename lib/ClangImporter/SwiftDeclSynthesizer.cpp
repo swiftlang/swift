@@ -678,7 +678,7 @@ synthesizeValueConstructorBody(AbstractFunctionDecl *afd, void *context) {
       bool reinterpretToTarget = false;
       if (!var->hasStorage()) {
         if (auto *counterpart = dyn_cast_or_null<VarDecl>(
-                importer::getDeclForCounterpartCArrayProjection(var))) {
+                getDeclForCounterpartCArrayProjection(var))) {
           if (counterpart->hasStorage()) {
             var = counterpart;
             reinterpretToTarget = true;
@@ -1323,8 +1323,8 @@ static VarDecl *findAnonymousInnerFieldDecl(VarDecl *importedFieldDecl,
   for (auto decl :
        anonymousFieldTypeDecl->lookupDirect(importedFieldDecl->getName())) {
     if (auto *VD = dyn_cast<VarDecl>(decl)) {
-      auto *matchingDecl =
-          importer::getDeclForCArrayProjectionMatching(VD, importedFieldDecl);
+      auto matchingDecl = getDeclForCArrayProjectionMatching(VD,
+                                                             importedFieldDecl);
       ASSERT(matchingDecl && "synthesizing IndirectFieldDecl accessor body "
                              "for nonexistent C array projection");
       return matchingDecl;

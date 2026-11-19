@@ -28,6 +28,7 @@
 #include "swift/AST/PlatformKindUtils.h"
 #include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/CaptureInfo.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -11296,45 +11297,6 @@ Type AbstractFunctionDecl::getMethodInterfaceType() const {
   if (Ty->is<ErrorType>())
     return Ty;
   return Ty->castTo<AnyFunctionType>()->getResult();
-}
-
-// These helpers are copied from ImporterImpl.h.
-// FIXME: Refactor C array helpers (these might become Decl methods)
-template <typename DeclTy>
-static DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjection(DeclTy *decl,
-                                          CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                                  const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
 }
 
 AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {

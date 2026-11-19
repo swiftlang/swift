@@ -2262,18 +2262,6 @@ ObjCRequirementMapRequest::evaluate(Evaluator &evaluator,
   return map;
 }
 
-/// Whether \p requirement is the projection of a requirement with C arrays that
-/// isn't visible in the current mode. Conformances only have to witness the
-/// visible projection.
-static bool isHiddenCArrayProjection(const ValueDecl *requirement) {
-  auto *attr = requirement->getAttrs().getAttribute<CArrayProjectionAttr>();
-  if (!attr)
-    return false;
-
-  auto *clangLoader = requirement->getASTContext().getClangModuleLoader();
-  return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
-}
-
 /// @returns a non-null requirement if the given requirement is part of a
 /// group of ObjC requirements that share the same ObjC method key.
 /// The first such requirement that the predicate function returns true for

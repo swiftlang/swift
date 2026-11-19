@@ -986,7 +986,7 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
   // it through. Hidden storage always loses to the modern projection it backs.
   for (auto decl : decls) {
     auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr || attr->isVisible(decl->getASTContext()))
+    if (!attr || !isHiddenCArrayProjection(decl))
       continue;
     auto *counterpart = attr->getCounterpart();
     if (!counterpart || !llvm::is_contained(decls, counterpart))
@@ -994,7 +994,7 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
     auto *counterpartAttr =
         counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
     if (attr->getProjection() == CArrayProjection::HiddenStorage ||
-        (counterpartAttr && counterpartAttr->isVisible(decl->getASTContext())))
+        (counterpartAttr && !isHiddenCArrayProjection(counterpart)))
       shadowed.insert(decl);
   }
 

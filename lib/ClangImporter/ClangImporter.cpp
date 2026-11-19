@@ -5083,7 +5083,7 @@ void CArrayProjectionVerifier::verifyCache() {
         fail("ImportedDecls has no entry for a counterpart C array "
              "projection", clangDecl, D);
       }
-      if (*found != importer::getDeclForCArrayProjection(D, projection))
+      if (*found != getDeclForCArrayProjection(D, projection))
         fail("ImportedDecls entry for a C array projection doesn't match "
              "its counterpart", clangDecl, D);
     }
@@ -6006,8 +6006,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
             // The other C array projection of the function has an operator
             // of its own.
-            if (auto *legacyFunc =
-                    importer::getDeclForCounterpartCArrayProjection(func))
+            if (auto *legacyFunc = getDeclForCounterpartCArrayProjection(func))
               if (auto legacyOperator =
                       getCXXSynthesizedOperatorFunc(legacyFunc)) {
                 consumer.foundDecl(legacyOperator,
@@ -6891,8 +6890,7 @@ static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &importer,
       cast_or_null<FuncDecl>(importer.importDeclDirectly(newClangMethod));
 
   // Switch C array projections if we got the wrong one.
-  return importer::getDeclForCArrayProjectionMatching(forwardingMethod,
-                                                      baseMember);
+  return getDeclForCArrayProjectionMatching(forwardingMethod, baseMember);
 }
 
 // Generates the body of a derived method, that invokes the base
@@ -9269,8 +9267,7 @@ ConcreteDeclRef ClangImporter::getCXXFunctionTemplateSpecialization(
   }
 
   // Hop over to the right projection.
-  if (auto *matching =
-          importer::getDeclForCArrayProjectionMatching(newDecl, decl))
+  if (auto *matching = getDeclForCArrayProjectionMatching(newDecl, decl))
     newDecl = matching;
   auto *specialization = newDecl;
 

@@ -2603,57 +2603,6 @@ computeLegacyCArrayType(ImportedType modernType,
 /// \c Modern indicates that no C array projections are involved.
 CArrayProjection getNeededCArrayCounterpart(const clang::NamedDecl *decl);
 
-/// The other C array projection of \p decl, or null if \p decl has none (or
-/// has no projections at all). To tell a declaration with no projections apart
-/// from one with a modern projection only, check for a
-/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
-/// projection, use \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-/// Switch to the C array projection of \p decl that is \p projection.
-///
-/// \returns \p decl if it has no C array projections or is already the
-///          requested one; otherwise its counterpart if that is the requested
-///          projection, or null if the requested projection doesn't exist.
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjection(DeclTy *decl, CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-/// Switch to the C array projection of \p decl that is the same as the
-/// projection of \p reference.
-///
-/// \returns \p decl if \p reference has no C array projections; otherwise the
-///          same thing as \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                           const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
-
 /// Whether we should suppress the import of the given Clang declaration.
 bool shouldSuppressDeclImport(const clang::Decl *decl);
 
