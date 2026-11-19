@@ -1247,8 +1247,7 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
 
   SwiftDeclSynthesizer synth{*this};
   auto *pointee = forEachCArrayProjection(
-      (getter ? getter : setter)->getAttrs()
-                                    .hasAttribute<CArrayProjectionAttr>(),
+      getFormalCArrayProjection(getter ? getter : setter).has_value(),
       [&](CArrayProjection projection) -> VarDecl * {
         auto *projectedGetter = getDeclForCArrayProjection(getter, projection),
              *projectedSetter = getDeclForCArrayProjection(setter, projection);
@@ -1531,8 +1530,8 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
     // If the underlying functions use C arrays, they have a legacy projection
     // as well, and so does a subscript built from them.
     SubscriptDecl *legacySubscript = nullptr;
-    if ((getter && getter->getAttrs().hasAttribute<CArrayProjectionAttr>()) ||
-        (setter && setter->getAttrs().hasAttribute<CArrayProjectionAttr>())) {
+    if (getFormalCArrayProjection(getter) ||
+        getFormalCArrayProjection(setter)) {
       FuncDecl *legacyGetter = getDeclForCounterpartCArrayProjection(getter),
                *legacySetter = getDeclForCounterpartCArrayProjection(setter);
       bool hasLegacy = (!getter || legacyGetter) && (!setter || legacySetter);

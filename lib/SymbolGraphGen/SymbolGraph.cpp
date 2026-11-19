@@ -13,7 +13,7 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/Basic/Module.h"
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
@@ -713,15 +713,6 @@ const ValueDecl *getProtocolRequirement(const ValueDecl *VD) {
     return nullptr;
 }
 
-}
-
-bool SymbolGraph::isHiddenCArrayProjection(const Decl *D) {
-  auto *attr = D->getAttrs().getAttribute<CArrayProjectionAttr>();
-  if (!attr)
-    return false;
-  auto *clangLoader = D->getASTContext().getClangModuleLoader();
-  return clangLoader &&
-         clangLoader->getVisibleCArrayProjection() != attr->getProjection();
 }
 
 bool SymbolGraph::isImplicitlyPrivate(

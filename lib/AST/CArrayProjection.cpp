@@ -37,6 +37,8 @@ StringRef swift::getCArrayProjectionSpelling(CArrayProjection value) {
 
 std::optional<CArrayProjection>
 swift::getFormalCArrayProjection(const Decl *decl) {
+  if (!decl)
+    return std::nullopt;
   if (auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>())
     return attr->getProjection();
   return std::nullopt;

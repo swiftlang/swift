@@ -54,9 +54,9 @@ enum class CArrayProjection : uint8_t {
 llvm::StringRef getCArrayProjectionSpelling(CArrayProjection value);
 
 /// Returns the C array projection that \p decl is, or \c std::nullopt if it
-/// isn't one (i.e. doesn't have any C arrays). Use this when
-/// the absence of a projection means something different from any particular
-/// projection.
+/// isn't one (i.e. doesn't have any C arrays) or \p decl is null. Use this to
+/// test whether a declaration has any projection or to treat the absence of a
+/// projection distinctly from any specific projection.
 std::optional<CArrayProjection> getFormalCArrayProjection(const Decl *decl);
 
 /// Returns the C array projection that \p decl is, treating a declaration
@@ -75,9 +75,9 @@ Decl *getCArrayProjectionMatchingImpl(Decl *decl, const Decl *reference);
 
 /// The other C array projection of \p decl, or null if \p decl has none (or
 /// has no projections at all). To tell a declaration with no projections apart
-/// from one with a modern projection only, check for a
-/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
-/// projection, use \c getDeclForCArrayProjection() .
+/// from one with a modern projection only, check whether
+/// \c getFormalCArrayProjection() returns \c nullopt ; to get only a legacy or
+/// only a hidden storage projection, use \c getDeclForCArrayProjection() .
 template <typename DeclTy>
 DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
   return llvm::dyn_cast_or_null<DeclTy>(

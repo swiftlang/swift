@@ -8404,17 +8404,16 @@ ClangImporter::Implementation::loadNamedMembers(
 
   if (CD && N.isConstructor()) {
     if (auto *classDecl = dyn_cast<ClassDecl>(D)) {
-      SmallVector<Decl *, 4> ctors;
+      SmallVector<Decl *, 4> decls;
       importInheritedConstructors(cast<clang::ObjCInterfaceDecl>(CD),
-                                  classDecl, ctors);
-      for (auto ctor : ctors) {
-        Members.push_back(cast<ValueDecl>(ctor));
+                                  classDecl, decls);
+      for (auto decl : decls) {
+        auto *ctor = cast<ValueDecl>(decl);
+        Members.push_back(ctor);
 
         // An initializer with C arrays also has a legacy projection.
-        for (auto *alternate : getAlternateDecls(ctor))
-          if (isa<ConstructorDecl>(alternate) &&
-              alternate->getDeclContext() == classDecl)
-            Members.push_back(alternate);
+        if (auto *legacy = getDeclForCounterpartCArrayProjection(ctor))
+          Members.push_back(legacy);
       }
     }
   }
@@ -9528,10 +9527,10 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
 
   // We don't need to clone a hidden storage projection because the modern
   // projection will forward to its base decl, not its counterpart. Fortunately,
-  // this overload of `forEachCArrayProjection()` only asks for legacy
+  // the bool overload of `forEachCArrayProjection()` only asks for legacy
   // projections.
   auto *modernClone = forEachCArrayProjection(
-      decl->getAttrs().hasAttribute<CArrayProjectionAttr>(),
+      getFormalCArrayProjection(decl).has_value(),
       [&](CArrayProjection projection) {
         return importBaseMemberDecl(decl, newContext, inherit, projection,
                                     memberAccess);

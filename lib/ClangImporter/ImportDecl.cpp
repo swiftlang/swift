@@ -703,7 +703,7 @@ ClangImporter::Implementation::getAvailabilityFloor(Decl *decl) {
   auto *clangDecl = dyn_cast_or_null<clang::NamedDecl>(decl->getClangDecl());
   ASSERT((!clangDecl ||
           getNeededCArrayCounterpart(clangDecl) == CArrayProjection::Modern ||
-          decl->getAttrs().hasAttribute<CArrayProjectionAttr>()) &&
+          getFormalCArrayProjection(decl)) &&
          "getAvailabilityFloor() before registerCArrayProjections()");
 
   auto availability = AvailabilityRange::alwaysAvailable();
@@ -3372,14 +3372,13 @@ namespace {
 
       bool hasReferenceableFields = !members.empty();
       for (auto member : members) {
-        auto cArrayAttr = member->getAttrs()
-                              .getAttribute<CArrayProjectionAttr>();
+        bool hasCArrays = getFormalCArrayProjection(member).has_value();
 
         // Indirect fields don't affect the signature of a memberwise init.
         bool isIndirectField =
             isa<clang::IndirectFieldDecl>(member->getClangDecl());
 
-        if (!cArrayAttr) {
+        if (!hasCArrays) {
           legacyMembers.push_back(member);
         } else if (isModernOnlyCArrayProjection(member)) {
           // No legacy projection, so we can't make a parameter for this member.
@@ -3418,7 +3417,7 @@ namespace {
           // Create labeled initializers for unions that take one of the
           // fields, which only initializes the data for that field.
           auto valueCtor = Impl.forEachCArrayProjection(
-              cArrayAttr != nullptr,
+              hasCArrays,
               [&](CArrayProjection projection) -> ConstructorDecl * {
             auto correctMember = getDeclForCArrayProjection(member, projection);
             if (!correctMember || projection == CArrayProjection::HiddenStorage)
@@ -3428,7 +3427,7 @@ namespace {
                 result, correctMember,
                 {ValueConstructorFlags::WantParamNames,
                  ValueConstructorFlags::WantBody},
-                Impl.getMaxAccessLevel(projection, cArrayAttr != nullptr));
+                Impl.getMaxAccessLevel(projection, hasCArrays));
 
             if (isNonEscapable)
               markReturnsUnsafeNonescapable(valueCtor);
@@ -9981,10 +9980,8 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
         importImplicitConstructorAttributes(Impl, objcMethod, imported,
                                             /*curObjCClass=*/nullptr);
         members.push_back(imported);
-        for (auto alternate : Impl.getAlternateDecls(imported)) {
-          if (imported->getDeclContext() == alternate->getDeclContext())
-            members.push_back(alternate);
-        }
+        if (auto *legacy = getDeclForCounterpartCArrayProjection(imported))
+          members.push_back(legacy);
       }
       continue;
     }
@@ -11655,8 +11652,8 @@ Decl *ClangImporter::Implementation::importDeclAndCacheImpl(
     bool cachedDifferentDecl = Result != Cached;
 
     // Make sure all the C array projections are recorded.
-    if (Result && version.getCArrayProjection() == CArrayProjection::Modern &&
-        Result->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
+    if (version.getCArrayProjection() == CArrayProjection::Modern &&
+        getFormalCArrayProjection(Result)) {
       cacheImportedDeclIfAbsent(
           getImportedDeclsKey(
               ClangDecl,

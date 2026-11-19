@@ -401,33 +401,6 @@ public:
   void checkSILInstruction(SILInstruction *I) {}
 };
 
-/// Information about the computed C array projection, if any, attached to a
-/// given stored property.
-struct CArrayProjectionInfo {
-  VarDecl *computedProperty;
-  CArrayProjection storedProjection;
-  CArrayProjection computedProjection;
-  Decl *computedCounterpart;
-
-  static std::optional<CArrayProjectionInfo>
-  forStoredProperty(VarDecl *property) {
-    auto *attr = property->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr)
-      return std::nullopt;
-    
-    auto *modern = dyn_cast_or_null<VarDecl>(attr->getCounterpart());
-    if (!modern)
-      return std::nullopt;
-
-    auto *modernAttr = modern->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!modernAttr)
-      return std::nullopt;
-
-    return CArrayProjectionInfo{modern, attr->getProjection(),
-                                modernAttr->getProjection(),
-                                modernAttr->getCounterpart()};
-  }
-};
 } // end anonymous namespace
 
 namespace {
@@ -544,16 +517,20 @@ void verifyKeyPathComponent(SILModule &M,
     // Modern C array projections use a `stored_property` component with
     // the legacy projection in `getStoredPropertyDecl()`, but the modern
     // projection's type in `getComponentTy()`.
-    auto cArrayInfo = CArrayProjectionInfo::forStoredProperty(property);
-    if (cArrayInfo && baseTy->getTypeOfMember(cArrayInfo->computedProperty)
-                          ->getCanonicalType() == componentTy) {
-      require(cArrayInfo->storedProjection != CArrayProjection::Modern,
+    auto *computedProperty = getDeclForCounterpartCArrayProjection(property);
+    auto storedProjection = getFormalCArrayProjection(property);
+    auto computedProjection = getFormalCArrayProjection(computedProperty);
+    if (storedProjection && computedProjection &&
+        baseTy->getTypeOfMember(computedProperty)->getCanonicalType()
+            == componentTy) {
+      require(*storedProjection != CArrayProjection::Modern,
               "stored property must not be a modern C array projection");
-      require(cArrayInfo->computedProjection == CArrayProjection::Modern,
+      require(*computedProjection == CArrayProjection::Modern,
               "computed property must be a modern C array projection");
-      require(cArrayInfo->computedCounterpart == property,
+      require(getDeclForCounterpartCArrayProjection(computedProperty)
+                  == property,
               "C array counterpart relationship must be reciprocal");
-      require(!cArrayInfo->computedProperty->hasStorage(),
+      require(!computedProperty->hasStorage(),
               "modern projection of a C array must not be stored");
     } else {
       auto fieldTy = baseTy->getTypeOfMember(property)
