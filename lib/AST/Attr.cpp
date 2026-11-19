@@ -19,6 +19,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Decl.h"
