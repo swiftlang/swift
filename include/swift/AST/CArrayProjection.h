@@ -22,11 +22,14 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include <cstdint>
+#include <optional>
 
 namespace swift {
 
+class AbstractStorageDecl;
 class Decl;
 class ValueDecl;
+class VarDecl;
 
 // MARK: - Projection taxonomy
 
@@ -49,6 +52,10 @@ enum class CArrayProjection : uint8_t {
 };
 
 llvm::StringRef getCArrayProjectionSpelling(CArrayProjection value);
+
+/// Returns the C array projection that \p decl is, or \c std::nullopt if it
+/// isn't one (i.e. doesn't have any C arrays).
+std::optional<CArrayProjection> getFormalCArrayProjection(const Decl *decl);
 
 // MARK: - Looking up other projections
 
@@ -92,6 +99,10 @@ DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
   return llvm::dyn_cast_or_null<DeclTy>(
       detail::getCArrayProjectionMatchingImpl(decl, reference));
 }
+
+/// If \p storage is a computed C array property that forwards to a stored
+/// property holding its other representation, find that stored property.
+VarDecl *findStoredCArrayCounterpart(AbstractStorageDecl *storage);
 
 // MARK: - Checking projection visibility
 

@@ -20,6 +20,7 @@
 #include "swift/AST/Attr.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -32,6 +33,13 @@ StringRef swift::getCArrayProjectionSpelling(CArrayProjection value) {
   case CArrayProjection::HiddenStorage: return "hiddenStorage";
   }
   llvm_unreachable("unknown CArrayProjection");
+}
+
+std::optional<CArrayProjection>
+swift::getFormalCArrayProjection(const Decl *decl) {
+  if (auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>())
+    return attr->getProjection();
+  return std::nullopt;
 }
 
 Decl *swift::detail::getCounterpartCArrayProjectionImpl(const Decl *decl) {
@@ -63,6 +71,22 @@ Decl *swift::detail::getCArrayProjectionMatchingImpl(Decl *decl,
   auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
   return attr ? getCArrayProjectionImpl(decl, attr->getProjection())
               : decl;
+}
+
+VarDecl *swift::findStoredCArrayCounterpart(AbstractStorageDecl *storage) {
+  auto *var = dyn_cast<VarDecl>(storage);
+  if (!var || var->hasStorage())
+    return nullptr;
+
+  auto *counterpart = getDeclForCounterpartCArrayProjection(var);
+  if (!counterpart || !counterpart->hasStorage())
+    return nullptr;
+
+  ASSERT(counterpart->isStatic() == var->isStatic() &&
+           counterpart->getDeclContext() == var->getDeclContext() &&
+           "counterparts not accessible via same base");
+
+  return counterpart;
 }
 
 bool swift::isHiddenCArrayProjection(const Decl *decl) {

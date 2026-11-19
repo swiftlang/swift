@@ -19,6 +19,7 @@
 #include "RValue.h"
 #include "SILGenFunction.h"
 #include "Scope.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
@@ -353,14 +354,6 @@ static SubstitutionMap getSubstitutionsForPropertyInitializer(
   return SubstitutionMap();
 }
 
-/// Returns the C array projection of \p decl, or \c std::nullopt if it doesn't
-/// have any C arrays.
-static std::optional<CArrayProjection> getCArrayProjection(Decl *decl) {
-  if (auto cArrayAttr = decl->getAttrs().getAttribute<CArrayProjectionAttr>())
-    return cArrayAttr->getProjection();
-  return std::nullopt;
-}
-
 static void emitImplicitValueConstructor(SILGenFunction &SGF,
                                          ConstructorDecl *ctor,
                                          MemberwiseInitKind initKind) {
@@ -427,7 +420,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
 
   auto subs = getSubstitutionsForPropertyInitializer(decl, decl);
 
-  auto ctorProjection = getCArrayProjection(ctor);
+  auto ctorProjection = getFormalCArrayProjection(ctor);
   auto convertArgumentForField = [&](VarDecl *field, SILType fieldTy,
                                      RValue &&arg) -> RValue {
     // If the stored property has an attached result builder and its
@@ -446,7 +439,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
     // If the C array projection of this field does not match the projection of
     // the constructor, bitcast away the resulting type mismatch.
     if (ctorProjection &&
-          getCArrayProjection(field).value_or(*ctorProjection)
+          getFormalCArrayProjection(field).value_or(*ctorProjection)
               != ctorProjection) {
       auto argValue = std::move(arg).getAsSingleValue(SGF, Loc);
 
