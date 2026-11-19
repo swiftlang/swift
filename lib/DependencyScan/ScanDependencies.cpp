@@ -919,8 +919,7 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             create_set(swiftSourceDeps->textualModuleDetails.buildCommandLine),
             create_set(swiftSourceDeps->bridgingHeaderBuildCommandLine),
             /*contextHash*/
-            create_clone(
-                instance.getInvocation().getModuleScanningHash().c_str()),
+            create_clone(instance.getModuleScanningHash().c_str()),
             /*isFramework*/ false,
             /*isStatic*/ false,
             /*CASFS*/
@@ -1608,7 +1607,7 @@ bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
   // of a module cache
   SwiftDependencyScanningService service;
   ModuleDependenciesCache cache(CI.getMainModule()->getNameStr().str(),
-                                CI.getInvocation().getModuleScanningHash());
+                                CI.getModuleScanningHash());
 
   // Execute scan
   llvm::ErrorOr<swiftscan_dependency_graph_t> dependenciesOrErr =
@@ -1632,9 +1631,8 @@ bool swift::dependencies::prescanDependencies(CompilerInstance &instance) {
   // `-scan-dependencies` invocations use a single new instance
   // of a module cache
   SwiftDependencyScanningService singleUseService;
-  ModuleDependenciesCache cache(
-      instance.getMainModule()->getNameStr().str(),
-      instance.getInvocation().getModuleScanningHash());
+  ModuleDependenciesCache cache(instance.getMainModule()->getNameStr().str(),
+                                instance.getModuleScanningHash());
 
   // Execute import prescan, and write JSON output to the output stream
   auto importSetOrErr =
