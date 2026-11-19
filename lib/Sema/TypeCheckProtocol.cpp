@@ -2235,11 +2235,8 @@ RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
 /// Retrieve the Objective-C method key from the given function.
 ObjCRequirementMap::MethodKey
 ObjCRequirementMap::getObjCMethodKey(AbstractFunctionDecl *func) {
-  auto projection = CArrayProjection::Modern;
-  if (auto *attr = func->getAttrs().getAttribute<CArrayProjectionAttr>())
-    projection = attr->getProjection();
   return std::make_tuple(func->getObjCSelector(), func->isInstanceMember(),
-                         projection);
+                         getEffectiveCArrayProjection(func));
 }
 
 /// Precompute map for getObjCRequirements().

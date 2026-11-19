@@ -42,6 +42,10 @@ swift::getFormalCArrayProjection(const Decl *decl) {
   return std::nullopt;
 }
 
+CArrayProjection swift::getEffectiveCArrayProjection(const Decl *decl) {
+  return getFormalCArrayProjection(decl).value_or(CArrayProjection::Modern);
+}
+
 Decl *swift::detail::getCounterpartCArrayProjectionImpl(const Decl *decl) {
   if (!decl)
     return nullptr;

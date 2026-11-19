@@ -710,11 +710,8 @@ ClangImporter::Implementation::getAvailabilityFloor(Decl *decl) {
 
   // If this is a modern projection, it must be no more available than
   // `InlineArray`.
-  if (auto cArrayAttr = decl->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-    if (cArrayAttr->getProjection() == CArrayProjection::Modern) {
-      availability.intersectWith(SwiftContext.getInlineArrayAvailability());
-    }
-  }
+  if (getFormalCArrayProjection(decl) == CArrayProjection::Modern)
+    availability.intersectWith(SwiftContext.getInlineArrayAvailability());
 
   if (auto valueDecl = dyn_cast<ValueDecl>(decl)) {
     auto protoInfo = getProtocolInfo(*this, valueDecl);
@@ -1379,8 +1376,8 @@ namespace {
 
       // Filter out `var`s which don't match the C array projection we're
       // currently trying to import.
-      if (auto *attr = var->getAttrs().getAttribute<CArrayProjectionAttr>())
-        if (attr->getProjection() != projection)
+      if (auto varProjection = getFormalCArrayProjection(var))
+        if (*varProjection != projection)
           continue;
 
       // If the selectors of the getter match in Objective-C, we have a
@@ -7437,10 +7434,8 @@ namespace {
       // setter for it has to be imported as that projection.
       auto *counterpart = getDeclForCounterpartCArrayProjection(original);
       if (counterpart) {
-        auto *attr =
-            counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
-        auto counterpartVersion =
-            getVersion().withCArrayProjection(attr->getProjection());
+        auto counterpartVersion = getVersion().withCArrayProjection(
+            getEffectiveCArrayProjection(counterpart));
         llvm::SaveAndRestore<ImportNameVersion>
             saveVersion(version, counterpartVersion);
         counterpartSetter = applyPropertyRedeclaration(counterpart, redecl);
@@ -7448,10 +7443,8 @@ namespace {
 
       // The property was registered before it had this setter, so register it
       // now, and only then import its attributes.
-      if (auto *attr =
-              original->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-        bool originalIsModern =
-            attr->getProjection() == CArrayProjection::Modern;
+      if (auto originalProjection = getFormalCArrayProjection(original)) {
+        bool originalIsModern = *originalProjection == CArrayProjection::Modern;
         auto *modernSetter =
             originalIsModern ? originalSetter : counterpartSetter;
         auto *legacySetter =
@@ -8919,10 +8912,7 @@ ConstructorDecl *SwiftDeclConverter::importConstructor(
     }
 
     // If the C array projection doesn't match, this is a different constructor.
-    auto ctorCArrayProjection = CArrayProjection::Modern;
-    if (auto cArrayAttr = ctor->getAttrs().getAttribute<CArrayProjectionAttr>())
-      ctorCArrayProjection = cArrayAttr->getProjection();
-    if (ctorCArrayProjection != getCArrayProjection())
+    if (getEffectiveCArrayProjection(ctor) != getCArrayProjection())
       continue;
 
     // If the existing constructor has a less-desirable kind, mark
@@ -9253,9 +9243,8 @@ SwiftDeclConverter::importSubscript(Decl *decl,
               continue;
 
             // C array projection (if any) must match.
-            if (auto *attr =
-                    afd->getAttrs().getAttribute<CArrayProjectionAttr>())
-              if (attr->getProjection() != getCArrayProjection())
+            if (auto afdProjection = getFormalCArrayProjection(afd))
+              if (*afdProjection != getCArrayProjection())
                 continue;
 
             return afd;
@@ -9701,10 +9690,8 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
 
       // Ignore legacy projections for now; `importMirroredDecl()` will create a
       // legacy projection for the modern mirror.
-      if (auto *cArrayAttr =
-              member->getAttrs().getAttribute<CArrayProjectionAttr>())
-        if (cArrayAttr->getProjection() != CArrayProjection::Modern)
-          return;
+      if (getEffectiveCArrayProjection(member) != CArrayProjection::Modern)
+        return;
 
       if (auto prop = dyn_cast<VarDecl>(member)) {
         auto objcProp =
@@ -10067,10 +10054,8 @@ void SwiftDeclConverter::importInheritedConstructors(
 
     // Ignore legacy projections for now; we will create a legacy projection out
     // of the modern inherited constructor later in the function.
-    if (auto *cArrayAttr =
-            ctor->getAttrs().getAttribute<CArrayProjectionAttr>())
-      if (cArrayAttr->getProjection() != CArrayProjection::Modern)
-        continue;
+    if (getEffectiveCArrayProjection(ctor) != CArrayProjection::Modern)
+      continue;
 
     // Don't inherit (non-convenience) factory initializers.
     // Note that convenience factories return instancetype and can be

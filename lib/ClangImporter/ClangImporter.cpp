@@ -8559,9 +8559,9 @@ Type ClangImporter::importVarDeclType(VarDecl *VD) {
   if (!importedType)
     return ErrorType::get(Impl.SwiftContext);
 
-  if (auto attr = VD->getAttrs().getAttribute<CArrayProjectionAttr>()) {
+  if (auto projection = getFormalCArrayProjection(VD)) {
     importedType =
-        importer::computeLegacyCArrayType(importedType, attr->getProjection());
+        importer::computeLegacyCArrayType(importedType, *projection);
     if (!importedType)
       return ErrorType::get(Impl.SwiftContext);
   }

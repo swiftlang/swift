@@ -676,14 +676,9 @@ synthesizeValueConstructorBody(AbstractFunctionDecl *afd, void *context) {
       // Peephole through a computed C array projection to its stored
       // counterpart if it has one. Avoids needing ugly DI hacks.
       bool reinterpretToTarget = false;
-      if (!var->hasStorage()) {
-        if (auto *counterpart = dyn_cast_or_null<VarDecl>(
-                getDeclForCounterpartCArrayProjection(var))) {
-          if (counterpart->hasStorage()) {
-            var = counterpart;
-            reinterpretToTarget = true;
-          }
-        }
+      if (auto *stored = findStoredCArrayCounterpart(var)) {
+        var = stored;
+        reinterpretToTarget = true;
       }
 
       if (var->hasStorage() == (pass != 0)) {

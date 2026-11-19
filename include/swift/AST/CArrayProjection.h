@@ -54,8 +54,15 @@ enum class CArrayProjection : uint8_t {
 llvm::StringRef getCArrayProjectionSpelling(CArrayProjection value);
 
 /// Returns the C array projection that \p decl is, or \c std::nullopt if it
-/// isn't one (i.e. doesn't have any C arrays).
+/// isn't one (i.e. doesn't have any C arrays). Use this when
+/// the absence of a projection means something different from any particular
+/// projection.
 std::optional<CArrayProjection> getFormalCArrayProjection(const Decl *decl);
+
+/// Returns the C array projection that \p decl is, treating a declaration
+/// without any C arrays as \c CArrayProjection::Modern . Often used for map
+/// keys and comparisons to the current mode.
+CArrayProjection getEffectiveCArrayProjection(const Decl *decl);
 
 // MARK: - Looking up other projections
 
