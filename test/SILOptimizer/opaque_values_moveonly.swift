@@ -124,10 +124,12 @@ func readInDefer<T: ~Copyable>(_ a: consuming T) {
   n = a
 }
 
+// The right-hand side of && is an at-most-once autoclosure, which can consume
+// its capture.
 func consumeInAutoclosure<T: ~Copyable>(_ a: consuming T, _ c: Bool) -> Bool {
-  let n: T // expected-error {{non-'Copyable' 'n' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
+  let n: T
   n = a
-  return c && take(n) // expected-note {{consumed here}}
+  return c && take(n)
 }
 
 func consumeInClosure<T: ~Copyable>(_ a: consuming T) -> Bool {
