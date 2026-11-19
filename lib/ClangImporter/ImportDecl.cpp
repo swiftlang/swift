@@ -3381,15 +3381,19 @@ namespace {
 
         if (!cArrayAttr) {
           legacyMembers.push_back(member);
-        } else if (auto *legacyMember = getDeclForCArrayProjection(
-                                            member, CArrayProjection::Legacy)) {
+        } else if (isModernOnlyCArrayProjection(member)) {
+          // No legacy projection, so we can't make a parameter for this member.
+          // We'll have to zero-initialize it instead.
+          if (!isIndirectField)
+            hasModernOnlyMember = true;
+        } else {
+          auto *legacyMember =
+              getDeclForCArrayProjection(member, CArrayProjection::Legacy);
+          ASSERT(legacyMember && "member with C arrays has no legacy "
+                                 "projection but isn't modern-only");
           legacyMembers.push_back(legacyMember);
           if (!isIndirectField)
             needsLegacyMemberwiseCtor = true;
-        } else if (!isIndirectField) {
-          // No legacy projection, so we can't make a parameter for this member.
-          // We'll have to zero-initialize it instead.
-          hasModernOnlyMember = true;
         }
 
         auto nd = cast<clang::NamedDecl>(member->getClangDecl());

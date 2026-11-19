@@ -101,3 +101,15 @@ bool swift::isHiddenCArrayProjection(const Decl *decl) {
   auto *clangLoader = decl->getASTContext().getClangModuleLoader();
   return clangLoader->getVisibleCArrayProjection() != attr->getProjection();
 }
+
+bool swift::isModernOnlyCArrayProjection(const Decl *decl) {
+  if (!decl)
+    return false;
+  auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
+  if (!attr || attr->getProjection() != CArrayProjection::Modern)
+    return false;
+  auto *counterpart = attr->getCounterpart();
+  return !counterpart ||
+         getFormalCArrayProjection(counterpart) ==
+             CArrayProjection::HiddenStorage;
+}

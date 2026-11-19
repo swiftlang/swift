@@ -117,6 +117,13 @@ VarDecl *findStoredCArrayCounterpart(AbstractStorageDecl *storage);
 /// mode (e.g. it's a legacy projection and the modern projection is visible).
 bool isHiddenCArrayProjection(const Decl *decl);
 
+/// Whether \p decl is a modern C array projection that has no legacy
+/// projection: either it has no counterpart at all, or its only counterpart is
+/// hidden storage. (A null \p decl is not.) For example, this is the case for a
+/// newtype of a C array that can't be represented in the legacy projection, or
+/// a modern accessor of a stored property that has no legacy projection.
+bool isModernOnlyCArrayProjection(const Decl *decl);
+
 } // end namespace swift
 
 #endif // SWIFT_AST_CARRAYPROJECTION_H
