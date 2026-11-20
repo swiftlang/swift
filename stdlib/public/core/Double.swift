@@ -680,6 +680,10 @@ extension Double {
 
 
 extension Double {
+  /// Returns the additive inverse of the specified value.
+  ///
+  /// - Parameter x: The value to negate.
+  /// - Returns: The additive inverse of `x`.
   @_transparent
   public static prefix func - (x: Double) -> Double {
     return Double(Builtin.fneg_FPIEEE64(x._value))
@@ -696,6 +700,9 @@ extension Double: Sendable { }
 // Construction from other concrete types.
 
 extension Double {
+  /// Creates a new instance from the given integer.
+  ///
+  /// - Parameter v: The integer value to convert to this type.
   @_transparent
   public init(_ v: Int) {
 #if _pointerBitWidth(_64)
@@ -1029,6 +1036,10 @@ extension Double: Strideable {
     return other - self
   }
 
+  /// Returns a value that is offset the specified distance from this value.
+  ///
+  /// - Parameter amount: The distance to advance this value.
+  /// - Returns: A value that is offset from this value by `amount`.
   @_transparent
   public func advanced(by amount: Double) -> Double {
     return self + amount

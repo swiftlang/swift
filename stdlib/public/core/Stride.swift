@@ -203,11 +203,21 @@ public protocol Strideable<Stride>: Comparable {
 }
 
 extension Strideable {
+  /// Returns a Boolean value that indicates whether the first value is less than the second.
+  ///
+  /// - Parameters:
+  ///   - x: The first value to compare.
+  ///   - y: The second value to compare.
   @inlinable
   public static func < (x: Self, y: Self) -> Bool {
     return x.distance(to: y) > 0
   }
 
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - x: A value to compare.
+  ///   - y: Another value to compare.
   @inlinable
   public static func == (x: Self, y: Self) -> Bool {
     return x.distance(to: y) == 0
