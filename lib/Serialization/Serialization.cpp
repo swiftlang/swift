@@ -26,6 +26,7 @@
 #include "swift/AST/ForeignAsyncConvention.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/HiddenTypeLayout.h"
 #include "swift/AST/IndexSubset.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/LazyResolver.h"
@@ -7736,6 +7737,10 @@ void Serializer::writeAbstractTypeLayout(const AbstractTypeLayout &layout) {
 }
 
 void Serializer::writeAbstractMemberTypeLayout(const VarDecl *var) {
+  // The fallback describes the field's type, not declaration-level lifetime
+  // overrides. Preserve those separately before supporting annotated fields.
+  assert(var->getLifetimeAnnotation() == LifetimeAnnotation::None &&
+         "lifetime annotations on fallback stored properties are unsupported");
   auto layout =
       getLayoutProvider().getAbstractTypeLayout(var->getInterfaceType());
   writeAbstractTypeLayout(layout);
@@ -8398,6 +8403,22 @@ bool Serializer::scheduleAbstractMemberTypeLayoutSerialization(const VarDecl *D)
   return true;
 }
 
+void Serializer::handleAbstractMemberTypeLayoutRequirement(
+    const AbstractMemberTypeLayoutRequirement &requirement) {
+  bool scheduled = Options.SkipWritingAbstractTypeLayouts
+                       ? true
+                       : scheduleAbstractMemberTypeLayoutSerialization(
+                             requirement.StoredProperty);
+
+  if (!scheduled || !Options.EnableHiddenTypeLayoutSerializationRemarks)
+    return;
+
+  getASTContext().Diags.diagnose(
+      requirement.StoredProperty->getLoc(),
+      diag::serialization_scheduled_abstract_member_type_layout,
+      requirement.StoredProperty, requirement.ABIExposedStruct);
+}
+
 void Serializer::writeAST(ModuleOrSourceFile DC) {
   DeclTable topLevelDecls, operatorDecls, operatorMethodDecls;
   DeclTable precedenceGroupDecls;
@@ -8545,6 +8566,16 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       auto MangledName = Mangler.mangleOpaqueTypeDecl(OTD);
       opaqueReturnTypeGenerator.insert(MangledName, addDeclRef(OTD));
     }
+  }
+
+  auto &langOpts = M->getASTContext().LangOpts;
+  if (langOpts.hasFeature(
+          Feature::SerializeAbstractTypeLayoutForHiddenTypes) &&
+      M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
+    forEachRequiredAbstractMemberTypeLayout(
+        files, [&](const AbstractMemberTypeLayoutRequirement &requirement) {
+          handleAbstractMemberTypeLayoutRequirement(requirement);
+        });
   }
 
   writeAllDeclsAndTypes();
