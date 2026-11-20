@@ -207,6 +207,12 @@ public:
   bool emitGlobalOrClassFieldLoadedAndConsumed(
       MarkUnresolvedNonCopyableValueInst *markedValue);
 
+  /// Emit a diagnostic for a consume of \p markedValue, whose storage can't be
+  /// consumed: a global, a class field, or otherwise an escaping closure
+  /// capture.
+  void emitNonConsumableStorageConsumed(
+      MarkUnresolvedNonCopyableValueInst *markedValue);
+
   void
   emitPromotedBoxArgumentError(MarkUnresolvedNonCopyableValueInst *markedValue,
                                SILFunctionArgument *arg);
