@@ -372,6 +372,9 @@ public:
 
   Offset getFieldOffset(IRGenFunction &IGF, VarDecl *field) const;
 
+  /// Address of a 32-bit field-offset entry, including missing storage members.
+  Offset getFieldOffsetByIndex(unsigned index) const;
+
   /// Assuming that the given field offset is at a static offset in
   /// the metadata, return that static offset.
   ///
