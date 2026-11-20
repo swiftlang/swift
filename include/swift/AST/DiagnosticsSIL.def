@@ -968,8 +968,8 @@ ERROR(sil_movechecking_value_called_in_a_loop, none,
 ERROR(sil_movechecking_use_after_partial_consume, none,
       "cannot use '%0' after partial consume", (StringRef))
 ERROR(sil_movechecking_notconsumable_but_assignable_was_consumed, none,
-      "cannot consume non-'Copyable' stored property '%0' %select{of a class|that is global}1",
-      (StringRef, bool))
+      "cannot consume non-'Copyable' stored property '%0' %select{of a class|that is global|of a 'Copyable' struct}1",
+      (StringRef, unsigned))
 ERROR(sil_movechecking_cannot_destructure_has_deinit, none,
       "cannot partially consume '%0' when it has a deinitializer",
       (StringRef))
