@@ -7741,8 +7741,8 @@ void Serializer::writeAbstractMemberTypeLayout(const VarDecl *var) {
   // overrides. Preserve those separately before supporting annotated fields.
   assert(var->getLifetimeAnnotation() == LifetimeAnnotation::None &&
          "lifetime annotations on fallback stored properties are unsupported");
-  auto layout =
-      getLayoutProvider().getAbstractTypeLayout(var->getInterfaceType());
+  auto layout = getLayoutProvider().getAbstractTypeLayout(
+      var->getInterfaceType(), var);
   writeAbstractTypeLayout(layout);
 }
 
