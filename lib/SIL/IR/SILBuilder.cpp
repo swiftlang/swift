@@ -561,7 +561,9 @@ void SILBuilder::emitDestructureValueOperation(
 
   // If we do not have a tuple or a struct, add to our results list and return.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructDecl())) {
+  auto *structDecl = type.getStructDecl();
+  if (!(type.is<TupleType>() || structDecl) ||
+      (structDecl && structDecl->hasMissingStoredProperties())) {
     results.emplace_back(v);
     return;
   }
@@ -591,7 +593,9 @@ void SILBuilder::emitDestructureAddressOperation(
 
   // If we do not have a tuple or a struct, add to our results list.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructDecl())) {
+  auto *structDecl = type.getStructDecl();
+  if (!(type.is<TupleType>() || structDecl) ||
+      (structDecl && structDecl->hasMissingStoredProperties())) {
     results.emplace_back(v);
     return;
   }
@@ -611,7 +615,9 @@ void SILBuilder::emitDestructureAddressOperation(
 
   // If we do not have a tuple or a struct, add to our results list.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructDecl())) {
+  auto *structDecl = type.getStructDecl();
+  if (!(type.is<TupleType>() || structDecl) ||
+      (structDecl && structDecl->hasMissingStoredProperties())) {
     return;
   }
 

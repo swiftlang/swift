@@ -3000,9 +3000,18 @@ namespace {
         }
       }
 
+      auto fields = D->getStoredPropertiesAndMissingMemberPlaceholders();
       // [is_or_contains_pack_unsubstituted] Visit the fields of the
       // unsubstituted type to find pack types which would be substituted away.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          assert(missing->StorageLayout && "missing struct field has no layout");
+          properties = mergeHasPack(
+              missing->StorageLayout->typeProperties.isOrContainsPack(),
+              properties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto fieldInterfaceTy = field->getInterfaceType()->getCanonicalType();
         auto origFieldType = AbstractionPattern(
             D->getGenericSignature().getCanonicalSignature(), fieldInterfaceTy);
@@ -3051,7 +3060,15 @@ namespace {
       }
 
       // Classify the type according to its stored properties.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          auto *layout = missing->StorageLayout;
+          assert(layout && "missing struct field has no layout");
+          layout = layout->getWithSubstitutions(TC.Context, subMap);
+          properties.addSubobject(layout->typeProperties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto pointerAuthQual = field->getPointerAuthQualifier();
         if (pointerAuthQual.isPresent()) {
           properties.setAddressOnly();
@@ -3089,6 +3106,8 @@ namespace {
         }
         if (properties.isAddressOnly())
           return handleMoveOnlyAddressOnly(structType, properties);
+        if (D->hasMissingStoredProperties())
+          return handleNonTrivialAggregate(structType, properties);
         return new (TC) MoveOnlyLoadableStructTypeLowering(
             structType, properties, Expansion);
       }
@@ -3104,6 +3123,11 @@ namespace {
           properties.setCustomDeinit(HasOnlyDefaultDeinit);
         }
       }
+      // Missing fields have no VarDecl for memberwise SIL projections. Keep
+      // whole-value operations while retaining the aggregate's type properties.
+      if (!properties.isTrivial() && !properties.isAddressOnly() &&
+          D->hasMissingStoredProperties())
+        return handleNonTrivialAggregate(structType, properties);
       return handleAggregateByProperties<LoadableStructTypeLowering>(structType,
                                                                     properties);
     }
@@ -5969,6 +5993,10 @@ static void countNumberOfInnerFields(unsigned &fieldsCount, TypeConverter &TC,
                                      SILType Ty,
                                      TypeExpansionContext expansion) {
   if (auto *structDecl = Ty.getStructDecl()) {
+    if (structDecl->hasMissingStoredProperties()) {
+      ++fieldsCount;
+      return;
+    }
     assert(
         !structDecl->isResilient(&TC.M, expansion.getResilienceExpansion()) &&
         " FSO should not be trying to explode resilient (ie address-only) "

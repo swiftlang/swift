@@ -53,6 +53,8 @@ static bool isKnownEmptyInEmbedded(Type type) {
     return false;
 
   if (auto *structDecl = dyn_cast<StructDecl>(nominal)) {
+    if (structDecl->hasMissingStoredProperties())
+      return false;
     return llvm::all_of(structDecl->getStoredProperties(), [&](VarDecl *var) {
       return isKnownEmptyInEmbedded(type->getTypeOfMember(var));
     });

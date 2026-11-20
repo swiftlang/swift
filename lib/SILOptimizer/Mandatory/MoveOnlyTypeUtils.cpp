@@ -17,7 +17,7 @@ using namespace swift::siloptimizer;
 
 static StructDecl *getFullyReferenceableStruct(SILType ktypeTy) {
   auto structDecl = ktypeTy.getStructDecl();
-  if (!structDecl || structDecl->hasUnreferenceableStorage())
+  if (!structDecl || ktypeTy.aggregateHasUnreferenceableStorage())
     return nullptr;
   return structDecl;
 }

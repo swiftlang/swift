@@ -4051,7 +4051,7 @@ public:
   void checkStructInst(StructInst *SI) {
     auto *structDecl = SI->getType().getStructDecl();
     require(structDecl, "StructInst must return a struct");
-    require(!structDecl->hasUnreferenceableStorage(),
+    require(!SI->getType().aggregateHasUnreferenceableStorage(),
             "Cannot build a struct with unreferenceable storage from elements "
             "using StructInst");
     require(!checkResilience(structDecl, F),
@@ -4607,6 +4607,8 @@ public:
     SILType operandTy = DSI->getOperand()->getType();
     StructDecl *sd = operandTy.getStructDecl();
     require(sd, "must struct_extract from struct");
+    require(!sd->hasMissingStoredProperties(),
+            "cannot destructure a struct with missing stored properties");
     require(!checkResilience(sd, F),
             "cannot access storage of resilient struct");
     if (F.hasOwnership()) {

@@ -6858,6 +6858,11 @@ NominalTypeDecl::getStoredPropertiesAndMissingMemberPlaceholders() const {
       {});
 }
 
+bool StructDecl::hasMissingStoredProperties() const {
+  return llvm::any_of(getStoredPropertiesAndMissingMemberPlaceholders(),
+                      [](Decl *member) { return isa<MissingMemberDecl>(member); });
+}
+
 bool NominalTypeDecl::isOptionalDecl() const {
   return this == getASTContext().getOptionalDecl();
 }

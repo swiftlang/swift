@@ -3490,7 +3490,7 @@ SILType irgen::getSingletonAggregateFieldType(IRGenModule &IGM, SILType t,
 
     // C ABI wackiness may cause a single-field struct to have different layout
     // from its field.
-    if (structDecl->hasUnreferenceableStorage()
+    if (t.aggregateHasUnreferenceableStorage()
         || structDecl->hasClangNode())
       return SILType();
 

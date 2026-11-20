@@ -5435,6 +5435,9 @@ public:
     Bits.StructDecl.HasUnreferenceableStorage = v;
   }
 
+  /// Does this struct have stored properties represented by missing members?
+  bool hasMissingStoredProperties() const;
+
   /// Does this struct represent a non-trivial (for the purpose of calls, as
   /// defined by Itanium ABI) C++ record. A C++ record is considered non-trivial
   /// for the purpose of calls if either its constructor, copy-constructor, or

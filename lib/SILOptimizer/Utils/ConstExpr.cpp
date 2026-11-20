@@ -1694,7 +1694,8 @@ ConstExprFunctionState::evaluateFlowSensitive(SILInstruction *inst) {
     CanType structType = asi->getElementType().getASTType();
     StructDecl *structDecl = structType.getStructDecl();
 
-    if (structDecl && structDecl->getStoredProperties().empty()) {
+    if (structDecl && !structDecl->hasMissingStoredProperties() &&
+        structDecl->getStoredProperties().empty()) {
       createMemoryObject(asi, SymbolicValue::getAggregate(
                                   ArrayRef<SymbolicValue>(),
                                   substituteGenericParamsAndSimplify(structType),

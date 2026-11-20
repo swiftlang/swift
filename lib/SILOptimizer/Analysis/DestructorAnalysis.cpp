@@ -91,6 +91,8 @@ bool DestructorAnalysis::isSafeType(CanType Ty) {
     }
 
     // Check the stored properties.
+    if (Struct->hasMissingStoredProperties())
+      return cacheResult(Ty, false);
     for (auto SP : Struct->getStoredProperties()) {
       if (!isSafeType(SP->getInterfaceType()->getCanonicalType()))
         return cacheResult(Ty, false);
