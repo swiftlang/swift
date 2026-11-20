@@ -1814,6 +1814,15 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
     if (!verifyCASID(*casID))
       return false;
 
+  // The cache key of a module built from source is referenced by the command
+  // line of its dependents, so it must still be in CAS for their cache keys to
+  // be computed when they are re-scanned. The CAS inputs above do not ensure
+  // this since they can be shared by scans with different configurations.
+  if (!moduleInfo.isSwiftBinaryModule() &&
+      !moduleInfo.getModuleCacheKey().empty())
+    if (!verifyCASID(moduleInfo.getModuleCacheKey()))
+      return false;
+
   // For swift binary module, the cache key and output is setup during scanning
   // time. Need re-scan if the cache key and the cache result is not in CAS.
   if (moduleInfo.isSwiftBinaryModule() && !moduleInfo.getModuleCacheKey().empty()) {
