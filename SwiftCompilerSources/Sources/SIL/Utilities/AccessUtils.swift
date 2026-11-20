@@ -526,13 +526,14 @@ public extension PointerToAddressInst {
     return walker.result
   }
 
-  var resultOfGlobalAddressorCall: GlobalVariable? {
+  /// The addressor of a global variable whose result this converts, if any. It may be only a declaration.
+  var globalAddressorCallee: Function? {
     if isStrict,
        let apply = pointer as? ApplyInst,
        let callee = apply.referencedFunction,
-       let global = callee.globalOfGlobalInitFunction
+       callee.isGlobalInitFunction
     {
-      return global
+      return callee
     }
     return nil
   }
@@ -549,6 +550,8 @@ public extension PointerToAddressInst {
     }
     return false
   }
+
+  var resultOfGlobalAddressorCall: GlobalVariable? { globalAddressorCallee?.globalOfGlobalInitFunction }
 }
 
 /// TODO: migrate AccessBase to use this instead of GlobalVariable because many utilities need to get back to a
