@@ -51,6 +51,7 @@
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/YAMLParser.h"
@@ -1515,13 +1516,25 @@ performModuleScanImpl(
   }
 
   // Serialize the dependency cache if -serialize-dependency-scan-cache
-  // is specified
+  // is specified. A failed scan can leave modules in the cache partially
+  // resolved, which would be treated as up-to-date by the next scan, so remove
+  // the prior cache instead to have the next scan start from scratch.
   if (opts.SerializeDependencyScannerCache) {
     auto savePath = opts.SerializedDependencyScannerCachePath;
-    module_dependency_cache_serialization::writeInterModuleDependenciesCache(
-        ctx.Diags, instance->getOutputBackend(), savePath, cache);
-    if (opts.EmitDependencyScannerCacheRemarks)
-      ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+    // Errors diagnosed by the scanning workers are not recorded in the main
+    // ASTContext, so also check the diagnostic collector.
+    bool hadError = ctx.hadError() ||
+                    (diagnosticCollector && diagnosticCollector->hadError());
+    if (hadError) {
+      llvm::sys::fs::remove(savePath);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_discard_cache, savePath);
+    } else {
+      module_dependency_cache_serialization::writeInterModuleDependenciesCache(
+          ctx.Diags, instance->getOutputBackend(), savePath, cache);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+    }
   }
 
   return generateFullDependencyGraph(*instance, diagnosticCollector,

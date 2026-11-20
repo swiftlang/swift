@@ -234,6 +234,9 @@ REMARK(remark_reuse_cache, none,
 REMARK(remark_save_cache, none,
        "Incremental module scan: Serializing module scanning dependency cache to: '%0'.", (StringRef))
 
+REMARK(remark_discard_cache, none,
+       "Incremental module scan: Removing module scanning dependency cache due to scan failure: '%0'.", (StringRef))
+
 REMARK(remark_scanner_stale_result_invalidate, none,
        "Incremental module scan: Dependency info for module '%0' invalidated due to a modified input"
        " since last scan: '%1'.", (StringRef, StringRef))
