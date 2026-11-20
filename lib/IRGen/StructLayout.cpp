@@ -692,12 +692,21 @@ unsigned irgen::countExportableFields(IRGenModule &IGM,
 }
 
 SILType Field::getType(IRGenModule &IGM, SILType baseType) const {
+  return getType(IGM, baseType, TypeExpansionContext::minimal());
+}
+
+SILType Field::getType(IRGenModule &IGM, SILType baseType,
+                       TypeExpansionContext context) const {
   switch (getKind()) {
   case Field::Var:
-    return baseType.getFieldType(getVarDecl(), IGM.getSILModule(),
-                                 TypeExpansionContext::minimal());
-  case Field::MissingMember:
-    llvm_unreachable("cannot ask for type of missing member");
+    return baseType.getFieldType(getVarDecl(), IGM.getSILModule(), context);
+  case Field::MissingMember: {
+    return baseType.getFieldType(getMissingMemberDecl(), IGM.getSILTypes(),
+                                 context);
+  }
+  case Field::HiddenMember:
+    assert(memberType && "layout-only field has no type");
+    return baseType.getFieldType(memberType, IGM.getSILTypes(), context);
   case Field::DefaultActorStorage:
     return SILType::getPrimitiveObjectType(
                              IGM.Context.TheDefaultActorStorageType);
@@ -714,6 +723,8 @@ Type Field::getInterfaceType(IRGenModule &IGM) const {
     return getVarDecl()->getInterfaceType();
   case Field::MissingMember:
     llvm_unreachable("cannot ask for type of missing member");
+  case Field::HiddenMember:
+    llvm_unreachable("lowered field has no interface type");
   case Field::DefaultActorStorage:
     return IGM.Context.TheDefaultActorStorageType;
   case Field::NonDefaultDistributedActorStorage:
@@ -727,7 +738,9 @@ StringRef Field::getName() const {
   case Field::Var:
     return getVarDecl()->getName().str();
   case Field::MissingMember:
-    llvm_unreachable("cannot ask for type of missing member");
+    return getMissingMemberDecl()->getName().getBaseIdentifier().str();
+  case Field::HiddenMember:
+    return "hidden_field";
   case Field::DefaultActorStorage:
     return DEFAULT_ACTOR_STORAGE_FIELD_NAME;
   case Field::NonDefaultDistributedActorStorage:

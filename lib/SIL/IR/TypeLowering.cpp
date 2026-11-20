@@ -3017,9 +3017,18 @@ namespace {
         }
       }
 
+      auto fields = D->getStoredPropertiesAndMissingMemberPlaceholders();
       // [is_or_contains_pack_unsubstituted] Visit the fields of the
       // unsubstituted type to find pack types which would be substituted away.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          assert(missing->StorageLayout && "missing struct field has no layout");
+          properties = mergeHasPack(
+              missing->StorageLayout->typeProperties.isOrContainsPack(),
+              properties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto fieldInterfaceTy = field->getInterfaceType()->getCanonicalType();
         auto origFieldType = AbstractionPattern(
             D->getGenericSignature().getCanonicalSignature(), fieldInterfaceTy);
@@ -3068,7 +3077,14 @@ namespace {
       }
 
       // Classify the type according to its stored properties.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          auto *layout = missing->StorageLayout;
+          assert(layout && "missing struct field has no layout");
+          properties.addSubobject(layout->typeProperties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto pointerAuthQual = field->getPointerAuthQualifier();
         if (pointerAuthQual.isPresent()) {
           properties.setAddressOnly();

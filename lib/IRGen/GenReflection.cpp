@@ -1048,6 +1048,8 @@ private:
     }
     case Field::MissingMember:
       llvm_unreachable("emitting reflection for type with missing member");
+    case Field::HiddenMember:
+      llvm_unreachable("lowered field has no reflection descriptor");
     case Field::DefaultActorStorage:
       flags.setIsArtificial();
       break;

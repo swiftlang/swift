@@ -1294,6 +1294,9 @@ private:
       // no storage of its own, and has no name to describe it with.
       return true;
 
+    case Field::HiddenMember:
+      llvm_unreachable("lowered field is not an AST debug-info member");
+
     case Field::Var: {
       VarDecl *VD = field.getVarDecl();
       MemberTy = ParentTy->getTypeOfMember(VD);
