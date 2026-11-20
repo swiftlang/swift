@@ -564,7 +564,7 @@ public enum GlobalAccessBase {
     switch address {
     case let ga as GlobalAddrInst:
       self = .global(ga)
-    case let p2a as PointerToAddressInst where p2a.resultOfGlobalAddressorCall != nil:
+    case let p2a as PointerToAddressInst where p2a.globalAddressorCallee != nil:
       self = .initializer(p2a)
     default:
       return nil
@@ -577,6 +577,27 @@ public enum GlobalAccessBase {
         return ga
       case let .initializer(p2a):
         return p2a
+    }
+  }
+
+  /// The declaration of the global, which an addressor declared in another file or module still has.
+  public var varDecl: VarDecl? {
+    switch self {
+    case let .global(ga):
+      return ga.global.varDecl
+    case let .initializer(p2a):
+      let addressor = p2a.globalAddressorCallee!
+      return addressor.declRef.decl as? VarDecl ?? addressor.globalOfGlobalInitFunction?.varDecl
+    }
+  }
+
+  /// The global, if it is defined or declared in this module.
+  public var globalVariable: GlobalVariable? {
+    switch self {
+    case let .global(ga):
+      return ga.global
+    case let .initializer(p2a):
+      return p2a.resultOfGlobalAddressorCall
     }
   }
 }
