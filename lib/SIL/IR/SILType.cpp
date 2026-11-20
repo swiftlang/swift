@@ -548,8 +548,8 @@ SILType SILType::getFieldType(MissingMemberDecl *field, TypeConverter &TC,
 
   // TODO: Support specialization of abstract field layouts.
   Type memberType = HiddenType::get(field->getASTContext(), layout);
-  field->getASTContext().recordRecoveredHiddenType(
-      memberType->getCanonicalType());
+  field->getASTContext().recordRecoveredAbstractMemberTypeLayout(
+      field, memberType->getCanonicalType());
 
   return getFieldType(memberType, TC, context);
 }
