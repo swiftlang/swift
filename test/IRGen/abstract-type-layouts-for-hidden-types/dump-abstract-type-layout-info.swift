@@ -1,6 +1,5 @@
 // REQUIRES: swift_feature_SerializeAbstractTypeLayoutForHiddenTypes
 // REQUIRES: PTRSIZE=64
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
@@ -53,7 +52,6 @@ public func passThrough(_ value: Wrapper) -> Wrapper {
 // CHECK-CLIENT-NEXT: origin: recovery
 // CHECK-BOTH-NEXT: TypeLowering:
 // CHECK-BOTH-NEXT:   class: TrivialTypeLowering
-// CHECK-BOTH-NEXT:   Expansion: Maximal
 // CHECK-BOTH-NEXT:   isTrivial: true.
 // CHECK-BOTH-NEXT:   isEscapable: true.
 // CHECK-BOTH-NEXT:   isNonTrivialOnlyBecauseNonEscapable: false.

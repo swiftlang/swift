@@ -37,6 +37,7 @@ namespace clang {
 }
 
 namespace swift {
+  struct AbstractMemberTypeLayoutRequirement;
   class SerializableFixedTypeInfoRepresentation;
   struct SerializableLLVMTypeRepresentation;
   class SerializableLoadableClangRecordTypeInfoRepresentation;
@@ -368,6 +369,10 @@ private:
 
   /// Writes a reference to a decl in another module.
   void writeCrossReference(const Decl *D);
+
+  /// Handle a member layout requirement discovered by AST analysis.
+  void handleAbstractMemberTypeLayoutRequirement(
+      const AbstractMemberTypeLayoutRequirement &requirement);
 
   /// Writes the given decl.
   void writeASTBlockEntity(const Decl *D);

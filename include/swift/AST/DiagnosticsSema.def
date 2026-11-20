@@ -901,6 +901,11 @@ REMARK(serialization_skipped_invalid_type,none,
 REMARK(serialization_skipped_invalid_type_unknown_name,none,
        "serialization skipped for invalid type",
        ())
+REMARK(serialization_scheduled_abstract_member_type_layout,none,
+       "serializing abstract layout fallback for %kind0 because its type "
+       "references a hidden type and it contributes to the layout of "
+       "ABI-exposed %kind1",
+       (const VarDecl *, const NominalTypeDecl *))
 ERROR(serialization_failed,none,
       "serialization of module %0 failed due to the errors above",
       (const ModuleDecl *))
