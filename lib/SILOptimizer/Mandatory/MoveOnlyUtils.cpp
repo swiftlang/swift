@@ -262,6 +262,13 @@ bool noncopyable::memInstMustReinitialize(Operand *memOper) {
   }
 }
 
+StructElementAddrInst *noncopyable::getFieldOfCopyableStruct(SILValue operand) {
+  auto *sea = dyn_cast<StructElementAddrInst>(operand);
+  if (!sea || sea->getOperand()->getType().isMoveOnly())
+    return nullptr;
+  return sea;
+}
+
 bool noncopyable::memInstMustConsume(Operand *memOper) {
   SILValue address = memOper->get();
 

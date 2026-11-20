@@ -466,6 +466,20 @@ static bool visitScopeEndsRequiringInit(
 
   SILValue operand = unwrapMarkedAddrOperand(markedAddr);
 
+  // A field must be initialized wherever the struct containing it must be, but
+  // only on paths through the field's projection.
+  auto *field = noncopyable::getFieldOfCopyableStruct(operand);
+  auto visitIfDominatedByField = [domTree, field, visitAll = visit](
+                                     SILInstruction *inst,
+                                     ScopeRequiringFinalInit kind) {
+    if (domTree->properlyDominates(field, inst))
+      visitAll(inst, kind);
+  };
+  if (field) {
+    operand = getAccessScope(field->getOperand());
+    visit = visitIfDominatedByField;
+  }
+
   // Check for inout types of arguments that are marked with consumable and
   // assignable.
   if (auto *fArg = dyn_cast<SILFunctionArgument>(operand)) {
@@ -1164,8 +1178,10 @@ addressBeginsInitialized(MarkUnresolvedNonCopyableValueInst *address) {
   }
 
   // Check if our address is from a ref_element_addr. In such a case, we treat
-  // the mark_unresolved_non_copyable_value as the initialization.
-  if (isa<RefElementAddrInst>(stripAccessMarkers(operand))) {
+  // the mark_unresolved_non_copyable_value as the initialization. Likewise for
+  // a field of a copyable struct.
+  if (isa<RefElementAddrInst>(stripAccessMarkers(operand)) ||
+      noncopyable::getFieldOfCopyableStruct(operand)) {
     LLVM_DEBUG(llvm::dbgs()
                << "Found ref_element_addr use... "
                   "adding mark_unresolved_non_copyable_value as init!\n");
