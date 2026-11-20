@@ -879,6 +879,12 @@ bool DiagnosticEmitter::emitGlobalOrClassFieldLoadedAndConsumed(
   return false;
 }
 
+void DiagnosticEmitter::emitNonConsumableStorageConsumed(
+    MarkUnresolvedNonCopyableValueInst *markedValue) {
+  if (!emitGlobalOrClassFieldLoadedAndConsumed(markedValue))
+    emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
+}
+
 void DiagnosticEmitter::emitAddressEscapingClosureCaptureLoadedAndConsumed(
     MarkUnresolvedNonCopyableValueInst *markedValue) {
   SmallString<64> varName;

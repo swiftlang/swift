@@ -2226,6 +2226,26 @@ void PartialReinitChecker::performPartialReinitChecking(
 //                   MARK: GatherLexicalLifetimeUseVisitor
 //===----------------------------------------------------------------------===//
 
+/// Diagnose \p user consuming the memory of \p markedValue, whose check kind
+/// doesn't allow it to be consumed.
+static void diagnoseConsumeOfNonConsumableAddress(
+    DiagnosticEmitter &diagnosticEmitter,
+    MarkUnresolvedNonCopyableValueInst *markedValue, SILInstruction *user) {
+  SILValue operand = stripAccessMarkers(markedValue->getOperand());
+  auto *fArg = dyn_cast<SILFunctionArgument>(operand);
+  if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
+    diagnosticEmitter.emitPromotedBoxArgumentError(markedValue, fArg);
+    return;
+  }
+  // A value lent to us by a coroutine is borrowed, so this is the "borrowed
+  // and cannot be consumed" error rather than the escaping-closure catch-all.
+  if (operand->isGuaranteedCoroutineYield()) {
+    diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue, user);
+    return;
+  }
+  diagnosticEmitter.emitNonConsumableStorageConsumed(markedValue);
+}
+
 namespace {
 
 /// Visit all of the uses of value in preparation for running our algorithm.
@@ -2685,14 +2705,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
           return true;
         }
 
-        // Finally try to emit either a global or class field error...
-        if (!moveChecker.diagnosticEmitter
-                 .emitGlobalOrClassFieldLoadedAndConsumed(markedValue)) {
-          // And otherwise if we failed emit an escaping closure error.
-          moveChecker.diagnosticEmitter
-              .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-        }
-
+        moveChecker.diagnosticEmitter.emitNonConsumableStorageConsumed(
+            markedValue);
         return true;
       }
 
@@ -2848,16 +2862,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
       // a capture of an escaping closure.
       using CheckKind = MarkUnresolvedNonCopyableValueInst::CheckKind;
       if (markedValue->getCheckKind() != CheckKind::ConsumableAndAssignable) {
-        auto *fArg = dyn_cast<SILFunctionArgument>(
-            stripAccessMarkers(markedValue->getOperand()));
-        if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
-          moveChecker.diagnosticEmitter.emitPromotedBoxArgumentError(
-              markedValue, fArg);
-        } else if (!moveChecker.diagnosticEmitter
-                        .emitGlobalOrClassFieldLoadedAndConsumed(markedValue)) {
-          moveChecker.diagnosticEmitter
-              .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-        }
+        diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                              markedValue, user);
         return true;
       }
 
@@ -2903,22 +2909,8 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     // generally will only handle address only types.
     if (markedValue->getCheckKind() != MarkUnresolvedNonCopyableValueInst::
                                            CheckKind::ConsumableAndAssignable) {
-      auto *fArg = dyn_cast<SILFunctionArgument>(
-          stripAccessMarkers(markedValue->getOperand()));
-      if (fArg && fArg->isClosureCapture() && fArg->getType().isAddress()) {
-        moveChecker.diagnosticEmitter.emitPromotedBoxArgumentError(markedValue,
-                                                                   fArg);
-      } else if (stripAccessMarkers(markedValue->getOperand())
-                     ->isGuaranteedCoroutineYield()) {
-        // A value lent to us by a coroutine is borrowed, so this is the
-        // "borrowed and cannot be consumed" error rather than the
-        // escaping-closure catch-all below.
-        moveChecker.diagnosticEmitter.emitAddressDiagnosticNoCopy(markedValue,
-                                                                  user);
-      } else {
-        moveChecker.diagnosticEmitter
-            .emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
-      }
+      diagnoseConsumeOfNonConsumableAddress(moveChecker.diagnosticEmitter,
+                                            markedValue, user);
       return true;
     }
 
