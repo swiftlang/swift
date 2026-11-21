@@ -958,15 +958,18 @@ extension Dictionary {
 
   // ABI: Preserves the accessors from before `defaultValue` was at-most-once.
   @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    subscript(
+      key: Key, default defaultValue: @autoclosure () -> Value
+    ) -> Value
+  )
   @usableFromInline
   internal subscript(
     __abi key: Key, __abi_default defaultValue: @autoclosure () -> Value
   ) -> Value {
-    @_silgen_name("$sSD_7defaultq_x_q_yXKtcig")
     get {
       return self[key, default: defaultValue()]
     }
-    @_silgen_name("$sSD_7defaultq_x_q_yXKtciM")
     _modify {
       yield &self[key, default: defaultValue()]
     }
