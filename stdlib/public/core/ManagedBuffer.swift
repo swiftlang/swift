@@ -336,6 +336,32 @@ public struct ManagedBufferPointer<
     }
   }
 
+#if !$Embedded
+  // ABI: Preserves the entry point from before `factory` was exactly-once.
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    @_preInverseGenerics
+    init(
+      bufferClass: AnyClass,
+      minimumCapacity: Int,
+      makingHeaderWith factory:
+        (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
+    ) rethrows
+  )
+  @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
+  @usableFromInline
+  internal init(
+    __abi_bufferClass bufferClass: AnyClass,
+    minimumCapacity: Int,
+    makingHeaderWith factory:
+      (_ buffer: AnyObject, _ capacity: (AnyObject) -> Int) throws -> Header
+  ) rethrows {
+    try self.init(
+      bufferClass: bufferClass, minimumCapacity: minimumCapacity,
+      makingHeaderWith: factory)
+  }
+#endif
+
   /// Manage the given `buffer`.
   ///
   /// - Precondition: `buffer` is an instance of a non-`@objc` class whose
