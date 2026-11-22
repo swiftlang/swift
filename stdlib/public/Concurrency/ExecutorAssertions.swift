@@ -45,8 +45,8 @@ extension SerialExecutor {
   ///   - line: The line number to print if the assertion fails The default value is
   ///           the line where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public func preconditionIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line
@@ -110,8 +110,8 @@ extension Actor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public nonisolated func preconditionIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line
@@ -176,8 +176,8 @@ extension GlobalActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public static func preconditionIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line
@@ -234,8 +234,8 @@ extension SerialExecutor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public func assertIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line
@@ -299,8 +299,8 @@ extension Actor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public nonisolated func assertIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line
@@ -363,8 +363,8 @@ extension GlobalActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 5.9)
   @_unavailableInEmbedded
+  @export(implementation)
   public static func assertIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line

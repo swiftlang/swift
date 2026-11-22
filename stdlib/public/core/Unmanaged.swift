@@ -219,8 +219,8 @@ public struct Unmanaged<Instance: AnyObject> {
   ///      }
   ///    }
   ///  }
-  @inlinable // unsafe-performance
   @_transparent
+  @export(implementation)
   public func _withUnsafeGuaranteedRef<Result>(
     _ body: @once (Instance) throws -> Result
   ) rethrows -> Result {

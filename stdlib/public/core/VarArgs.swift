@@ -197,7 +197,7 @@ internal typealias _VAInt  = Int32
 ///     The pointer argument is valid only for the duration of the function's
 ///     execution.
 /// - Returns: The return value, if any, of the `body` closure parameter.
-@inlinable // c-abi
+@export(implementation)
 public func withVaList<R>(_ args: [CVarArg],
   _ body: @once (CVaListPointer) -> R) -> R {
   let builder = unsafe __VaListBuilder()
@@ -224,7 +224,7 @@ internal func __abi_withVaList<R>(
 }
 
 /// Invoke `body` with a C `va_list` argument derived from `builder`.
-@inlinable // c-abi
+@export(implementation)
 internal func _withVaList<R>(
   _ builder: __VaListBuilder,
   _ body: @once (CVaListPointer) -> R

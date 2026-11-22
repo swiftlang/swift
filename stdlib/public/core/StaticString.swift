@@ -199,6 +199,7 @@ public struct StaticString: Sendable {
   /// - Returns: The return value, if any, of the `body` closure.
   @_transparent
   @safe
+  @export(implementation)
   public func withUTF8Buffer<R>(
     _ body: @once (UnsafeBufferPointer<UInt8>) -> R
   ) -> R {

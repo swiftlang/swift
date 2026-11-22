@@ -257,11 +257,10 @@ public final class TaskLocal<Value: Sendable>: Sendable, CustomStringConvertible
       file: file, line: line)
   }
 
-  @inlinable
   @discardableResult
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 6.0)
   @available(*, deprecated, message: "Prefer the 'nonisolated(nonsending)' overload with stricter execution on caller context semantics: withValue(_:operation:file:line:)")
+  @export(implementation)
   public func withValue<R>( // for source compatibility
     _ valueDuringOperation: Value,
     operation: @once () async throws -> R,
@@ -355,10 +354,9 @@ public final class TaskLocal<Value: Sendable>: Sendable, CustomStringConvertible
     return try await operation()
   }
 
-  @inlinable
   @discardableResult
   @available(SwiftStdlib 5.1, *)
-  @backDeployed(before: SwiftStdlib 6.0)
+  @export(implementation)
   internal func withValueImpl<R>(_ valueDuringOperation: __owned Value,
                                  operation: @once () async throws -> R,
                                  isolation: isolated (any Actor)?,
@@ -421,8 +419,8 @@ public final class TaskLocal<Value: Sendable>: Sendable, CustomStringConvertible
 
   // Copyable-result overload; restores the more-specialized tie-break and the
   // original ABI symbol. The ~Copyable overload below is the documented entry point
-  @inlinable
   @discardableResult
+  @export(implementation)
   public func withValue<R>(_ valueDuringOperation: Value, operation: @once () throws -> R,
                            file: String = #fileID, line: UInt = #line) rethrows -> R {
 #if $BuiltinAddTaskLocalValue

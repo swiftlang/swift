@@ -5,7 +5,8 @@
 // x86_64-specific differences from the baseline here.
 
 // Once functions: these closure parameters are now exactly-once or at-most-once.
-// The previous entry points are preserved by `@abi` shims.
+// The new entry points are emitted into clients, and `@abi` shims preserve the
+// previous ones.
 Accessor Dictionary.subscript(_:default:).Get() has parameter 1 changing from Default to Owned
 Accessor Dictionary.subscript(_:default:).Set() has parameter 2 changing from Default to Owned
 Constructor Array.init(unsafeUninitializedCapacity:initializingWith:) has parameter 1 changing from Default to Owned
