@@ -253,7 +253,7 @@ nonisolated(nonsending) func __withTaskCancellationHandlerWithReason0<Return, Fa
 /// Therefore, if a cancellation handler must acquire a lock, other code should
 /// not cancel tasks or resume continuations while holding that lock.
 @available(SwiftStdlib 5.1, *)
-@backDeployed(before: SwiftStdlib 6.0)
+@export(implementation)
 public func withTaskCancellationHandler<T>(
   operation: @once () async throws -> T,
   onCancel handler: @Sendable () -> Void,

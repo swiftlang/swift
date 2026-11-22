@@ -70,8 +70,7 @@ import Swift
 /// - SeeAlso: ``TaskGroup``
 /// - SeeAlso: ``withThrowingDiscardingTaskGroup(returning:isolation:body:)``
 @available(SwiftStdlib 5.9, *)
-@backDeployed(before: SwiftStdlib 6.0)
-@inlinable
+@export(implementation)
 public func withDiscardingTaskGroup<GroupResult>(
   returning returnType: GroupResult.Type = GroupResult.self,
   isolation: isolated (any Actor)? = #isolation,
@@ -376,8 +375,7 @@ extension DiscardingTaskGroup: Sendable { }
 /// }
 /// ```
 @available(SwiftStdlib 5.9, *)
-@backDeployed(before: SwiftStdlib 6.0)
-@inlinable
+@export(implementation)
 public func withThrowingDiscardingTaskGroup<GroupResult>(
     returning returnType: GroupResult.Type = GroupResult.self,
     isolation: isolated (any Actor)? = #isolation,

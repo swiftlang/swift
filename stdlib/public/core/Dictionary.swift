@@ -934,7 +934,7 @@ extension Dictionary {
   ///     dictionary.
   /// - Returns: The value associated with `key` in the dictionary; otherwise,
   ///   `defaultValue`.
-  @inlinable
+  @export(implementation)
   public subscript(
     key: Key, default defaultValue: @autoclosure @callable(once) () -> Value
   ) -> Value {

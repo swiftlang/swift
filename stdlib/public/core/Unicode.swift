@@ -503,7 +503,7 @@ extension Unicode.UTF32: UnicodeCodec {
   ///   - input: The Unicode scalar value to encode.
   ///   - processCodeUnit: A closure that processes one code unit argument at a
   ///     time.
-  @inlinable
+  @export(implementation)
   public static func encode(
     _ input: Unicode.Scalar,
     into processCodeUnit: @once (CodeUnit) -> Void

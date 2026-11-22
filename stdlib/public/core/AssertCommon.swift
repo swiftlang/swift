@@ -452,7 +452,8 @@ func _unimplementedInitializer(className: StaticString,
 #if !$Embedded
 
 /// Previously used to evaluate editor placeholders.
-@usableFromInline // COMPILER_INTRINSIC
+// COMPILER_INTRINSIC
+@export(implementation)
 internal func _undefined<T>(
   _ message: @autoclosure @callable(once) () -> String = String(),
   file: StaticString = #file, line: UInt = #line
