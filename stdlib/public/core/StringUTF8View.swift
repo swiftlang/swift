@@ -683,8 +683,8 @@ extension String.Index {
 }
 
 extension String.UTF8View {
-  @inlinable
   @safe
+  @export(implementation)
   public func withContiguousStorageIfAvailable<R>(
     _ body: @callable(once) (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {

@@ -212,8 +212,9 @@ extension Unsafe${Mutable}BufferPointer: @unsafe Sequence {
     return (unsafe Iterator(_position: s + n, _end: s + count), n)
   }
 
-  @inlinable @_transparent
+  @_transparent
   @safe
+  @export(implementation)
   public func withContiguousStorageIfAvailable<R>(
     _ body: @once (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -1039,9 +1040,9 @@ extension Unsafe${Mutable}BufferPointer:
   }
 
 %  if Mutable:
-  @inlinable
   @available(*, deprecated, renamed: "withContiguousMutableStorageIfAvailable")
   @safe
+  @export(implementation)
   public mutating func _withUnsafeMutableBufferPointerIfSupported<R>(
     _ body: @once (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -1063,8 +1064,9 @@ extension Unsafe${Mutable}BufferPointer:
     return try _withUnsafeMutableBufferPointerIfSupported(body)
   }
 
-  @inlinable @_transparent
+  @_transparent
   @safe
+  @export(implementation)
   public mutating func withContiguousMutableStorageIfAvailable<R>(
     _ body: @once (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {

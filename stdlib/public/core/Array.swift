@@ -1438,8 +1438,8 @@ extension Array: RangeReplaceableCollection {
 
   //===--- algorithms -----------------------------------------------------===//
 
-  @inlinable
   @available(*, deprecated, renamed: "withContiguousMutableStorageIfAvailable")
+  @export(implementation)
   public mutating func _withUnsafeMutableBufferPointerIfSupported<R>(
     _ body: @once (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -1464,8 +1464,8 @@ extension Array: RangeReplaceableCollection {
     return try unsafe _withUnsafeMutableBufferPointerIfSupported(body)
   }
 
-  @inlinable
   @safe
+  @export(implementation)
   public mutating func withContiguousMutableStorageIfAvailable<R>(
     _ body: @once (inout UnsafeMutableBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -1489,8 +1489,8 @@ extension Array: RangeReplaceableCollection {
     return try withContiguousMutableStorageIfAvailable(body)
   }
 
-  @inlinable
   @safe
+  @export(implementation)
   public func withContiguousStorageIfAvailable<R>(
     _ body: @once (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
@@ -2122,8 +2122,8 @@ extension Array {
   ///   The argument is valid only for the duration of the closure's
   ///   execution.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @inlinable
   @safe
+  @export(implementation)
   public mutating func withUnsafeMutableBytes<R>(
     _ body: @once (UnsafeMutableRawBufferPointer) throws -> R
   ) rethrows -> R {
@@ -2173,8 +2173,8 @@ extension Array {
   ///   used as the return value for the `withUnsafeBytes(_:)` method. The
   ///   argument is valid only for the duration of the closure's execution.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @inlinable
   @safe
+  @export(implementation)
   public func withUnsafeBytes<R>(
     _ body: @once (UnsafeRawBufferPointer) throws -> R
   ) rethrows -> R {

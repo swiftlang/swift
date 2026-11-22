@@ -298,6 +298,7 @@ public struct ObservationRegistrar: Sendable {
   /// - Parameters:
   ///   - of: An instance of an observable type.
   ///   - keyPath: The key path of an observed property.
+  @export(implementation)
   public func withMutation<Subject: Observable, Member, T>(
     of subject: Subject,
     keyPath: KeyPath<Subject, Member>,

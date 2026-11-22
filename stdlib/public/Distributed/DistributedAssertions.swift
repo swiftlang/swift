@@ -95,6 +95,7 @@ extension DistributedActor {
   ///           where this method was called.
   @available(SwiftStdlib 5.9, *)
   @_transparent
+  @export(implementation)
   public nonisolated func assertIsolated(
       _ message: @autoclosure @callable(once) () -> String = String(),
       file: StaticString = #fileID, line: UInt = #line

@@ -41,6 +41,7 @@
 #if $Embedded
 @_disfavoredOverload
 #endif
+@export(implementation)
 public func assert(
   _ condition: @autoclosure @callable(once) () -> Bool,
   _ message: @autoclosure @callable(once) () -> String = String(),
@@ -121,6 +122,7 @@ public func assert(
 #if $Embedded
 @_disfavoredOverload
 #endif
+@export(implementation)
 public func precondition(
   _ condition: @autoclosure @callable(once) () -> Bool,
   _ message: @autoclosure @callable(once) () -> String = String(),
@@ -202,6 +204,7 @@ public func precondition(
 #if $Embedded
 @_disfavoredOverload
 #endif
+@export(implementation)
 public func assertionFailure(
   _ message: @autoclosure @callable(once) () -> String = String(),
   file: StaticString = #file, line: UInt = #line
@@ -278,6 +281,7 @@ public func assertionFailure(
 #if $Embedded
 @_disfavoredOverload
 #endif
+@export(implementation)
 public func preconditionFailure(
   _ message: @autoclosure @callable(once) () -> String = String(),
   file: StaticString = #file, line: UInt = #line
@@ -338,6 +342,7 @@ public func preconditionFailure(
 #if $Embedded
 @_disfavoredOverload
 #endif
+@export(implementation)
 public func fatalError(
   _ message: @autoclosure @callable(once) () -> String = String(),
   file: StaticString = #file, line: UInt = #line
@@ -395,7 +400,8 @@ public func fatalError(
 /// building in fast mode they are disabled.  In release mode they don't print
 /// an error message but just trap. In debug mode they print an error message
 /// and abort.
-@usableFromInline @_transparent
+@_transparent
+@export(implementation)
 internal func _precondition(
   _ condition: @autoclosure @callable(once) () -> Bool, _ message: StaticString = StaticString(),
   file: StaticString = #file, line: UInt = #line
@@ -468,7 +474,8 @@ public func _overflowChecked<T>(
 /// and abort.
 /// They are meant to be used when the check is not comprehensively checking for
 /// all possible errors.
-@usableFromInline @_transparent
+@_transparent
+@export(implementation)
 internal func _debugPrecondition(
   _ condition: @autoclosure @callable(once) () -> Bool, _ message: StaticString = StaticString(),
   file: StaticString = #file, line: UInt = #line
@@ -525,7 +532,8 @@ internal func _debugPreconditionFailure(
 /// standard library. They are only enable when the standard library is built
 /// with the build configuration INTERNAL_CHECKS_ENABLED enabled. Otherwise, the
 /// call to this function is a noop.
-@usableFromInline @_transparent
+@_transparent
+@export(implementation)
 internal func _internalInvariant(
   _ condition: @autoclosure @callable(once) () -> Bool, _ message: StaticString = StaticString(),
   file: StaticString = #file, line: UInt = #line

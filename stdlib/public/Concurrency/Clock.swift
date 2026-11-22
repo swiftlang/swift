@@ -52,6 +52,7 @@ extension Clock {
   ///          someWork()
   ///       }
   @available(StdlibDeploymentTarget 5.7, *)
+  @export(implementation)
   public func measure(_ work: @once () throws -> Void) rethrows -> Instant.Duration {
     let start = now
     try work()
