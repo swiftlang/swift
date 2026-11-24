@@ -350,6 +350,9 @@ extension Task where Success == Never, Failure == Never {
   /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
   /// for detailed semantics.
   ///
+  /// Inside a ``TaskCancellationScope``, `isCancelled` reports the cancellation
+  /// of the nearest enclosing scope, even if the task isn't cancelled.
+  ///
   /// - SeeAlso: ``Task/checkCancellation()``
   /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
   /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
