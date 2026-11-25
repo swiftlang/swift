@@ -1250,7 +1250,8 @@ static void makeArgument(Type ty, ParamDecl *decl,
   }
 
   auto loweredTy = SGF.getLoweredTypeForFunctionArgument(ty);
-  if (decl->isInOut())
+  // FIXME: Drop the pack case once packs are opaque values.
+  if (decl->isInOut() || loweredTy.is<SILPackType>())
     loweredTy = SILType::getPrimitiveAddressType(loweredTy.getASTType());
   auto arg = SGF.F.begin()->createFunctionArgument(loweredTy, decl);
   args.push_back(arg);
