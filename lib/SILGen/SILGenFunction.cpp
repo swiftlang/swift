@@ -673,6 +673,12 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     auto valueType = FunctionDC->mapTypeIntoEnvironment(
       interfaceType->getReferenceStorageReferent());
 
+    // Whether an address-only capture is passed by address. With opaque values,
+    // this matches the closure's parameter convention.
+    // FIXME: Drop this once parameters containing packs are opaque values.
+    bool captureByAddress = silConv.isTypeIndirectForIndirectParamConvention(
+        valueType->getCanonicalType());
+
     //
     // If we haven't emitted the captured value yet, we're forming a closure
     // to a local function before all of its captures have been emitted. Eg,
@@ -712,7 +718,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       case CaptureKind::Immutable:
       case CaptureKind::StorageAddress: {
         auto ty = getLoweredType(type);
-        if (!SGM.M.usesOpaqueValues())
+        if (captureByAddress)
           ty = ty.getAddressType();
         capturedArgs.push_back(emitUndef(ty));
         break;
@@ -737,7 +743,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     // expansion context without opaque archetype substitution.
     auto getAddressValue = [&](SILValue entryValue, bool callerTakesOwnership,
                                bool forLValue) -> SILValue {
-      if (SGM.M.usesOpaqueValues() && !forLValue && !isPack) {
+      if (!captureByAddress && !forLValue) {
         // In opaque values mode, addresses aren't used except by lvalues.
         auto &lowering = getTypeLowering(entryValue->getType());
         if (entryValue->getType().isAddress()) {
@@ -768,7 +774,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
           }
           return entryValue;
         }
-      } else if (!SGM.M.usesOpaqueValues() &&
+      } else if (captureByAddress &&
                  SGM.Types
                      .getTypeLowering(
                          valueType, TypeExpansionContext::
@@ -948,7 +954,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
       } else {
         auto addr = getAddressValue(val, /*callerTakesOwnership=*/true,
                                     /*forLValue=*/false);
-        if (!useLoweredAddresses()) {
+        if (!captureByAddress) {
           auto &lowering = getTypeLowering(addr->getType());
           auto rvalue =
               lowering.isTrivial(&F)
