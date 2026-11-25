@@ -467,9 +467,13 @@ public:
             getOpASTType(Ty->getCanonicalType()));
       }
     }
-    // Don't remap variable locations.
+    // Never remap `VarInfo->Loc`. The source location of the variable never
+    // changes.
+    // The scope is remapped based on `remapVariableScope`: cloning a
+    // debug_value within a function is generally not remapped, but inling
+    // a function requires remapping all scopes.
     if (VarInfo->Scope)
-      VarInfo->Scope = getOpScope(VarInfo->Scope);
+      VarInfo->Scope = asImpl().remapVariableScope(VarInfo->Scope);
   }
 
   ProtocolConformanceRef getOpConformance(ProtocolConformanceRef conformance) {
@@ -569,6 +573,10 @@ protected:
     return asImpl().remapLocation(Loc);
   }
   const SILDebugScope *remapScope(const SILDebugScope *DS) { return DS; }
+
+  const SILDebugScope *remapVariableScope(const SILDebugScope *DS) {
+    return getOpScope(DS);
+  }
 
   bool shouldSubstOpaqueArchetypes() const { return false; }
 
