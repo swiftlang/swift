@@ -175,3 +175,17 @@ extension BridgedSILDebugVariable {
     clearDIExpr()
   }
 }
+
+/// Debug variables are equal if they are the same source variable, in the same scope, with the same fragment.
+///
+/// Equality identifies the variable, not how its value is described: the type and the `op_deref` in the expression
+/// are ignored.
+extension BridgedSILDebugVariable : /*@retroactive*/ Hashable {
+  public static func ==(lhs: BridgedSILDebugVariable, rhs: BridgedSILDebugVariable) -> Bool {
+    lhs.isSameVariable(rhs)
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(getVariableHash())
+  }
+}
