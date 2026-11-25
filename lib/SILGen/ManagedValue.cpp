@@ -108,7 +108,9 @@ ManagedValue ManagedValue::formalAccessCopy(SILGenFunction &SGF,
 void ManagedValue::copyInto(SILGenFunction &SGF, SILLocation loc,
                             SILValue dest) {
   auto &lowering = SGF.getTypeLowering(getType());
-  if (!lowering.isLoadableOrOpaque(SGF.F)) {
+  // FIXME: Drop the address check once parameters containing packs are opaque
+  // values.
+  if (getType().isAddress() || !lowering.isLoadableOrOpaque(SGF.F)) {
     SGF.B.createCopyAddr(loc, getValue(), dest, IsNotTake, IsInitialization);
     return;
   }

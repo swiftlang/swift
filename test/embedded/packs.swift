@@ -4,9 +4,6 @@
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_Embedded
 
-// Fails in OV due to the tuplePackElements function.
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
-
 
 public func printPackElements<each T: BinaryInteger>(s: repeat each T) {
   for elem in repeat each s {
