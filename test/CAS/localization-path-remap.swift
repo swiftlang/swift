@@ -7,11 +7,11 @@
 // RUN: %target-swift-frontend -scan-dependencies -module-name Test \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import -parse-stdlib \
 // RUN:   %t/test.swift -o %t/deps-strings.json -cache-compile-job -cas-path %t/cas -scanner-prefix-map-paths %t /^test \
-// RUN:   -locale fr -localization-path %t/strings
+// RUN:   -disable-experimental-feature ParserASTGen -locale fr -localization-path %t/strings
 // RUN: %target-swift-frontend -scan-dependencies -module-name Test \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import -parse-stdlib \
 // RUN:   %t/test.swift -o %t/deps-db.json -cache-compile-job -cas-path %t/cas -scanner-prefix-map-paths %t /^test \
-// RUN:   -locale fr -localization-path %t/db
+// RUN:   -disable-experimental-feature ParserASTGen -locale fr -localization-path %t/db
 
 /// Remove the localized messages so they can only be read from the CASFS.
 // RUN: rm -rf %t/strings %t/db
@@ -20,13 +20,13 @@
 // RUN: not %target-swift-frontend-plain -cache-compile-job -module-name Test -cas-path %t/cas @%t/strings.cmd \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import \
 // RUN:   -disable-implicit-swift-modules -parse-stdlib -emit-module -o %t/test.swiftmodule /^test/test.swift \
-// RUN:   -locale fr -localization-path /^test/strings 2>&1 | %FileCheck %s
+// RUN:   -disable-experimental-feature ParserASTGen -locale fr -localization-path /^test/strings 2>&1 | %FileCheck %s
 
 // RUN: %{python} %S/Inputs/BuildCommandExtractor.py %t/deps-db.json Test > %t/db.cmd
 // RUN: not %target-swift-frontend-plain -cache-compile-job -module-name Test -cas-path %t/cas @%t/db.cmd \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import \
 // RUN:   -disable-implicit-swift-modules -parse-stdlib -emit-module -o %t/test.swiftmodule /^test/test.swift \
-// RUN:   -locale fr -localization-path /^test/db 2>&1 | %FileCheck %s
+// RUN:   -disable-experimental-feature ParserASTGen -locale fr -localization-path /^test/db 2>&1 | %FileCheck %s
 
 // CHECK-NOT: specified localization directory
 // CHECK-NOT: cannot find translations
