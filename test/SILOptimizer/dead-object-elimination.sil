@@ -5504,6 +5504,27 @@ bb0(%0 : $Int):
   return %9
 }
 
+// CHECK-LABEL: sil [ossa] @raw_layout_debug_value :
+// CHECK:       bb0(
+// CHECK-NEXT:    debug_value undef : $*RawLayoutStruct, var, name "r", expr op_deref
+// CHECK-NEXT:    debug_value undef : $Int, let, name "i"
+// CHECK-NEXT:    tuple ()
+// CHECK-NEXT:    return
+// CHECK-LABEL: } // end sil function 'raw_layout_debug_value'
+sil [ossa] @raw_layout_debug_value : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = alloc_stack [lexical] $RawLayoutStruct, var, name "r"
+  %2 = builtin "prepareInitialization"(%1) : $()
+  %3 = builtin "addressOfRawLayout"<RawLayoutStruct>(%1) : $Builtin.RawPointer
+  %4 = pointer_to_address %3 to [strict] $*Int
+  store %0 to [trivial] %4
+  debug_value %4, let, name "i", expr op_deref
+  %6 = drop_deinit %1
+  dealloc_stack %1
+  %9 = tuple ()
+  return %9
+}
+
 // CHECK-LABEL: sil [ossa] @type_dependenct_operand :
 // CHECK:         alloc_stack
 // CHECK:         witness_method
