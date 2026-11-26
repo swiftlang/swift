@@ -18,12 +18,12 @@
 guard let x: Int = nil else { while true { } }
 
 // The capture shows up as a parameter rather than a global access.
-// CHECK-LABEL: sil hidden [ossa] @$s24top_level_guard_captures0D1XyyF : $@convention(thin) (Int) -> () {
+// CHECK-LABEL: sil hidden [closure] [ossa] @$s24top_level_guard_captures0D1XyyF : $@convention(thin) (Int) -> () {
 func capturesX() {
   _ = x
 }
 
-// CHECK-LABEL: sil hidden [ossa] @$s24top_level_guard_captures17transitiveCaptureyyF : $@convention(thin) (Int) -> () {
+// CHECK-LABEL: sil hidden [closure] [ossa] @$s24top_level_guard_captures17transitiveCaptureyyF : $@convention(thin) (Int) -> () {
 func transitiveCapture() {
   capturesX()
 }
