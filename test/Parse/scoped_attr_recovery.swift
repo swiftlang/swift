@@ -3,12 +3,14 @@
 // REQUIRES: swift_feature_ScopeRestrictions
 
 struct S {}
+enum NE: ~Escapable {}
 struct Pair {}
 struct Box<T> { var value: T }
 
 func speculativeMalformed(a: Int) {
   _ = Box<@_scoped(a,) S>.self
   // expected-cparser-error@-1:22{{unexpected ',' separator}}{{21-22=}} expected-astgen-error@-1 {{invalid argument in '_scoped' attribute}}
+  // expected-cparser-error@-2:12{{'@_scoped' is not supported here}}
   _ = Box<@_scoped(0) S>.self
   // expected-cparser-error@-1:20{{expected identifier or 'self' in '_scoped' attribute}} expected-astgen-error@-1 {{invalid argument in '_scoped' attribute}}
 }
@@ -115,18 +117,17 @@ func repeatedAttribute(a: Int, b: @_scoped(a) @_scoped(a) S) {}
 // expected-error@-2{{expected scope parameter name in '_scopeParams' attribute}}
 
 // Recovered by dropping the separator, so the attribute is still created.
-@_scopeParams(,a) func leadingCommaScopeParam() {}
+@_scopeParams(,a) func leadingCommaScopeParam(x: @_scoped(a) NE) {}
 // expected-cparser-error@-1:15{{unexpected ',' separator}}{{15-16=}}
-// expected-cparser-error@-2:2{{explicit scope parameters are not supported}} expected-astgen-error@-2 {{expected value in attribute}}
+// expected-astgen-error@-2 {{expected value in attribute}} expected-astgen-error@-2:59 {{cannot find scope 'a'}}
 
-@_scopeParams(a,) func trailingCommaScopeParam() {}
+@_scopeParams(a,) func trailingCommaScopeParam(x: @_scoped(a) NE) {}
 // expected-cparser-error@-1:17{{unexpected ',' separator}}{{16-17=}}
-// expected-cparser-error@-2:2{{explicit scope parameters are not supported}} expected-astgen-error@-2 {{expected ')' in '_scopeParams' attribute}}
+// expected-astgen-error@-2 {{expected ')' in '_scopeParams' attribute}} expected-astgen-error@-2:60 {{cannot find scope 'a'}}
 
-@_scopeParams(a) @_scopeParams(b) func repeatedScopeParams() {}
+@_scopeParams(a) @_scopeParams(b) func repeatedScopeParams(x: @_scoped(a) NE) {}
 // expected-error@-1:19{{duplicate attribute}}
 // expected-note@-2:2{{attribute already specified here}}
-// expected-error@-3:2{{explicit scope parameters are not supported}}
 
 @_scopeParams(a) class ScopeParamClass {}
 // expected-error@-1:2{{'@_scopeParams' attribute cannot be applied to this declaration}}
@@ -140,9 +141,8 @@ func scopeParamsOnNonFunctionType(x: @_scopeParams(a) S) {}
 func malformedScopeParamsOnFunctionType(body: @_scopeParams(0) @Sendable () -> Void) {}
 // expected-error@-1:61{{expected scope parameter name in '_scopeParams' attribute}}
 
-func repeatedScopeParamsOnFunctionType(body: @_scopeParams(a) @_scopeParams(b) () -> Void) {}
+func repeatedScopeParamsOnFunctionType(body: @_scopeParams(a) @_scopeParams(b) (@_scoped(a) NE) -> Void) {}
 // expected-error@-1:63{{duplicate attribute}}
-// expected-error@-2:47{{explicit scope parameters are not supported}}
 
 // Scopes aren't mangled, so an ABI-only declaration has no use for them.
 @abi(@_scopeParams(a) func abiScopeParams())

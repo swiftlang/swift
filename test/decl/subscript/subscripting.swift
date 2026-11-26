@@ -470,12 +470,6 @@ struct InOutSubscripts {
   subscript(x3: (inout Int) -> ()) -> Int { return 0 } // ok
   subscript(x4: (inout Int, inout Int) -> ()) -> Int { return 0 } // ok
 
-<<<<<<< ours
   subscript(inout x5 x5: Int) -> Int { return 0 }
   // expected-error@-1 {{'inout' before a parameter name is not allowed, place it before the parameter type instead}}
-=======
-  subscript(inout x5: Int) -> Int { return 0 }
-  // expected-error@-1 {{'inout' before a parameter name is not allowed, place it before the parameter type instead}}
-  // expected-error@-2 {{'inout' may only be used on function or initializer parameters}}
->>>>>>> theirs
 }
