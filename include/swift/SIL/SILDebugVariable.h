@@ -88,7 +88,7 @@ struct SILDebugVariable {
   /// has no fragments. Returns the null SILType if the fragments or type are
   /// invalid.
   /// TODO: Use `Type` directly once fragments are removed.
-  SILType getFragmentType(SILFunction &F) const;
+  SILType getFragmentType(SILFunction const &F) const;
 
   // DIExpr is compared (and hashed) so that, e.g., different fragments of the
   // same source variable are distinct keys.  Use withoutDIExpr() to compare
