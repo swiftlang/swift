@@ -243,8 +243,8 @@ func DoStmt() {
 func DoWhileStmt1() { //
   // expected-cparser-note@+2 {{did you mean 'repeat-while' statement?}} {{3-5=repeat}}
   // expected-cparser-note@+1 {{did you mean separate 'do' and 'while' statements?}} {{+1:5-5=\n}}
-  do { // expected-error {{'do-while' statement is not allowed}}
-  } while true //
+  do { // expected-cparser-error {{'do-while' statement is not allowed}}
+  } while true // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{expected code block in 'while' statement}}
 }
 
 func DoWhileStmt2() {
