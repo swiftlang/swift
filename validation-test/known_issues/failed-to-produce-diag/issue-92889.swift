@@ -4,5 +4,5 @@
 func f(a: Int?) {
   if true || { // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
     a?.description
-  } // expected-error {{expected '{' after 'if' condition}}
+  } // expected-cparser-error {{expected '{' after 'if' condition}} expected-astgen-error {{expected body in 'if' statement}}
 }
