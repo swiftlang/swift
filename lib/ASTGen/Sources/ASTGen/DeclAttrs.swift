@@ -2886,20 +2886,39 @@ extension ASTGenVisitor {
   ///   ```
   func generateTailAllocatedAttr(attribute node: AttributeSyntax) -> BridgedTailAllocatedAttr? {
     self.generateWithLabeledExprListArguments(attribute: node) { args in
-      guard let countsArg = args.popFirst(), countsArg.label?.rawText == "counts",
-        let declRef = countsArg.expression.as(DeclReferenceExprSyntax.self),
-        declRef.argumentNames == nil, declRef.moduleSelector == nil,
-        !args.isEmpty
+      // Diagnostics are located like the C++ parser's, at the token where it
+      // stops: the first argument, the counts value, or the token after it.
+      guard let countsArg = args.popFirst(), countsArg.label?.rawText == "counts" else {
+        if let first = node.arguments?.firstToken(viewMode: .sourceAccurate) {
+          self.diagnose(.attrTailAllocatedExpectedCounts, at: first)
+        } else if let rightParen = node.rightParen {
+          self.diagnose(.attrTailAllocatedExpectedCounts, at: rightParen)
+        }
+        return nil
+      }
+      guard let declRef = countsArg.expression.as(DeclReferenceExprSyntax.self),
+        declRef.argumentNames == nil, declRef.moduleSelector == nil
       else {
-        // TODO: Diagnose.
+        self.diagnose(.attrTailAllocatedExpectedCounts, at: countsArg.expression)
+        return nil
+      }
+      guard let typesArg = args.first, typesArg.label?.rawText == "types" else {
+        if let typesArg = args.first {
+          self.diagnose(.attrTailAllocatedExpectedType, at: typesArg)
+        } else if let next = countsArg.lastToken(viewMode: .sourceAccurate)?.nextToken(viewMode: .sourceAccurate) {
+          self.diagnose(.attrTailAllocatedExpectedType, at: next)
+        }
         return nil
       }
       var types: [BridgedTypeRepr] = []
       while let arg = args.popFirst() {
-        guard types.isEmpty ? arg.label?.rawText == "types" : arg.label == nil,
-          let type = self.generateTypeRepr(expr: arg.expression)
-        else {
-          // TODO: Diagnose.
+        if arg.id != typesArg.id, let label = arg.label {
+          // The C++ parser reads the label as a type, then expects ')'.
+          self.diagnose(.attrExpectedRparen("_tailAllocated", false), at: arg.colon ?? label)
+          return nil
+        }
+        guard let type = self.generateTypeRepr(expr: arg.expression) else {
+          self.diagnose(.expectedType, at: arg.expression)
           return nil
         }
         types.append(type)
