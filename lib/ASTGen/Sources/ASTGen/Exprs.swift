@@ -796,6 +796,18 @@ extension ASTGenVisitor {
         loc: self.generateSourceRange(node)
       ).asExpr
     }
+    // swift-syntax lexes a string literal in curly quotes (“...”) as an
+    // identifier, for recovery. The C++ lexer makes it an unknown token, which
+    // becomes an ErrorExpr; do the same rather than looking up a name like
+    // '“hello”'. The lexer has already diagnosed the quotes.
+    if node.baseName.rawTokenKind == .identifier,
+      node.baseName.tokenDiagnostic?.kind == .unicodeCurlyQuote
+    {
+      return BridgedErrorExpr.create(
+        self.ctx,
+        loc: self.generateSourceRange(node)
+      ).asExpr
+    }
     let nameAndLoc = generateDeclNameRef(declReferenceExpr: node)
     return BridgedUnresolvedDeclRefExpr.createParsed(
       self.ctx,

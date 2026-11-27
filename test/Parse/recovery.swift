@@ -729,10 +729,10 @@ let myString = @"foo" // expected-error {{string literals in Swift are not prece
 
 // <rdar://problem/16990885> support curly quotes for string literals
 // expected-cparser-error @+1 {{unicode curly quote found, replace with '"'}} {{35-38="}} expected-astgen-error @+1 {{unicode curly quote found; use '"' instead}}
-let curlyQuotes1 = “hello world!” // expected-cparser-error {{unicode curly quote found, replace with '"'}} {{20-23="}} expected-astgen-error {{cannot find '“hello world!”' in scope}}
+let curlyQuotes1 = “hello world!” // expected-cparser-error {{unicode curly quote found, replace with '"'}} {{20-23="}}
 
 // expected-cparser-error @+1 {{unicode curly quote found, replace with '"'}} {{20-23="}} expected-astgen-error @+1 {{unicode curly quote found; use '"' instead}}
-let curlyQuotes2 = “hello world!" // expected-astgen-error {{cannot find '“hello world!"' in scope}}
+let curlyQuotes2 = “hello world!"
 
 
 // <rdar://problem/21196171> compiler should recover better from "unicode Specials" characters
