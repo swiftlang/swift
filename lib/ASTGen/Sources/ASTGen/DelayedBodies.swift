@@ -13,11 +13,8 @@
 // Function bodies and member lists are built on demand. While generating a
 // declaration, ASTGen records only the source range of the body of a function,
 // initializer, deinitializer or accessor, or of the members of a type or
-// extension; the C++ `ParseAbstractFunctionBodyRequest` and
-// `ParseMembersRequest` call back into `swift_ASTGen_buildFunctionBody` and
-// `swift_ASTGen_buildMembers` when something needs them. That is what lets the
-// type checker skip bodies without ever building them, and it means syntax
-// errors in a body or member list are only reported if it is built.
+// extension. Any parsing or #if-related diagnostics are held until ASTGen
+// runs for that body.
 
 import ASTBridging
 import SwiftDiagnostics
@@ -27,65 +24,58 @@ import SwiftParserDiagnostics
 @_spi(RawSyntax) @_spi(Compiler) import SwiftSyntax
 
 /// Whether the body of the given function-like declaration is eligible for
-/// being built on demand. This depends only on the syntax, because it has to
-/// give the same answer when diagnostics are emitted, when the declaration is
-/// generated, and when the body is built.
+/// being built on demand.
 func isDelayableFunctionBody(_ body: CodeBlockSyntax) -> Bool {
-  guard body.leftBrace.presence == .present, body.rightBrace.presence == .present,
-    let decl = body.parent
-  else {
-    return false
-  }
-
-  switch decl.kind {
-  case .functionDecl, .initializerDecl, .deinitializerDecl, .accessorDecl:
-    break
-  default:
-    return false
-  }
-
-  return isDelayableContext(startingAt: decl.parent) && !containsSourceLocationDirective(body)
+  hasDelayableShape(body) && isDelayableContext(startingAt: body.parent?.parent)
 }
 
 /// Whether the body of a computed property or subscript written as just its
-/// getter's statements, `var x: Int { ... }`, is eligible for being built on
-/// demand.
+/// getter's statements.
 func isDelayableImplicitGetterBody(_ accessorBlock: AccessorBlockSyntax) -> Bool {
-  guard case .getter = accessorBlock.accessors,
-    accessorBlock.leftBrace.presence == .present,
-    accessorBlock.rightBrace.presence == .present
-  else {
-    return false
-  }
-  return isDelayableContext(startingAt: accessorBlock.parent) && !containsSourceLocationDirective(accessorBlock)
+  hasDelayableShape(accessorBlock) && isDelayableContext(startingAt: accessorBlock.parent)
 }
 
 /// Whether the members of the given nominal type or extension are eligible for
 /// being built on demand.
 func isDelayableMemberBlock(_ block: MemberBlockSyntax) -> Bool {
-  guard block.leftBrace.presence == .present, block.rightBrace.presence == .present,
-    let decl = block.parent
-  else {
+  hasDelayableShape(block) && isDelayableContext(startingAt: block.parent?.parent)
+}
+
+/// Whether \p body has the form of a function body that can be built on
+/// demand, judging only by the node and its parent.
+private func hasDelayableShape(_ body: CodeBlockSyntax) -> Bool {
+  guard body.leftBrace.presence == .present, body.rightBrace.presence == .present else {
     return false
   }
-
-  switch decl.kind {
-  case .structDecl, .classDecl, .enumDecl, .actorDecl, .protocolDecl, .extensionDecl:
-    break
+  switch body.parent?.kind {
+  case .functionDecl, .initializerDecl, .deinitializerDecl, .accessorDecl:
+    return true
   default:
     return false
   }
+}
 
-  // A `#if` has to be evaluated where it is written, as the C++ parser does.
-  for token in block.tokens(viewMode: .sourceAccurate) {
-    switch token.tokenKind {
-    case .poundIf, .poundElse, .poundElseif, .poundEndif:
-      return false
-    default:
-      break
-    }
+/// Whether \p block has the form of an implicit getter body that can be built
+/// on demand.
+private func hasDelayableShape(_ block: AccessorBlockSyntax) -> Bool {
+  guard case .getter = block.accessors else {
+    return false
   }
-  return isDelayableContext(startingAt: decl.parent) && !containsSourceLocationDirective(block)
+  return block.leftBrace.presence == .present && block.rightBrace.presence == .present
+}
+
+/// Whether \p block has the form of a member list that can be built on demand,
+/// judging only by the node and its parent.
+private func hasDelayableShape(_ block: MemberBlockSyntax) -> Bool {
+  guard block.leftBrace.presence == .present, block.rightBrace.presence == .present else {
+    return false
+  }
+  switch block.parent?.kind {
+  case .structDecl, .classDecl, .enumDecl, .actorDecl, .protocolDecl, .extensionDecl:
+    return true
+  default:
+    return false
+  }
 }
 
 /// What the lookup of operators, nested classes and derivatives needs to know
@@ -117,53 +107,40 @@ private func memberListContents(
   return (hasOperators, hasNestedClasses, hasDerivatives)
 }
 
-/// Whether a declaration whose parent is \p start is outside any other body.
+/// Whether a declaration can be inside \p node and still have its body or
+/// members built on demand. A declaration inside another body is built along
+/// with that body.
+private func isDelayableContextNode(_ node: Syntax) -> Bool {
+  switch node.kind {
+  case .memberBlockItemList, .memberBlockItem, .memberBlock,
+    .structDecl, .classDecl, .enumDecl, .actorDecl, .extensionDecl,
+    .codeBlockItem, .ifConfigDecl, .ifConfigClauseList, .ifConfigClause,
+    .accessorDeclList, .accessorBlock, .patternBindingList, .patternBinding,
+    .variableDecl, .subscriptDecl:
+    return true
+  case .codeBlockItemList:
+    // Only the top level of a file or of an `#if` clause.
+    guard let parent = node.parent else {
+      return false
+    }
+    return parent.kind == .sourceFile || parent.kind == .ifConfigClause
+  default:
+    return false
+  }
+}
+
+/// Whether every node from \p start up to the source file is one that
+/// `isDelayableContextNode` accepts.
 private func isDelayableContext(startingAt start: Syntax?) -> Bool {
-  // A declaration inside another body is built along with that body.
   var current = start
   while let node = current {
-    switch node.kind {
-    case .sourceFile:
+    if node.kind == .sourceFile {
       return true
-    case .memberBlockItemList, .memberBlockItem, .memberBlock,
-      .structDecl, .classDecl, .enumDecl, .actorDecl, .extensionDecl,
-      .codeBlockItem, .ifConfigDecl, .ifConfigClauseList, .ifConfigClause,
-      .accessorDeclList, .accessorBlock, .patternBindingList, .patternBinding,
-      .variableDecl, .subscriptDecl:
-      break
-    case .codeBlockItemList:
-      // Only the top level of a file or of an `#if` clause.
-      guard let parent = node.parent,
-        parent.kind == .sourceFile || parent.kind == .ifConfigClause
-      else {
-        return false
-      }
-    default:
+    }
+    guard isDelayableContextNode(node) else {
       return false
     }
     current = node.parent
-  }
-  return false
-}
-
-/// A `#sourceLocation` directive changes how locations map, and its effect
-/// cannot be separated from the code around it. A body with one, or with a
-/// regex literal, is built right away.
-private func containsSourceLocationDirective(_ body: some SyntaxProtocol) -> Bool {
-  var previousWasPound = false
-  for token in body.tokens(viewMode: .sourceAccurate) {
-    switch token.tokenKind {
-    case .poundSourceLocation, .regexSlash, .regexPoundDelimiter:
-      // Regex literals are never skipped either: whether a `/` starts one
-      // depends on what follows.
-      return true
-    default:
-      break
-    }
-    if previousWasPound, token.text == "line" {
-      return true
-    }
-    previousWasPound = token.tokenKind == .pound
   }
   return false
 }
@@ -185,97 +162,84 @@ private func hasNestedTypeDeclarations(_ body: some SyntaxProtocol) -> Bool {
   return false
 }
 
-/// The regions ASTGen builds on demand: function bodies and member lists.
-/// A member list contains the regions of the bodies of its members, so these
-/// nest; they are in source order, outermost first.
-struct DelayedRegions {
-  var ranges: [Range<Int>] = []
-  /// For each range, the index of the range that contains it.
-  var parents: [Int?] = []
+/// The innermost function body or member list that is built on demand and
+/// contains \p node, if any, found in a single walk up the tree.
+private func innermostDelayableRegion(containing node: Syntax) -> Syntax? {
+  // The regions of the right shape seen so far, innermost first, whose
+  // context has not been ruled out yet. Each has the declaration it belongs
+  // to, which need not be a node `isDelayableContextNode` accepts; this
+  // matches where the `isDelayable...` functions above start their context.
+  var candidates: [(region: Syntax, owningDecl: SyntaxIdentifier?)] = []
+  var current: Syntax? = node
+  while let node = current {
+    if node.kind == .sourceFile {
+      return candidates.first?.region
+    }
+    if !isDelayableContextNode(node) {
+      // This node rules out every region below it, except one that this node
+      // is the declaration of.
+      candidates.removeAll { $0.owningDecl != node.id }
+    }
+    switch node.as(SyntaxEnum.self) {
+    case .codeBlock(let body) where hasDelayableShape(body):
+      candidates.append((node, owningDecl: node.parent?.id))
+    case .accessorBlock(let block) where hasDelayableShape(block):
+      // The accessor block is its own declaration.
+      candidates.append((node, owningDecl: nil))
+    case .memberBlock(let block) where hasDelayableShape(block):
+      candidates.append((node, owningDecl: node.parent?.id))
+    default:
+      break
+    }
+    current = node.parent
+  }
+  return nil
 }
 
-private final class DelayedRegionCollector: SyntaxVisitor {
-  var regions = DelayedRegions()
-  private var open: [Int] = []
-
-  private func record(_ node: some SyntaxProtocol) -> Int {
-    let range = node.positionAfterSkippingLeadingTrivia.utf8Offset..<node.endPositionBeforeTrailingTrivia.utf8Offset
-    while let last = open.last, regions.ranges[last].upperBound <= range.lowerBound {
-      open.removeLast()
-    }
-    regions.ranges.append(range)
-    regions.parents.append(open.last)
-    return regions.ranges.count - 1
-  }
-
-  override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind {
-    if isDelayableFunctionBody(node) {
-      _ = record(node)
-      return .skipChildren
-    }
-    return .visitChildren
-  }
-
-  override func visit(_ node: AccessorBlockSyntax) -> SyntaxVisitorContinueKind {
-    if isDelayableImplicitGetterBody(node) {
-      _ = record(node)
-      return .skipChildren
-    }
-    return .visitChildren
-  }
-
-  override func visit(_ node: MemberBlockSyntax) -> SyntaxVisitorContinueKind {
-    if isDelayableMemberBlock(node) {
-      open.append(record(node))
-    }
-    return .visitChildren
-  }
+/// A parser or `#if` diagnostic inside a function body or member list that
+/// ASTGen builds on demand, which is emitted when it is built.
+struct HeldBackDiagnostic {
+  var diagnostic: Diagnostic
+  /// The severity to emit it with, which can differ from its own.
+  var severity: DiagnosticSeverity
 }
 
 extension ExportedSourceFile {
-  /// The regions ASTGen builds on demand.
-  func delayedRegions() -> DelayedRegions {
-    let collector = DelayedRegionCollector(viewMode: .sourceAccurate)
-    collector.walk(self.syntax)
-    return collector.regions
-  }
-}
-
-/// Splits \p diagnostics into those that lie inside a delayed region, keyed by
-/// the offset of the region's `{` and attributed to the innermost region, and
-/// the rest.
-func partitionDiagnostics(
-  _ diagnostics: [Diagnostic],
-  byDelayedRegions regions: DelayedRegions
-) -> (outside: [Diagnostic], inside: [Int: [Diagnostic]]) {
-  let ranges = regions.ranges
-  var outside: [Diagnostic] = []
-  var inside: [Int: [Diagnostic]] = [:]
-  for diagnostic in diagnostics {
-    let offset = diagnostic.node.positionAfterSkippingLeadingTrivia.utf8Offset
-    // The last region that starts at or before the diagnostic.
-    var low = 0
-    var high = ranges.count
-    while low < high {
-      let mid = (low + high) / 2
-      if ranges[mid].lowerBound <= offset {
-        low = mid + 1
-      } else {
-        high = mid
+  /// Removes from \p diagnostics each one that lies inside a region ASTGen
+  /// builds on demand and holds it back with the innermost such region, to be
+  /// emitted with the severity \p severity gives it.
+  ///
+  /// A member list contains the bodies of its members, so a diagnostic inside
+  /// such a body waits for the body rather than for the member list.
+  mutating func holdBackDelayedDiagnostics(
+    _ diagnostics: inout [Diagnostic],
+    severity: (Diagnostic) -> DiagnosticSeverity = { $0.diagMessage.severity }
+  ) {
+    diagnostics.removeAll { diagnostic in
+      guard let region = innermostDelayableRegion(containing: diagnostic.node) else {
+        return false
       }
-    }
-    var index: Int? = low > 0 ? low - 1 : nil
-    // Out to the innermost region that contains it.
-    while let current = index, !ranges[current].contains(offset) {
-      index = regions.parents[current]
-    }
-    if let index {
-      inside[ranges[index].lowerBound, default: []].append(diagnostic)
-    } else {
-      outside.append(diagnostic)
+      self.heldBackDiagnostics[region.id, default: []].append(
+        HeldBackDiagnostic(diagnostic: diagnostic, severity: severity(diagnostic)))
+      return true
     }
   }
-  return (outside, inside)
+
+  /// Emits the diagnostics held back for \p region, which is being built, and
+  /// forgets them, so they are emitted only once.
+  mutating func emitHeldBackDiagnostics(for region: some SyntaxProtocol, to diagEngine: BridgedDiagnosticEngine) {
+    guard let heldBack = self.heldBackDiagnostics.removeValue(forKey: region.id) else {
+      return
+    }
+    for held in heldBack {
+      emitDiagnostic(
+        diagnosticEngine: diagEngine,
+        sourceFileBuffer: self.buffer,
+        diagnostic: held.diagnostic,
+        diagnosticSeverity: held.severity
+      )
+    }
+  }
 }
 
 extension ASTGenVisitor {
@@ -369,7 +333,6 @@ public func buildFunctionBody(
   else {
     preconditionFailure("delayed function body not found in the syntax tree")
   }
-  let offset = bodyNode.positionAfterSkippingLeadingTrivia.utf8Offset
 
   let visitor = ASTGenVisitor(
     diagnosticEngine: diagEngine,
@@ -379,10 +342,7 @@ public func buildFunctionBody(
     configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx)
   )
 
-  // The diagnostics that were held back for this body come first, as they
-  // would have in the source.
-  let held = sourceFile.pointee.heldBackDiagnostics(astContext: ctx)
-  emitHeldBackParserDiagnostics(held.parser[offset], from: sourceFile, to: diagEngine)
+  sourceFile.pointee.emitHeldBackDiagnostics(for: bodyNode, to: diagEngine)
 
   let fingerprint = FingerprintVisitor.fingerprint(
     ofBody: bodyNode,
@@ -403,10 +363,6 @@ public func buildFunctionBody(
       fingerprint: fingerprint)
   } else {
     preconditionFailure("delayed function body is not a code block")
-  }
-
-  if let configDiagnostics = held.ifConfig[offset] {
-    visitor.diagnoseAll(configDiagnostics)
   }
 }
 
@@ -441,7 +397,6 @@ public func buildReplacementFunctionBody(
     fileName: originalFile.pointee.fileName,
     syntax: Syntax(body)
   )
-  bodyFile.downgradePlaceholderErrorsToWarnings = originalFile.pointee.downgradePlaceholderErrorsToWarnings
   let configuredRegions = bodyFile.configuredRegions(astContext: ctx)
 
   let visitor = ASTGenVisitor(
@@ -452,41 +407,25 @@ public func buildReplacementFunctionBody(
     configuredRegions: configuredRegions
   )
 
-  // The parser's diagnostics come first, as they would have in the source.
+  // Emit the diagnostics first, as for a body held back in the source file.
   let parserDiagnostics = ParseDiagnosticsGenerator.diagnostics(for: body).filter {
     configuredRegions.isActive($0.node) != .unparsed
   }
-  withUnsafeMutablePointer(to: &bodyFile) {
-    emitHeldBackParserDiagnostics(parserDiagnostics, from: $0, to: diagEngine)
+  let downgrade = originalFile.pointee.downgradePlaceholderErrorsToWarnings
+  for diagnostic in parserDiagnostics {
+    emitDiagnostic(
+      diagnosticEngine: diagEngine,
+      sourceFileBuffer: buffer,
+      diagnostic: diagnostic,
+      diagnosticSeverity: parserDiagnosticSeverity(diagnostic, downgradePlaceholderErrorsToWarnings: downgrade)
+    )
   }
+  visitor.diagnoseAll(configuredRegions.diagnostics)
 
   decl.setDelayedBodyParsed(
     visitor.generate(codeBlock: body),
     fingerprint: FingerprintVisitor.fingerprint(ofBody: body, configuredRegions: configuredRegions).bridged
   )
-
-  visitor.diagnoseAll(configuredRegions.diagnostics)
-}
-
-private func emitHeldBackParserDiagnostics(
-  _ diagnostics: [Diagnostic]?,
-  from sourceFile: UnsafeMutablePointer<ExportedSourceFile>,
-  to diagEngine: BridgedDiagnosticEngine
-) {
-  for diagnostic in diagnostics ?? [] {
-    var severity = diagnostic.diagMessage.severity
-    if sourceFile.pointee.downgradePlaceholderErrorsToWarnings,
-      diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
-    {
-      severity = .warning
-    }
-    emitDiagnostic(
-      diagnosticEngine: diagEngine,
-      sourceFileBuffer: sourceFile.pointee.buffer,
-      diagnostic: diagnostic,
-      diagnosticSeverity: severity
-    )
-  }
 }
 
 extension ASTGenVisitor {
@@ -548,17 +487,11 @@ public func buildMembers(
     delayFunctionBodies: true
   )
 
-  let held = sourceFile.pointee.heldBackDiagnostics(astContext: ctx)
-  let offset = block.positionAfterSkippingLeadingTrivia.utf8Offset
-  emitHeldBackParserDiagnostics(held.parser[offset], from: sourceFile, to: diagEngine)
+  sourceFile.pointee.emitHeldBackDiagnostics(for: block, to: diagEngine)
 
   for member in visitor.generate(memberBlockItemList: block.members) {
     callback(member, outputContext)
   }
   ctx.recordIterableDeclContextParsed()
-
-  if let configDiagnostics = held.ifConfig[offset] {
-    visitor.diagnoseAll(configDiagnostics)
-  }
   return visitor.generateFingerprint(declGroup: declNode).bridged
 }

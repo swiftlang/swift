@@ -46,15 +46,14 @@ public struct ExportedSourceFile {
   var _configuredRegions: ConfiguredRegions? = nil
 
   /// Whether placeholder errors are downgraded to warnings, as recorded when
-  /// the parser diagnostics were emitted, for the diagnostics of function
-  /// bodies that are built later.
+  /// the parser diagnostics were emitted, for parsing the replacement for an
+  /// edited function body later.
   var downgradePlaceholderErrorsToWarnings: Bool = false
 
-  /// The diagnostics split by whether they are inside a function body that is
-  /// built on demand.
-  ///
-  /// This is a cached value; access via heldBackDiagnostics(astContext:).
-  var _heldBackDiagnostics: HeldBackDiagnostics? = nil
+  /// The parser and `#if` diagnostics inside each function body or member list
+  /// that is built on demand, keyed by the body or member list, which are
+  /// emitted when it is built.
+  var heldBackDiagnostics: [SyntaxIdentifier: [HeldBackDiagnostic]] = [:]
 
   /// Warning group control regions for this source file
   ///
@@ -242,32 +241,23 @@ public func emitParserDiagnostics(
   ) { sourceFile in
     var anyDiags = false
 
-    sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgradePlaceholderErrorsToWarnings == 1
-    let diags: [Diagnostic]
+    let downgrade = downgradePlaceholderErrorsToWarnings != 0
+    sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgrade
+    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
+    // If the diagnostic is in an unparsed #if region, don't emit it.
+    var diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFile.pointee.syntax).filter {
+      configuredRegions.isActive($0.node) != .unparsed
+    }
     if delayFunctionBodies != 0 {
       // Diagnostics inside bodies built on demand wait for the body.
-      diags = sourceFile.pointee.heldBackDiagnostics(astContext: ctx).parserOutside
-    } else {
-      diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFile.pointee.syntax)
+      sourceFile.pointee.holdBackDelayedDiagnostics(&diags) {
+        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade)
+      }
     }
 
     let diagnosticEngine = BridgedDiagnosticEngine(raw: diagEnginePtr)
-    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
     for diag in diags {
-      // If the diagnostic is in an unparsed #if region, don't emit it.
-      if configuredRegions.isActive(diag.node) == .unparsed {
-        continue
-      }
-
-      let diagnosticSeverity: DiagnosticSeverity
-      if downgradePlaceholderErrorsToWarnings == 1
-        && diag.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
-      {
-        diagnosticSeverity = .warning
-      } else {
-        diagnosticSeverity = diag.diagMessage.severity
-      }
-
+      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade)
       if emitOnlyErrors != 0, diagnosticSeverity != .error {
         continue
       }
@@ -283,6 +273,20 @@ public func emitParserDiagnostics(
 
     return anyDiags ? 1 : 0
   }
+}
+
+/// The severity to emit a parser diagnostic with: an editor placeholder is only
+/// a warning in a playground or with `-warn-on-editor-placeholder`.
+func parserDiagnosticSeverity(
+  _ diagnostic: Diagnostic,
+  downgradePlaceholderErrorsToWarnings: Bool
+) -> DiagnosticSeverity {
+  if downgradePlaceholderErrorsToWarnings,
+    diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
+  {
+    return .warning
+  }
+  return diagnostic.diagMessage.severity
 }
 
 /// Find a token in the given source file at the given location.
@@ -420,38 +424,4 @@ func freeVirtualFiles(
   }
   buffer.deinitialize()
   buffer.deallocate()
-}
-
-/// Parser and `#if` diagnostics split by whether they lie inside the body of a
-/// function that is built on demand.
-struct HeldBackDiagnostics {
-  /// Parser diagnostics outside any delayed body.
-  var parserOutside: [Diagnostic]
-  /// Parser diagnostics inside a delayed body, keyed by the offset of its `{`.
-  var parser: [Int: [Diagnostic]]
-  var ifConfigOutside: [Diagnostic]
-  var ifConfig: [Int: [Diagnostic]]
-}
-
-extension ExportedSourceFile {
-  mutating func heldBackDiagnostics(astContext: BridgedASTContext) -> HeldBackDiagnostics {
-    if let cached = self._heldBackDiagnostics {
-      return cached
-    }
-    let ranges = self.delayedRegions()
-    let parserDiagnostics = ParseDiagnosticsGenerator.diagnostics(for: self.syntax)
-    let (parserOutside, parserInside) = partitionDiagnostics(parserDiagnostics, byDelayedRegions: ranges)
-    let (ifConfigOutside, ifConfigInside) = partitionDiagnostics(
-      self.configuredRegions(astContext: astContext).diagnostics,
-      byDelayedRegions: ranges
-    )
-    let result = HeldBackDiagnostics(
-      parserOutside: parserOutside,
-      parser: parserInside,
-      ifConfigOutside: ifConfigOutside,
-      ifConfig: ifConfigInside
-    )
-    self._heldBackDiagnostics = result
-    return result
-  }
 }

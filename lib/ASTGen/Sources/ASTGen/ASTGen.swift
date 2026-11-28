@@ -607,11 +607,9 @@ public func buildTopLevelASTNodes(
 
   // Diagnose any errors from evaluating #ifs. Those inside a body that is built
   // on demand are held back until the body is.
+  var configDiagnostics = visitor.configuredRegions.diagnostics
   if delayFunctionBodies != 0 {
-    visitor.diagnoseAll(
-      sourceFile.pointee.heldBackDiagnostics(astContext: ctx).ifConfigOutside
-    )
-  } else {
-    visitor.diagnoseAll(visitor.configuredRegions.diagnostics)
+    sourceFile.pointee.holdBackDelayedDiagnostics(&configDiagnostics)
   }
+  visitor.diagnoseAll(configDiagnostics)
 }
