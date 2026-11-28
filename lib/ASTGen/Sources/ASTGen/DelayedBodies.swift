@@ -83,28 +83,61 @@ private func hasDelayableShape(_ block: MemberBlockSyntax) -> Bool {
 private func memberListContents(
   _ block: MemberBlockSyntax
 ) -> (hasOperators: Bool, hasNestedClasses: Bool, hasDerivatives: Bool) {
+  let visitor = MemberListContentsVisitor(viewMode: .sourceAccurate)
+  visitor.walk(block)
+  return (visitor.hasOperators, visitor.hasNestedClasses, visitor.hasDerivatives)
+}
+
+/// Looks through the declarations of a member list for operator functions,
+/// classes and `@derivative` functions.
+///
+/// The lookups that need these look through nested types too, so this does.
+/// None of them can be declared inside a body or an expression, so those are
+/// skipped. Inactive `#if` clauses are not, which errs on the side of building
+/// the members.
+private final class MemberListContentsVisitor: SyntaxVisitor {
   var hasOperators = false
   var hasNestedClasses = false
   var hasDerivatives = false
-  var previous: TokenKind? = nil
-  for token in block.tokens(viewMode: .sourceAccurate) {
-    switch token.tokenKind {
+
+  override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
+    switch node.name.tokenKind {
     case .binaryOperator, .prefixOperator, .postfixOperator:
-      if previous == .keyword(.func) {
-        hasOperators = true
-      }
-    case .keyword(.class):
-      hasNestedClasses = true
-    case .identifier("derivative"):
-      if previous == .atSign {
-        hasDerivatives = true
-      }
+      hasOperators = true
     default:
       break
     }
-    previous = token.tokenKind
+    // Look through the attributes, which can be in `#if` clauses.
+    return .visitChildren
   }
-  return (hasOperators, hasNestedClasses, hasDerivatives)
+
+  override func visit(_ node: AttributeSyntax) -> SyntaxVisitorContinueKind {
+    if node.attributeName.as(IdentifierTypeSyntax.self)?.name.text == "derivative" {
+      hasDerivatives = true
+    }
+    return .skipChildren
+  }
+
+  override func visit(_ node: FunctionSignatureSyntax) -> SyntaxVisitorContinueKind {
+    .skipChildren
+  }
+
+  override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+    hasNestedClasses = true
+    return .visitChildren
+  }
+
+  override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind {
+    .skipChildren
+  }
+
+  override func visit(_ node: AccessorBlockSyntax) -> SyntaxVisitorContinueKind {
+    .skipChildren
+  }
+
+  override func visit(_ node: InitializerClauseSyntax) -> SyntaxVisitorContinueKind {
+    .skipChildren
+  }
 }
 
 /// Whether a declaration can be inside \p node and still have its body or
