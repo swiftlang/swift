@@ -340,7 +340,7 @@ private func insertMarkDependencies(value: Value, initializer: Instruction?,
 /// The walk stops at:
 /// - a variable declaration (begin_borrow [var_decl], move_value [var_decl])
 /// - a begin_access for a mutable variable access
-/// - a copy loaded from an access of class storage (see `VariableIntroducerUseDefWalker.isAccessedClassStorage`)
+/// - a copy of a copyable value loaded from class storage (see `VariableIntroducerUseDefWalker.isAccessedClassStorage`)
 /// - the value or address "root" of the dependence chain
 ///
 /// An owned introducer that is forwarded into another value is replaced by that value (see
@@ -506,7 +506,9 @@ struct VariableIntroducerUseDefWalker : LifetimeDependenceUseDefValueWalker, Lif
     if let inst = value.definingInstruction, VariableScopeInstruction(inst) != nil {
       return visitorClosure(value)
     }
-    if needsAccessScope, let load = value as? LoadInst, load.loadOwnership == .copy,
+    // A load [copy] of a move-only value is not a copy: the move-only checker rewrites it to a borrow within the access
+    // scope, so the dependence must be on the access.
+    if needsAccessScope, let load = value as? LoadInst, load.loadOwnership == .copy, !load.type.isMoveOnly,
        isAccessedClassStorage(load.address) {
       return visitIntroducer(value, owner)
     }
