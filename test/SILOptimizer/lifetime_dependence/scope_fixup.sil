@@ -1408,3 +1408,76 @@ bb2:
   %15 = apply %14(%13) : $@convention(thin) (A) -> ()
   unwind
 }
+
+class NCContainerStorage {
+  @_hasStorage var container: NCContainer { get set }
+}
+
+class NCContainerStorageHolder {
+  @_hasStorage var storage: NCContainerStorage { get set }
+}
+
+sil @getNEFromNCContainer : $@convention(thin) (@guaranteed NCContainer) -> @lifetime(borrow 0) @owned NE
+
+// rdar://193136366: Extend an access of class storage over the dependent uses. The guaranteed class reference is valid
+// across the function.
+//
+// CHECK-LABEL: sil [ossa] @testExtendClassStorageAccess : $@convention(thin) (@guaranteed NCContainerStorage) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [dynamic]
+// CHECK:   [[NE:%.*]] = mark_dependence [unresolved] %{{.*}} on [[ACCESS]]
+// CHECK:   apply %{{.*}}([[NE]]) : $@convention(thin) (@guaranteed NE) -> ()
+// CHECK:   end_access [[ACCESS]]
+// CHECK-LABEL: } // end sil function 'testExtendClassStorageAccess'
+sil [ossa] @testExtendClassStorageAccess : $@convention(thin) (@guaranteed NCContainerStorage) -> () {
+bb0(%0 : @guaranteed $NCContainerStorage):
+  %1 = ref_element_addr %0, #NCContainerStorage.container
+  %2 = begin_access [read] [dynamic] %1
+  %3 = load_borrow %2
+  %4 = function_ref @getNEFromNCContainer : $@convention(thin) (@guaranteed NCContainer) -> @lifetime(borrow 0) @owned NE
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed NCContainer) -> @lifetime(borrow 0) @owned NE
+  %6 = mark_dependence [unresolved] %5 on %2
+  end_borrow %3
+  end_access %2
+  %9 = function_ref @useNE : $@convention(thin) (@guaranteed NE) -> ()
+  %10 = apply %9(%6) : $@convention(thin) (@guaranteed NE) -> ()
+  destroy_value %6
+  %12 = tuple ()
+  return %12
+}
+
+// rdar://193136366: Extend an access of class storage, and the temporary class reference it is derived from, over the
+// dependent uses.
+//
+// CHECK-LABEL: sil [ossa] @testExtendClassStorageAccessOfTemporary : $@convention(thin) (@guaranteed NCContainerStorageHolder) -> () {
+// CHECK:   [[REF:%.*]] = load [copy]
+// CHECK:   [[BORROW:%.*]] = begin_borrow [[REF]]
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [dynamic]
+// CHECK:   [[NE:%.*]] = mark_dependence [unresolved] %{{.*}} on [[ACCESS]]
+// CHECK:   apply %{{.*}}([[NE]]) : $@convention(thin) (@guaranteed NE) -> ()
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   end_borrow [[BORROW]]
+// CHECK:   destroy_value [[REF]]
+// CHECK-LABEL: } // end sil function 'testExtendClassStorageAccessOfTemporary'
+sil [ossa] @testExtendClassStorageAccessOfTemporary : $@convention(thin) (@guaranteed NCContainerStorageHolder) -> () {
+bb0(%0 : @guaranteed $NCContainerStorageHolder):
+  %1 = ref_element_addr %0, #NCContainerStorageHolder.storage
+  %2 = begin_access [read] [dynamic] %1
+  %3 = load [copy] %2
+  end_access %2
+  %5 = begin_borrow %3
+  %6 = ref_element_addr %5, #NCContainerStorage.container
+  %7 = begin_access [read] [dynamic] %6
+  %8 = load_borrow %7
+  %9 = function_ref @getNEFromNCContainer : $@convention(thin) (@guaranteed NCContainer) -> @lifetime(borrow 0) @owned NE
+  %10 = apply %9(%8) : $@convention(thin) (@guaranteed NCContainer) -> @lifetime(borrow 0) @owned NE
+  %11 = mark_dependence [unresolved] %10 on %7
+  end_borrow %8
+  end_access %7
+  end_borrow %5
+  destroy_value %3
+  %16 = function_ref @useNE : $@convention(thin) (@guaranteed NE) -> ()
+  %17 = apply %16(%11) : $@convention(thin) (@guaranteed NE) -> ()
+  destroy_value %11
+  %19 = tuple ()
+  return %19
+}
