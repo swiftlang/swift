@@ -55,6 +55,9 @@ public struct ExportedSourceFile {
   /// emitted when it is built.
   var heldBackDiagnostics: [SyntaxIdentifier: [HeldBackDiagnostic]] = [:]
 
+  /// The function bodies and member lists that ASTGen builds on demand.
+  let delayedRegions = DelayedRegions()
+
   /// Warning group control regions for this source file
   ///
   /// This is a cached value; access via warningGroupControlRegionTree(astContext:)

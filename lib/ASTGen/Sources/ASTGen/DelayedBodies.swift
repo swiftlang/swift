@@ -229,6 +229,26 @@ private func innermostDelayableRegion(containing node: Syntax) -> Syntax? {
   return nil
 }
 
+/// The function bodies and member lists of a source file that ASTGen builds on
+/// demand, by the offset of their `{`, which is where the C++ requests that
+/// build them say they start.
+final class DelayedRegions {
+  private var nodes: [Int: Syntax] = [:]
+
+  /// Record that \p node is built on demand.
+  func record(_ node: some SyntaxProtocol) {
+    nodes[node.positionAfterSkippingLeadingTrivia.utf8Offset] = Syntax(node)
+  }
+
+  /// The region that starts at \p position, which must have been recorded.
+  func node<Node: SyntaxProtocol>(at position: AbsolutePosition, as type: Node.Type) -> Node {
+    guard let node = nodes[position.utf8Offset]?.as(Node.self) else {
+      preconditionFailure("no delayed \(Node.self) at offset \(position.utf8Offset)")
+    }
+    return node
+  }
+}
+
 /// A parser or `#if` diagnostic inside a function body or member list that
 /// ASTGen builds on demand, which is emitted when it is built.
 struct HeldBackDiagnostic {
@@ -284,7 +304,8 @@ extension ASTGenVisitor {
     declContext: BridgedDeclContext,
     setParsed: (BridgedBraceStmt) -> Void
   ) {
-    if self.delayFunctionBodies, isDelayableFunctionBody(body) {
+    if let delayedRegions, isDelayableFunctionBody(body) {
+      delayedRegions.record(body)
       decl.setBodyDelayed(
         range: SourceRange(
           start: self.generateSourceLoc(body.leftBrace),
@@ -315,7 +336,8 @@ extension ASTGenVisitor {
     rightBrace: SourceLoc,
     to accessor: BridgedAccessorDecl
   ) {
-    if self.delayFunctionBodies, isDelayableImplicitGetterBody(block) {
+    if let delayedRegions, isDelayableImplicitGetterBody(block) {
+      delayedRegions.record(block)
       accessor.asDecl.setBodyDelayed(
         range: SourceRange(
           start: self.generateSourceLoc(block.leftBrace),
@@ -360,12 +382,11 @@ public func buildFunctionBody(
   bodyStart: SourceLoc
 ) {
   let sourceFile = sourceFilePtr.assumingMemoryBound(to: ExportedSourceFile.self)
-  guard let position = sourceFile.pointee.position(of: bodyStart),
-    let token = sourceFile.pointee.syntax.token(at: position),
-    let bodyNode = token.parent
-  else {
-    preconditionFailure("delayed function body not found in the syntax tree")
+  guard let position = sourceFile.pointee.position(of: bodyStart) else {
+    preconditionFailure("delayed function body has no location")
   }
+  // A code block, or the accessor block of an implicit getter.
+  let bodyNode = sourceFile.pointee.delayedRegions.node(at: position, as: Syntax.self)
 
   let visitor = ASTGenVisitor(
     diagnosticEngine: diagEngine,
@@ -471,7 +492,8 @@ extension ASTGenVisitor {
     setParsed: (BridgedArrayRef, BridgedFingerprint) -> Void
   ) {
     let block = node.memberBlock
-    if self.delayFunctionBodies, isDelayableMemberBlock(block) {
+    if let delayedRegions, isDelayableMemberBlock(block) {
+      delayedRegions.record(block)
       let contents = memberListContents(block)
       decl.setMembersDelayed(
         hasOperatorDeclarations: contents.hasOperators,
@@ -503,12 +525,12 @@ public func buildMembers(
   callback: @convention(c) (BridgedDecl, UnsafeMutableRawPointer) -> Void
 ) -> BridgedFingerprint {
   let sourceFile = sourceFilePtr.assumingMemoryBound(to: ExportedSourceFile.self)
-  guard let position = sourceFile.pointee.position(of: bodyStart),
-    let token = sourceFile.pointee.syntax.token(at: position),
-    let block = token.parent?.as(MemberBlockSyntax.self),
-    let declNode = block.parent?.asProtocol(DeclGroupSyntax.self)
-  else {
-    preconditionFailure("delayed member list not found in the syntax tree")
+  guard let position = sourceFile.pointee.position(of: bodyStart) else {
+    preconditionFailure("delayed member list has no location")
+  }
+  let block = sourceFile.pointee.delayedRegions.node(at: position, as: MemberBlockSyntax.self)
+  guard let declNode = block.parent?.asProtocol(DeclGroupSyntax.self) else {
+    preconditionFailure("delayed member list is not in a type or extension")
   }
 
   let visitor = ASTGenVisitor(
@@ -517,7 +539,7 @@ public func buildMembers(
     declContext: declContext,
     astContext: ctx,
     configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx),
-    delayFunctionBodies: true
+    delayedRegions: sourceFile.pointee.delayedRegions
   )
 
   sourceFile.pointee.emitHeldBackDiagnostics(for: block, to: diagEngine)

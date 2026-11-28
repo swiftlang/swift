@@ -41,9 +41,10 @@ struct ASTGenVisitor {
 
   let configuredRegions: ConfiguredRegions
 
-  /// Whether the bodies of eligible functions are built on demand rather than
-  /// as part of generating the declaration; see `DelayedBodies.swift`.
-  let delayFunctionBodies: Bool
+  /// Where to record the function bodies and member lists that are built on
+  /// demand rather than as part of generating the declaration, or `nil` if
+  /// everything is built right away; see `DelayedBodies.swift`.
+  let delayedRegions: DelayedRegions?
 
   fileprivate let allocator: SwiftSyntax.BumpPtrAllocator = .init(initialSlabSize: 256)
 
@@ -53,14 +54,14 @@ struct ASTGenVisitor {
     declContext: BridgedDeclContext,
     astContext: BridgedASTContext,
     configuredRegions: ConfiguredRegions,
-    delayFunctionBodies: Bool = false
+    delayedRegions: DelayedRegions? = nil
   ) {
     self.diagnosticEngine = diagnosticEngine
     self.base = sourceBuffer
     self.declContext = declContext
     self.ctx = astContext
     self.configuredRegions = configuredRegions
-    self.delayFunctionBodies = delayFunctionBodies
+    self.delayedRegions = delayedRegions
   }
 
   func generate(sourceFile node: SourceFileSyntax) -> [BridgedASTNode] {
@@ -571,7 +572,7 @@ public func buildTopLevelASTNodes(
     declContext: dc,
     astContext: ctx,
     configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx),
-    delayFunctionBodies: delayFunctionBodies != 0
+    delayedRegions: delayFunctionBodies != 0 ? sourceFile.pointee.delayedRegions : nil
   )
 
   switch sourceFile.pointee.syntax.as(SyntaxEnum.self) {
