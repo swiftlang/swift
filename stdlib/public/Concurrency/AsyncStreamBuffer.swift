@@ -465,6 +465,7 @@ extension AsyncThrowingStream {
           unsafe continuation.resume(returning: toSend)
         } else if let terminal = unsafe state.terminal {
           unsafe state.continuation = nil
+          unsafe state.terminal = .finished
           unlock()
           handler?(.finished(error))
           switch terminal {

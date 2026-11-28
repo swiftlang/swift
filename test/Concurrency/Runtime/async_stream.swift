@@ -369,6 +369,37 @@ final class UncheckedExpectation: @unchecked Sendable {
         }
       }
 
+      tests.test("finish throwing with awaiting next throws once") {
+        // If the consumer is already suspended in next() when
+        // finish(throwing:) is called, the error must be thrown exactly once
+        // and every later next() must return nil.
+        // The expected sequence is the same if finish(throwing:) runs first,
+        // so this cannot fail spuriously; the delay and repetitions only make
+        // it very likely that the consumer is already waiting.
+        for _ in 0..<10 {
+          let thrownError = SomeError()
+          let (series, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+          let finisher = Task.detached {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            continuation.finish(throwing: thrownError)
+          }
+          var iterator = series.makeAsyncIterator()
+          do {
+            _ = try await iterator.next(isolation: #isolation)
+            expectUnreachable("expected thrown error")
+          } catch {
+            expectEqual(error as? SomeError, thrownError)
+          }
+          do {
+            expectEqual(try await iterator.next(isolation: #isolation), nil)
+            expectEqual(try await iterator.next(isolation: #isolation), nil)
+          } catch {
+            expectUnreachable("error thrown more than once")
+          }
+          await finisher.value
+        }
+      }
+
       tests.test("cancellation behavior on deinit with no values being awaited") {
         let expectation = UncheckedExpectation()
 
