@@ -124,7 +124,7 @@ public func missingRequirement<X:P, Y>(x: X, y: Y) {
 
 @_specialize(where) // expected-cparser-error{{expected type}} expected-astgen-error {{expected left-hand type, '==', and right-hand type in same type requirement}} expected-astgen-error {{too few generic parameters are specified in '_specialize' attribute (got 0, but expected 2)}} expected-astgen-note {{missing constraint for 'X' in '_specialize' attribute}} expected-astgen-note {{missing constraint for 'Y' in '_specialize' attribute}}
 @_specialize() // expected-error{{expected a parameter label or a where clause in '_specialize' attribute}} expected-cparser-error{{expected declaration}}
-@specialized() // expected-cparser-error{{expected a where clause in 'specialized' attribute}} expected-astgen-error {{too few generic parameters are specified in 'specialized' attribute (got 0, but expected 2)}} expected-cparser-error{{expected declaration}} expected-astgen-error {{expected argument for '@specialized' attribute}} expected-astgen-note {{missing constraint for 'X' in 'specialized' attribute}} expected-astgen-note {{missing constraint for 'Y' in 'specialized' attribute}}
+@specialized() // expected-cparser-error{{expected a where clause in 'specialized' attribute}} expected-cparser-error{{expected declaration}} expected-astgen-error {{expected argument for '@specialized' attribute}}
 public func funcWithEmptySpecializeAttr<X: P, Y>(x: X, y: Y) {
 }
 
@@ -147,14 +147,14 @@ public func funcWithTwoGenericParameters<X, Y>(x: X, y: Y) {
 @_specialize(exported: true, where X == Int, Y == Int)
 @_specialize(exported: false, where X == Int, Y == Int)
 @_specialize(exported: false where X == Int, Y == Int) // expected-error{{missing ',' in '_specialize' attribute}}
-@_specialize(exported: yes, where X == Int, Y == Int) // expected-cparser-error{{expected a boolean true or false value in '_specialize' attribute}} expected-astgen-error {{expected 'false' in attribute argument}} expected-astgen-error {{missing 'where' clause in '_specialize' attribute}} expected-astgen-error {{unexpected code 'yes, where X == Int, Y == Int' in attribute}}
-@_specialize(exported: , where X == Int, Y == Int) // expected-cparser-error{{expected a boolean true or false value in '_specialize' attribute}} expected-astgen-error {{expected 'false' in attribute argument}}
+@_specialize(exported: yes, where X == Int, Y == Int) // expected-cparser-error{{expected a boolean true or false value in '_specialize' attribute}} expected-astgen-error {{expected 'true' or 'false' after 'exported:'}}
+@_specialize(exported: , where X == Int, Y == Int) // expected-cparser-error{{expected a boolean true or false value in '_specialize' attribute}} expected-astgen-error {{expected 'true' or 'false' after 'exported:'}}
 
 @_specialize(kind: partial, where X == Int, Y == Int)
 @_specialize(kind: partial, where X == Int)
 @_specialize(kind: full, where X == Int, Y == Int)
 @_specialize(kind: any, where X == Int, Y == Int) // expected-error{{expected 'partial' or 'full' as values of the 'kind' parameter in '_specialize' attribute}}
-@_specialize(kind: false, where X == Int, Y == Int) // expected-cparser-error{{expected 'partial' or 'full' as values of the 'kind' parameter in '_specialize' attribute}} expected-astgen-error {{expected value in attribute argument}} expected-astgen-error {{missing 'where' clause in '_specialize' attribute}} expected-astgen-error {{unexpected code 'false, where X == Int, Y == Int' in attribute}}
+@_specialize(kind: false, where X == Int, Y == Int) // expected-cparser-error{{expected 'partial' or 'full' as values of the 'kind' parameter in '_specialize' attribute}} expected-astgen-error {{expected value in attribute argument}} expected-astgen-error {{unexpected code 'false, where X == Int, Y == Int' in attribute}}
 @_specialize(kind: partial where X == Int, Y == Int) // expected-error{{missing ',' in '_specialize' attribute}}
 @_specialize(kind: partial, where X == Int, Y == Int)
 @_specialize(kind: , where X == Int, Y == Int) // expected-astgen-error {{expected value in attribute argument}}
@@ -164,7 +164,7 @@ public func funcWithTwoGenericParameters<X, Y>(x: X, y: Y) {
 @_specialize(kind: partial, exported: true, where X == Int, Y == Int)
 @_specialize(kind: partial, kind: partial, where X == Int, Y == Int) // expected-error{{parameter 'kind' was already defined in '_specialize' attribute}}
 
-@_specialize(where X == Int, Y == Int, exported: true, kind: partial) // expected-error{{expected type}} expected-error{{cannot find type 'exported' in scope}} expected-cparser-error{{cannot find type 'kind' in scope}} expected-cparser-error{{cannot find type 'partial' in scope}} expected-astgen-error {{unexpected code 'true, kind: partial' in attribute}}
+@_specialize(where X == Int, Y == Int, exported: true, kind: partial) // expected-error{{expected type}} expected-cparser-error{{cannot find type 'exported' in scope}} expected-cparser-error{{cannot find type 'kind' in scope}} expected-cparser-error{{cannot find type 'partial' in scope}} expected-astgen-error {{unexpected code 'true, kind: partial' in attribute}}
 public func anotherFuncWithTwoGenericParameters<X: P, Y>(x: X, y: Y) {
 }
 
@@ -411,12 +411,12 @@ func nonGenericParam2(x: Int) {}
 // 'exported:' needs the ExtendedSpecializedAttribute feature.
 // expected-cparser-error@+2 {{unsupported parameter exported in 'specialized attribute'}} expected-astgen-error@+2 {{expected type in conformance requirement}}
 // expected-cparser-error@+1 {{expected declaration}} expected-astgen-error@+1 {{expected 'where' in 'where' clause}}
-@specialized(exported: false, where T == Int) // expected-astgen-error {{too few generic parameters are specified in 'specialized' attribute (got 0, but expected 1)}} expected-astgen-note {{missing constraint for 'T' in 'specialized' attribute}} expected-astgen-error {{cannot find type 'exported' in scope}} expected-astgen-error {{unexpected code 'false, where T == Int' in attribute}}
+@specialized(exported: false, where T == Int) // expected-astgen-error {{unexpected code 'false, where T == Int' in attribute}}
 public func exportedFalse<T>(_ t: T) {}
 
 // expected-cparser-error@+2 {{unsupported parameter kind in 'specialized attribute'}} expected-astgen-error@+2 {{expected left-hand type, '==', and right-hand type in same type requirement}}
 // expected-cparser-error@+1 {{expected declaration}} expected-astgen-error@+1 {{expected 'where' in 'where' clause}}
-@specialized(kind: full, where T == Int) // expected-astgen-error {{too few generic parameters are specified in 'specialized' attribute (got 0, but expected 1)}} expected-astgen-note {{missing constraint for 'T' in 'specialized' attribute}} expected-astgen-error {{cannot find type 'kind' in scope}} expected-astgen-error {{cannot find type 'full' in scope}} expected-astgen-error {{unexpected code 'where T == Int' in attribute}}
+@specialized(kind: full, where T == Int) // expected-astgen-error {{unexpected code 'where T == Int' in attribute}}
 public func unsupportedKind<T>(_ t: T) {}
 
 @_specialize(where T == Int)
