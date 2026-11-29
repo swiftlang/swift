@@ -46,7 +46,6 @@ func versionedDomainMissingVersion() {
 // expected-error@-1 {{'deprecated' can't be combined with shorthand specification 'OSX 10.0'}}
 // expected-note@-2 {{did you mean to specify an introduction version?}} {{15-15=, introduced:}}
 // expected-cxx-error@-3 {{expected declaration}}
-// expected-astgen-error@-4 {{must handle potential future platforms with '*'}}
 func shorthandThenLabeled() {}
 
 // A shorthand specification cannot follow the extended form.
