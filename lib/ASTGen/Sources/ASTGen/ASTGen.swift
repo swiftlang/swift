@@ -56,10 +56,6 @@ struct ASTGenVisitor {
   /// specification dropped, so the condition is marked invalid.
   @Boxed var availabilitySpecListIsInvalid: Bool = false
 
-  /// Whether a `#sourceLocation(file:line:)` directive is open, so that a
-  /// parameterless `#sourceLocation()` has something to close.
-  @Boxed var inPoundSourceLocationEnvironment: Bool = false
-
   /// Set when a pattern binding was diagnosed as malformed while its entries
   /// were generated, so the declaration is marked invalid.
   @Boxed var patternBindingIsInvalid: Bool = false

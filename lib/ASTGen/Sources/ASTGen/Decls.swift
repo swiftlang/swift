@@ -2220,21 +2220,58 @@ extension ExprSyntax {
 extension ASTGenVisitor {
   /// Diagnose misuse of `#sourceLocation`, as the C++ parser does.
   func check(poundSourceLocation node: PoundSourceLocationSyntax) {
-    let wasInEnvironment = self.inPoundSourceLocationEnvironment
-    self.inPoundSourceLocationEnvironment = false
-
     guard let arguments = node.arguments else {
       // `#sourceLocation()` closes the directive opened earlier.
-      if !wasInEnvironment, let next = node.rightParen.nextToken(viewMode: .sourceAccurate) {
+      if !node.poundSourceLocation.isInPoundSourceLocationEnvironment,
+        let next = node.rightParen.nextToken(viewMode: .sourceAccurate)
+      {
         self.diagnose(.unexpectedLineDirective, at: next)
       }
       return
     }
-    if let line = Int(arguments.lineNumber.text.filter { $0 != "_" }), line == 0 {
+    if arguments.hasLineZero {
       self.diagnose(.lineDirectiveLineZero, at: arguments.lineNumber)
-      return
     }
-    self.inPoundSourceLocationEnvironment = true
+  }
+}
+
+extension PoundSourceLocationArgumentsSyntax {
+  /// Whether the line is 0, which the C++ parser rejects.
+  var hasLineZero: Bool {
+    Int(self.lineNumber.text.filter { $0 != "_" }) == 0
+  }
+}
+
+extension TokenSyntax {
+  /// Whether a `#sourceLocation(file:line:)` or legacy `#line 42 "file"`
+  /// directive comes before this token, with no closing directive in between.
+  ///
+  /// The C++ parser tracks this in source order as it parses, and never delays
+  /// a body that contains a directive. ASTGen may skip such a body or build it
+  /// later, so it looks back through the syntax tree instead.
+  var isInPoundSourceLocationEnvironment: Bool {
+    var current = self.previousToken(viewMode: .sourceAccurate)
+    while let token = current {
+      switch token.tokenKind {
+      case .poundSourceLocation:
+        if let directive = token.parent?.as(PoundSourceLocationSyntax.self) {
+          guard let arguments = directive.arguments else {
+            return false
+          }
+          return !arguments.hasLineZero
+        }
+      case .pound:
+        if let expansion = token.parent?.asProtocol(FreestandingMacroExpansionSyntax.self),
+          expansion.isLegacyLineDirectiveWithLocation
+        {
+          return true
+        }
+      default:
+        break
+      }
+      current = token.previousToken(viewMode: .sourceAccurate)
+    }
+    return false
   }
 }
 
