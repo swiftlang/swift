@@ -1767,22 +1767,32 @@ extension ASTGenVisitor {
   /// directive, which was renamed to `#sourceLocation`; SwiftSyntax sees a
   /// `#line` literal.
   func diagnoseLegacyLineDirective(_ node: some FreestandingMacroExpansionSyntax) {
-    guard
-      node.macroName.text == "line",
-      node.parent?.is(CodeBlockItemSyntax.self) == true || node.parent?.is(MemberBlockItemSyntax.self) == true,
-      node.pound.leadingTrivia.contains(where: { $0.isNewline }) || node.pound.previousToken(viewMode: .sourceAccurate) == nil,
-      let next = node.pound.nextToken(viewMode: .sourceAccurate).flatMap({ $0.nextToken(viewMode: .sourceAccurate) }),
-      case .integerLiteral = next.tokenKind,
-      !next.leadingTrivia.contains(where: { $0.isNewline })
-    else {
+    guard node.isLegacyLineDirectiveWithLocation else {
       return
     }
-    // The legacy directive opens a '#sourceLocation' environment as well.
-    self.inPoundSourceLocationEnvironment = true
     self.diagnose(
       .lineDirectiveStyleDeprecated,
       at: node.pound,
       fixIts: [.init(replace: self.generateCharSourceRange(node.pound), with: "#sourceLocation")]
     )
+  }
+}
+
+extension FreestandingMacroExpansionSyntax {
+  /// Whether this is the legacy `#line 42 "file"` directive at the start of a
+  /// line, which the C++ parser treats like `#sourceLocation(file:line:)`.
+  var isLegacyLineDirectiveWithLocation: Bool {
+    guard
+      self.macroName.text == "line",
+      self.parent?.is(CodeBlockItemSyntax.self) == true || self.parent?.is(MemberBlockItemSyntax.self) == true,
+      self.pound.leadingTrivia.contains(where: { $0.isNewline })
+        || self.pound.previousToken(viewMode: .sourceAccurate) == nil,
+      let next = self.pound.nextToken(viewMode: .sourceAccurate).flatMap({ $0.nextToken(viewMode: .sourceAccurate) }),
+      case .integerLiteral = next.tokenKind,
+      !next.leadingTrivia.contains(where: { $0.isNewline })
+    else {
+      return false
+    }
+    return true
   }
 }
