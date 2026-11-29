@@ -6,12 +6,12 @@
 
 func dollarVar() {
   var $ : Int = 42 // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{7-8=`$`}} expected-astgen-error {{'$' is not a valid identifier}}
-  $ += 1 // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{3-4=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
-  print($) // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{9-10=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
+  $ += 1 // expected-error {{'$' is not an identifier; use backticks to escape it}} {{3-4=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
+  print($) // expected-error {{'$' is not an identifier; use backticks to escape it}} {{9-10=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
 }
 func dollarLet() {
   let $ = 42 // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{7-8=`$`}} expected-astgen-error {{'$' is not a valid identifier}}
-  print($) // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{9-10=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
+  print($) // expected-error {{'$' is not an identifier; use backticks to escape it}} {{9-10=`$`}} expected-astgen-error {{cannot find '$' in scope; did you mean 'S'?}}
 }
 func dollarClass() {
   class $ {} // expected-cparser-error {{'$' is not an identifier; use backticks to escape it}} {{9-10=`$`}} expected-astgen-error {{'$' is not a valid identifier}}
@@ -28,7 +28,7 @@ func dollarFunc() {
   // expected-cparser-error@-1 {{'$' is not an identifier; use backticks to escape it}} {{8-9=`$`}} expected-astgen-error@-1 {{'$' is not a valid identifier}}
   // expected-cparser-error@-2 {{'$' is not an identifier; use backticks to escape it}} {{10-11=`$`}} expected-astgen-error@-2 {{'$' is not a valid identifier}}
   $($: 24)
-  // expected-cparser-error@-1 {{'$' is not an identifier; use backticks to escape it}} {{3-4=`$`}} expected-astgen-error@-1 {{cannot find '$' in scope; did you mean 'S'?}}
+  // expected-error@-1 {{'$' is not an identifier; use backticks to escape it}} {{3-4=`$`}} expected-astgen-error@-1 {{cannot find '$' in scope; did you mean 'S'?}}
   // expected-cparser-error@-2 {{'$' is not an identifier; use backticks to escape it}} {{5-6=`$`}} expected-astgen-error@-2 {{'$' is not a valid identifier}}
 }
 
