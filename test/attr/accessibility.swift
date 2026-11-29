@@ -79,10 +79,10 @@ private(a bunch of random tokens) // expected-cparser-error{{expected 'set' as s
 var invalidSubject3 = 0
 
 
-package(get) // expected-cparser-error{{expected 'set' as subject of 'package' modifier}} {{9-12=set}} expected-astgen-error {{expected 'set' in modifier}} expected-astgen-error {{internal variable cannot have a package setter}}
+package(get) // expected-cparser-error{{expected 'set' as subject of 'package' modifier}} {{9-12=set}} expected-astgen-error {{expected 'set' in modifier}}
 var invalidSubject4 = 0
 
-package(42) // expected-cparser-error{{expected 'set' as subject of 'package' modifier}} {{9-11=set}} expected-astgen-error {{expected 'set' in modifier}} expected-astgen-error {{internal variable cannot have a package setter}}
+package(42) // expected-cparser-error{{expected 'set' as subject of 'package' modifier}} {{9-11=set}} expected-astgen-error {{expected 'set' in modifier}}
 var invalidSubject5 = 0
 
 private((())) // expected-cparser-error{{expected 'set' as subject of 'private' modifier}} expected-astgen-error {{unexpected code ')' in variable}} expected-cparser-error{{expected declaration}} expected-astgen-error {{expected 'set' in modifier}}

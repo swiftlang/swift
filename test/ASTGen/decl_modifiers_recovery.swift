@@ -47,9 +47,8 @@ nonisolated(something) func badNonisolatedArgument() async {}
 // The only argument 'public' admits is '(set)'.
 public(get) var badAccessControlArgument = 1
 // expected-astgen-error@-1 {{expected 'set' in modifier}}
-// expected-astgen-error@-2 {{internal variable cannot have a public setter}}
 //
-// expected-cxx-error@-4 {{expected 'set' as subject of 'public' modifier}}
+// expected-cxx-error@-3 {{expected 'set' as subject of 'public' modifier}}
 
 // Well-formed forms still work.
 nonisolated(unsafe) var globalCounter = 0
