@@ -13,7 +13,7 @@
 """Shared helpers for building the standalone Swift standard library for a
 WebAssembly target.
 
-Used by `WASIStdlib` / `WASIThreadsStdlib` (`wasistdlib.py`)
+Used by `WASIStdlib` / `WASIThreadsStdlib` / `WASIP3Stdlib` (`wasistdlib.py`)
 and `EmscriptenStdlib` (`emscriptenstdlib.py`). Every option that
 differs between the WASI and Emscripten standalone stdlib builds is injected
 through the `append_platform_cmake_options(cmake_options)` callable, following

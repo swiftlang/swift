@@ -22,6 +22,8 @@ from ..helpers import wasmstdlibhelpers
 
 class WASIStdlib(cmake_product.CMakeProduct):
     _os_environment = 'wasip1'
+    # Several OS environments can share one Swift CMake SDK.
+    _cmake_sdk = 'WASI'
     _max_memory_bytes = None
     _test_linker_flags = ()
 
@@ -39,6 +41,10 @@ class WASIStdlib(cmake_product.CMakeProduct):
     @classmethod
     def short_triple(cls):
         return '%s-wasm32' % cls._os_environment
+
+    @classmethod
+    def sdk_subdir(cls):
+        return cls._cmake_sdk.lower()
 
     @classmethod
     def product_source_name(cls):
@@ -67,12 +73,13 @@ class WASIStdlib(cmake_product.CMakeProduct):
 
     def _append_platform_cmake_options(self, cmake_options):
         sysroot = self._wasi_sysroot_path(self.multiarch_triple())
+        sdk = self._cmake_sdk
         # Teach CMake about the WASI target. (UNIX:BOOL=TRUE, shared by both
         # WASI and Emscripten, is set in wasmstdlibhelpers.build_stdlib.)
         cmake_options.define('CMAKE_SYSTEM_NAME:STRING', 'WASI')
-        cmake_options.define('SWIFT_WASI_SYSROOT_PATH:STRING', sysroot)
-        cmake_options.define('SWIFT_PRIMARY_VARIANT_SDK:STRING', 'WASI')
-        cmake_options.define('SWIFT_SDKS:STRING', 'WASI')
+        cmake_options.define('SWIFT_%s_SYSROOT_PATH:STRING' % sdk, sysroot)
+        cmake_options.define('SWIFT_PRIMARY_VARIANT_SDK:STRING', sdk)
+        cmake_options.define('SWIFT_SDKS:STRING', sdk)
         cmake_options.define(
             'SWIFT_SDK_embedded_ARCH_wasm32_PATH:PATH', sysroot)
         cmake_options.define(
@@ -86,7 +93,7 @@ class WASIStdlib(cmake_product.CMakeProduct):
             'Interpreter/enum.swift',
         ]
         lit_test_paths = [os.path.join(
-            self.build_dir, 'test-wasi-wasm32', path)
+            self.build_dir, 'test-%s-wasm32' % sdk.lower(), path)
             for path in lit_test_paths]
         cmake_options.define('SWIFT_LIT_TEST_PATHS:STRING',
                              ';'.join(lit_test_paths))
@@ -145,10 +152,7 @@ class WASIStdlib(cmake_product.CMakeProduct):
         cmake_options.define('SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY:BOOL', 'TRUE')
 
     def test(self, host_target):
-        self._test(host_target)
-
-    def _test(self, host_target,
-              variant='wasi-wasm32', embedded_variant='wasi'):
+        sdk_subdir = self.sdk_subdir()
         build_root = os.path.dirname(self.build_dir)
         bin_paths = [
             os.path.join(self._host_swift_build_dir(host_target), 'bin'),
@@ -161,10 +165,11 @@ class WASIStdlib(cmake_product.CMakeProduct):
         can_run_wasm = (os.path.exists(wasmkit_bin_path)
                         and self.should_test_executable())
         if can_run_wasm:
-            test_target = "check-swift-%s-custom" % variant
+            test_target = "check-swift-%s-wasm32-custom" % sdk_subdir
             bin_paths = [os.path.dirname(wasmkit_bin_path)] + bin_paths
         else:
-            test_target = "check-swift-only_non_executable-%s-custom" % variant
+            test_target = (
+                "check-swift-only_non_executable-%s-wasm32-custom" % sdk_subdir)
 
         env = {
             'PATH': os.path.pathsep.join(bin_paths),
@@ -177,7 +182,7 @@ class WASIStdlib(cmake_product.CMakeProduct):
         # No non-executable variant of this target exists to fall back to:
         # test/CMakeLists.txt builds it with one hardcoded test mode.
         if can_run_wasm:
-            test_targets.append('check-swift-embedded-%s' % embedded_variant)
+            test_targets.append('check-swift-embedded-%s' % sdk_subdir)
 
         self.test_with_cmake(None, test_targets, self._build_variant, [], test_env=env)
 
@@ -242,52 +247,14 @@ class WASIThreadsStdlib(WASIStdlib):
                              'singlethreaded')
 
 
-class WASIP2Stdlib(WASIStdlib):
-    def build(self, host_target):
-        target_triple = 'wasm32-wasip2'
-        wasmstdlibhelpers.build_stdlib(
-            args=self.args, toolchain=self.toolchain,
-            source_dir=self.source_dir, build_dir=self.build_dir,
-            host_target=host_target, short_triple='wasip2-wasm32',
-            append_platform_cmake_options=lambda opts:
-                self._append_platform_cmake_options(opts, target_triple))
+class WASIP3Stdlib(WASIStdlib):
+    _os_environment = 'wasip3'
+    _cmake_sdk = 'WASIP3'
 
-    def _append_platform_cmake_options(self, cmake_options, target_triple):
-        # CMake has no wasip2 system name; SWIFT_SDKS=WASIP2 (below) selects the triple/subdir.
-        cmake_options.define('CMAKE_SYSTEM_NAME:STRING', 'WASI')
-        cmake_options.define('SWIFT_WASIP2_SYSROOT_PATH:STRING',
-                             self._wasi_sysroot_path(target_triple))
-        cmake_options.define('SWIFT_PRIMARY_VARIANT_SDK:STRING', 'WASIP2')
-        cmake_options.define('SWIFT_SDKS:STRING', 'WASIP2')
-        # Embedded core stdlib resolves its sysroot via the bare-arch key, so set both
-        # it and the module key. Only WASIP2 is configured here, so no wasip1 collision.
-        cmake_options.define('SWIFT_SDK_embedded_ARCH_wasm32_PATH:PATH',
-                             self._wasi_sysroot_path('wasm32-wasip2'))
-        cmake_options.define(
-            'SWIFT_SDK_embedded_ARCH_wasm32-unknown-wasip2_PATH:PATH',
-            self._wasi_sysroot_path('wasm32-wasip2'))
+    def should_build(self, host_target):
+        return (self.args.build_wasistdlib
+                and bool(self.args.wasm_component_tools_path))
 
-        lit_test_paths = [
-            'IRGen', 'stdlib', 'Concurrency/Runtime', 'embedded', 'AutoDiff',
-            'DebugInfo', 'SILOptimizer',
-            # TODO(katei): Enable all interpreter tests
-            'Interpreter/enum.swift',
-        ]
-        lit_test_paths = [os.path.join(
-            self.build_dir, 'test-wasip2-wasm32', path)
-            for path in lit_test_paths]
-        cmake_options.define('SWIFT_LIT_TEST_PATHS:STRING',
-                             ';'.join(lit_test_paths))
-
-        test_driver_options = [
-            '-Xclang-linker',
-            '-resource-dir=' + self._wasi_resource_dir_path(target_triple),
-        ]
-        cmake_options.define('SWIFT_DRIVER_TEST_OPTIONS:STRING',
-                             ' ' + ' '.join(test_driver_options))
-
-        self._append_threading_options(cmake_options)
-
-    def test(self, host_target):
-        self._test(host_target,
-                   variant='wasip2-wasm32', embedded_variant='wasip2')
+    def should_test(self, host_target):
+        # WasmKit, the lit suites' runner, cannot run wasip3 components.
+        return False
