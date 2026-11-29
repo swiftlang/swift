@@ -167,6 +167,7 @@ StringBridgeTests.test("Bridging") {
     expectDoesNotThrow({ try runTestSmall("abc") })
     expectDoesNotThrow({ try runTestSmall("defghijk") })
     expectDoesNotThrow({ try runTestSmall("aaaaaaaaaaa") })
+    expectDoesNotThrow({ try runTestSmall("\u{0}") })
   } else if #available(macOS 10.10, iOS 9, *) {
     // FIXME: tests temporarily disabled on these OS versions
     // due to failing in CI. rdar://problem/54875979
@@ -180,7 +181,6 @@ StringBridgeTests.test("Bridging") {
 
   // Fail tests
   //
-  expectThrows("Didn't fit", { try runTestSmall("\u{0}") })
   expectThrows("Didn't fit", { try runTestSmall("0123456789abcde") })
   expectThrows("Didn't fit", { try runTestSmall("👨‍👦abcd") })
   expectThrows("Didn't fit", { try runTestSmall("👨‍👦") })
