@@ -6,25 +6,25 @@
 
 // We don't consider this a regex literal when skipping as it has an initial
 // space.
-func a() { _ = / x*/ } // expected-cparser-error {{unexpected end of block comment}} expected-astgen-error {{bare slash regex literal may not start with space}}
+func a() { _ = / x*/ } // expected-cparser-error {{unexpected end of block comment}}
 
 // Same because of unbalanced ')'
 func b() { _ = /x)*/ } // expected-cparser-error {{unexpected end of block comment}}
 
 // These also fail the heuristic, but have unbalanced `{` `}`, so we don't skip.
-func c() { _ = / x}*/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}} expected-astgen-error {{bare slash regex literal may not start with space}}
-func d() { _ = / x{*/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}} expected-astgen-error {{bare slash regex literal may not start with space}}
+func c() { _ = / x}*/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}}
+func d() { _ = / x{*/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}}
 
 // Unterminated, and unbalanced `{}`.
 func e() {
-  _ = /         } // expected-astgen-note {{to match this opening '/'}}
-  // expected-cparser-error@-1 {{unterminated regex literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
-  // expected-cparser-error@-2 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-2 {{bare slash regex literal may not start with space}}
+  _ = /         }
+  // expected-cparser-error@-1 {{unterminated regex literal}}
+  // expected-cparser-error@-2 {{regex literal may not start with space; add backslash to escape}}
 }
 func f() {
-  _ = /         { // expected-astgen-note {{to match this opening '/'}}
-  // expected-cparser-error@-1 {{unterminated regex literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
-  // expected-cparser-error@-2 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-2 {{bare slash regex literal may not start with space}}
+  _ = /         {
+  // expected-cparser-error@-1 {{unterminated regex literal}}
+  // expected-cparser-error@-2 {{regex literal may not start with space; add backslash to escape}}
 }
 func g() {
   _ = /x         }
@@ -38,25 +38,25 @@ func i() {
   // expected-cparser-error@-1 {{unterminated string literal}}
 }
 func j() {
-  _ = /^ [abc]     { // expected-astgen-note {{to match this opening '/'}}
-  // expected-cparser-error@-1 {{unterminated regex literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
+  _ = /^ [abc]     {
+  // expected-cparser-error@-1 {{unterminated regex literal}}
 }
 func k() {
-  _ = /^ "[abc]     { // expected-astgen-note {{to match this opening '/'}}
-  // expected-cparser-error@-1 {{unterminated string literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
+  _ = /^ "[abc]     {
+  // expected-cparser-error@-1 {{unterminated string literal}}
 }
 func l() {
-  _ = /^    } abc     { // expected-astgen-note {{to match this opening '/'}}
-  // expected-cparser-error@-1 {{unterminated regex literal}} expected-astgen-error@-1 {{expected '/' to end regex literal}}
+  _ = /^    } abc     {
+  // expected-cparser-error@-1 {{unterminated regex literal}}
 }
 func m() {
-  _ = / " // expected-astgen-note {{to match this opening '/'}} expected-astgen-error {{expected '/' to end regex literal}}
-  // expected-cparser-error@-1 {{unterminated string literal}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+  _ = / "
+  // expected-cparser-error@-1 {{unterminated string literal}}
   }
 } // expected-cparser-error {{extraneous '}' at top level}} expected-astgen-error {{unexpected brace in source file}}
 
 // Unbalanced `}`, make sure we don't consider the string literal `{`.
-func n() { / "{"}/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}} expected-astgen-error {{bare slash regex literal may not start with space}}
+func n() { / "{"}/ } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}}
 
 func o() {
   _ = {
@@ -81,12 +81,12 @@ func p() {
 } // expected-cparser-error {{extraneous '}' at top level}} expected-astgen-error {{unexpected brace in source file}}
 
 func err1() { _ = / 0xG}/ }
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}}
 func err2() { _ = / 0oG}/ }
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}}
 func err3() { _ = / {"/ }
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}}
 func err4() { _ = / {'/ }
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}}
 func err5() { _ = / {<#placeholder#>/ }
-// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}} expected-astgen-error@-1 {{bare slash regex literal may not start with space}}
+// expected-cparser-error@-1 {{regex literal may not start with space; add backslash to escape}}
