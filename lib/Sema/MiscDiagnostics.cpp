@@ -1710,14 +1710,17 @@ static void diagnoseIgnoredLiteral(ASTContext &Ctx, LiteralExpr *LE) {
 }
 
 void TypeChecker::checkIgnoredExpr(Expr *E) {
-  // Skip checking if there is no type, which presumably means there was a
-  // type error.
-  if (!E->getType()) {
+  // Skip if we failed to type-check.
+  auto Ty = E->getType();
+  if (!Ty || Ty->hasError())
     return;
-  }
 
-  auto &Context = E->getType()->getASTContext();
+  auto &Context = Ty->getASTContext();
   auto &DE = Context.Diags;
+
+  // Ignored expressions are always allowed in the playground and debugger.
+  if (Context.LangOpts.Playground || Context.LangOpts.DebuggerSupport)
+    return;
 
   // Complain about unused l-values.
   if (auto *LE = dyn_cast<LoadExpr>(E->getSemanticsProvidingExpr())) {
@@ -1738,11 +1741,6 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
         .highlight(LE->getSourceRange());
     return;
   }
-
-  // Stash the type of the original expression for display: the precise
-  // expression we're looking for might have an intermediary, non-user-facing
-  // type, such as an opened archetype.
-  const Type TypeForDiag = E->getType();
 
   // Drill through expressions we don't care about.
   auto valueE = E;
@@ -1980,7 +1978,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
       DE.diagnose(fn->getLoc(), diagID, callee).highlight(SR1).highlight(SR2);
     } else
       DE.diagnose(fn->getLoc(), diag::expression_unused_result_unknown,
-                  isa<ClosureExpr>(fn), TypeForDiag)
+                  isa<ClosureExpr>(fn), Ty)
           .highlight(SR1)
           .highlight(SR2);
 
@@ -1988,7 +1986,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
   }
 
   // Produce a generic diagnostic.
-  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, TypeForDiag)
+  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, Ty)
       .highlight(valueE->getSourceRange());
 }
 

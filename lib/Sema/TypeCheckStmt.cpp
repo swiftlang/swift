@@ -2188,8 +2188,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
     if (isDiscarded)
       options |= TypeCheckExprFlags::IsDiscarded;
 
-    auto resultTy =
-        TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
+    TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
 
     // Check for a freestanding macro expansion that produced declarations or
     // code items.
@@ -2207,7 +2206,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
         ctx.Diags.diagnose(CE->getStartLoc(), diag::brace_stmt_suggest_do)
             .fixItInsert(CE->getStartLoc(), "do ");
       }
-    } else if (isDiscarded && resultTy) {
+    } else {
       TypeChecker::checkIgnoredExpr(E);
     }
 
