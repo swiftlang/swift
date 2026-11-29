@@ -3909,15 +3909,14 @@ extension ASTGenVisitor {
     -> BridgedDeclAttribute?
   {
     if let detail = node.detail {
-      guard detail.detail.rawText == "set" else {
-        // The only argument the grammar allows here is '(set)'; anything else is
-        // recovery output that the parser has already diagnosed. Treat the
-        // modifier as if it had no argument.
-        return BridgedAccessControlAttr.createParsed(
-          self.ctx,
-          range: self.generateSourceRange(node),
-          accessLevel: level
-        ).asDeclAttribute
+      // The only argument the grammar allows here is '(set)'. For anything
+      // else, including a 'set' or ')' that the parser had to insert, the
+      // parser has already diagnosed the modifier, and the C++ parser drops it
+      // entirely rather than guess an access level.
+      guard detail.detail.rawText == "set", detail.detail.presence == .present,
+        detail.rightParen.presence == .present
+      else {
+        return nil
       }
       return BridgedSetterAccessAttr.createParsed(
         self.ctx,
