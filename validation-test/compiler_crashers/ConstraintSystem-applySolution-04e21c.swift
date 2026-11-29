@@ -1,4 +1,4 @@
-// {"extraArgs":["-solver-disable-diagnose-valid-salvage"],"kind":"typecheck","original":"4c66af68","signature":"swift::TypeChecker::typeCheckTarget(swift::constraints::SyntacticElementTarget&, swift::optionset::OptionSet<swift::TypeCheckExprFlags, unsigned int>, swift::DiagnosticTransaction*)","signatureNext":"StmtChecker::typeCheckStmt"}
+// {"extraArgs":["-solver-disable-diagnose-valid-salvage"],"kind":"typecheck","original":"4c66af68","signature":"swift::constraints::ConstraintSystem::applySolution(swift::constraints::Solution&, swift::constraints::SyntacticElementTarget)","signatureNext":"TypeChecker::typeCheckTarget"}
 // RUN: not --crash %target-swift-frontend -typecheck -solver-disable-diagnose-valid-salvage %s
 protocol a {
   associatedtype b
