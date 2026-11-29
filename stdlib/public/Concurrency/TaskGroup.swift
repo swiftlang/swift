@@ -559,7 +559,7 @@ extension TaskGroup: Sendable { }
 /// A group that contains throwing, dynamically created child tasks.
 ///
 /// To create a throwing task group,
-/// call the `withThrowingTaskGroup(of:returning:body:)` method.
+/// call the ``withThrowingTaskGroup(of:returning:isolation:body:)`` method.
 ///
 /// Don't use a task group from outside the task where you created it.
 /// In most cases,
@@ -571,13 +571,17 @@ extension TaskGroup: Sendable { }
 /// Refer to ``TaskGroup`` documentation for detailed discussion of semantics shared between all task groups.
 ///
 /// ### Waiting for child tasks
-/// When the closure passed to `withThrowingTaskGroup` returns, the function
-/// waits for any remaining child tasks to finish. This implicit wait discards
-/// their results and errors. To observe child errors, call a method such as
-/// ``next()`` or ``waitForAll()`` inside the closure.
+/// A `ThrowingTaskGroup` _always_ waits for all of its child tasks to complete before it returns
+/// from `withThrowingTaskGroup`. Any values returned or errors thrown by child tasks
+/// are discarded unless you explicitly collect them.
 ///
-/// If an error escapes the closure, the function cancels the remaining child
-/// tasks and waits for them to finish before propagating that error.
+/// Use a `for`-`await`-`in` loop to collect the results of the group's child tasks.
+/// If you need more control, for example, to handle each error individually
+/// or collect only a few results, call ``next(isolation:)`` directly.
+///
+/// Call ``waitForAll()`` to wait for the group's remaining tasks to complete
+/// and re-throw the first error thrown by a child task.
+/// Unlike `next()`, `waitForAll()` does not cancel any remaining "sibling" tasks.
 ///
 /// ### Cancellation behavior
 /// A task group becomes canceled in one of the following ways:
@@ -601,6 +605,7 @@ extension TaskGroup: Sendable { }
 /// [concurrency]: https://docs.swift.org/swift-book/LanguageGuide/Concurrency.html
 /// [tspl]: https://docs.swift.org/swift-book/
 ///
+/// - SeeAlso: ``withThrowingTaskGroup(of:returning:isolation:body:)``
 /// - SeeAlso: ``TaskGroup``
 /// - SeeAlso: ``DiscardingTaskGroup``
 /// - SeeAlso: ``ThrowingDiscardingTaskGroup``
