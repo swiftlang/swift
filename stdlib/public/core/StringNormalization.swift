@@ -72,6 +72,18 @@ internal func _isScalarNFCQC(
 }
 
 extension _StringGutsSlice {
+  internal func _withNFCCodeUnitsByScalar<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
+    for scalar in String(_guts)[range].unicodeScalars._internalNFC {
+      try scalar.withUTF8CodeUnits { buffer throws(E) in
+        for unsafe byte in unsafe buffer {
+          try f(byte)
+        }
+      }
+    }
+  }
+
   internal func _withNFCCodeUnits<E: Error>(
     _ f: (UInt8) throws(E) -> Void
   ) throws(E) {
@@ -119,13 +131,7 @@ extension _StringGutsSlice {
       }
     }
 
-    for scalar in substring.unicodeScalars._internalNFC {
-      try scalar.withUTF8CodeUnits { buffer throws(E) in
-        for unsafe byte in unsafe buffer {
-          try f(byte)
-        }
-      }
-    }
+    try _withNFCCodeUnitsByScalar(f)
   }
 
   internal func _fastNFCCheck(_ isNFCQC: inout Bool, _ prevCCC: inout UInt8) {
