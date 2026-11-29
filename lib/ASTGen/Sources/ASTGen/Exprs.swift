@@ -721,6 +721,18 @@ extension ASTGenVisitor {
   func generateDollarIdentifierExpr(token: TokenSyntax) -> BridgedExpr {
     let loc = self.generateSourceLoc(token)
 
+    // A '$' on its own is not an identifier, even in a closure, where it would
+    // otherwise be read as '$0'. Like the C++ parser, diagnose it and look it
+    // up as a name, which is what the suggested backticks would do.
+    if token.rawText == "$" {
+      self.diagnose(
+        .standaloneDollarIdentifier,
+        at: token,
+        fixIts: [.init(replace: self.generateCharSourceRange(token), with: "`$`")]
+      )
+      return self.createUnresolvedDeclRefExpr(token: token, kind: .ordinary).asExpr
+    }
+
     guard self.declContext.isClosureExpr else {
       return self.createUnresolvedDeclRefExpr(token: token, kind: .ordinary).asExpr
     }
@@ -1640,6 +1652,10 @@ extension ASTGenVisitor {
 
 private func parseDollarIdentifierIndex(text: SyntaxText) -> Int? {
   precondition(text.first == UInt8(ascii: "$"))
+  // A '$' with no digits after it is not an anonymous closure parameter.
+  guard text.count > 1 else {
+    return nil
+  }
   var result = 0
   for c in text.dropFirst() {
     switch c {
