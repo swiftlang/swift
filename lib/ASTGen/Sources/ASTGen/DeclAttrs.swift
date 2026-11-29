@@ -207,7 +207,10 @@ extension ASTGenVisitor {
             continue
           }
           if kind == .Infix {
+            // 'infix' is not allowed on a function, but a later fixity still
+            // contradicts it, as for the C++ parser.
             self.diagnose(.invalidInfixOnFunc, at: node, fixIts: [self.tidyRemovalFixIt(node)])
+            firstFixity = attr
             continue
           }
           firstFixity = attr
