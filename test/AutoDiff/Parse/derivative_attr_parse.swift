@@ -49,14 +49,14 @@ func dNestedTypeFunc() -> ()
 
 /// Bad
 
-// expected-cparser-error @+2 {{expected an original function name}} expected-astgen-error@+2 {{unexpected code '3' in attribute}}
-// expected-cparser-error @+1 {{expected declaration}} expected-astgen-error@+1 {{expected identifier in attribute arguments}}
+// expected-error @+2 {{expected an original function name}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: 3)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
-// expected-cparser-error @+1 {{expected label 'wrt:' in '@derivative' attribute}} expected-astgen-error@+1 {{expected 'wrt:' in differentiability argument}}
+// expected-error @+1 {{expected label 'wrt:' in '@derivative' attribute}}
 @derivative(of: wrt, foo)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
@@ -68,20 +68,20 @@ func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
-// expected-cparser-error @+1 {{expected label 'wrt:' in '@derivative' attribute}} expected-astgen-error@+1 {{expected 'wrt:' in differentiability argument}}
-@derivative(of: foo, blah, wrt: x) // expected-astgen-error {{unexpected code 'wrt: x' in attribute}} expected-astgen-error {{expected ')' in 'derivative' attribute}} expected-astgen-error {{expected declaration}}
+// expected-error @+1 {{expected label 'wrt:' in '@derivative' attribute}}
+@derivative(of: foo, blah, wrt: x)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
 // expected-error @+2 {{expected ')' in 'derivative' attribute}}
-// expected-error @+1 {{expected declaration}}
-@derivative(of: foo, wrt: x, blah) // expected-astgen-error {{unexpected code 'blah' in attribute}}
+// expected-cparser-error @+1 {{expected declaration}}
+@derivative(of: foo, wrt: x, blah)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
     return (x, { $0 })
 }
 
-// expected-cparser-error @+1 {{unexpected ',' separator}} {{20-21=}} expected-astgen-error@+1 {{expected 'wrt:' and arguments in differentiability argument}}
+// expected-error @+1 {{unexpected ',' separator}} {{20-21=}}
 @derivative(of: foo,)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
@@ -94,21 +94,21 @@ func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
-// expected-cparser-error @+1 {{expected label 'wrt:' in '@derivative' attribute}} expected-astgen-error@+1 {{expected 'wrt:' in differentiability argument}}
-@derivative(of: foo, foo,) // expected-astgen-error {{expected ')' in 'derivative' attribute}} expected-astgen-error {{expected declaration}}
+// expected-error @+1 {{expected label 'wrt:' in '@derivative' attribute}}
+@derivative(of: foo, foo,)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
-// expected-cparser-error @+1 {{unexpected ',' separator}} {{20-21=}} expected-astgen-error@+1 {{expected 'wrt:' and arguments in differentiability argument}}
+// expected-error @+1 {{unexpected ',' separator}} {{20-21=}}
 @derivative(of: foo,)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
 // TF-1168: missing comma before `wrt:`.
-// expected-cparser-error @+2 {{expected ',' separator}} {{20-20=,}}
-// expected-cparser-error @+1 {{expected declaration}} expected-astgen-error@+1 {{unexpected code 'wrt: x' in attribute}}
+// expected-cparser-error @+2 {{expected ',' separator}} {{20-20=,}} expected-astgen-error@+2 {{expected ',' separator}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: foo wrt: x)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })

@@ -1161,9 +1161,12 @@ extension ASTGenVisitor {
       arguments = Array(list.arguments)
     }
 
-    // Diagnose what the C++ parser does in the parameter clause.
+    // Diagnose what the C++ parser does in the parameter clause. Without a
+    // 'wrt:', as in `@transpose(of: foo, blah)`, the parser has diagnosed the
+    // missing label and there is no parameter clause to check.
     for argument in arguments
-    where argument.argument.presence == .present && argument.argument.rawTokenKind == .identifier && !allowNamedParameters
+    where node.wrtLabel.presence == .present && argument.argument.presence == .present
+      && argument.argument.rawTokenKind == .identifier && !allowNamedParameters
   {
       self.diagnose(.diffParamsClauseExpectedParameterUnnamed, at: argument.argument)
       break
@@ -1181,9 +1184,11 @@ extension ASTGenVisitor {
             fixIts: [.init(remove: self.generateCharSourceRange(comma))]
           )
         }
-      } else {
-        self.diagnose(.attrExpectedRparen(attrName, false), at: next)
-        self.diagnose(.expectedDecl, at: next)
+      } else if node.wrtLabel.presence == .present, next.rawTokenKind == .rightParen {
+        // `wrt: x,)`, reported at the comma as by the C++ parser. Anything else
+        // after the comma, or a missing 'wrt:', is diagnosed by the parser.
+        self.diagnose(.attrExpectedRparen(attrName, false), at: comma)
+        self.diagnose(.expectedDecl, at: comma)
       }
     }
 
