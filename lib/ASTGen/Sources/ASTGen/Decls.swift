@@ -1477,8 +1477,24 @@ extension ASTGenVisitor {
     let asyncLoc = self.generateSourceLoc(node.effectSpecifiers?.asyncSpecifier)
     let isReasync = node.effectSpecifiers?.asyncSpecifier?.rawText == "reasync"
     let throwsLoc = self.generateSourceLoc(node.effectSpecifiers?.throwsClause?.throwsSpecifier)
-    let isRethrows = node.effectSpecifiers?.throwsClause?.throwsSpecifier.rawText == "rethrows"
+    var isRethrows = node.effectSpecifiers?.throwsClause?.throwsSpecifier.rawText == "rethrows"
     let thrownType = (node.effectSpecifiers?.thrownError).map(self.generate(type:))
+    // `rethrows(E)` is diagnosed and treated as `throws(E)`, as the C++ parser
+    // does.
+    if isRethrows, let throwsClause = node.effectSpecifiers?.throwsClause, let leftParen = throwsClause.leftParen {
+      self.diagnose(
+        .rethrowsWithThrownError,
+        at: self.generateSourceLoc(throwsClause.throwsSpecifier),
+        highlightRange: self.generateCharSourceRange(
+          start: leftParen.positionAfterSkippingLeadingTrivia,
+          length: SourceLength(
+            utf8Length: (throwsClause.rightParen ?? leftParen).endPositionBeforeTrailingTrivia.utf8Offset
+              - leftParen.positionAfterSkippingLeadingTrivia.utf8Offset
+          )
+        )
+      )
+      isRethrows = false
+    }
     let returnType = (node.returnClause?.type).map(self.generate(type:))
     let yieldList = self.generate(functionYieldClause: node.yieldClause)
     return GeneratedFunctionSignature(
