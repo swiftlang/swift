@@ -1171,11 +1171,16 @@ extension ASTGenVisitor {
     if let last = arguments.last, let comma = last.trailingComma {
       let next = comma.nextToken(viewMode: .sourceAccurate) ?? comma
       if attrName == "differentiable" {
-        self.diagnose(
-          .unexpectedSeparator(","),
-          at: next,
-          fixIts: [.init(remove: self.generateCharSourceRange(comma))]
-        )
+        // Only a comma with nothing after it is a stray separator. Something
+        // else after it, as in `wrt: x, y`, is reported by the parser as a
+        // missing 'wrt:' or 'where'.
+        if next.rawTokenKind == .rightParen {
+          self.diagnose(
+            .unexpectedSeparator(","),
+            at: next,
+            fixIts: [.init(remove: self.generateCharSourceRange(comma))]
+          )
+        }
       } else {
         self.diagnose(.attrExpectedRparen(attrName, false), at: next)
         self.diagnose(.expectedDecl, at: next)
@@ -1365,7 +1370,37 @@ extension ASTGenVisitor {
   ///   ```
   func generateDifferentiableAttr(attribute node: AttributeSyntax) -> BridgedDifferentiableAttr? {
     guard let args = node.arguments?.as(DifferentiableAttributeArgumentsSyntax.self) else {
-      fatalError("(compiler bug) invalid arguments for @differentiable attribute")
+      // A bare `@differentiable` is deprecated and means
+      // `@differentiable(reverse)`, as for the C++ parser.
+      precondition(node.arguments == nil, "(compiler bug) invalid arguments for @differentiable attribute")
+      let end = node.attributeName.endPositionBeforeTrailingTrivia
+      self.diagnose(
+        .attrDifferentiableExpectedReverse,
+        at: SourceLoc(at: end, in: self.base),
+        fixIts: [.init(replace: self.generateCharSourceRange(start: end, length: SourceLength(utf8Length: 0)), with: "(reverse)")]
+      )
+      return .createParsed(
+        self.ctx,
+        atLoc: self.generateSourceLoc(node.atSign),
+        range: self.generateAttrSourceRange(node),
+        kind: .reverse,
+        params: BridgedArrayRef(),
+        genericWhereClause: nil
+      )
+    }
+
+    // A comma with nothing after it, as in `@differentiable(reverse,)` or
+    // `@differentiable(reverse, wrt: x,)`, is an error for the C++ parser.
+    let trailingComma = args.genericWhereClause == nil ? (args.argumentsComma ?? (args.arguments == nil ? args.kindSpecifierComma : nil)) : nil
+    if let comma = trailingComma, comma.presence == .present,
+      let next = comma.nextToken(viewMode: .sourceAccurate), next.rawTokenKind == .rightParen
+    {
+      // Reported at the ')', as by the C++ parser.
+      self.diagnose(
+        .unexpectedSeparator(","),
+        at: next,
+        fixIts: [.init(remove: self.generateCharSourceRange(comma))]
+      )
     }
 
     // `@differentiable(horse)`: the parser has diagnosed the unknown kind; it
@@ -1403,7 +1438,8 @@ extension ASTGenVisitor {
         .attrDifferentiableKindNotSupported(
           args.kindSpecifier.map { String(syntaxText: $0.rawText) } ?? ""
         ),
-        at: args.kindSpecifier.map(Syntax.init) ?? Syntax(node.attributeName)
+        at: args.kindSpecifier.map(Syntax.init) ?? Syntax(node.attributeName),
+        fixIts: args.kindSpecifier.map { [.init(replace: self.generateCharSourceRange($0), with: "reverse")] } ?? []
       )
       return nil
     }
