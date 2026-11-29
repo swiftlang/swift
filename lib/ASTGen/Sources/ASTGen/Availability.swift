@@ -84,8 +84,12 @@ extension ASTGenVisitor {
   ) -> [BridgedAvailableAttr] {
     self.availabilitySpecListIsInvalid = false
     let specs = self.generateAvailabilitySpecList(args: args, context: .availableAttr)
-    // As in the C++ parser, an invalid specification list drops the attribute.
-    if self.availabilitySpecListIsInvalid {
+    // As in the C++ parser, an invalid specification list drops the attribute,
+    // including one the parser could not read in full, such as
+    // `@available(iOS 8.0,` with nothing after the comma. Otherwise Sema would
+    // go on to ask for a '*' the user was never given the chance to write.
+    let attributeIsUnterminated = args.parent?.as(AttributeSyntax.self).map { $0.rightParen?.presence != .present } ?? false
+    if self.availabilitySpecListIsInvalid || args.hasError || attributeIsUnterminated {
       self.availabilitySpecListIsInvalid = false
       return []
     }
@@ -532,6 +536,8 @@ extension ASTGenVisitor {
           // not to the offending label.
           self.diagnose(.availQueryMeantIntroduced, at: lastShorthand, fixIts: fixIts)
         }
+        // The C++ parser gives up on the list here.
+        self.availabilitySpecListIsInvalid = true
       }
     }
 
