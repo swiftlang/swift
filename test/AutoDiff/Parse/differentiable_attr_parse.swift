@@ -2,8 +2,8 @@
 
 /// Good
 
-// expected-cparser-warning @+1 {{'@differentiable' has been renamed to '@differentiable(reverse)'}} {{16-16=(reverse)}} expected-astgen-warning@+1 {{'@differentiable' has been renamed to '@differentiable(reverse)'}}
-@differentiable // expected-astgen-error {{expected '(' in attribute}} expected-astgen-error {{expected argument for '@differentiable' attribute}} expected-astgen-error {{expected ')' to end attribute}}
+// expected-warning @+1 {{'@differentiable' has been renamed to '@differentiable(reverse)'}} {{16-16=(reverse)}}
+@differentiable
 // expected-warning @+1 {{'@differentiable' has been renamed to '@differentiable(reverse)'}} {{17-17=reverse, }}
 @differentiable(wrt: x)
 func please_use_reverse(_ x: Float, _ y: Float) -> Float { x }
@@ -64,7 +64,7 @@ public func squareRoot() -> Self {
 }
 
 @differentiable(_linear) // okay
-// expected-cparser-error @+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}} {{17-25=reverse}} expected-astgen-error@+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}}
+// expected-error @+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}} {{17-25=reverse}}
 @differentiable(_forward)
 // expected-error @+1 {{unknown differentiability kind 'horse'; only 'reverse' is supported}} {{17-22=reverse}}
 @differentiable(horse) // okay
@@ -73,7 +73,7 @@ func identity(_ x: Float) -> Float {
 }
 
 @differentiable(_linear, wrt: x) // okay
-// expected-cparser-error @+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}} {{17-25=reverse}} expected-astgen-error@+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}}
+// expected-error @+1 {{unsupported differentiability kind '_forward'; only 'reverse' is supported}} {{17-25=reverse}}
 @differentiable(_forward, wrt: x)
 // expected-error @+1 {{unknown differentiability kind 'horse'; only 'reverse' is supported}} {{17-22=reverse}}
 @differentiable(horse, wrt: x) // okay
@@ -113,38 +113,38 @@ func two(x: Float, y: Float) -> Float {
 
 /// Bad
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code '3' in attribute}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
 @differentiable(reverse, 3)
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'foo(_:_:)' in attribute}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
 @differentiable(reverse, foo(_:_:))
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'foo(_:_:)' in attribute}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
 @differentiable(reverse, wrt: (x), foo(_:_:))
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'y' in attribute}}
-@differentiable(reverse, wrt: x, y) // expected-astgen-error {{unexpected ',' separator}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
+@differentiable(reverse, wrt: x, y)
 func bar(_ x: Float, _ y: Float) -> Float {
   return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code '1' in attribute}}
-@differentiable(reverse, wrt: 0, 1) // expected-astgen-error {{unexpected ',' separator}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
+@differentiable(reverse, wrt: 0, 1)
 func two(x: Float, y: Float) -> Float {
   return x + y
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'y' in attribute}}
-@differentiable(reverse, wrt: 0, y) // expected-astgen-error {{unexpected ',' separator}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
+@differentiable(reverse, wrt: 0, y)
 func two(x: Float, y: Float) -> Float {
   return x + y
 }
@@ -167,13 +167,13 @@ func bar<T : Numeric>(_ x: T, _: T) -> T {
     return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code ',' in attribute}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
 @differentiable(reverse, ,)
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
 
-// expected-cparser-error @+1 {{unexpected ',' separator}} {{34-35=}}
+// expected-error @+1 {{unexpected ',' separator}} {{34-35=}}
 @differentiable(reverse, wrt: (x),)
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
@@ -185,20 +185,20 @@ func bar<T : Numeric>(_ x: T, _: T) -> T {
     return 1 + x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'linear' in attribute}}
-@differentiable(reverse, wrt: x, linear) // expected-astgen-error {{unexpected ',' separator}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
+@differentiable(reverse, wrt: x, linear)
 func slope4(_ x: Float) -> Float {
   return 4 * x
 }
 
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where'}} expected-astgen-error@+1 {{unexpected code 'linear' in attribute}}
-@differentiable(reverse, wrt: x, linear) // expected-astgen-error {{unexpected ',' separator}}
+// expected-error @+1 {{expected 'wrt:' or 'where'}}
+@differentiable(reverse, wrt: x, linear)
 func slope5(_ x: Float) -> Float {
   return 5 * x
 }
 
 // Test removed `jvp:' and 'vjp:' arguments.
-// expected-cparser-error @+1 {{expected 'wrt:' or 'where' in '@differentiable' attribute}} expected-astgen-error@+1 {{unexpected code 'jvp: foo, vjp: foo' in attribute}}
+// expected-error @+1 {{expected 'wrt:' or 'where' in '@differentiable' attribute}}
 @differentiable(reverse, jvp: foo, vjp: foo)
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
