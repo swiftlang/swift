@@ -198,6 +198,6 @@ takesP1AndP2([Swift.DoesNotExist & P1 & P2]())
 // expected-error@-1 {{module 'Swift' has no member named 'DoesNotExist'}}
 // expected-error@-2 {{cannot call value of non-function type '[Element]'}}
 
-typealias T08 = P1 & inout P2 // expected-cparser-error {{'inout' may only be used on parameters}} expected-astgen-error {{expected type in type composition}} expected-astgen-error {{type annotation missing in pattern}}
-typealias T09 = P1 & __shared P2 // expected-cparser-error {{'__shared' may only be used on parameters}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{cannot find type '__shared' in scope}} expected-astgen-error {{expected member name or initializer call after type name}} expected-astgen-note {{use '.self' to reference the type object}} expected-astgen-warning {{expression of type 'P2.Type' is unused}}
-typealias T10 = P1 & __owned P2 // expected-cparser-error {{'__owned' may only be used on parameters}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{cannot find type '__owned' in scope}} expected-astgen-error {{expected member name or initializer call after type name}} expected-astgen-note {{use '.self' to reference the type object}} expected-astgen-warning {{expression of type 'P2.Type' is unused}}
+typealias T08 = P1 & inout P2 // expected-error {{'inout' may only be used on parameters}}
+typealias T09 = P1 & __shared P2 // expected-error {{'__shared' may only be used on parameters}}
+typealias T10 = P1 & __owned P2 // expected-error {{'__owned' may only be used on parameters}}
