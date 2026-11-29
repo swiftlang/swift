@@ -192,6 +192,9 @@ func bogusDestructuring() {
     func registerCallback(_ callback: @escaping (Bar?) -> Void) {} // expected-astgen-note {{found this candidate }}
   }
 
+  // In Swift 5 the C++ parser only warns about an unnamed closure parameter
+  // written as a bare type (other than optional sugar); ASTGen rejects it in
+  // every language mode. This difference is intentional.
   Foo().registerCallback { ([Bar]) in } // expected-cparser-warning {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{29-29=_: }} expected-astgen-error {{expected identifier and ':' in parameter}}
   Foo().registerCallback { ([String: Bar]) in }// expected-cparser-warning {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{29-29=_: }} expected-astgen-error {{expected identifier and ':' in parameter}}
   Foo().registerCallback { (Bar?) in } // expected-cparser-error {{unnamed parameters must be written with the empty name '_'}} expected-astgen-error {{unexpected code '?' in parameter clause}} expected-astgen-error {{ambiguous use of 'registerCallback'}}
