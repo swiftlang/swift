@@ -1026,6 +1026,9 @@ func rdar_59741308() {
 func r60074136() {
   func takesClosure(_ closure: ((Int) -> Void) -> Void) {}
 
+  // In Swift 5 the C++ parser only warns about an unnamed closure parameter
+  // written as a bare type; ASTGen rejects it in every language mode. This
+  // difference is intentional.
   takesClosure { ((Int) -> Void) -> Void in // expected-cparser-warning {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} expected-astgen-error {{expected identifier and ':' in parameter}}
   }
 }
