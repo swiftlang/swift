@@ -1782,7 +1782,12 @@ extension ASTGenVisitor {
     }
 
     let fixity: BridgedOperatorFixity
-    if let value = BridgedOperatorFixity(from: node.fixitySpecifier.keywordKind) {
+    if node.fixitySpecifier.presence == .missing {
+      // The parser has diagnosed the missing fixity. The C++ parser then builds
+      // an infix operator, keeping any precedence group, so don't read the
+      // placeholder token's keyword as a fixity.
+      fixity = .infix
+    } else if let value = BridgedOperatorFixity(from: node.fixitySpecifier.keywordKind) {
       fixity = value
     } else {
       fixity = .infix
