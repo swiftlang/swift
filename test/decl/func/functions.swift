@@ -93,7 +93,7 @@ public func foo(_ a: Bool = true) -> (b: Bar, c: Bar) {} // expected-error 2{{ca
 func parenPatternInArg((a): Int) -> Int { // expected-cparser-error {{expected parameter name followed by ':'}} expected-astgen-error {{expected identifier in parameter}} expected-astgen-error {{unexpected code '(a)' before parameter}}
   return a  // expected-error {{cannot find 'a' in scope}}
 }
-parenPatternInArg(0)  // expected-cparser-error {{argument passed to call that takes no arguments}} expected-astgen-error {{missing argument label ':' in call}}
+parenPatternInArg(0)  // expected-cparser-error {{argument passed to call that takes no arguments}} expected-astgen-warning {{result of call to 'parenPatternInArg' is unused}}
 
 var nullaryClosure: (Int) -> Int = {_ in 0}
 _ = nullaryClosure(0)

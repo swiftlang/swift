@@ -287,6 +287,15 @@ extension ASTGenVisitor {
     if token.rawTokenKind == .wildcard {
       return nil
     }
+    // A name the parser had to insert, with no text, names nothing. Its text
+    // is empty but not null, and `ASTContext::getIdentifier` would intern it
+    // as a non-null empty identifier, which Sema then prints (e.g. "missing
+    // argument label ':'"). The C++ parser leaves a missing name null. A
+    // missing token that does have text, like the `AnyObject` the parser
+    // substitutes for `<T: class>`, is a deliberate stand-in and is kept.
+    if token.presence == .missing, token.rawText.isEmpty {
+      return nil
+    }
     var text = token.rawText
     if text.count > 2 && text.hasPrefix("`") && text.hasSuffix("`") {
       text = .init(rebasing: text.dropFirst().dropLast())

@@ -12,7 +12,7 @@ func test01() {
   _ = f1(_:`while`:) // expected-warning{{keyword 'while' does not need to be escaped in argument list}}{{12-13=}}{{18-19=}}
   _ = f2(_:`let`:) // expected-warning {{keyword 'let' does not need to be escaped in argument list}} {{12-13=}} {{16-17=}}
   _ = f3(_:`var`:) // expected-warning {{keyword 'var' does not need to be escaped in argument list}} {{12-13=}} {{16-17=}}
-  _ = f4(_::z:) // expected-cparser-error{{an empty argument label is spelled with '_'}}{{12-12=_}} expected-astgen-error {{'_' cannot be used as an identifier here}} expected-astgen-error {{cannot find '::z' in scope}} expected-astgen-error {{unexpected code ':' in function call}}
+  _ = f4(_::z:) // expected-cparser-error{{an empty argument label is spelled with '_'}}{{12-12=_}} expected-astgen-error {{'_' cannot be used as an identifier here}} expected-astgen-error {{cannot find 'z' in scope}} expected-astgen-error {{unexpected code ':' in function call}}
 }
 
 struct S0 {
