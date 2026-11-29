@@ -264,11 +264,11 @@ func functionWithShortFormIOSVersionNoPointAvailable() {}
 @available(iOS 8.0, OSX 10.10.3, *)
 func functionWithShortFormIOSOSXAvailable() {}
 
-@available(iOS 8.0 // expected-astgen-note {{to match this opening '('}} expected-astgen-error {{must handle potential future platforms with '*'}} expected-astgen-error {{expected ')' to end attribute}}
+@available(iOS 8.0 // expected-astgen-note {{to match this opening '('}} expected-astgen-error {{expected ')' to end attribute}}
 func shortFormMissingParen() { // expected-cparser-error {{expected ')' in 'available' attribute}}
 }
 
-@available(iOS 8.0, // expected-cparser-error {{expected platform name}} expected-astgen-error {{expected ')' to end attribute}} expected-astgen-note {{to match this opening '('}} expected-astgen-error {{must handle potential future platforms with '*'}}
+@available(iOS 8.0, // expected-cparser-error {{expected platform name}} expected-astgen-error {{expected ')' to end attribute}} expected-astgen-note {{to match this opening '('}}
 func shortFormMissingPlatform() {
 }
 
