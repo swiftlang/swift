@@ -3014,6 +3014,13 @@ extension ASTGenVisitor {
       // TODO: Diagnose
       return nil
     }
+    // Without a 'where', the parser could not make out the argument (e.g.
+    // `@specialized(exported: false, where T == Int)`) and has diagnosed it.
+    // The C++ parser drops the attribute then; reading the tokens as
+    // requirements would only produce Sema errors about them.
+    if arg.genericWhereClause.whereKeyword.presence == .missing {
+      return nil
+    }
     let exported: Bool? = arg.exportedArgument.map {
       // The argument reuses '@_specialize's labeled argument node, but the
       // parser only builds it with the 'exported' label.
@@ -3059,6 +3066,13 @@ extension ASTGenVisitor {
       if !node.hasError {
         self.diagnose(.attrSpecializeMissingParameterLabelOrWhereClause, at: rightParenOrName)
       }
+      return nil
+    }
+    // The parser gave up partway through the arguments and has diagnosed
+    // them, e.g. `@_specialize(exported: yes, where T == Int)`. The C++ parser
+    // drops the attribute then; building it from the arguments read so far
+    // would make Sema report a missing 'where' clause.
+    if node.unexpectedBetweenArgumentsAndRightParen != nil {
       return nil
     }
     var exported: Bool?
