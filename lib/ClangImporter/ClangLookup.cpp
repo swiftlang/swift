@@ -57,6 +57,7 @@
 #include "clang/Serialization/ASTWriter.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
 #include <utility>
@@ -216,47 +217,62 @@ TinyPtrVector<ValueDecl *> CXXNamespaceMemberLookup::evaluate(
   TinyPtrVector<ValueDecl *> result;
 
   auto &Importer = *static_cast<ClangImporter *>(ctx.getClangModuleLoader());
-  auto *lookupTable = Importer.findLookupTable(nullptr);
-  auto foundDecls = lookupTable->lookup(SerializedSwiftName(name.getBaseName()),
-                                        EffectiveClangContext());
+
+  // Namespace members are recorded in the lookup table of the module that owns
+  // the enclosing namespace redeclaration. The bridging header table holds
+  // members of namespaces declared in the bridging header, and entries added
+  // while importing (e.g. operators of class template instantiations).
+  llvm::SmallSetVector<SwiftLookupTable *, 4> lookupTables;
+  lookupTables.insert(Importer.findLookupTable(nullptr));
+  for (auto *redecl : theNamespace->redecls()) {
+    if (auto *owningModule = redecl->getOwningModule())
+      if (auto *table = Importer.findLookupTable(owningModule))
+        lookupTables.insert(table);
+  }
 
   CollectLookupResults collector(name.getBaseName(), result, Importer.Impl);
-  llvm::SmallPtrSet<clang::NamedDecl *, 8> seenDecls;
-  for (SwiftLookupTable::SingleEntry foundEntry : foundDecls) {
-    auto *foundDecl = foundEntry.dyn_cast<clang::NamedDecl *>();
-    if (!foundDecl)
-      continue; // What we found wasn't a NamedDecl
-    if (!seenDecls.insert(foundDecl).second)
-      continue; // We've already seen this; a re-declaration?
+  llvm::SmallPtrSet<clang::Decl *, 8> seenDecls;
+  for (auto *lookupTable : lookupTables) {
+    auto foundDecls =
+        lookupTable->lookup(SerializedSwiftName(name.getBaseName()),
+                            EffectiveClangContext());
+    for (SwiftLookupTable::SingleEntry foundEntry : foundDecls) {
+      auto *foundDecl = foundEntry.dyn_cast<clang::NamedDecl *>();
+      if (!foundDecl)
+        continue; // What we found wasn't a NamedDecl
+      // Different tables may record different redeclarations of one entity.
+      if (!seenDecls.insert(foundDecl->getCanonicalDecl()).second)
+        continue;
 
-    if (auto *stats = ctx.Stats)
-      ++stats->getFrontendCounters().ClangNamespaceMemberLookupCandidates;
+      if (auto *stats = ctx.Stats)
+        ++stats->getFrontendCounters().ClangNamespaceMemberLookupCandidates;
 
-    auto *foundCtx = foundDecl->getNonTransparentDeclContext();
+      auto *foundCtx = foundDecl->getNonTransparentDeclContext();
 
-    bool wasFound = false;
-    while (auto *foundNamespace = dyn_cast<clang::NamespaceDecl>(foundCtx)) {
-      // Compare theNamespace with the namespace enclosing the found decl,
-      // as well as any outer namespaces if it is inline.
-      if (foundNamespace->getCanonicalDecl() == theNamespace) {
-        wasFound = true;
-        break;
+      bool wasFound = false;
+      while (auto *foundNamespace = dyn_cast<clang::NamespaceDecl>(foundCtx)) {
+        // Compare theNamespace with the namespace enclosing the found decl,
+        // as well as any outer namespaces if it is inline.
+        if (foundNamespace->getCanonicalDecl() == theNamespace) {
+          wasFound = true;
+          break;
+        }
+
+        if (!foundNamespace->isInline())
+          break;
+
+        foundCtx = foundNamespace->getParent();
       }
 
-      if (!foundNamespace->isInline())
-        break;
+      if (!wasFound)
+        continue;
 
-      foundCtx = foundNamespace->getParent();
+      if (auto *stats = ctx.Stats)
+        ++stats->getFrontendCounters().ClangNamespaceMemberLookupMatched;
+
+      if (auto *importedDecl = Importer.importDeclDirectly(foundDecl))
+        collector.add(cast<ValueDecl>(importedDecl));
     }
-
-    if (!wasFound)
-      continue;
-
-    if (auto *stats = ctx.Stats)
-      ++stats->getFrontendCounters().ClangNamespaceMemberLookupMatched;
-
-    if (auto *importedDecl = Importer.importDeclDirectly(foundDecl))
-      collector.add(cast<ValueDecl>(importedDecl));
   }
   return result;
 }

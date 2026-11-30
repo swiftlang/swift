@@ -1921,10 +1921,13 @@ namespace {
             Impl.SwiftContext.Stats,
             "add-namespace-redecl-to-bridging-header-lookup-table", redecl);
         // Because a namespaces's decl context is the bridging header, make sure
-        // we add them to the bridging header lookup table.
+        // we add them to the bridging header lookup table. The members are
+        // not added here; CXXNamespaceMemberLookup finds them in the lookup
+        // table of each module that owns a redeclaration.
         addEntryToLookupTable(*Impl.BridgingHeaderLookupTable,
                               const_cast<clang::NamespaceDecl *>(redecl),
-                              Impl.getNameImporter());
+                              Impl.getNameImporter(),
+                              /*includeNamespaceMembers=*/false);
       }
 
       return enumDecl;
