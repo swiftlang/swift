@@ -4026,6 +4026,19 @@ bool SourceFile::FileIDStr::matches(const SourceFile *file) const {
          fileName == llvm::sys::path::filename(file->getFilename());
 }
 
+StringRef SourceFile::resolveVirtualFileName(StringRef fileName) const {
+  auto fileID = FileIDStr::parse(fileName);
+  if (!fileID)
+    return fileName;
+
+  for (auto *enclosing = getEnclosingSourceFile(); enclosing;
+       enclosing = enclosing->getEnclosingSourceFile())
+    if (fileID->matches(enclosing))
+      return enclosing->getFilename();
+
+  return fileName;
+}
+
 FileDefaults SourceFile::getFileDefaults() const {
   return evaluateOrDefault(getASTContext().evaluator, FileDefaultsRequest{this},
                            {});
