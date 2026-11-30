@@ -154,15 +154,13 @@ func transparentRebound(_ fn: @once () -> Int) -> Int {
   return g()
 }
 
-// Once inlined, the closure is stored into the stack slot of `g`.
+// Once inlined, the closure is rebound to `g` as a value rather than through a
+// stack slot, so its call is inlined too.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   [[G:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @once @callee_owned
-// CHECK:   store [[PA]] to [[G]]
+// CHECK-NOT: partial_apply
 // CHECK-NOT: alloc_stack
-// CHECK:   apply
-// CHECK:   dealloc_stack [[G]]
-// CHECK:   dealloc_stack [[PA]]
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iFSiyXEfU_
+// CHECK:   apply [[CLOSURE]](
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF'
 func testInlinedRebinding(_ x: Int) -> Int {
   transparentRebound { x + 1 }
@@ -173,12 +171,13 @@ func transparentForwarded(_ fn: @once () -> Int) -> Int {
   transparentRebound(fn)
 }
 
-// Once inlined, the closure is taken out of the stack slot of one parameter
-// and stored into the stack slot of another.
+// Once inlined, the closure is forwarded from one parameter to another as a
+// value, so its call is inlined too.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   apply
-// CHECK:   dealloc_stack [[PA]]
+// CHECK-NOT: partial_apply
+// CHECK-NOT: alloc_stack
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iFSiyXEfU_
+// CHECK:   apply [[CLOSURE]](
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iF'
 func testInlinedForwarding(_ x: Int) -> Int {
   transparentForwarded { x + 1 }

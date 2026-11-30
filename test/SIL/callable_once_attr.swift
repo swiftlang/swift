@@ -63,7 +63,7 @@ func testDoubleCall(_ f: @callable(once) () -> Void) { // expected-error {{'f' c
 
 func testCalledInLoop(_ f: @callable(once) () -> Void) { // expected-error {{'f' consumed in a loop}}
   for _ in 0..<10 {
-    f() // expected-note {{consumed here}}
+    f() // expected-note {{consumed in loop here}}
   }
 }
 
@@ -483,4 +483,42 @@ func borrowedCapturedByEscapingClosure(
   let g: () -> Void = { inspectEscapingAtMostOnce(f) }
   // expected-note@-1 {{closure capturing 'f' here}}
   g()
+}
+
+// A parameter or constant that holds a non-escaping noncopyable function is
+// bound as a value, so any closure that captures it captures it by value.
+
+func borrowAtMostOnce(_ f: borrowing @callable(once) () -> Void) {}
+func takeEscapingClosure(_ c: @escaping () -> Void) {}
+func borrowAtMostOnceAsync(
+  _ f: borrowing @callable(once) () -> Void
+) async -> Int { 0 }
+
+func capturedByLocalFunction(_ f: @callable(once) () -> Void) {
+  func local() { borrowAtMostOnce(f) }
+  local()
+}
+
+func constantCapturedByLocalFunction(_ f: @callable(once) () -> Void) {
+  let g = f
+  func local() { borrowAtMostOnce(g) }
+  local()
+}
+
+func capturedByAsyncLet(_ f: @callable(once) () -> Void) async {
+  async let result = borrowAtMostOnceAsync(f)
+  _ = await result
+}
+
+func capturedByEscapingClosure(_ f: @callable(once) () -> Void) {
+  takeEscapingClosure { f() }
+  // expected-error@-1 {{escaping closure captures non-escaping value}}
+  // expected-note@-2 {{captured here}}
+}
+
+// Diagnostics about a constant that's bound as a value point at the constant.
+func constantConsumedTwice(_ f: @callable(once) () -> Void) {
+  let g = consume f // expected-error {{'g' consumed more than once}}
+  g() // expected-note {{consumed here}}
+  g() // expected-note {{consumed again here}}
 }
