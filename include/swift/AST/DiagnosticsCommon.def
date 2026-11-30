@@ -266,6 +266,9 @@ REMARK(remark_scanner_invalidate_cas_error, none,
 REMARK(remark_scanner_invalidate_missing_cas, none,
        "Incremental module scan: Dependency info for module '%0' invalidated due to missing CAS input '%1'.", (StringRef, StringRef))
 
+REMARK(remark_scanner_invalidate_unreachable, none,
+       "Incremental module scan: Dependency info for module '%0' invalidated because it was not a dependency in the last scan.", (StringRef))
+
 //------------------------------------------------------------------------------
 // MARK: custom attribute diagnostics
 //------------------------------------------------------------------------------

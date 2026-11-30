@@ -1708,6 +1708,24 @@ void swift::dependencies::incremental::validateInterModuleDependenciesCache(
                       emitRemarks, visited, modulesRequiringRescan);
   for (const auto &outOfDateModID : modulesRequiringRescan)
     cache.removeDependency(outOfDateModID);
+
+  // Modules that are not reachable from the root module are not validated
+  // above, so they cannot be reused.
+  std::vector<ModuleDependencyID> unreachableModules;
+  for (auto kind = ModuleDependencyKind::FirstKind;
+       kind != ModuleDependencyKind::LastKind; ++kind)
+    for (const auto &entry : cache.getDependenciesMap(kind)) {
+      ModuleDependencyID moduleID = {entry.getKey().str(), kind};
+      if (!visited.count(moduleID))
+        unreachableModules.push_back(moduleID);
+    }
+  for (const auto &moduleID : unreachableModules) {
+    if (emitRemarks)
+      diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_unreachable,
+                     moduleID.ModuleName);
+    cache.removeDependency(moduleID);
+  }
+
   // Regardless of invalidation, always re-scan main module.
   cache.removeDependency(rootModuleID);
 }
