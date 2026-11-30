@@ -3984,8 +3984,30 @@ static void finishLazyVariableImplInfo(VarDecl *var,
   if (!var->getParentPatternBinding()->getSingleVar())
     diagnoseAttrWithRemovalFixIt(var, attr, diag::lazy_requires_single_var);
 
-  if (!invalid)
-    info = StorageImplInfo::getMutableComputed();
+  if (invalid)
+    return;
+
+  // Check the type here so that uses from other files see the error too. The
+  // type of a lazy local may depend on its enclosing closure, so lazy locals
+  // are checked when their pattern binding is type-checked instead.
+  if (!var->getDeclContext()->isLocalContext())
+    TypeChecker::diagnoseNoncopyableLazyVar(var);
+
+  info = StorageImplInfo::getMutableComputed();
+}
+
+void TypeChecker::diagnoseNoncopyableLazyVar(VarDecl *var) {
+  // A lazy variable without an initializer has already been diagnosed.
+  auto *attr = var->getAttrs().getAttribute<LazyAttr>();
+  if (!attr || !var->getParentInitializer())
+    return;
+
+  // The synthesized getter returns a copy of the stored value, so the type
+  // must be Copyable. Non-Deinitable types are diagnosed separately.
+  auto type = var->getTypeInContext();
+  if (!type->hasError() && type->isNoncopyable() && type->isDeinitable())
+    diagnoseAttrWithRemovalFixIt(var, attr, diag::lazy_not_on_noncopyable,
+                                 type);
 }
 
 static void finishPropertyWrapperImplInfo(VarDecl *var,

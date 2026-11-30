@@ -2797,6 +2797,11 @@ public:
 
     checkNondeinitableStorage(VD);
 
+    // Lazy locals are checked here, once their type is known. Other lazy
+    // variables are checked when their implementation info is computed.
+    if (VD->getDeclContext()->isLocalContext())
+      TypeChecker::diagnoseNoncopyableLazyVar(VD);
+
     TypeChecker::checkDeclAttributes(VD);
 
     auto DC = VD->getDeclContext();

@@ -529,6 +529,9 @@ void checkClosureAttributes(ClosureExpr *closure);
 void checkParameterList(ParameterList *params, DeclContext *owner);
 void checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD);
 
+/// Diagnose a 'lazy' variable whose type is not Copyable.
+void diagnoseNoncopyableLazyVar(VarDecl *var);
+
 void diagnoseDuplicateBoundVars(Pattern *pattern);
 
 void diagnoseDuplicateCaptureVars(CaptureListExpr *expr);
