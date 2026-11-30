@@ -9,8 +9,8 @@ func generic<T: Value>(_: T.Type) {
 }
 
 // What are the types of `fn2' and `fn3'?
-let fn2 = (any Cloneable).clone
-let fn3 = (any Cloneable & Equatable).clone
+let fn2 = (any Value).clone
+let fn3 = (any Value & Equatable).clone
 
 // Not allowed:
-let staticFn2 = (any Cloneable).staticFn
+let staticFn2 = (any Value).empty

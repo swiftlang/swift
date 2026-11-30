@@ -4,11 +4,11 @@
 
 \chapter{Declarations}\label{chap:decls}
 
-\lettrine{D}{eclarations} are the \IndexDefinition{declaration}building blocks of Swift programs. In \ChapRef{chap:compilation model}, we saw that the user's entire program is a \index{module declaration}\emph{module declaration} at the root of a hierarchy, with \index{file unit}\emph{file units} as immediate children. Now, we will see that a file unit holds a list of \IndexDefinition{top-level declaration}\emph{top-level declarations}, which correspond to the main divisions in a source file, and these declarations can have further declarations nested within them. We will investigate the different kinds of declarations into a taxonomy, as we did with types in \ChapRef{chap:types}. Then, we focus on the syntactic representations for declaring generic parameters and stating requirements, which are common to all generic declarations. Finally, we end the chapter with a discussion of functions, closures, and captured values.
+\lettrine{D}{eclarations} are the \IndexDefinition{declaration}building blocks of Swift programs. In \ChapRef{chap:compilation model}, we saw that the user's entire program is a \index{module declaration}\emph{module declaration} at the root of a hierarchy, with \index{file unit}\emph{file units} as immediate children. Now, we will see that a file unit holds a list of \IndexDefinition{top-level declaration}\emph{top-level declarations}, which correspond to the main divisions in a source file, and these declarations can have further declarations nested within them. We will organize the different kinds of declarations into a taxonomy, as we did with types in \ChapRef{chap:types}. Then, we focus on the syntactic representations for declaring generic parameters and stating requirements, which are common to all generic declarations. Finally, we end the chapter with a discussion of functions, closures, and captured values.
 
 We begin with two major divisions in the declaration taxonomy:
 \begin{enumerate}
-\item A \IndexDefinition{value declaration}\emph{value declaration} is a one that can be referenced by name from an \index{expression}expression; this includes variables, functions, and such. Every value declaration has an \IndexDefinition{interface type!value declaration}\emph{interface type}, which is the type we assign to an expression naming this declaration.
+\item A \IndexDefinition{value declaration}\emph{value declaration} is one that can be referenced by name from an \index{expression}expression; this includes variables, functions, and such. Every value declaration has an \IndexDefinition{interface type!value declaration}\emph{interface type}, which is the type we assign to an expression naming this declaration.
 \item A \IndexDefinition{type declaration}\emph{type declaration} is one that can be referenced by name from within a \index{type representation}type representation. This includes structs, type aliases, and so on. A type declaration declares a type, called the \IndexDefinition{declared interface type}\emph{declared interface type} of the type declaration.
 \end{enumerate}
 Not all declarations are value declarations. An \index{extension declaration}extension declaration adds members to an existing nominal type declaration, as we'll see in \ChapRef{chap:extensions}, but an extension does not itself have a name. A \IndexDefinition{top-level code declaration}\emph{top-level code declaration} holds the statements and expressions written at the top level of a source file, and again, it does not have a name, semantically.
@@ -50,8 +50,8 @@ class Polygon { static func callee1() {} }
 protocol Shape { static func callee2() }
 extension Shape { static func callee3() {} }
 
-struct Square: Polygon {
-  class Circle: Shape {
+struct Square: Shape {
+  class Circle: Polygon {
     static func caller() {
       ...  // unqualified lookup from here
     }
@@ -69,16 +69,16 @@ The body of \texttt{caller()} can reference \texttt{callee1()}, \texttt{callee2(
 \node (Circle) [class,anchor=mid] at (1,2) {\texttt{\vphantom{p}class Circle}};
 \node (Square) [class,anchor=mid] at (2,2) {\texttt{struct Square}};
 
-\node (Shape) [class,anchor=mid] at (1,1) {\texttt{\vphantom{p}class Shape}};
-\node (Polygon) [class,anchor=mid] at (2,1) {\texttt{protocol Polygon}};
+\node (Polygon) [class,anchor=mid] at (1,1) {\texttt{\vphantom{p}class Polygon}};
+\node (Shape) [class,anchor=mid] at (2,1) {\texttt{protocol Shape}};
 
-\node (extShape) [class,anchor=mid] at (2,0) {\texttt{extension Polygon}};
+\node (extShape) [class,anchor=mid] at (2,0) {\texttt{extension Shape}};
 
 \path [arrow] (caller) edge [above] node {\footnotesize{parent}} (Circle);
 \path [arrow] (Circle) edge [above] node {\footnotesize{parent}} (Square);
-\path [arrow] (Square) edge [right] node {\footnotesize{conforms to}} (Polygon);
-\path [arrow] (Circle) edge [right] node {\footnotesize{superclass}} (Shape);
-\draw [arrow] (Polygon) edge [right] node {\footnotesize{extension}} (extShape);
+\path [arrow] (Square) edge [right] node {\footnotesize{conforms to}} (Shape);
+\path [arrow] (Circle) edge [right] node {\footnotesize{superclass}} (Polygon);
+\draw [arrow] (Shape) edge [right] node {\footnotesize{extension}} (extShape);
 
 \end{tikzpicture}
 \end{center}
@@ -90,7 +90,7 @@ struct Universe {     // declared interface type: Universe
   struct Galaxy {}    // declared interface type: Universe.Galaxy
 
   func solarSystem() {
-    struct Planet()   // declared interface type: Planet
+    struct Planet {}  // declared interface type: Planet
   }
 }
 \end{Verbatim}
@@ -139,7 +139,7 @@ Various kinds of declarations can have a \IndexDefinition{generic parameter list
 \begin{Verbatim}
 struct Outer<T> {...}
 \end{Verbatim}
-Each comma-separated element in this list is a \IndexDefinition{generic parameter declaration}\emph{generic parameter declaration}; this is a type declaration that declares a generic parameter type. Generic parameter declarations are scoped to the entire \index{source range}source range of their parent declaration, the one with the generic parameter list. A declaration with a generic parameter list can be nested inside of another generic declaration; each inner generic declaration is effectively parameterized its own generic parameters, together with all generic parameters of its outer declarations. Thus, unqualified lookup will ``see'' all outer generic parameter declarations.
+Each comma-separated element in this list is a \IndexDefinition{generic parameter declaration}\emph{generic parameter declaration}; this is a type declaration that declares a generic parameter type. Generic parameter declarations are scoped to the entire \index{source range}source range of their parent declaration, the one with the generic parameter list. A declaration with a generic parameter list can be nested inside of another generic declaration; each inner generic declaration is effectively parameterized by its own generic parameters, together with all generic parameters of its outer declarations. Thus, unqualified lookup will ``see'' all outer generic parameter declarations.
 
 Any declaration kind that can have a generic parameter list is also a \index{declaration context}declaration context in our taxonomy, because it contains other declarations; namely, its generic parameter declarations. We say that a declaration context is a \IndexDefinition{generic context}\emph{generic context} if at least one parent context has a generic parameter list.
 
@@ -527,7 +527,7 @@ A partially-applied method reference, such as \texttt{universe.wormhole}, can al
 \end{Verbatim}
 The \index{unapplied function reference}unapplied form, \texttt{Universe.wormhole}, desugars into a closure returning a closure:
 \begin{Verbatim}
-{ mySelf in { x y in mySelf.wormhole(x: x, y: y) } }
+{ mySelf in { x, y in mySelf.wormhole(x: x, y: y) } }
 \end{Verbatim}
 This simplifies the SILGen implementation, because we only need to handle fully-applied method calls that pass all formal parameters and \texttt{self} at once.
 
@@ -783,12 +783,8 @@ struct S {
 
 \index{typed pattern}
 \index{tuple pattern}
-A funny quirk of the pattern grammar is that typed patterns and tuple patterns do not compose in the way one might think. If ``\texttt{let x:~Int}'' is a typed pattern declaring a variable \texttt{x} type with annotation \texttt{Int}, and ``\texttt{let (x, y)}'' is a tuple pattern declaring two variables \texttt{x} and \texttt{y}, we might expect ``\texttt{let~(x:~Int,~y:~String)}'' to declare two variables \texttt{x} and \texttt{y} with type annotations \texttt{Int} and \texttt{String} respectively; what actually happens is we get a tuple pattern declaring two variables named \texttt{Int} and \texttt{String} that binds a two-element tuple with \emph{labels} \texttt{x} and \texttt{y}:
-\begin{Verbatim}
-let (x: Int, y: String) = (x: 123, y: "hello")
-print(Int)  // huh? prints 123
-print(String)  // weird! prints "hello"
-\end{Verbatim}
+A funny quirk of the pattern grammar is that typed patterns and tuple patterns do not compose in the way one might think. If ``\texttt{let x:~Int}'' is a typed pattern declaring a variable \texttt{x} type with type annotation \texttt{Int}, and ``\texttt{let (x, y)}'' is a tuple pattern declaring two variables \texttt{x} and \texttt{y}, we might expect ``\texttt{let~(x:~Int,~y:~String)}'' to declare two variables \texttt{x} and \texttt{y} with type annotations \texttt{Int} and \texttt{String} respectively; what actually happens is we get a tuple pattern declaring two variables named \texttt{Int} and \texttt{String} that binds a two-element tuple with \emph{labels} \texttt{x} and \texttt{y}:
+\VerbInput{declarations/pattern_quirk.swift}
 
 \paragraph{Subscript declarations.} \IndexDefinition{subscript declaration}Subscripts are introduced with the \texttt{subscript} keyword. They can only appear as members of nominal types and extensions. The interface type of a subscript is a function type taking the index parameters and returning the storage type. The value interface type of a subscript is just the storage type. For historical reasons, the interface type of a subscript does not include the \tSelf\ clause, the way that method declarations do. Subscripts can either be instance or static members; static subscripts were introduced in \IndexSwift{5.1}Swift~5.1 \cite{se0254}.
 
@@ -886,7 +882,7 @@ However, just as with types, it can be more convenient to use the visitor patter
 \begin{Verbatim}
 class MyVisitor: public ASTVisitor<MyVisitor> {
 public:
-  void visitStructDecl(StructType *decl) {
+  void visitStructDecl(StructDecl *decl) {
     ...
   }
 };
@@ -1021,7 +1017,7 @@ Trailing \texttt{where} clauses are not preserved in serialized generic contexts
 A generic parameter list.
 \begin{itemize}
 \item \texttt{getParams()} returns an array of generic parameter declarations.
-\item \texttt{getOuterParameters()} returns the outer generic parameter list, linking multiple generic parameter lists for the same generic context. Only used for extensions of nested generic types (\SecRef{chap:extensions}).
+\item \texttt{getOuterParameters()} returns the outer generic parameter list, linking multiple generic parameter lists for the same generic context. Only used for extensions of nested generic types (\ChapRef{chap:extensions}).
 \end{itemize}
 
 \IndexSource{protocol Self type@protocol \tSelf\ type}
@@ -1098,7 +1094,7 @@ Request which can be evaluated to resolve a single requirement representation in
 \apiref{ProtocolDecl}{class}
 A protocol declaration.
 \begin{itemize}
-\item \texttt{getTrailingWhereClause()} returns this protocol \IndexSource{where clause@\texttt{where} clause!protocol declaration}\texttt{where} clause, or \texttt{nullptr}.
+\item \texttt{getTrailingWhereClause()} returns this protocol's \IndexSource{where clause@\texttt{where} clause!protocol declaration}\texttt{where} clause, or \texttt{nullptr}.
 \item \texttt{getAssociatedTypes()} returns an array of all associated type declarations in this protocol.
 \item \texttt{getPrimaryAssociatedTypes()} returns an array of all primary associated type declarations in this protocol.
 \item \texttt{getInherited()} returns this protocol's \IndexSource{inheritance clause!protocol declaration}inheritance clause.

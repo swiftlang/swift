@@ -97,7 +97,7 @@ Various command-line flags are provided to run the pipeline until a certain phas
 \item \IndexFlag{S}\texttt{-S} prints the \index{assembly language}assembly output by LLVM.
 \end{itemize}
 
-Each pipeline phase can emit \index{warning}warnings and \index{error}errors, collectively known as \IndexDefinition{diagnostic}\emph{diagnostics}. The parser attempts to recover from errors, so the presence of parse errors does not prevent Sema from attempting to type-check the parsed syntax tree. However, the parser or \index{Sema!diagnostics}Sema diagnose errors, compilation stops; we do not move on to \index{SILGen!diagnostics}SILGen. The same is true for each subsequent stage, so if SILGen, the \index{SIL optimizer!diagnostics}SIL optimizer, or \index{IRGen!diagnostics}IRGen diagnose an error, we do not proceed to the next stage.
+Each pipeline phase can emit \index{warning}warnings and \index{error}errors, collectively known as \IndexDefinition{diagnostic}\emph{diagnostics}. The parser attempts to recover from errors, so the presence of parse errors does not prevent Sema from attempting to type check the parsed syntax tree. However, if the parser or \index{Sema!diagnostics}Sema diagnose errors, compilation stops; we do not move on to \index{SILGen!diagnostics}SILGen. The same is true for each subsequent stage, so if SILGen, the \index{SIL optimizer!diagnostics}SIL optimizer, or \index{IRGen!diagnostics}IRGen diagnose an error, we do not proceed to the next stage.
 
 \index{TBD}
 \index{textual interface}
@@ -125,22 +125,18 @@ Unqualified lookup consults the source file's \index{tree}\IndexDefinition{scope
 
 Unqualified lookup first finds the innermost scope containing the source location, and proceeds to walk the scope tree up to the root, searching each parent node for bindings named by the given identifier. If the lookup reaches the root node, a \IndexDefinition{top-level lookup}\emph{top-level lookup} is performed next. This will look for top-level declarations named by the given identifier, first in all source files of the main module, followed by all imported modules.
 
-The \IndexFlag{dump-scope-maps}\texttt{-dump-scope-maps} frontend flag dumps the scope map for each source file in the main module. For example, with this program:
-\begin{Verbatim}
-func id<T>(_ t: T) -> T {
-  return t
-}
-\end{Verbatim}
-We get the scope map below:
+The \IndexFlag{dump-scope-maps}\texttt{-dump-scope-maps} frontend flag dumps the scope map for each source file in the main module. For example, consider this program:
+\VerbInput{compilation-model/scope_map.swift}
+Compiling it with \verb|-dump-scope-maps expanded| produces this output:
 \begin{Verbatim}[fontsize=\scriptsize,numbers=none]
-ASTSourceFileScope 0x14c131908, [1:1 - 5:1] 'id.swift'
-`-AbstractFunctionDeclScope 0x14c1392c0, [1:1 - 4:1] 'id(_:)'
-  `-GenericParamScope 0x14c139118, [1:1 - 4:1] param 0 'T'
-    |-ParameterListScope 0x14c139238, [1:11 - 1:18]
-    `-FunctionBodyScope 0x14c1392c0, [1:25 - 4:1]
-      `-BraceStmtScope 0x14c139510, [1:25 - 4:1]
-        `-PatternEntryDeclScope 0x14c139450, [2:7 - 4:1] entry 0 'x'
-          `-PatternEntryInitializerScope 0x14c139450, [2:11 - 2:11] entry 0 'x'
+ASTSourceFileScope 0x5f9f9ecdc7b0, [1:1 - 5:1] 'scope_map.swift'
+`-AbstractFunctionDeclScope 0x5f9f9edb4630, [1:1 - 4:1] 'id(_:)'
+  `-GenericParamScope 0x5f9f9ed4b918, [1:1 - 4:1] param 0 'T'
+    |-ParameterListScope 0x5f9f9edb45a8, [1:11 - 1:18]
+    `-FunctionBodyScope 0x5f9f9edb4630, [1:25 - 4:1]
+      `-BraceStmtScope 0x5f9f9edb48a8, [1:25 - 4:1]
+        `-PatternEntryDeclScope 0x5f9f9edb47e0, [2:7 - 4:1] entry 0 'x'
+          `-PatternEntryInitializerScope 0x5f9f9edb47e0, [2:11 - 2:11] entry 0 'x'
 \end{Verbatim}
 
 Unqualified lookup is an important part of type resolution (\SecRef{identtyperepr}).
@@ -337,7 +333,7 @@ $ swiftc cycle.swift -Xfrontend -debug-cycles
 \begin{Verbatim}
 $ mkdir /tmp/stats
 $ swiftc -stats-output-dir /tmp/stats -fine-grained-timers ...
-$ awk -f '/InterfaceTypeRequest.wall/ { x += $2 } END { print x }' \
+$ awk '/InterfaceTypeRequest.wall/ { x += $2 } END { print x }' \
     /tmp/stats/*.json
 \end{Verbatim}
 Another command-line flag is \IndexFlag{trace-stats-events}\texttt{-trace-stats-events}. It must be passed in conjunction with \texttt{-stats-output-dir}, and enables output of a trace file to the statistics directory. The trace file is a sequence of time-stamped events that mark the start and end of each request evaluation function, in CSV format. For more about these flags, see \cite{compileperf}.
@@ -412,7 +408,7 @@ struct Pumpkin {}
 To understand how request caching interacts with dependency recording, consider the program shown in \ListingRef{dependencyexample}. Suppose the driver decides to compile \emph{both} \texttt{a.swift} and \texttt{b.swift} in the same frontend job (in fact, the issue at hand can only appear in \index{batch mode}batch mode, when a frontend job has more than one primary file). First, the \Request{type-check primary file request} runs with the source file \texttt{a.swift}.
 \begin{enumerate}
 \item While type checking the body of \texttt{breakfast()}, the type checker evaluates the \Request{unqualified lookup request} to resolve the identifier ``\texttt{soup}.''
-\item This records the identifier ``\texttt{soup}'' in the require names list of each active request. There is one active request, the \Request{type-check primary file request} for \texttt{a.swift}.
+\item This records the identifier ``\texttt{soup}'' in the required names list of each active request. There is one active request, the \Request{type-check primary file request} for \texttt{a.swift}.
 \item The lookup finds the declaration of \texttt{soup()} in \texttt{c.swift}.
 \item The type checker evaluates the \Request{interface type request} with the declaration of \texttt{soup()}.
 \begin{enumerate}
@@ -431,10 +427,10 @@ Next, the \Request{type-check primary file request} runs with the source file \t
 \item The \Request{type-check primary file request} for \texttt{b.swift} completes. The required names list for this request contains two identifiers, ``\texttt{soup}'' and ``\texttt{Pumpkin}''; both are added to the required names list of the source file \texttt{b.swift}.
 \end{enumerate}
 
-The frontend job writes out the dependency files for \texttt{a.swift} and \texttt{b.swift} upon completion. Both source files require the names ``\texttt{soup}'' and ``\texttt{Pumpkin}.'' The dependency of \texttt{b.swift} on ``\texttt{Pumpkin}'' is correctly recorded because evaluating a request with a cached value replays the request's required names list in Step~2 above.
+The frontend job writes out the dependency files for \texttt{a.swift} and \texttt{b.swift} upon completion. Both source files require the names ``\texttt{soup}'' and ``\texttt{Pumpkin}.'' The dependency of \texttt{b.swift} on ``\texttt{Pumpkin}'' is correctly recorded, because in Step~5 above, evaluating a request with a cached value replays the request's required names list.
 \end{example}
 
-There's a bit more to the incremental build story than this; in particular, we haven't talked about the ``interface hash'' mechanism, meant to avoid rebuilding source files when changes are limited to comments, whitespace, or function bodies. We're already strayed far from the goal of describing Swift generics though, so the curious reader can refer to \cite{reqeval} and \cite{incremental} for details.
+There's a bit more to the incremental build story than this; in particular, we haven't talked about the ``interface hash'' mechanism, meant to avoid rebuilding source files when changes are limited to comments, whitespace, or function bodies. We've already strayed far from the goal of describing Swift generics though, so the curious reader can refer to \cite{reqeval} and \cite{incremental} for details.
 
 \section{The Module System}\label{module system}
 
@@ -446,7 +442,7 @@ The frontend represents a module by a \IndexDefinition{module declaration}\emph{
 
 \item \textbf{The builtin module}, which has exactly one file unit that contains types and intrinsics implemented by the compiler itself.
 \end{enumerate}
-The main module depends on other modules via the \texttt{import} keyword, which parses as an \IndexDefinition{import declaration}\emph{import declaration}. After parsing, one of the first stages in semantic analysis loads all modules imported the main module. The \IndexDefinition{standard library}standard library is defined in the \texttt{Swift} module, which is imported automatically unless the frontend was invoked with the \IndexFlag{parse-stdlib}\texttt{-parse-stdlib} flag, used when building the standard library itself. As for the builtin module, it is ordinarily not visible, but the \texttt{-parse-stdlib} flag also causes it to be implicitly imported (\SecRef{sec:special types}).
+The main module depends on other modules via the \texttt{import} keyword, which parses as an \IndexDefinition{import declaration}\emph{import declaration}. After parsing, one of the first stages in semantic analysis loads all modules imported by the main module. The \IndexDefinition{standard library}standard library is defined in the \texttt{Swift} module, which is imported automatically unless the frontend was invoked with the \IndexFlag{parse-stdlib}\texttt{-parse-stdlib} flag, used when building the standard library itself. As for the builtin module, it is ordinarily not visible, but the \texttt{-parse-stdlib} flag also causes it to be implicitly imported (\SecRef{sec:special types}).
 
 \paragraph{Serialized modules.} The \IndexFlag{emit-module}\texttt{-emit-module} flag instructs the compiler to generate a \index{binary module|see{serialized module}}\IndexDefinition{serialized module}serialized module. Serialized module files use the ``\texttt{.swiftmodule}'' file name extension. Serialized modules are stored in a binary format, closely tied to the specific version of the Swift compiler. (When building a shared library for distribution, it is better to publish a textual interface instead, as described at the end of this section.)
 
@@ -544,8 +540,8 @@ One of the template parameters to \texttt{SimpleRequest} is a value of this type
 \end{itemize}
 Another pair of flags define how this request interacts with the dependency tracking mechanism for incremental builds (\SecRef{incremental builds}). At most one of the below should be specified:
 \begin{itemize}
-\item \texttt{RequestFlags::DependencySource} marks this request as a \IndexSource{dependency source}dependency source. This is set if the request directly performs a name lookup.
-\item \texttt{RequestFlags::DependencySink} marks this request as a \IndexSource{dependency sink}dependency sink. This is set for top-level request associated with an entire source file.
+\item \texttt{RequestFlags::DependencySource} marks this request as a \IndexSource{dependency source}dependency source. This is set for top-level request associated with an entire source file.
+\item \texttt{RequestFlags::DependencySink} marks this request as a \IndexSource{dependency sink}dependency sink. This is set if the request directly performs a name lookup.
 \end{itemize}
 
 Due to expressivity limitations in C++, a bit of boilerplate is involved in the definition of a new request kind. For example, consider the \texttt{InterfaceTypeRequest}, which takes a \texttt{ValueDecl} as input and returns a \texttt{Type} as output:
@@ -635,7 +631,7 @@ Flags passed as part of an \texttt{UnqualifiedLookupDescriptor}.
 \item \texttt{UnqualifiedLookupFlags::TypeLookup}: if set, lookup ignores declarations other than type declarations. This is used in type resolution.
 \item \texttt{UnqualifiedLookupFlags::AllowProtocolMembers}: if set, lookup finds members of protocols and \IndexSource{protocol extension}protocol extensions. Generally should always be set, except to avoid request cycles in cases where it is known the result of the lookup cannot appear in a protocol or protocol extensions.
 \item \texttt{UnqualifiedLookupFlags::IgnoreAccessControl} if set, lookup ignores access control. Generally should never be set, except when recovering from errors in diagnostics.
-\item \texttt{UnqualifiedLookupFlags::IncludeOuterResults} if set, lookup stops after finding results in an innermost scope, or to always proceed to a top-level lookup.
+\item \texttt{UnqualifiedLookupFlags::IncludeOuterResults} if set, lookup does not stop after finding results in an innermost scope, and always proceeds to top-level lookup.
 \end{itemize}
 
 \apiref{DeclContext}{class}

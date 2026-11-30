@@ -6,7 +6,7 @@ protocol M {
 extension M {
   static func testBicyclicMonoid() {
     sameType(Self.B.A.A.B.A.self, Self.B.A.B.A.A.self)  // ok
-    sameType(Self.A.A.A.self, Self.B.B.B.self)          // error!
+    sameType(Self.B.A.A.self, Self.B.B.B.self)          // error!
   }
 }
 

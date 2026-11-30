@@ -16,13 +16,13 @@ extension BrewPub: Bar where T: Equatable {
 }
 
 extension BrewPub: Pub where T: Numeric {
-  typealias Beer = Float
+  typealias Beer = Float  // okay
   func pour() -> Float { return 1.0 }
 }
 
 func both<T: Bar & Pub>(_ t: T) -> (T.Beer, T.Beer) {
-  return (t.brew(), t.pour())
+  return (t.brew(), t.pour())  // distinct type witnesses!
 }
 
-let result = both(BrewPub<Int>())
+let result = both(BrewPub<Int>())  // this call should be rejected
 print(result)

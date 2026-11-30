@@ -33,7 +33,7 @@ In the syntax tree, an existential type wraps a \index{constraint type!existenti
 \begin{Verbatim}
 $ swiftc app.swift -enable-upcoming-feature ExistentialAny
 \end{Verbatim}
-Regardless of the keyword's presence, \index{type resolution!existential type}type resolution always wraps the resolved type in an existential type when the type appears in a position that denotes the type of a value, so neither the keyword nor the upcoming feature change semantics. On the other hand, it is an error to state \texttt{any} in a conformance requirement or similar. Finally, even when this upcoming feature enabled, the \texttt{any} keyword can be omitted if the constraint type is \Index{Any@\texttt{Any}!existential type}\texttt{Any} or \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject}, because ``\texttt{any~Any}'' or ``\texttt{any~AnyObject}'' look funny.
+Regardless of the keyword's presence, \index{type resolution!existential type}type resolution always wraps the resolved type in an existential type when the type appears in a position that denotes the type of a value, so neither the keyword nor the upcoming feature change semantics. On the other hand, it is an error to state \texttt{any} in a conformance requirement or similar. Finally, even with this upcoming feature enabled, the \texttt{any} keyword can be omitted if the constraint type is \Index{Any@\texttt{Any}!existential type}\texttt{Any} or \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject}, because ``\texttt{any~Any}'' or ``\texttt{any~AnyObject}'' look funny.
 
 \paragraph{More about protocol compositions.}
 We've already discussed the special \Index{Any@\texttt{Any}!existential type}\texttt{Any} type, which is modeled as an existential type whose constraint type is an empty protocol composition type. Now, let's discuss the somewhat mysterious \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} type. In addition to a list of member types, a protocol composition type has a flag indicating if \texttt{AnyObject} is part of the composition. Thus, the protocol composition \texttt{P \& AnyObject} has one member, the protocol type \texttt{P}, but also this flag is set. As for the declaration of \texttt{AnyObject} itself, this is just a type alias in the \index{standard library}standard library:
@@ -54,7 +54,7 @@ let c: AnyClass = Starfish.self
 
 A \index{protocol composition type}protocol composition type may contain any number of members. Type resolution enforces that at most one member is the \index{superclass bound}superclass bound. However, other members might themselves be protocol compositions, or \index{type alias type!protocol composition type}type alias types whose underlying type is a protocol composition. Thus, for canonical type equality to work, we must flatten this nested structure when we compute the \index{protocol composition type!canonical type}canonical type of a protocol composition type.
 
-This flattening process also re-orders the members so that the superclass bound comes first. We drop any protocol that is made redundant because some other protocol \index{inherited protocol!existential type}inherits from it (for example, the canonical type of \texttt{any Sequence \& Collection} becomes just \texttt{any~Sequence}). We sort the remaining protocols with the \index{protocol order}\AlgRef{linear protocol order}. Furthermore, if the flattened protocol composition contains both a superclass bound and \texttt{AnyObject}, the \texttt{AnyObject} is dropped, because it is redundant (for example, \texttt{any Equatable \& NSObject \& AnyObject} is just \texttt{any NSObject \& Equatable}).
+This flattening process also re-orders the members so that the superclass bound comes first. We drop any protocol that is made redundant because some other protocol \index{inherited protocol!existential type}inherits from it (for example, the canonical type of \texttt{any Sequence \& Collection} becomes just \texttt{any~Sequence}). We sort the remaining protocols with \index{protocol order}\AlgRef{linear protocol order}. Furthermore, if the flattened protocol composition contains both a superclass bound and \texttt{AnyObject}, the \texttt{AnyObject} is dropped, because it is redundant (for example, \texttt{any Equatable \& NSObject \& AnyObject} is just \texttt{any NSObject \& Equatable}).
 
 A quirk allows one to form a protocol composition type that includes both a class, and a protocol this class already conforms to. Consider this setup for example:
 \begin{Verbatim}
@@ -88,22 +88,22 @@ Then, \AnyX\ and \AnyY\ also share a common \emph{ancestor} under substitution, 
 \begin{algorithm}[Generalize existential type]\label{alg:generalize existential}
 Takes an existential type~\AnyX\ as input. Outputs a new existential type \texttt{any Y} together with a \index{generalization substitution map}substitution map $\Sigma$ such that $\AnyY \otimes \Sigma = \AnyX$.
 \begin{enumerate}
-\item Let $n := 0$.
+\item Let $\texttt{n} := 0$.
 \item Let $R$ be an empty list of \index{requirement!existential generalization}requirements.
 \item Let $S$ be an empty list of generic parameter/replacement type pairs.
 \item If \tX\ is a \index{protocol type!existential generalization}\textbf{protocol type}, go to Step~8.
 \item If \tX\ is a \index{parameterized protocol type!existential generalization}\textbf{parameterized protocol type}, perform the below steps on each generic argument \nA:
 \begin{enumerate}
-\item Replace \nA\ with \ttgp{0}{$n$} in \tX.
-\item Add the pair $\{\ttgp{0}{$n$},\, \nA\}$ to $S$.
-\item Set $n \leftarrow n + 1$.
+\item Replace \nA\ with the generic parameter type \ttgp{0}{n} in \tX.
+\item Add the pair $\{\ttgp{0}{n},\, \nA\}$ to $S$.
+\item Set $\texttt{n} \leftarrow \texttt{n} + 1$.
 \end{enumerate}
 Replace \tX\ with a new parameterized protocol type formed from the above.
 \item If \tX\ is a \index{class type!existential generalization}\textbf{class type}, perform the below steps on each generic argument \nA\ of \tX:
 \begin{enumerate}
-\item Replace \nA\ with \ttgp{0}{$n$} in \tX.
-\item Add the pair $\{\ttgp{0}{$n$},\, \nA\}$ to $S$.
-\item Set $n \leftarrow n + 1$.
+\item Replace \nA\ with the generic parameter type \ttgp{0}{n} in \tX.
+\item Add the pair $\{\ttgp{0}{n},\, \nA\}$ to $S$.
+\item Set $\texttt{n} \leftarrow \texttt{n} + 1$.
 \end{enumerate}
 Replace \tX\ with a new class type formed from the generalized argument types. Then, let $\Sigma$ be the \index{context substitution map!existential generalization}context substitution map of the new \tX. For each requirement in the \index{generic signature!existential generalization}generic signature of the declaration of \tX, apply $\Sigma$ to the requirement, and add the \index{substituted requirement!existential generalization}substituted requirement to $R$.
 \item If \tX\ is a \index{protocol composition type!existential generalization}\textbf{protocol composition type}, repeat Step 4, 5, or 6 on each member of \tX, and set \tX\ to a new composition formed from each generalized member.
@@ -111,7 +111,7 @@ Replace \tX\ with a new class type formed from the generalized argument types. T
 \item Otherwise, evaluate the \index{abstract generic signature request!existential type}\Request{abstract generic signature request} with parameters:
 \begin{enumerate}
 \item An empty parent generic signature.
-\item A list of generic parameter types $\{\rT,\,\ldots,\,\ttgp{0}{$(n - 1)$}\}$.
+\item A list of generic parameter types $\{\rT,\,\ldots,\,\ttgp{0}{$(\texttt{n} - 1)$}\}$.
 \item The list of requirements $R$.
 \end{enumerate}
 \item Build a substitution map $\Sigma$ for this \index{input generic signature!existential generalization}generic signature, with list of replacement types~$S$. Return the updated constraint type \tX\ and this substitution map $\Sigma$.
@@ -161,7 +161,7 @@ Takes an \index{existential type}existential type \AnyX\ as input. Outputs a qua
 \begin{enumerate}
 \item Apply \AlgRef{alg:generalize existential} to get a generalized existential type \AnyY\ and generalization substitution map~$\Sigma$, such that $\AnyY \otimes \Sigma = \AnyX$.
 \item Let $G$ be the input generic signature of $\Sigma$.
-\item Let \tSelf\ denote the generic parameter type \ttgp{$d$}{0}, where $d$ is one more than the maximum \index{depth!existential generic signature}depth of $G$. (So $d$ is 0 if $G$ is empty, or 1 otherwise.)
+\item Let \tSelf\ denote the generic parameter type \ttgp{d}{0}, where \texttt{d} is one more than the maximum \index{depth!existential generic signature}depth of $G$. (So $d$ is 0 if $G$ is empty, or 1 otherwise.)
 \item Evaluate the \index{abstract generic signature request!existential type}\Request{abstract generic signature request} with the following parameters:
 \begin{enumerate}
 \item A parent generic signature of $G$.
@@ -230,7 +230,7 @@ To do anything interesting with a value of existential type, the existential mus
 
 \item An existential value can be opened when passed as an argument to a function parameter of \index{generic parameter type!existential opening}generic parameter type that is subject to appropriate requirements.
 \end{enumerate}
-Both kinds of opening carry some restrictions, which we will discuss them in the next section. For now we just ignore them. We will look at the first kind of opening first.
+Both kinds of opening carry some restrictions, but we will defer discussion of these restrictions to the next section. We will look at the first kind of opening first.
 
 \begin{example}\label{ex:archetype self call}
 We'll use this simple protocol from the beginning of this chapter:
@@ -350,7 +350,7 @@ An \IndexDefinition{existential generic environment}existential generic environm
 \end{itemize}
 \end{definition}
 
-We build the generalized existential type and substitution map with \AlgRef{alg:generalize existential}. The unique identifier is a non-negative integer, which we obtain by incrementing a counter each time we construct a new existential generic environment. Finally, the generic signature for an existential generic environment is the existential generic signature, which we construct by applying of \AlgRef{alg:existential signature} to the constraint type.
+We build the generalized existential type and substitution map with \AlgRef{alg:generalize existential}. The unique identifier is a non-negative integer, which we obtain by incrementing a counter each time we construct a new existential generic environment. Finally, the generic signature for an existential generic environment is the existential generic signature, which we construct by applying \AlgRef{alg:existential signature} to the constraint type.
 
 \begin{definition}
 We use the notation \index{$\Et$!z@\igobble|seealso{existential archetype}}$\Et^n_\tY \otimes \Sigma$ to denote the \index{existential archetype!notation}existential archetype representing the \index{type parameter!existential archetype}type parameter \tT\ in the generic signature of the existential generic environment $(\AnyY,n,\Sigma)$.
@@ -600,7 +600,7 @@ The compiler makes use of two memory allocation arenas:
 \end{enumerate}
 Recall that the expression type checker allocates type variable types in the constraint solver arena (\SecRef{sec:special types}). An existential type formed by the expression type checker might contain \index{type variable type}type variables. On the other hand, generic signatures cannot contain type variables, because it would complicate the implementation and impact compile-time performance if the expression type checker had to repeatedly construct and tear down \index{requirement machine}requirement machines in the constraint solver arena.
 
-This is why when we construct the existential generic signature, where we generalize the existential type with \AlgRef{alg:generalize existential} first. The generalization process splits the existential type into ``two parts.'' By replacing every generic argument of a \index{class type!existential generalization}superclass bound or \index{parameterized protocol type!existential generalization}parameterized protocol type with a fresh generic parameter, type parameter, we essentially move any types containing type variables into the generalization substitution map, which can live in the solver arena, while the existential generic signature goes in the permanent arena.
+This is why when we construct the existential generic signature, we generalize the existential type with \AlgRef{alg:generalize existential} first. The generalization process splits the existential type into ``two parts.'' By replacing every generic argument of a \index{class type!existential generalization}superclass bound or \index{parameterized protocol type!existential generalization}parameterized protocol type with a fresh generic parameter, we essentially move any types containing type variables into the generalization substitution map, which can live in the solver arena, while the existential generic signature goes in the permanent arena.
 
 \section{Existential Erasure}\label{sec:existential erasure}
 
@@ -703,15 +703,15 @@ In the real implementation, we actually check if the reference is valid before w
 \begin{example}
 Consider this protocol, together with a function which accesses various members of the protocol on a value of existential type:
 \VerbInput{existential-types/members.swift}
-Let's take a look at each statement in \texttt{memberRef()}:
+Let's take a look at each statement in \texttt{memberRefExample()}:
 \begin{enumerate}
 \item The interface type of \texttt{draw()}, \texttt{(Self) -> () -> ()}, does not have any further occurrences of \tSelf\ apart from the \texttt{self} parameter itself. Both the opened type and erased type are the function type \texttt{() -> ()}, so the reference is valid.
 
 \item The interface type of \texttt{model} is the dependent member type \texttt{Self.Model}. The opened type is \texttt{$\Exist{\rT.Model}^1_\texttt{Widget}$}, and the erased type is \texttt{any Equatable}. The former is a subtype of the latter, so the reference is valid.
 
-\item The interface type of \texttt{children} is the array type \texttt{Array<Self>}. The opened type is \texttt{Array<$\Et^2_\texttt{Widget}$>}, and the erased type is \texttt{Array<any Widget>}. We will see shortly that \texttt{Array<T>} is a subtype of \texttt{Array<U>} whenever \texttt{T} is a subtype of \texttt{U}, so in fact this reference is also valid.
+\item The interface type of \texttt{friends} is the array type \texttt{Array<Self>}. The opened type is \texttt{Array<$\Et^2_\texttt{Widget}$>}, and the erased type is \texttt{Array<any Widget>}. We will see shortly that \texttt{Array<T>} is a subtype of \texttt{Array<U>} whenever \texttt{T} is a subtype of \texttt{U}, so in fact this reference is also valid.
 
-\item The interface type of \texttt{wrapInBox()}, after removing the outer \tSelf\ application, is \texttt{() -> Box<Self>}. The opened type is \texttt{Box<$\Et^4_\texttt{Widget}$>}, and the erased type is \texttt{Box<any Equatable>}.
+\item The interface type of \texttt{wrapInBox()}, after removing the outer \tSelf\ application, is \texttt{() -> Box<Self>}. The opened type is \texttt{Box<$\Et^3_\texttt{Widget}$>}, and the erased type is \texttt{Box<any Equatable>}.
 
 This time, the opened type is not a subtype of the erased type, because user-defined \index{generic nominal type!variance}generic nominal types are \index{variance}\emph{invariant} with respect to their generic argument types in Swift. The call is rejected, and we \index{diagnostic!existential opening}diagnose an error to explain that the \texttt{wrapInBox()} method cannot be used on a value of existential type.
 \end{enumerate}
@@ -820,7 +820,7 @@ Let's look at the unapplied references to the \texttt{clone()} instance method f
 On the other hand, the type of ``\texttt{fn2}'' does not contain any type parameters, because they have all been erased to existentials:
 \begin{quote}
 \begin{verbatim}
-(any Value) -> () -> any Clonable
+(any Value) -> () -> any Value
 \end{verbatim}
 \end{quote}
 The type of ``\texttt{fn3}'' is similar, but it contains a more constrained existential type:
@@ -928,9 +928,9 @@ Finally, there are a handful of ``exceptional'' conversion rules which are only 
 \item Various pointer types also convert to other pointer types:
 \begin{itemize}
 \item \verb|UnsafeMutablePointer<T>| converts to \verb|UnsafePointer<T>|.
-\item \verb|UnsafeMutablePointer<T>| converts to \verb|UnsafeRawMutablePointer|.
+\item \verb|UnsafeMutablePointer<T>| converts to \verb|UnsafeMutableRawPointer|.
 \item \verb|UnsafePointer<T>| converts to \verb|UnsafeRawPointer|.
-\item \verb|UnsafeRawMutablePointer| converts to \verb|UnsafeRawPointer|.
+\item \verb|UnsafeMutableRawPointer| converts to \verb|UnsafeRawPointer|.
 \end{itemize}
 \end{itemize}
 Details about pointer conversions can be found in~\cite{unsafepointer}.
@@ -1108,7 +1108,7 @@ Some of the limiting cases are interesting:
 \paragraph{Metatype identity.}
 The \index{standard library}standard library provides an overload of \texttt{==} that takes two \texttt{Any.Type} values, so one can compare two \index{metatype!equality}metatypes for equality. This is implemented as a pointer equality check on runtime type metadata. Thus, if two types are canonically equal at compile time, they must be represented by the same metadata structure at run time. Thus, we must ensure that existential type metadata is properly uniqued.
 
-Prior the introduction of parameterized protocol types, the metadata for an existential type had a simple structure, consisting of a list of protocols, type metadata for the superclass bound if there is one, and a flag to indicate the presence of an \texttt{AnyObject} flag. This scheme completely described all possible existential types at the time, but it was not extensible at all. With \IndexSwift{5.7}Swift~5.7, came a new flavor of existential type, called \IndexDefinition{extended existential metadata}\emph{extended existential metadata}. To accommodate parameterized protocol types and any future extensions to the model, extended existential metadata encodes the \index{existential generic signature!runtime metadata}existential generic signature and a \index{generalization substitution map!runtime metadata}substitution map.
+Prior to the introduction of parameterized protocol types, the metadata for an existential type had a simple structure, consisting of a list of protocols, type metadata for the superclass bound if there is one, and a flag to indicate the presence of an \texttt{AnyObject} flag. This scheme completely described all possible existential types at the time, but it was not extensible at all. With \IndexSwift{5.7}Swift~5.7, came a new flavor of existential type, called \IndexDefinition{extended existential metadata}\emph{extended existential metadata}. To accommodate parameterized protocol types and any future extensions to the model, extended existential metadata encodes the \index{existential generic signature!runtime metadata}existential generic signature and a \index{generalization substitution map!runtime metadata}substitution map.
 
 Recall that \AlgRef{alg:existential signature} for building the existential generic signature begins by ``generalizing'' the existential type with \AlgRef{alg:generalize existential}. The initial motivation for this construction was the need to separate any type variable types that appear in the existential type from the generic signature, because of how memory is managed by the compiler. Arguably this is an artificial design constraint, because one can imagine a compiler that works differently.
 
@@ -1121,8 +1121,8 @@ At compile time, we have two different existential types above,
 Let's pretend that we're generating the code to construct the extended existential metadata for each existential type in \texttt{generic1()} and \texttt{generic2()}, but we skip the generalization step, and instead build the existential generic signature from the original existential type, together with the parent generic signature of its context. We would get two distinct generic signatures, say $G_1$ and $G_2$:
 \begin{quote}
 \begin{verbatim}
-<τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.A, τ_1_0:~P, τ_1_0.B == Bool>
-<τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.B, τ_1_0:~P, τ_1_0.A == Int>
+<τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.A, τ_1_0: P, τ_1_0.B == Bool>
+<τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.B, τ_1_0: P, τ_1_0.A == Int>
 \end{verbatim}
 \end{quote}
 Now, \texttt{generic1()} is called with the substitution map $\Sigma_1$, and \texttt{generic2()} with $\Sigma_2$:
@@ -1140,13 +1140,13 @@ Of course, that is not what happens in reality. Instead, both existential types 
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_0_1, τ_1_0 where τ_0_0 == τ_1_0.A,
-                           τ_0_1 == τ_1_0.B, τ_1_0: P>}
+                           τ_0_1 == τ_1_0.B, τ_1_0: P>
 \end{verbatim}
 \end{quote}
 They only differ in their generalization substitution maps:
 \begin{gather*}
-\Sigma_1' := \SubstMap{\SubstType{\rU}{Bool}} \qquad
-\Sigma_2' := \SubstMap{\SubstType{\rT}{Int}}
+\Sigma_1' := \SubstMap{\SubstType{\rT}{\rT},\,\SubstType{\rU}{Bool}} \\
+\Sigma_2' := \SubstMap{\SubstType{\rT}{Int},\,\SubstType{\rU}{\rT}}
 \end{gather*}
 Both function calls thus instantiate the same extended existential metadata, and the print statement outputs ``\texttt{true},'' because:
 \[
@@ -1248,21 +1248,21 @@ let t = G<any Initable>.makeT()  // what does this do?
 \end{Verbatim}
 The constructor call ``\texttt{T()}'' inside \texttt{makeT()} becomes unsound if \tT\ could be substituted with the existential type \texttt{any Initable}. Thus, \texttt{G<any~Initable>} cannot be a well-formed type, and more generally, \texttt{any~Initable} cannot conform to \texttt{Initable}. We can also rule out self conformance for protocols with associated types, for similar reasons.
 
-\paragraph{Marker protocols.} A \index{marker protocol!existential conformance}\verb|@_marker| protocol cannot have members at all, so the semantic problems outlined above are ruled out. Furthermore, a marker protocol imposes no constraints on the layout of a conforming type, so in fact an existential type conforms to every marker protocol that it is a subtype of. For example, the \IndexProto{Sendable}\texttt{Sendable} protocol is a marker protocol~\cite{se0302}, and in fact marker protocols were devised for this purpose. Thus, not only does \texttt{any Sendable} conform to \texttt{Sendable}, but more generally, existentials that involves protocols inheriting from \texttt{Sendable},  well as protocol compositions that contain \texttt{Sendable}, also conform to \texttt{Sendable}:
+\paragraph{Marker protocols.} A \index{marker protocol!existential conformance}\verb|@_marker| protocol cannot have members at all, so the semantic problems outlined above are ruled out. Furthermore, a marker protocol imposes no constraints on the layout of a conforming type, so in fact an existential type conforms to every marker protocol that it is a subtype of. For example, the \IndexProto{Sendable}\texttt{Sendable} protocol is a marker protocol~\cite{se0302}, and in fact marker protocols were devised for this purpose. Thus, not only does \texttt{any Sendable} conform to \texttt{Sendable}, but more generally, existentials that involve protocols inheriting from \texttt{Sendable}, as well as protocol compositions that contain \texttt{Sendable}, also conform to \texttt{Sendable}:
 \VerbInput{existential-types/self_conformance_marker.swift}
 
-\paragraph{Objective-C protocols.} An \verb|@objc| protocol requires that its conforming types satisfy the \texttt{AnyObject} layout constraint. However, \verb|@objc| existentials also satisfy the \texttt{AnyObject} layout constraint, because they are the special case of class existentials with no witness tables. So, as long as an Objective-C protocol \tP\ does not declare any constructors or static methods, the existential type \AnyP\ will in fact conform to \tP. However, unlike the marker protocol case, a protocol composition that involves protocols with witness tables cannot conform to an \verb|@objc| protocol, because a existential type with witness tables no longer satisfies the \texttt{AnyObject} layout constraint:
+\paragraph{Objective-C protocols.} An \verb|@objc| protocol requires that its conforming types satisfy the \texttt{AnyObject} layout constraint. However, \verb|@objc| existentials also satisfy the \texttt{AnyObject} layout constraint, because they are the special case of class existentials with no witness tables. So, as long as an Objective-C protocol \tP\ does not declare any constructors or static methods, the existential type \AnyP\ will in fact conform to \tP. However, unlike the marker protocol case, a protocol composition that involves protocols with witness tables cannot conform to an \verb|@objc| protocol, because an existential type with witness tables no longer satisfies the \texttt{AnyObject} layout constraint:
 \VerbInput{existential-types/self_conformance_objc.swift}
 
 \paragraph{The Error protocol.} Recall that the \Index{Error protocol@\texttt{Error} protocol!existential conformance}\texttt{any~Error} existential is special-cased by the compiler to make it look like a single pointer to an instance of the Objective-C \texttt{NSError} class. In particular, it also satisfies the \texttt{AnyObject} layout constraint. The \texttt{Error} protocol does have a couple of requirements, but no constructors or static methods. The requirements that it does have are dispatched through a \index{witness table}witness table, but this witness table is stored inside the heap allocation that holds the concrete value.
 
 Suppose we write a function that receives an array whose elements are of a generic parameter type, constrained to \texttt{Error}:
 \VerbInput{existential-types/self_conformance_error.swift}
-We loop over all errors in this array, and print their \verb|_domain|, which is a property declared in the \texttt{Error} protocol. Our function expects to receive a witness table for the $\ConfReq{\rT}{Error}$ conformance. If we call our function with a homogeneous array of errors of some concrete type, we pass in a witness table for this concrete conformance. However, since \texttt{any~Error} conforms \texttt{Error}, we can also invoke our function with an array of \texttt{any Error}, whose elements might have \emph{different} concrete types. What witness table does the caller provide when the replacement type for~\texttt{E} is \texttt{any Error}?
+We loop over all errors in this array, and print their \verb|_domain|, which is a property declared in the \texttt{Error} protocol. Our function expects to receive a witness table for the $\ConfReq{\rT}{Error}$ conformance. If we call our function with a homogeneous array of errors of some concrete type, we pass in a witness table for this concrete conformance. However, since \texttt{any~Error} conforms to \texttt{Error}, we can also invoke our function with an array of \texttt{any Error}, whose elements might have \emph{different} concrete types. What witness table does the caller provide when the replacement type for~\texttt{E} is \texttt{any Error}?
 
 The answer is that the compiler emits a special \index{witness table!existential conformance}\emph{self conformance witness table} for $\ConfReq{any Error}{Error}$ \index{existential conformance}existential conformance when compiling the \index{standard library}standard library, as a hard-coded special case in \index{SILGen}SILGen. This witness table fulfills the requirements of the \texttt{Error} protocol via \index{double dispatch}\emph{double dispatch}: the implementation of each requirement first loads the ``real'' witness table for the concrete \texttt{Error} conformance stored within the \texttt{self} argument, and then dispatches to the same requirement in the concrete witness table.
 
-\paragraph{What about other protocols?} In theory, we could allow any existential with the \textsf{opaque} representation to conform to any protocol it is a subtype of, as long as that protocol not declare any associated types, constructors, or static members. We would accomplish this like in the \texttt{Error} case, by emitting a self conformance witness table. Doing this for all eligible protocols would increase code size though, so at the very least, this would need to be opt-in rather than the default.
+\paragraph{What about other protocols?} In theory, we could allow any existential with the \textsf{opaque} representation to conform to any protocol it is a subtype of, as long as that protocol does not declare any associated types, constructors, or static members. We would accomplish this like in the \texttt{Error} case, by emitting a self conformance witness table. Doing this for all eligible protocols would increase code size though, so at the very least, this would need to be opt-in rather than the default.
 
 For \textsf{class} existentials, the details get murkier. A class existential with a witness table cannot itself satisfy the \texttt{AnyObject} layout constraint that it imposes on its conforming types, so to pass off such an existential as an \texttt{AnyObject}-constrained value, we would either need to drop the witness table and then somehow recover it from the value, or introduce an additional layer of indirection where the reference to the value is packaged up with any witness tables in a second heap-allocated box.
 
@@ -1309,7 +1309,7 @@ Subclass of \texttt{TypeBase} representing an \IndexSource{existential metatype}
 \apiref{ProtocolType}{class}
 A \IndexSource{protocol type}protocol type.
 \begin{enumerate}
-\item \texttt{getDecl()} returns this type's the \texttt{ProtocolDecl *}.
+\item \texttt{getDecl()} returns this type's \texttt{ProtocolDecl *}.
 \end{enumerate}
 
 \apiref{ProtocolCompositionType}{class}
@@ -1346,7 +1346,7 @@ See also \SecRef{src:compilation model}.
 \item \texttt{getAnyExistentialType()} Returns the \IndexSource{Any@\texttt{Any}}\texttt{Any} existential type.
 \item \texttt{getAnyObjectExistentialType()} Returns the \IndexSource{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} existential type.
 \item \texttt{getAnyObjectType()} Returns the \texttt{AnyObject} constraint type.
-\item \texttt{getOpenedExistentialSignature()} builds an \IndexSource{existential generic signature}existential generic signature for the given constraint type. This is \AlgRef{alg:generalize existential}.
+\item \texttt{getOpenedExistentialSignature()} builds an \IndexSource{existential generic signature}existential generic signature for the given constraint type. This is \AlgRef{alg:existential signature}.
 \end{itemize}
 
 \apiref{OpenedExistentialSignature}{struct}
@@ -1396,7 +1396,7 @@ See also \SecRef{src:archetypes}.
 Subclass of \texttt{ArchetypeType} representing an \IndexSource{existential archetype}existential archetype.
 \begin{itemize}
 \item \texttt{getGenericEnvironment()} returns this archetype's generic environment, which will always be an existential generic environment in the case of an existential archetype.
-\item \texttt{get()} creates a new existential archetype to represent the \IndexSource{existential Self type@existential \tSelf\ type} in a new existential generic environment with the given existential type, and a fresh unique identifier. To get an existential archetype from an existing existential generic environment, use \texttt{mapTypeIntoEnvironment()} on that environment instead.
+\item \texttt{get()} creates a new existential generic environment with a fresh unique identifier for the given existential type, and returns the existential archetype that represents the \IndexSource{existential Self type@existential \tSelf\ type}\tSelf\ in this environment. To get the existential archetype for \tSelf\ from an existing existential generic environment, use \texttt{mapTypeIntoEnvironment()} on that environment instead.
 \item \texttt{getAny()} is like \texttt{get()}, but also handles the case where the given constraint type is wrapped in any number of levels of \IndexSource{existential metatype}\texttt{ExistentialMetatypeType}, by unwrapping each existential metatype, forming an existential archetype, and wrapping the result with a (concrete) \texttt{MetatypeType}.
 \end{itemize}
 
@@ -1410,8 +1410,11 @@ Key source files:
 
 The actual implementation of existential opening and erasure is slightly more involved than the idealized description in \SecRef{sec:opening existentials} and \SecRef{sec:existential erasure}. The main difference is that instead of opening an existential and then checking if the opened function type is a subtype of the erased function type, we attempt to evaluate if opening can take place before we open the existential.
 
+\apiref{swift::findGenericParameterReferences()}{function}
+Finds all references to the given generic parameter type in the interface type of a value declaration. Also takes a parameter index to skip, which is the case when opening an arbitrary existential argument in a call to a generic function.
+
 \apiref{swift::findExistentialSelfReferences()}{function}
-Wrapper around the above that performs this check with the \IndexSource{protocol Self type@protocol \tSelf\ type}protocol \tSelf\ type. This is also used from protocol conformance checking, to enforce some restrictions on the appearance of the protocol \tSelf\ type in the value requirements of a protocol conformed to by a class.
+Wrapper around the above that performs this check with the \IndexSource{protocol Self type@protocol \tSelf\ type}protocol \tSelf\ type. This entry point is used from protocol conformance checking, to enforce some restrictions on the appearance of the protocol \tSelf\ type in the value requirements of a protocol conformed to by a class.
 
 \apiref{GenericParameterReferenceInfo}{struct}
 Return type of the two functions above.
@@ -1426,7 +1429,7 @@ An enum class representing \IndexSource{variance}variance. The three values are
 \texttt{TypePosition::Covariant}, \texttt{TypePosition::Contravariant}, and \texttt{TypePosition::Invariant}.
 
 \apiref{swift::isMemberAvailableOnExistential()}{function}
-As its name suggests, this makes use of \texttt{findGenericParameterReferences()} to evaluate if the given \IndexSource{value declaration!existential opening}value declaration is available as a member of an existential, by evaluating the positions where the protocol \tSelf\ type appears in the declaration's interface type. The declaration must be a member of a protocol or protocol extension.
+As its name suggests, this makes use of \texttt{findGenericParameterReferences()} to evaluate if the given \IndexSource{value declaration!existential opening}value declaration is available as a member of an existential, by evaluating the positions where the protocol \tSelf\ type appears in the declaration's interface type. The declaration must be a member of a protocol or protocol extension. This implements the check to decide if a member can be accessed on an existential, described in \AlgRef{alg:check existential member}.
 
 \apiref{swift::canOpenExistentialCallArgument()}{function}
 Similar to the above, but for the second kind of existential opening, where we open an existential argument passed in to a parameter of arbitrary \IndexSource{generic parameter type!existential opening}generic parameter type.
@@ -1451,7 +1454,7 @@ This is the return type of \IndexSource{existential layout}\texttt{TypeBase::get
 \item \texttt{getKind()} returns an element of the \texttt{ExistentialLayout::Kind} enum, which is one of \texttt{Class}, \texttt{Error}, or \texttt{Opaque}, corresponding to one of the representations described in \SecRef{sec:existential representation}.
 \item \texttt{requiresClass()} returns whether this existential type requires the stored concrete type to be a class, that is, whether it uses class representation.
 \item \texttt{getSuperclass()} returns the existential's superclass bound, either one explicitly stated as part of a protocol composition, or declared on a protocol.
-\item \texttt{getProtocols()} returns the existential's protocol conformances. The protocols in this array are minimized with respect to protocol inheritance, and sorted in canonical protocol order (\DefRef{linear protocol order}).
+\item \texttt{getProtocols()} returns the existential's protocol conformances. The protocols in this array are minimized with respect to protocol inheritance, and sorted in canonical protocol order (\AlgRef{linear protocol order}).
 \item \texttt{getLayoutConstraint()} returns the existential's layout constraint, if there is one. This is the \texttt{AnyObject} layout constraint if the existential can store any Swift or \index{Objective-C}Objective-C class instance. If the superclass bound is further known to be a Swift-native class, this is the stricter \verb|_NativeClass| layout constraint.
 \end{itemize}
 The same information can be recovered by asking questions about the existential \tSelf\ type in the existential generic signature (\SecRef{sec:queries}), or by asking for the local requirements of an existential archetype (\SecRef{sec:local requirements}).
@@ -1498,6 +1501,6 @@ Subclass of \texttt{RootProtocolConformance} that represents an \IndexSource{exi
 Checks if an \IndexSource{global conformance lookup!existential conformance}existential type conforms to a protocol, handling each of the special cases where this can occur.
 
 \apiref{SILGenModule}{class}
-The \texttt{emitSelfConformanceWitnessTable()} method emits an \IndexSource{existential conformance}self conformance \IndexSource{witness table!existential conformance}witness table. At present, this only kicks in for the \texttt{Error} protocol.
+The \texttt{emitSelfConformanceWitnessTable()} method emits a \IndexSource{existential conformance}self conformance \IndexSource{witness table!existential conformance}witness table. At present, this only kicks in for the \IndexSource{Error protocol@\texttt{Error} protocol}\texttt{Error} protocol.
 
 \end{document}

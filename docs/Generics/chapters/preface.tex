@@ -44,7 +44,7 @@ The next three chapters focus on the \emph{semantic objects} of Swift generics:
 \item \ChapRef{chap:existential types} describes \emph{existential types}, which provide another kind of abstraction for situations where the concrete type stored within a value can vary dynamically. As with opaque result types, existential types are implemented by re-assembling the same fundamental abstractions of the generics system in a new way.
 \end{itemize}
 
-\PartRef{part:rqm} is devoted to the Requirement Machine, a \emph{decision procedure} for the derived requirements of \ChapRef{chap:generic signatures} and requirement minimization of \ChapRef{chap:building generic signatures}. The main result is that, once recursive conformances are permitted, generic signature queries and requirement minimization become questions about \emph{finitely-presented monoids}:
+\PartRef{part:rqm} is devoted to the Requirement Machine, a \emph{decision procedure} for the generic signature queries from \ChapRef{chap:generic signatures} and requirement minimization from \ChapRef{chap:building generic signatures}. The main result is that, once recursive conformances are permitted, generic signature queries and requirement minimization become questions about \emph{finitely-presented monoids}:
 \begin{itemize}
 \item \ChapRef{chap:basic operation} gives a high level overview of how both generic signature queries and requirement minimization recursively build a \emph{requirement machine} for a generic signature from the requirement machines of its \emph{protocol components}.
 
@@ -56,14 +56,11 @@ The next three chapters focus on the \emph{semantic objects} of Swift generics:
 
 \item \ChapRef{chap:property map} describes the construction of a \emph{property map} from a finite complete rewriting system. The property map can answer certain more complex generic signature queries, and also plays a part in the implementation of concrete same-type and superclass requirements.
 
-\ifWIP
-
-\item \ChapRef{chap:minimization} presents an extension of the Knuth-Bendix algorithm which records identities among rewrite rules. This is the basis of the requirement minimization algorithm, which is the final step in the construction of a generic signature for a declaration written in source.
-
-\fi
+\item \ChapRef{chap:minimization} describes how the rewrite loops recorded by \emph{proof-logging} Knuth-Bendix completion are used to implement requirement minimization, which is the final step when constructing a generic signature. Also covers a couple of hacks for backward compatibility with the previous Swift generics implementation.
 
 \end{itemize}
 
+\paragraph{C++.}
 The Swift compiler is written in \index{C++}C++. To avoid incidental complexity, concepts are described without direct reference to the source code. Instead, most chapters end with a \textbf{Source Code Reference} section, structured like an API reference. You can skip this material if you're only interested in the theory. No knowledge of C++ is assumed outside of these sections.
 
 \paragraph{Math.}
@@ -74,7 +71,7 @@ To grasp the mathematical asides, it helps to have some experience working with 
 \item Partial and linear orders (\SecRef{reduced types}, \SecRef{sec:normal form algorithm}, \SecRef{sec:rqm terms}).
 \item Category theory (\SecRef{sec:composition}).
 \item Boolean satisfiability (\SecRef{associated type inference}).
-\item Directed graphs (\SecRef{type parameter graph}, \SecRef{finding conformance paths}, \SecRef{recursive conformances}, \SecRef{protocol component}).
+\item Directed graphs (\SecRef{type parameter graph}, \SecRef{finding conformance paths}, \SecRef{sec:recursive conformances}, \SecRef{protocol component}).
 \item Proof by induction (\SecRef{generic signature validity}).
 \item Computability theory (\SecRef{sec:halting problem}, \SecRef{sec:word problem}).
 \item Finitely-presented monoids (\ChapRef{chap:monoids}, \ChapRef{chap:completion}).
@@ -92,8 +89,6 @@ This book focuses mostly on type checking, so it does not say much about the run
 \end{itemize}
 
 While there is some discussion of \index{expression type checker}type checking \emph{expressions} throughout, I don't say much about the constraint solver at the heart of the expression type checker, which is a rather involved topic. However, \SecRef{associated type inference} explains the connection between associated type inference and overload resolution by demonstrating that overload resolution is NP-hard, and \SecRef{sec:existential erasure} summarizes the expression type checker's subtyping rules.
-
-\pagebreak
 
 Finally, to guarantee that I could complete this book in finite time, I decided not to discuss any generics features that were introduced after I began working on the book:
 \begin{itemize}

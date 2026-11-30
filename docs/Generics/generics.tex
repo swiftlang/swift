@@ -241,13 +241,6 @@
 % Zero-tolerance policy for overfull hboxes.
 \overfullrule=10pt
 
-% Comment this out and uncomment the next line to see the work-in-progress sections.
-\newcommand{\ifWIP}{\iffalse}
-%\newcommand{\ifWIP}{\iftrue}
-
-% By default KOMA-script lays out footnotes so that the second line is offset by the width of an opening quotation mark. This looks ugly if your footnote text is not actually a quotation, because the second line is indented too far relative to the first line.
-\deffootnote[1em]{1em}{1em}{\textsuperscript{\thefootnotemark}}
-
 % Bibliography backreferences pages with citations
 \renewcommand*{\backrefalt}[4]{%
        \ifcase #1 %
@@ -284,6 +277,7 @@
 \newcommand{\tSequence}{\texttt{Sequence}}
 \newcommand{\tIterator}{\texttt{IteratorProtocol}}
 \newcommand{\tInt}{\texttt{Int}}
+\newcommand{\tM}{\texttt{M}}
 \newcommand{\tN}{\texttt{N}}
 \newcommand{\tO}{\texttt{O}}
 
@@ -302,6 +296,7 @@
 
 % Protocol generic signature
 \newcommand{\GP}{G_\tP}
+\newcommand{\GM}{G_\tM}
 \newcommand{\GN}{G_\tN}
 
 %%%
@@ -526,6 +521,10 @@
 \newcommand{\aPB}{\assocsym{P}{B}}
 \newcommand{\aPC}{\assocsym{P}{C}}
 \newcommand{\aPD}{\assocsym{P}{D}}
+
+\newcommand{\aMA}{\assocsym{M}{A}}
+\newcommand{\aMB}{\assocsym{M}{B}}
+\newcommand{\aMC}{\assocsym{M}{C}}
 
 \newcommand{\aNA}{\assocsym{N}{A}}
 \newcommand{\aOA}{\assocsym{O}{A}}
