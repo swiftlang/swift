@@ -3,7 +3,7 @@
 > [!NOTE]
 > This is in reverse chronological order, so newer entries are added to the top.
 
-## Swift (next)
+## Swift 6.5
 
 * [SE-0564][]:
   A new form of `withContinuation` that accepts an `async` body and passes two halves of a
