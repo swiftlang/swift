@@ -93,6 +93,9 @@ TEST(DriverToolArgs, RejectsInvalidXFrontendArgs) {
       {"-Xfrontend", "foo.swift"},
       // Unknown flag passed via -Xfrontend.
       {"-Xfrontend", "-unknown-frontend-option-xyz"},
+      // Excluded tool-owned options passed via -Xfrontend.
+      {"-Xfrontend", "-module-name", "-Xfrontend", "Foo"},
+      {"-Xfrontend", "-help"},
   };
 
   for (const auto &Case : InvalidCases) {
@@ -110,6 +113,30 @@ TEST(DriverToolArgs, RejectsInvalidXFrontendArgs) {
     EXPECT_TRUE(Diags.hadAnyError())
         << "Expected diagnostic for " << Case.back();
   }
+}
+
+TEST(DriverToolArgs, RejectsExcludedOutputPassedViaXFrontend) {
+  std::unique_ptr<llvm::opt::OptTable> Table = createSwiftOptTable();
+  auto FS = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+  const llvm::opt::OptSpecifier Excluded[] = {OPT_help, OPT_module_name, OPT_o};
+
+  // -o is owned by swift-synthesize-interface, so it must be rejected when
+  // forwarded via -Xfrontend rather than reaching parseArgs.
+  const char *RawArgs[] = {"-module-name", "Foo", "-Xfrontend", "-o",
+                           "-Xfrontend", "/tmp/out.swiftinterface"};
+  SourceManager SM;
+  DiagnosticEngine Diags(SM);
+  llvm::opt::InputArgList ParsedArgs(nullptr, nullptr);
+  ASSERT_FALSE(CompilerInvocation::parseDriverToolArgs(
+      *Table, RawArgs, ParsedArgs, SwiftSynthesizeInterfaceOption, Diags));
+
+  CompilerInvocation Invocation;
+  Invocation.setModuleName("swift_synthesize_interface");
+  EXPECT_TRUE(Invocation.parseDriverToolFrontendArgs(
+      ParsedArgs, Excluded, Diags, /*workingDirectory=*/{}, {}, FS));
+  EXPECT_TRUE(Diags.hadAnyError());
+  EXPECT_EQ(Invocation.getFrontendOptions().ModuleName,
+            "swift_synthesize_interface");
 }
 
 TEST(DriverToolArgs, ParsesFrontendAndCompileOptionsWithExcludedToolFlags) {

@@ -4869,12 +4869,16 @@ bool CompilerInvocation::parseDriverToolFrontendArgs(
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS) {
   using namespace options;
 
+  auto IsExcluded = [&](const llvm::opt::Arg *A) {
+    return llvm::any_of(ExcludedOptions, [&](llvm::opt::OptSpecifier Spec) {
+      return A->getOption().matches(Spec);
+    });
+  };
+
   llvm::opt::ArgStringList FrontendArgStrings;
   for (const llvm::opt::Arg *A : ParsedArgs) {
     const llvm::opt::Option &Opt = A->getOption();
-    if (llvm::any_of(ExcludedOptions, [&](llvm::opt::OptSpecifier Spec) {
-          return Opt.matches(Spec);
-        }))
+    if (IsExcluded(A))
       continue;
 
     // Forward FrontendOptions plus positional inputs (OPT_INPUT) so parseArgs
@@ -4907,6 +4911,19 @@ bool CompilerInvocation::parseDriverToolFrontendArgs(
     }
     return true;
   }
+
+  // Excluded options are owned by the tool and were filtered out above, so any
+  // that remain were passed via -Xfrontend. Reject them rather than letting
+  // them override the tool's own handling.
+  bool HadExcludedArg = false;
+  for (const Arg *A : FrontendArgs) {
+    if (IsExcluded(A)) {
+      Diags.diagnose(SourceLoc(), diag::error_unknown_arg, A->getSpelling());
+      HadExcludedArg = true;
+    }
+  }
+  if (HadExcludedArg)
+    return true;
 
   if (parseArgs(FrontendArgs, Diags, /*ConfigurationFileBuffers=*/nullptr,
                 workingDirectory, mainExecutablePath, std::move(FS)))

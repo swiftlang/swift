@@ -35,6 +35,9 @@
 // RUN: not %target-swift-symbolgraph-extract -module-name MainMod -I %t/Mods -Xfrontend -pretty-print -output-dir %t/OutXfrontend 2>&1 | %FileCheck %s --check-prefix=NON-FRONTEND
 // RUN: not %target-swift-symbolgraph-extract -module-name MainMod -I %t/Mods %t/MainMod.swift -output-dir %t/OutXfrontend 2>&1 | %FileCheck %s --check-prefix=STRAY-INPUT
 
+// Verify tool-owned options are rejected when passed via -Xfrontend.
+// RUN: not %target-swift-symbolgraph-extract -module-name MainMod -I %t/Mods -Xfrontend -module-name -Xfrontend Other -output-dir %t/OutXfrontend 2>&1 | %FileCheck %s --check-prefix=EXCLUDED
+
 //--- ExplicitDep.swift
 public struct DepType {
   public init() {}
@@ -58,3 +61,4 @@ public struct Holder {
 // INVALID: error: unknown argument: '-unknown-frontend-option-xyz'
 // NON-FRONTEND: error: unknown argument: '-pretty-print'
 // STRAY-INPUT: error: unexpected input file '{{.*}}MainMod.swift'
+// EXCLUDED: error: unknown argument: '-module-name'

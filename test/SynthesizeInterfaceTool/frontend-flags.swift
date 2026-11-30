@@ -30,6 +30,9 @@
 // RUN: not %target-swift-synthesize-interface -module-name MainMod -I %t/Mods -Xfrontend -v -o - 2>&1 | %FileCheck %s --check-prefix=NON-FRONTEND
 // RUN: not %target-swift-synthesize-interface -module-name MainMod -I %t/Mods %t/MainMod.swift -o - 2>&1 | %FileCheck %s --check-prefix=STRAY-INPUT
 
+// Verify tool-owned options are rejected when passed via -Xfrontend.
+// RUN: not %target-swift-synthesize-interface -module-name MainMod -I %t/Mods -Xfrontend -o -Xfrontend %t/Other.swiftinterface 2>&1 | %FileCheck %s --check-prefix=EXCLUDED
+
 //--- ExplicitDep.swift
 public struct DepType {
   public init() {}
@@ -55,3 +58,4 @@ public struct Holder {
 // INVALID: error: unknown argument: '-unknown-frontend-option-xyz'
 // NON-FRONTEND: error: unknown argument: '-v'
 // STRAY-INPUT: error: unexpected input file '{{.*}}MainMod.swift'
+// EXCLUDED: error: unknown argument: '-o'
