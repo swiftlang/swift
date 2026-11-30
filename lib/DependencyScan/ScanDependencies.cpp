@@ -1500,8 +1500,13 @@ performModuleScanImpl(
   auto topologicallySortedModuleList =
       computeTopologicalSortOfExplicitDependencies(allModules, cache);
 
-  resolveDependencyCommandLineArguments(scanner, *instance, cache,
-                                        topologicallySortedModuleList);
+  [[maybe_unused]] bool failedToResolve = resolveDependencyCommandLineArguments(
+      scanner, *instance, cache, topologicallySortedModuleList);
+  // A module that fails to resolve is left incomplete, along with the modules
+  // resolved after it. The failure must be diagnosed for the scan to be
+  // handled as having errors below.
+  assert((!failedToResolve || ctx.hadError()) &&
+         "failure to resolve a module is not diagnosed");
   resolveImplicitLinkLibraries(*instance, cache);
   updateDependencyTracker(*instance, cache, allModules);
 
