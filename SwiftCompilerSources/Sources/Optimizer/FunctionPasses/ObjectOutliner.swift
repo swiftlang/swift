@@ -186,9 +186,10 @@ private func getInitialization(of allocRef: AllocRefInstBase, ignore ignoreInst:
   }
 
   // Each tail element (or tuple element) must be initialized by a separate store instruction.
-  // Bail out early if there cannot be enough instructions in the function. This avoids allocating a huge
-  // `tailStores` array for large constant tail counts, e.g. `alloc_ref [tail_elems $UInt8 * 4294967296]`.
-  if tailCount > 1024 && !allocRef.parentFunction.hasAtLeast(numInstructions: tailCount) {
+  // Bail out early if there cannot be enough instructions in the function for all the stores.
+  // This avoids allocating a huge `tailStores` array for large constant tail counts, e.g.
+  // `alloc_ref [tail_elems $UInt8 * 4294967296]`.
+  if tailCount > 1024 && !allocRef.parentFunction.instructions.countExceeds(tailCount) {
     return nil
   }
 
@@ -632,18 +633,5 @@ private extension GlobalValueInst {
   /// Assuming the global is an Array, returns the number of elements = tail elements.
   var numArrayElements: Int {
     (global.staticInitValue! as! ObjectInst).tailOperands.count
-  }
-}
-
-private extension Function {
-  func hasAtLeast(numInstructions: Int) -> Bool {
-    var count = 0
-    for _ in instructions {
-      count += 1
-      if count >= numInstructions {
-        return true
-      }
-    }
-    return false
   }
 }
