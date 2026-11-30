@@ -1,0 +1,4 @@
+module SwiftPlatform {
+  umbrella header "@SWIFT_PLATFORM_UMBRELLA_HEADER@"
+  module * { }
+}
