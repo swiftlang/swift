@@ -3269,19 +3269,8 @@ areBranchesValidForSingleValueStmt(ASTContext &ctx, const Stmt *parentStmt,
     }
 
     // If there was no result, the branch must end in a 'throw' or
-    // 'fallthrough'.
-    auto endsInJump = [&]() {
-      if (BS->empty())
-        return false;
-
-      auto *S = BS->getLastElement().dyn_cast<Stmt *>();
-      if (!S)
-        return false;
-
-      return isa<ThrowStmt>(S) || isa<FallthroughStmt>(S);
-    }();
-
-    if (!endsInJump)
+    // 'fallthrough', or a nested statement where every branch does.
+    if (!SingleValueStmtExpr::endsInJumpWithoutResult(BS))
       unterminatedBranches.push_back(BS);
   }
 

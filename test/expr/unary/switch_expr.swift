@@ -1876,3 +1876,52 @@ func testCaptureList() {
   let _ = { [x = (switch Bool.random() { default: 1 })] in x }
   // expected-error@-1 {{'switch' may only be used as expression in return, throw, or as the source of an assignment}}
 }
+
+// https://github.com/swiftlang/swift/issues/93645 - A nested statement where
+// every branch throws does not need to produce a value.
+func testNestedAllThrow1(_ x: Int, _ b: Bool) throws -> Int {
+  switch x {
+  case 0:
+    switch b {
+    case true:
+      throw Err()
+    case false:
+      throw Err()
+    }
+  default:
+    x
+  }
+}
+
+func testNestedAllThrow2(_ x: Int, _ b: Bool) throws -> Int {
+  let y = switch x {
+  case 0:
+    if b { throw Err() } else { throw Err() }
+  case 1:
+    switch b {
+    case true:
+      fallthrough
+    case false:
+      throw Err()
+    }
+  default:
+    x
+  }
+  return y
+}
+
+func testNestedNotAllThrow(_ x: Int, _ b: Bool) throws -> Int {
+  let y = switch x {
+  case 0:
+    switch b {
+    case true:
+      throw Err()
+    case false:
+      ()
+    }
+    // expected-error@-6 {{branches have mismatching types '()' and 'Int'}}
+  default:
+    x
+  }
+  return y
+}

@@ -2700,9 +2700,56 @@ SingleValueStmtExpr::tryDigOutSingleValueStmtExpr(Expr *E) {
   return finder.FoundSVE;
 }
 
+bool SingleValueStmtExpr::endsInJumpWithoutResult(BraceStmt *BS) {
+  if (BS->empty())
+    return false;
+
+  auto *S = BS->getLastElement().dyn_cast<Stmt *>();
+  if (!S)
+    return false;
+
+  if (isa<ThrowStmt>(S) || isa<FallthroughStmt>(S))
+    return true;
+
+  // A nested exhaustive 'if' or 'switch' where every branch ends in a jump
+  // also cannot produce a value, e.g:
+  //
+  //   if x {
+  //     if y { throw A() } else { throw B() }
+  //   } else {
+  //     0
+  //   }
+  //
+  // Note this is purely syntactic since it may be queried while parsing.
+  SmallVector<Stmt *, 4> scratch;
+  ArrayRef<Stmt *> branches;
+  if (auto *IS = dyn_cast<IfStmt>(S)) {
+    if (!IS->isSyntacticallyExhaustive())
+      return false;
+    branches = IS->getBranches(scratch);
+  } else if (auto *SS = dyn_cast<SwitchStmt>(S)) {
+    branches = SS->getBranches(scratch);
+  } else {
+    return false;
+  }
+  if (branches.empty())
+    return false;
+
+  return llvm::all_of(branches, [](Stmt *branch) {
+    auto *branchBS = dyn_cast<BraceStmt>(branch);
+    return branchBS && endsInJumpWithoutResult(branchBS);
+  });
+}
+
 bool SingleValueStmtExpr::isLastElementImplicitResult(
     BraceStmt *BS, ASTContext &ctx, bool mustBeSingleValueStmt) {
   if (BS->empty())
+    return false;
+
+  // If the branch unconditionally jumps without producing a value, there is
+  // no result to take. This avoids eagerly wrapping e.g a nested 'if' where
+  // every branch throws, which would otherwise produce a 'Void' result.
+  if (endsInJumpWithoutResult(BS))
     return false;
 
   // We must either be allowing implicit last expressions, or we must have a
