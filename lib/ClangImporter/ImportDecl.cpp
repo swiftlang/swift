@@ -10810,6 +10810,27 @@ void ClangImporter::Implementation::importAttributes(
     if (maybeDefinition.value())
       ClangDecl = cast<clang::NamedDecl>(maybeDefinition.value());
 
+  // An implicit instantiation of a function template gets its attributes from
+  // the template's definition, which only inherits the attributes of the
+  // redeclarations that preceded it. Use the template's declaration instead;
+  // the most recent redeclaration of it is selected below.
+  if (auto *fn = dyn_cast<clang::FunctionDecl>(ClangDecl))
+    if (fn->getTemplateSpecializationKind() == clang::TSK_ImplicitInstantiation)
+      if (auto *primary = fn->getPrimaryTemplate())
+        ClangDecl = primary->getMostRecentDecl()->getTemplatedDecl();
+
+  // The most recent redeclaration inherits the inheritable attributes of every
+  // earlier one, and later redeclarations can add attributes of their own,
+  // e.g. a deprecation added in another module. Read attributes from it rather
+  // than from the redeclaration that was imported. Declarations that cannot be
+  // redeclared are their own most recent redeclaration.
+  //
+  // Namespaces are the exception: Clang does not merge attributes between the
+  // redeclarations of a namespace, so the most recent one does not carry the
+  // attributes of the others.
+  if (!isa<clang::NamespaceDecl>(ClangDecl))
+    ClangDecl = cast<clang::NamedDecl>(ClangDecl->getMostRecentDecl());
+
   // Determine whether this is an async import.
   bool isAsync = false;
   if (auto func = dyn_cast<AbstractFunctionDecl>(MappedDecl))
