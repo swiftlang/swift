@@ -193,7 +193,7 @@ These are \index{infinite set}infinite sets, so we do not realize them in the im
 
 Suppose we are given a $\Sigma\in\SubMapObj{G}{H}$. The replacement types of $\Sigma$ are elements of $\TypeObj{H}$, and furthermore, if we take some $\tX\in\TypeObj{G}$ and replace each type parameter that occurs in \tX\ with an element of $\TypeObj{H}$, the transformed type will then also be an element of $\TypeObj{H}$. In particular, $\tX\otimes\Sigma\in\TypeObj{H}$, so we can think of type substitution as the following mapping between sets:
 \[\TypeObj{G}\otimes\SubMapObj{G}{H}\longrightarrow\TypeObj{H}\]
-We model type substitution a binary operation on types and substitution maps, instead of using an ``applicative'' notation like ``$\Sigma(\tT)$'' where the substitution map is represented as a unary function. The reason for this will soon become clear, when we encounter additional forms of the \index{$\otimes$}\index{$\otimes$!z@\igobble|seealso{type substitution}}\index{binary operation}$\otimes$ operator, from which we construct more complex expressions. The different forms of $\otimes$ will be related by various identities, which taken together, we call the \emph{type substitution algebra}.
+We model type substitution as a binary operation on types and substitution maps, instead of using an ``applicative'' notation like ``$\Sigma(\tT)$'' where the substitution map is represented as a unary function. The reason for this will soon become clear, when we encounter additional forms of the \index{$\otimes$}\index{$\otimes$!z@\igobble|seealso{type substitution}}\index{binary operation}$\otimes$ operator, from which we construct more complex expressions. The different forms of $\otimes$ will be related by various identities, which taken together, we call the \emph{type substitution algebra}.
 
 The below algorithm for \IndexDefinition{type substitution}type substitution formalizes the structural transformation we saw earlier. It also calls out to a handful of subroutines to handle the dependent member type and archetype cases, which we will fill out later.
 
@@ -411,14 +411,14 @@ func f<T>(t: T) {
   Nested(t: t).printT()
 }
 \end{Verbatim}
-The \texttt{Nested} local type declaration has a stored property of type \rT, the generic parameter of the outer declaration \texttt{f()}. If we call our function \texttt{f()} with two generic argument types, the \index{SIL optimizer}SIL optimizer may decide to \index{specializer}specialize one or both calls to \texttt{f()}:
+The \texttt{Nested} local type declaration has a stored property of type \rT, the generic parameter of the outer declaration \texttt{f()}. If we call our function \texttt{f()} with two generic argument types, the \index{SIL optimizer}SIL optimizer may decide to \index{specialization}specialize one or both calls to \texttt{f()}:
 \begin{Verbatim}
 func g() {
   f(t: 123)
   f(t: "hello")
 }
 \end{Verbatim}
-We will form substitution map replacing \rT\ with \texttt{Int} or \texttt{String}, respectively, and apply this substitution map to every SIL instruction appearing in the body of \texttt{f()}. To ensure the stored property access has the correct substituted type, we must be able to represent the two distinct \index{specialized type}specializations of \texttt{Nested}. However, the \texttt{Nested} struct declaration only declares a single nominal type, also written as \texttt{Nested}. This type does not have a parent type or any generic arguments, \textsl{because it is not nested inside a nominal type declaration}. This means we have to way to fill in the replacement type for \rT\ in the \index{context substitution map!of local type}context substitution map:
+We will form a substitution map replacing \rT\ with \texttt{Int} or \texttt{String}, respectively, and apply this substitution map to every SIL instruction appearing in the body of \texttt{f()}. To ensure the stored property access has the correct substituted type, we must be able to represent the two distinct \index{specialized type}specializations of \texttt{Nested}. However, the \texttt{Nested} struct declaration only declares a single nominal type, also written as \texttt{Nested}. This type does not have a parent type or any generic arguments, \textsl{because it is not nested inside a nominal type declaration}. This means we have no way to fill in the replacement type for \rT\ in the \index{context substitution map!of local type}context substitution map:
 \[
 \texttt{Nested} \otimes \SubstMap{\rT\mapsto\text{???}} = \texttt{Nested}
 \]
@@ -472,7 +472,7 @@ struct S: E.P {}
 \end{Verbatim}
 However, protocols are still prohibited from appearing within generic declarations:
 \begin{Verbatim}
-struct G<T>(_: T) {
+struct G<T> {
   protocol P {  // error
     func f() -> T  // because what would this mean?
   }
@@ -510,7 +510,7 @@ To construct $\Sigma_1 \otimes \Sigma_2$, we apply $\Sigma_2$ to each replacemen
 \ldots
 }
 \]
-It is immediate that the following identity now holds all generic parameters $\ttgp{d}{i}$ of $G$, which completely determines $\Sigma_1 \otimes \Sigma_2$:
+It is immediate that the following identity now holds for all generic parameters~\ttgp{d}{i} of~$G$, which completely determines $\Sigma_1 \otimes \Sigma_2$:
 \[
 \ttgp{d}{i}\otimes(\Sigma_1\otimes\Sigma_2)=(\ttgp{d}{i}\otimes\Sigma_1)\otimes\Sigma_2
 \]
@@ -583,7 +583,7 @@ If $\Sigma\in\SubMapObj{G}{H}$, we can compose $\Sigma$ with the \index{identity
 \]
 We can also compose $\Sigma$ with $1_H$ on the right. This applies $1_H$ to each replacement type of $\Sigma$. From our earlier discussion of the identity substitution map, we know this leaves the replacement types of $\Sigma$ unchanged, so again we get:
 \[
-\Sigma\otimes 1_H = \Sigma\tag{1}
+\Sigma\otimes 1_H = \Sigma\tag{2}
 \]
 
 A remark about \index{primary archetype}primary archetypes, which we won't introduce until \ChapRef{chap:archetypes}. Our definition of $\SubMapObj{G}{H}$ was crafted to exclude substitution maps whose replacement types contain primary archetypes. If we also consider such substitution maps, then (1) still holds, but (2) does not. In \SecRef{archetypesubst}, we will see that a different substitution map, the \emph{forwarding substitution map}, acts as the identity element on such types, that we will refer to as \emph{contextual types}.
@@ -711,7 +711,7 @@ The class type \texttt{Mango<Int>} is formed by applying the substitution map $\
 \[
 \texttt{StoneFruit<Array<\rT>>} \otimes \{\SubstType{\rT}{Int}\} = \texttt{StoneFruit<Array<Int>>}
 \]
-The below class hierarchy diagram shows the relationship (or lack hereof) between the two types \texttt{Mango<Int>} and \texttt{Mango<Bool>}:
+The below class hierarchy diagram shows the relationship (or lack thereof) between the two types \texttt{Mango<Int>} and \texttt{Mango<Bool>}:
 \begin{center}
 \begin{tikzpicture}
 \node (StoneFruitInt) [class] {\texttt{\vphantom{p}StoneFruit<Array<Int>>}};
@@ -726,9 +726,9 @@ The below class hierarchy diagram shows the relationship (or lack hereof) betwee
 \end{center}
 Now, consider the superclass type of \texttt{Mango<\rT>}. We saw at the beginning of this chapter that the context substitution map of the declared interface type is the \index{identity substitution map!superclass type}identity substitution map. Indeed, since $\texttt{Mango<\rT>} \otimes \SubstMap{\SubstType{\rT}{\rT}} = \texttt{Mango<\rT>}$, the superclass type of \texttt{Mango<\rT>} is \texttt{StoneFruit<Array<\rT>>}, which is the same as the superclass type of the declaration of \texttt{Mango}.
 \end{example}
-Suppose that the class type \tC\ given to \AlgRef{superclass type of type} is an \index{interface type!superclass type}interface type for some generic signature~$H$, so that $\tC\in\TypeObj{H}$. If $G$~is the generic signature of~$c$ in Step~2, then $\Sigma\in\SubMapObj{G}{H}$ in Step~1. We already said that \texttt{S}, the superclass type of $c$, is an element of $\TypeObj{G}$, so our result $\texttt{S}\otimes\Sigma\in\TypeObj{H}$. That is, the superclass type of \tC, if it exists, is again an interface type for~$H$.
+Suppose that the class type \tC\ given to \AlgRef{superclass type of type} is an \index{interface type!superclass type}interface type for some generic signature~$H$, so that $\tC\in\TypeObj{H}$. If $G$~is the generic signature of~$c$ in Step~1, then $\Sigma\in\SubMapObj{G}{H}$ in Step~3. We already said that \texttt{S}, the superclass type of $c$, is an element of $\TypeObj{G}$, so our result $\texttt{S}\otimes\Sigma\in\TypeObj{H}$. That is, the superclass type of \tC, if it exists, is again an interface type for~$H$.
 
-Not every interface type has a superclass type. Thus, for every generic signature $H$, we get the following \emph{partial} mapping of \index{set!types}sets, which we denote by ``\textsf{superclass}'':
+Not every interface type has a superclass type. Thus, for every generic signature $G$, we get the following \emph{partial} mapping of \index{set!types}sets, which we denote by ``\textsf{superclass}'':
 \[
 \textsf{superclass}\colon \TypeObj{G} \rightarrow \TypeObj{G}
 \]
@@ -765,7 +765,7 @@ class Mid<X, Y>: Top<(Y, X)> {}
 class Bot: Mid<Int, Bool> {}
 Bot().method()
 \end{Verbatim}
-The class type \texttt{Bot} is not generic, so it's context substitution map is \index{empty substitution map}empty. However, we need a substitution map for \texttt{<\rT>}, the generic signature of \texttt{method()}. Notice how starting from \texttt{Bot}, we reach the parent context of \texttt{method()} in two hops; we jump to \texttt{Mid}, and then to \texttt{Top}. The superclass types of \texttt{Mid} and \texttt{Bot} are as follows:
+The class type \texttt{Bot} is not generic, so its context substitution map is \index{empty substitution map}empty. However, we need a substitution map for \texttt{<\rT>}, the generic signature of \texttt{method()}. Notice how starting from \texttt{Bot}, we reach the parent context of \texttt{method()} in two hops; we jump to \texttt{Mid}, and then to \texttt{Top}. The superclass types of \texttt{Mid} and \texttt{Bot} are as follows:
 \begin{gather*}
 \mathsf{superclass}(\texttt{Mid<\rT, \rU>}) = \texttt{Top<(\rU, \rT)>} = \texttt{Top<\rT>} \otimes \Sigma_1\\
 \mathsf{superclass}(\texttt{Bot}) = \texttt{Mid<Int, Bool>} = \texttt{Mid<\rT, \rU>} \otimes \Sigma_2
@@ -957,7 +957,7 @@ Here is a \index{function declaration}function declaration with two parameters, 
 \begin{Verbatim}
 func foo(x: Int, y: (String, AddressOnly)) {}
 \end{Verbatim}
-Here is the notation used by the compiler when printing this declaration's SIL function type (for example, put the above declaration together with the \texttt{AddressOnly} struct from earlier in a source file, and build it the \IndexFlag{emit-silgen}\verb|-emit-silgen| flag):
+Here is the notation used by the compiler when printing this declaration's SIL function type (for example, try writing the above declaration together with the \texttt{AddressOnly} struct from earlier in a source file, and build it with the \IndexFlag{emit-silgen}\verb|-emit-silgen| flag):
 \begin{quote}
 \begin{verbatim}
 @convention(thin)
@@ -1063,8 +1063,8 @@ let fns: [(String) -> String] = [
   { $0.uppercased() },
   /* and more... */
 ]
-apply1("hello ", "world", fns)
-apply2("hello ", "world", fns)
+apply1("hello world", fns)
+apply2("hello world", fns)
 \end{Verbatim}
 We don't want to reabstract every closure in the array before we pass it to \texttt{apply1()} and \texttt{apply2()}. Instead, when storing a closure in a generic container,  we reabstract it into its most general form, where both the parameter and result are passed indirectly. This is accomplished by wrapping each closure in a \index{substituted-to-original thunk}substituted-to-original thunk before storing it in the array, and wrapping it again in an \index{original-to-substituted thunk}original-to-substituted thunk when loading it from the array.
 \end{example}
@@ -1073,40 +1073,25 @@ An interesting \index{limitation!reabstraction thunk}limitation of this implemen
 
 \begin{example}
 Suppose we take an array of closures, repeatedly load each element from the array, and store it back without modification:
-\begin{Verbatim}
-var fns: [(String) -> String] = []
-
-// Initialize the array
-for n in 0 ..< 100 {
-  array.append({ $0.lowercased() })
-}
-
-// Repeat this as many times as necessary
-for _ in 0 ..< 1000 {
-  for n in 0 ..< array.count {
-    let fn = array[n]
-    array[n] = fn
-  }
-}
-\end{Verbatim}
+\VerbInput{substitution-maps/nested_thunks.swift}
 Each loaded element will be wrapped with an \index{original-to-substituted thunk}original-to-substituted thunk, and this thunk will then be wrapped with a \index{substituted-to-original thunk}substituted-to-original thunk before being stored back to the same location in the array. Thus, each iteration will allocate a pair of closure contexts on the heap, and repeating will consume an arbitrary amount of memory.
 
 For a simple example like the above, we could detect this situation, and either avoid emitting redundant thunks in \index{SILGen}SILGen, or clean up redundant thunks with a \index{SIL optimizer}SIL optimizer pass. A compile-time fix would not completely solve the problem though, because we can just change the second ``\texttt{for}'' loop into the following:
 \begin{Verbatim}
 for _ in 0 ..< 1000 {
-  for n in 0 ..< array.count {
-    let fn = array[n]
+  for n in 0 ..< fns.count {
+    let fn = fns[n]
     let fn2 = someFunction(fn)
-    array[n] = fn2
+    fns[n] = fn2
   }
 }
 \end{Verbatim}
-Perhaps \texttt{someFunction()} just returns its argument unchanged, but if its defined in another module, the compiler has no way to know this, because it cannot analyze its body, so we would encounter the same problem again. To solve this problem completely would require some kind of run time check when forming a reabstraction thunk, to ``collapse'' multiple levels of nested thunks into one.
+Perhaps \texttt{someFunction()} just returns its argument unchanged, but if it's defined in another module, the compiler has no way of knowing that, because it cannot analyze its body, so we would encounter the same problem again. To solve this problem completely would require some kind of run time check when forming a reabstraction thunk, to ``collapse'' multiple levels of nested thunks into one.
 \end{example}
 
 Our final example shows that a reabstraction thunk may also need to explode and implode \index{tuple type!SIL type lowering}tuple types appearing in the formal function type's parameters and result.
 \begin{example}
-Consider a closure with formal type \texttt{(String, (Int, Bool)) -> ()}. Lowering this type with its \index{natural abstraction pattern}natural abstraction pattern, get a SIL function type with three parameters and no results:
+Consider a closure with formal type \texttt{(String, (Int, Bool)) -> ()}. Lowering this type with its \index{natural abstraction pattern}natural abstraction pattern, we get a SIL function type with three parameters and no results:
 \begin{quote}
 \begin{verbatim}
 (@guaranteed String, Int, Bool) -> ()
@@ -1253,7 +1238,7 @@ Substitution map composition (\SecRef{sec:composition}):
 \item \texttt{subst()} returns the \IndexSource{substitution map composition}composition of this substitution map on the left with the given substitution map on the right.
 \end{itemize}
 
-As with types, substitution maps have two levels of \IndexSource{substitution map equality}equality; two substitution maps are equal pointers if their replacement types and conformances are equal pointers. Two substitution maps are canonically equal if their canonical substitution maps are equal pointers; or equivalently, if their replacement types and conformances are canonically equal. The \texttt{operator==} overloads implements pointer equality. Canonical equality can be tested by first canonicalizing both sides:
+As with types, substitution maps have two levels of \IndexSource{substitution map equality}equality; two substitution maps are equal pointers if their replacement types and conformances are equal pointers. Two substitution maps are canonically equal if their canonical substitution maps are equal pointers; or equivalently, if their replacement types and conformances are canonically equal. The \texttt{operator==} overloads implement pointer equality. Canonical equality can be tested by first canonicalizing both sides:
 \begin{Verbatim}
 if (subMap1.getCanonical() == subMap2.getCanonical()) ...;
 \end{Verbatim}
@@ -1366,7 +1351,7 @@ Key source files:
 A class containing various entry points used by \IndexSource{SILGen}SILGen to emit the SIL functions. The following two entry points emit \IndexSource{reabstraction thunk}reabstraction thunks:
 \begin{itemize}
 \item \texttt{emitOrigToSubstValue()} reabstracts a value from a given abstraction pattern to the \IndexSource{natural abstraction pattern}natural abstraction pattern for its formal type. If the value has function type, this emits an \IndexSource{original-to-substituted thunk}original-to-substituted thunk.
-\item \texttt{emitSubstToOrigValue()} reabstracts a value from the natural abstraction pattern for its formal type to a given abstraction pattern. If the value has function type, this emits an  \IndexSource{substituted-to-original thunk}substituted-to-original thunk.
+\item \texttt{emitSubstToOrigValue()} reabstracts a value from the natural abstraction pattern for its formal type to a given abstraction pattern. If the value has function type, this emits a \IndexSource{substituted-to-original thunk}substituted-to-original thunk.
 \end{itemize}
 
 \subsection*{SIL Type Substitution}

@@ -116,7 +116,7 @@ We recall that the \IndexProto{Sequence}\texttt{Sequence} protocol states two as
 To motivate the formal system we will introduce in the next section, we consider how the associated requirements of a protocol can be observed from inside a generic declaration that states a conformance requirement to this protocol. Here is a generic function that states a conformance requirement to \texttt{Sequence}---two, in fact:
 \begin{Verbatim}
 func firstTwoEqual<S1: Sequence, S2: Sequence>(_ s1: S1, _ s2: S2)
-    where S1.Element == S2.Element, S1.Element: Equatable {
+    -> Bool where S1.Element == S2.Element, S1.Element: Equatable {
   var iter1 = s1.makeIterator()
   var iter2 = s2.makeIterator()
   return iter1.next()! == iter2.next()!
@@ -249,7 +249,7 @@ A few words about the meta-syntactic variables used above, such as ``\tT'' and `
 The general form of a type parameter inside an associated requirement is denoted by ``\SelfU'' because it's a type parameter for the protocol generic signature~$\GP$, so it must be \tSelf\ recursively wrapped in dependent member types, \emph{zero} or more times. This means that \tSelf\ itself is a valid substitution for ``\SelfU''. This comes up with \index{protocol inheritance}protocol inheritance. If \texttt{Derived} inherits from \texttt{Base}, we have the associated requirement $\AssocConfReq{Self}{Base}{Derived}$. Given a derivation of $\ConfReq{T}{Derived}$, we get a derivation of $\ConfReq{T}{Base}$ by adding an \textsc{AssocConf} derivation step for $\AssocConfReq{Self}{Base}{Derived}$.
 
 \begin{example}\label{motivating derived equiv}
-The inference rules presented so far can already prove some interesting statements, but we they're not sufficient to explain everything in the informal overview from \ExRef{motivating derived reqs}. Let's revisit the generic signature from that example:
+The inference rules presented so far can already prove some interesting statements, but they're not sufficient to explain everything in the informal overview from \ExRef{motivating derived reqs}. Let's revisit the generic signature from that example:
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_0_1 where τ_0_0: Sequence, τ_0_1: Sequence,
@@ -303,7 +303,7 @@ We put this example aside until the next section, when we introduce more inferen
 \end{example}
 
 \paragraph{Other requirements.}
-We now extend our formal system with concrete same-type requirements, superclass requirements, and layout requirements, with the caveat that this extended theory is \index{limitation!of derived requirements}incomplete. All inferences made by these rules are correct, but they do not describe all implemented behaviors of these other requirement kinds. We will see examples of this incompleteness in \SecRef{sec:queries} and \SecRef{minimal requirements}.
+We now extend our formal system with concrete same-type requirements, superclass requirements, and layout requirements, with the caveat that this extended theory is \index{unsolved problem}\index{limitation!of derived requirements}incomplete. All inferences made by these rules are correct, but they do not describe all implemented behaviors of these other requirement kinds. We will see examples of this incompleteness in \SecRef{sec:queries} and \SecRef{minimal requirements}.
 
 We add some more elementary statements. Let $G$ be a generic signature. \IndexStepDefinition{Concrete}If $\TX$ is an explicit \index{same-type requirement!elementary statement}same-type requirement of~$G$, where~\tT\ is a type parameter and~\tX\ is a concrete type (so \tX\ is not a type parameter but it may contain type parameters):
 \begin{gather*}
@@ -370,7 +370,7 @@ An \IndexDefinition{equivalence relation}\emph{equivalence relation} $R$ on $S$ 
 
 Imagine a fraction $a/b$ as a purely formal object, a pair of \index{integers}integers $a$, $b$ with $b \neq 0$. While $1/2$, $2/4$, and $(-3)/(-6)$ are distinct fractions, they measure the same proportion, as we see by cross-multiplying denominators. We have two equivalence relations:
 \begin{itemize}
-\item $a/b$ and $c/d$ are ``identical'' if $a=b$ and $c=d$.
+\item $a/b$ and $c/d$ are ``identical'' if $a=c$ and $b=d$.
 \item $a/b$ and $c/d$ are ``equivalent'' if $ad=bc$.
 \end{itemize}
 
@@ -497,7 +497,7 @@ To continue \ExRef{derived equiv example}, we can use the \textsc{SameConf} infe
 \ConfStep{\rT.Element}{Equatable}{1}\\
 \AssocSameStep{1}{\rT.Element}{\rT.Iterator.Element}{2}\\
 \SymStep{2}{\rT.Iterator.Element}{\rT.Element}{3}\\
-\SameConfStep{1}{3}{$\rT$.Iterator.Element}{Equatable}{3}
+\SameConfStep{1}{3}{$\rT$.Iterator.Element}{Equatable}{4}
 \end{gather*}
 In our generic signature, this \emph{entire} equivalence class conforms to \texttt{Equatable}:
 \begin{align*}
@@ -514,12 +514,12 @@ To see the \IndexStep{SameName}\textsc{SameName} inference rule in action, we re
               S1.Iterator == S2.Iterator>
 \end{verbatim}
 \end{quote}
-We also saw another declaration, \texttt{sameIterAndElt()}, which states both requirements:
+We also saw another declaration, \texttt{sameEltAndIter()}, which states both requirements:
 \begin{gather*}
 \SameReq{\rT.Iterator}{\rU.Iterator}\\
 \SameReq{\rT.Element}{\rU.Element}
 \end{gather*}
-We claimed that \index{requirement minimization}requirement minimization drops the second requirement, because it is \index{redundant requirement}redundant, giving \texttt{sameIterAndElt()} the same generic signature as \texttt{sameIter()}. This means that we should be able to derive the second requirement without invoking \emph{itself} as an elementary statement. To do this, we take $\SameReq{\rT.Iterator}{\rU.Iterator}$, and apply \textsc{SameName} to derive the same-type requirement (4):
+We claimed that \index{requirement minimization}requirement minimization drops the second requirement, because it is \index{redundant requirement}redundant, giving \texttt{sameEltAndIter()} the same generic signature as \texttt{sameIter()}. This means that we should be able to derive the second requirement without invoking \emph{itself} as an elementary statement. To do this, we take $\SameReq{\rT.Iterator}{\rU.Iterator}$, and apply \textsc{SameName} to derive the same-type requirement (4):
 \begin{gather*}
 \SameStep{\rT.Iterator}{\rU.Iterator}{1}\\
 \ConfStep{\rU}{Sequence}{2}\\
@@ -563,7 +563,7 @@ Here is a simplified form of the standard library \IndexProto{Collection}\tColle
 \begin{Verbatim}
 protocol Collection: Sequence {
   associatedtype SubSequence: Collection
-      where Element == SubSequence.Element
+      where Element == SubSequence.Element,
             SubSequence == SubSequence.SubSequence
 }
 \end{Verbatim}
@@ -621,7 +621,7 @@ We can also generate another infinite family of same-type requirements:
 \end{gather*}
 We get an equivalence class containing \texttt{\rT.$\texttt{SubSequence}^n$} for $n\geq 1$. Finally, applying \textsc{SameName} gives us one more infinite family:
 \begin{gather*}
-\SameNameStep{5}{2}{\rT.$\texttt{SubSequence}^{n+1}$.Iterator}{\rT.$\texttt{SubSequence}^{n+2}$.Iterator}{6}
+\SameNameStep{2}{5}{\rT.$\texttt{SubSequence}^{n+1}$.Iterator}{\rT.$\texttt{SubSequence}^{n+2}$.Iterator}{6}
 \end{gather*}
 These form our final equivalence class; the \texttt{SubSequence} may have a distinct \texttt{Iterator} from the original sequence.
 
@@ -675,9 +675,9 @@ The bound and unbound type parameters do not exhaustively partition the set of a
 
 The fundamental tension here is the following:
 \begin{itemize}
-\item Unbound type parameters types appear when \index{type resolution}type resolution resolves the requirements in a \texttt{where} clause; they directly represent what was written by the user.
+\item Unbound type parameters appear when \index{type resolution}type resolution resolves the requirements in a \texttt{where} clause; they directly represent what was written by the user.
 
-\item Type substitution only operates on \index{bound dependent member type!type substitution}bound dependent member types, because as we will see in \SecRef{abstract conformances}, we need all three pieces of information that describe one as a valid type parameter: the base type, the protocol, and the associated type declaration.
+\item Type substitution only operates on \index{bound dependent member type!type substitution}bound type parameters, because as we will see in \SecRef{abstract conformances}, we need all three pieces of information that describe a bound type parameter: the base type, the protocol, and the associated type declaration.
 \end{itemize}
 We often apply substitution maps to requirements of \index{generic signature!type substitution}generic signatures and requirement signatures, and to the \index{interface type}interface types of declarations. Indeed, all of these semantic objects must only contain bound type parameters. We resolve this as follows:
 \begin{itemize}
@@ -692,7 +692,7 @@ We first add an inference rule analogous to \IndexStep{AssocName}\textsc{AssocNa
 \begin{gather*}
 \AssocDeclStepDef
 \end{gather*}
-To encode the equivalence of bound and unbound dependent member types, we also add an inference rule that derives a same-type requirement between the two. That is, from each associated type declaration~\nA\ of~\tP, the \IndexStepDefinition{AssocBind}\textsc{AssocBind} inference rule derives a same-type requirement between the two bound dependent member type derived by \textsc{AssocDecl}, and the unbound dependent member type derived by \textsc{AssocName}:
+To encode the equivalence of bound and unbound dependent member types, we also add an inference rule that derives a same-type requirement between the two. That is, from each associated type declaration~\nA\ of~\tP, the \IndexStepDefinition{AssocBind}\textsc{AssocBind} inference rule derives a same-type requirement between the bound dependent member type derived by \textsc{AssocDecl}, and the unbound dependent member type derived by \textsc{AssocName}:
 \begin{gather*}
 \AssocBindStepDef
 \end{gather*}
@@ -925,7 +925,7 @@ Takes type parameters \tT\ and \tU\ as input, and returns one of ``$<$'', ``$>$'
 \item If \tT\ is a generic parameter type and \tU\ is a \index{dependent member type!linear order}dependent member type, then $|\tT|<|\tU|$, so return ``$<$''.
 \item If \tT\ is a dependent member type and \tU\ is a generic parameter type, then $|\tT|>|\tU|$, so return ``$>$''.
 \item If \tT\ and \tU\ are both generic parameter types, compare them using \AlgRef{generic parameter order} and return the result.
-\item Otherwise, both are dependent member types. Recursively compare the base type of \tT\ with the base type of \tU, and return the result it is ``$<$'' or ``$>$''.
+\item Otherwise, both are dependent member types. Recursively compare the base type of \tT\ with the base type of \tU, and return the result if it is ``$<$'' or ``$>$''.
 
 \item Otherwise, \tT\ and \tU\ have canonically equal base types.
 
@@ -975,11 +975,11 @@ To define reduced type parameters, we compared elements in a \emph{single} equiv
 
 In \ChapRef{chap:archetypes}, we introduce \emph{archetypes}, a self-describing representation of a reduced type parameter packaged up with a generic signature, which behaves more like a concrete type inside the compiler. An archetype thus represents an entire equivalence class of type parameters, and for this reason we will also use the equivalence class notation~$\archetype{T}$ to denote the archetype that represents the type parameter~\tT.
 
-A more complete treatment of equivalence relations and partial orders can be found in a discrete mathematics textbook, such as~\cite{grimaldi}. Something to keep in mind is that some authors say that a partial order is reflexive instead of anti-reflexive, so $\leq$ is the basic operation. This necessitates the additional condition that if both $x\leq y$ and $y\geq x$ are true, then $x=y$; without this assumption, we have a \index{preorder}\emph{preorder}. Sometimes, a linear order is also called a \emph{total order}, and a set with a well-founded order is said to be \emph{well-ordered}. The type parameter order is actually a special case of a \index{shortlex order}\emph{shortlex order}. Under reasonable assumptions, a shortlex order is always well-founded. We will see another instance of a shortlex order in \SecRef{finding conformance paths}, and then generalize the concept when we introduce the theory of string rewriting in \SecRef{sec:normal form algorithm}.
+A more complete treatment of equivalence relations and partial orders can be found in a discrete mathematics textbook, such as~\cite{grimaldi}. Something to keep in mind is that some authors say that a partial order is reflexive instead of anti-reflexive, so $\leq$ is the basic operation. This necessitates the additional condition that if both $x\leq y$ and $y\leq x$ are true, then $x=y$; without this assumption, we have a \index{preorder}\emph{preorder}. Sometimes, a linear order is also called a \emph{total order}, and a set with a well-founded order is said to be \emph{well-ordered}. The type parameter order is actually a special case of a \index{shortlex order}\emph{shortlex order}. Under reasonable assumptions, a shortlex order is always well-founded. We will see another instance of a shortlex order in \SecRef{finding conformance paths}, and then generalize the concept when we introduce the theory of string rewriting in \SecRef{sec:normal form algorithm}.
 
 \section{Generic Signature Queries}\label{sec:queries}
 
-In the implementation, we answer questions about the derived requirements and valid type parameters of a generic signature by invoking \IndexDefinition{generic signature query}\emph{generic signature queries}. These are methods on the \texttt{GenericSignature} class, used throughout the compiler. We can formalize the behavior of these queries using the notation we developed earlier in this chapter. Each query defines a mathematical \index{function}function that takes a generic signature and at least one other piece of data, and evaluates to some property of this signature.
+In the Swift compiler, we answer questions about the derived requirements and valid type parameters of a generic signature with \IndexDefinition{generic signature query}\emph{generic signature queries}. We can think of each query as a mathematical \index{function}function which takes a generic signature and at least one other piece of data, and then returns some property of this signature. In this section, we will formalize the behavior of these queries using the notation developed earlier in this chapter. Their implementation is then discussed in \SecRef{sec:queries impl}.
 
 \paragraph{Basic queries.} We saw that the equivalence class structure of a generic signature is generated by conformance requirements, and same-type requirements between type parameters. The first four queries allow us to answer questions about this structure, and their behavior is completely defined by the derived requirements formalism.
 
@@ -1099,24 +1099,9 @@ In this generic signature, the following three interface types are equivalent:
 \texttt{Array<\rU>}
 \end{gather*}
 
-Suppose we take an interface type, and apply a pair of transformations until fixed point: first, we replace every type parameter that is fixed to concrete type, and second, we replace every other type parameter with the reduced type parameter of its equivalence class. A key fact is that the resulting interface type is equivalent to the original.
+The ``most reduced'' type in such an equivalence class satisfies the following conditions:
 
-\begin{algorithm}[Compute reduced type]\label{reduced type algorithm}
-Takes a generic signature~$G$, and an interface type~\tX, as input. Outputs the reduced type of~\tX.
-\begin{enumerate}
-\item If \tX\ is actually a type parameter \tT:
-\begin{enumerate}
-\item If $\Query{isConcreteType}{G,\,\tT}$: recursively reduce $\Query{getConcreteType}{G,\,\tT}$.
-\item Otherwise, return the reduced type parameter in the equivalence class of~\tT.
-\end{enumerate}
-\item Otherwise, \tX\ is a concrete type. If \tX\ does not have any children, return \tX.
-\item Otherwise, recursively reduce each child type of~\tX, and construct a new type from these reduced child types together with any non-type attributes of~\tX.
-\end{enumerate}
-\end{algorithm}
-
-This algorithm outputs a special kind of interface type:
-
-\begin{definition}
+\begin{definition}\label{def:reduced type}
 Let $G$ be a generic signature. An interface type is a \IndexDefinition{reduced type}\emph{reduced type} of~$G$ if the following two conditions hold for each type parameter it contains:
 \begin{enumerate}
 \item Every such type parameter is a reduced type parameter of $G$.
@@ -1125,13 +1110,6 @@ Let $G$ be a generic signature. An interface type is a \IndexDefinition{reduced 
 In particular, a \index{fully-concrete type!reduced type}fully-concrete type, one without type parameters, is reduced.
 \end{definition}
 
-To guarantee \index{termination}termination in \AlgRef{reduced type algorithm}, we must disallow generic signatures with self-referential \index{same-type requirement!recursive}same-type requirements. For example, if $G\vdash\SameReq{\rT}{Array<\rT>}$, Step~1a would get stuck reducing \rT, \texttt{Array<\rT>}, \texttt{Array<Array<\rT>>}, and so on. We will describe this is prevented in \SecRef{sec:concrete types}.
-
-We state the following result without proof:
-
-\begin{proposition}
-Let $G$ be a generic signature. Two interface types are equivalent under the \index{reduced type equality!on interface types}reduced type equality relation if and only if they have the same reduced type. (More precisely, if their reduced types are \index{canonical type equality}canonically equal.)
-\end{proposition}
 The following pair of generic signature queries decide reduced type equality:
 \begin{itemize}
 \QueryDef{isReducedType}
@@ -1144,10 +1122,10 @@ The following pair of generic signature queries decide reduced type equality:
 {G,\,\tT}
 {interface type \tT.}
 {the reduced type of \tT.}
-{Compute the reduced type using \AlgRef{reduced type algorithm}. This always outputs a \index{canonical type!reduced type}canonical type, so any type sugar in the original type is lost.}
+{Compute the reduced type of an interface type (\DefRef{def:reduced type}). This always outputs a \index{canonical type!reduced type}canonical type, so any type sugar in the original type is lost.}
 \end{itemize}
 
-\begin{example}
+\begin{example}\label{ex:reduced type vs reduced parameter}
 Reduced type equality on interface types is a \index{coarser relation}\emph{coarser} relation than reduced type equality on type parameters; two equivalent type parameters are also equivalent as interface types, but the converse does \emph{not} hold. Let~$G$ be this generic signature, and note that $\SameReq{\rT}{\rU}$ \emph{cannot} be derived from $G$:
 \begin{quote}
 \begin{verbatim}
@@ -1180,7 +1158,7 @@ Thus, \rT\ and \rU\ are equivalent as interface types, but not as type parameter
 \QueryDef{getLayoutConstraint}
 {G, \tT}
 {type parameter \tT.}
-{some layout constraint \texttt{L} such that $\tT\vdash\ConfReq{T}{L}$.}
+{some layout constraint \texttt{L} such that $G\vdash\ConfReq{T}{L}$.}
 {Output the \index{layout requirement!generic signature query}layout constraint, if the type parameter has one.}
 
 The \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} layout constraint is the only one that can be explicitly written in source. A second kind of layout constraint, \verb|_NativeClass|, is implied by a superclass requirement to a native Swift class (one not \index{superclass type}inheriting from \texttt{NSObject}). The \verb|_NativeClass| layout constraint implies the \texttt{AnyObject} layout constraint.
@@ -1218,7 +1196,7 @@ We can write down a derivation of $\Query{requiresClass}{G,\,\texttt{\rT}}$:
 However, we cannot write down a derivation of $\Query{requiresClass}{G,\,\texttt{\rU}}$, even though we \emph{should} be able to. The implementation says this derived requirement holds, because any concrete replacement type for \rU\ that satisfies the superclass requirement must also satisfy the layout requirement. We are unable to make this inference within our formal system, so it is \emph{incomplete}. In this case, the missing rule is one that allows us to derive $\TAnyObject$ from a superclass requirement $\TC$. A formal description of the missing rules remains a work in progress.
 \end{example}
 
-\paragraph{Sugared types.} To avoid printing canonical generic parameter types like \ttgp{d}{i} in \index{diagnostic!printing generic parameter type}diagnostics, a special query can be used to transform a canonical type into a sugared type, using the generic parameter names of a given generic signature. This is not really a semantic query at all, it's just a syntactic transformation of the type.
+\paragraph{Sugared types.} To avoid printing canonical generic parameter types like \ttgp{0}{0} in \index{diagnostic!printing generic parameter type}diagnostics, a special query can be used to transform a canonical type into a sugared type, using the generic parameter names of a given generic signature. This is not really a semantic query at all, it's just a syntactic transformation of the type.
 
 \begin{itemize}
 \QueryDef{getSugaredType}
@@ -1247,17 +1225,14 @@ However, we cannot write down a derivation of $\Query{requiresClass}{G,\,\texttt
 
 Key source files:
 \begin{itemize}
+\item \SourceFile{include/swift/AST/Decl.h}
+\item \SourceFile{include/swift/AST/DeclContext.h}
 \item \SourceFile{include/swift/AST/GenericSignature.h}
 \item \SourceFile{include/swift/AST/Requirement.h}
 \item \SourceFile{include/swift/AST/RequirementSignature.h}
-\item \SourceFile{lib/AST/GenericSignature.cpp}
-\end{itemize}
-Other source files:
-\begin{itemize}
-\item \SourceFile{include/swift/AST/Decl.h}
-\item \SourceFile{include/swift/AST/DeclContext.h}
 \item \SourceFile{lib/AST/Decl.cpp}
 \item \SourceFile{lib/AST/DeclContext.cpp}
+\item \SourceFile{lib/AST/GenericSignature.cpp}
 \end{itemize}
 
 \apiref{DeclContext}{class}
@@ -1293,7 +1268,7 @@ The \texttt{GenericSignature} class explicitly deletes \texttt{operator==} and \
 if (lhsSig.getPointer() == rhsSig.getPointer())
   ...;
 \end{Verbatim}
-The more common canonical signature equality check is implemented by the \texttt{isEqual()} method on \texttt{GenericSignatureImpl}:
+Canonical signature equality is checked with \texttt{GenericSignatureImpl::isEqual()}:
 \begin{Verbatim}
 if (lhsSig->isEqual(rhsSig))
   ...;
@@ -1352,19 +1327,6 @@ The generic signature queries from \SecRef{sec:queries} are methods on \texttt{G
 \end{itemize}
 \end{itemize}
 
-\IndexSource{canonical generic signature}
-\apiref{CanGenericSignature}{class}
-The \texttt{CanGenericSignature} class wraps a \texttt{GenericSignatureImpl *} pointer which is known to be canonical. The pointer can be recovered with the \texttt{getPointer()} method. There is an implicit conversion from \texttt{CanGenericSignature} to \texttt{GenericSignature}. The \texttt{operator->} forwards method calls to the underlying \texttt{GenericSignatureImpl}.
-
-The \texttt{operator==} and \texttt{operator!=} operators are used to test \texttt{CanGenericSignature} for pointer equality. The \texttt{isEqual()} method of \texttt{GenericSignatureImpl} implements canonical equality on arbitrary generic signatures by first canonicalizing both sides, then checking the resulting canonical signatures for pointer equality. Therefore, the following are equivalent:
-\begin{Verbatim}
-if (lhsSig->isEqual(rhsSig))
-  ...;
-
-if (lhsSig.getCanonicalSignature() == rhsSig.getCanonicalSignature())
-  ...;
-\end{Verbatim}
-The \texttt{CanGenericSignature} class inherits from \texttt{GenericSignature}, and so inherits all of the same methods. Additionally, it overrides \texttt{getGenericParams()} to return an array of \texttt{CanGenericTypeParamType}.
 \IndexSource{requirement}
 \IndexSource{conformance requirement}
 \IndexSource{superclass requirement}
@@ -1391,6 +1353,20 @@ Return type of \texttt{Requirement::getKind()}.
 \item \texttt{RequirementKind::Layout}
 \item \texttt{RequirementKind::SameType}
 \end{itemize}
+
+\IndexSource{canonical generic signature}
+\apiref{CanGenericSignature}{class}
+The \texttt{CanGenericSignature} class wraps a \texttt{GenericSignatureImpl *} pointer which is known to be canonical. The pointer can be recovered with the \texttt{getPointer()} method. There is an implicit conversion from \texttt{CanGenericSignature} to \texttt{GenericSignature}. The \texttt{operator->} forwards method calls to the underlying \texttt{GenericSignatureImpl}.
+
+The \texttt{operator==} and \texttt{operator!=} operators are used to test \texttt{CanGenericSignature} for pointer equality. The \texttt{isEqual()} method of \texttt{GenericSignatureImpl} implements canonical equality on arbitrary generic signatures by first canonicalizing both sides, then checking the resulting canonical signatures for pointer equality. Therefore, the following are equivalent:
+\begin{Verbatim}
+if (lhsSig->isEqual(rhsSig))
+  ...;
+
+if (lhsSig.getCanonicalSignature() == rhsSig.getCanonicalSignature())
+  ...;
+\end{Verbatim}
+The \texttt{CanGenericSignature} class inherits from \texttt{GenericSignature}, and so inherits all of the same methods. Additionally, it overrides \texttt{getGenericParams()} to return an array of \texttt{CanGenericTypeParamType}.
 
 \IndexSource{protocol declaration}
 \IndexSource{class-constrained protocol}
@@ -1443,7 +1419,7 @@ A type abstracting over a type witness in a conformance.
 \apiref{TypeDecl}{class}
 See also \SecRef{src:declarations}.
 \begin{itemize}
-\item \texttt{compare()} compares two protocols by the protocol order (\DefRef{linear protocol order}), returning one of the following:
+\item \texttt{compare()} compares two protocols by the protocol order (\AlgRef{linear protocol order}), returning one of the following:
 \begin{itemize}
 \item $-1$ if this protocol precedes the given protocol,
 \item 0 if both protocol declarations are equal,

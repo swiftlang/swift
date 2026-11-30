@@ -23,7 +23,7 @@ We will then see two more algorithms to simplify the rewriting system in \SecRef
 \paragraph{Local confluence.}
 Our ultimate goal is to construct a list of rules whose \index{reduction relation}reduction relation $\Red$ satisfies the \index{Church-Rosser property}Church-Rosser property, which as we recall, means that if $x\Eq y$ are two \index{monoid congruence}equivalent words, then $x\Red z$ and $y\Red z$ for some word $z$. By \ThmRef{church rosser theorem}, this is equivalent to the reduction relation being \index{terminating reduction relation}terminating and \index{confluence}confluent. As we saw in \SecRef{sec:normal form algorithm}, termination can be established using a reduction order. While confluence is difficult to verify directly, a related concept is easier to check.
 \begin{definition}
-A pair of \index{positive rewrite step}positive rewrite steps $(s_1, s_2)$ with $\Src(s_1)=\Src(s_2)$ is called a \IndexDefinition{critical pair}\emph{critical pair}.
+A pair of \index{positive rewrite step}positive rewrite steps $(s_1, s_2)$ with $\Src(s_1)=\Src(s_2)$ is called a \IndexDefinition{critical pair}\index{critical pair resolution!see{resolving a critical pair}}\emph{critical pair}.
 \end{definition}
 \begin{definition}
 A reduction relation $\Red$ is \IndexDefinition{local confluence}\emph{locally confluent} if every critical pair $(s_1, s_2)$ has the property that there exists a word $z$ such that $\Dst(s_1)\Red z$ and $\Dst(s_2)\Red z$.
@@ -149,7 +149,7 @@ The definition of an overlap of the second kind requires both $x$ and $z$ to be 
 &\rT\cdot\assocsym{Collection}{SubSequence}\\
 &\rT\cdot\assocsym{Collection}{SubSequence}\cdot\protosym{Equatable}
 \end{align*}
-The overlap word and position are the same as the first example above, so attempting to \index{resolve critical pair}resolve this critical pair would not reveal anything new. Our definition avoids duplicated work in this case.
+The overlap word and position are the same as the first example above, so attempting to \index{resolving a critical pair}resolve this critical pair would not reveal anything new. Our definition avoids duplicated work in this case.
 \end{example}
 
 \begin{example}
@@ -187,7 +187,7 @@ vz&&xv'
 \end{tikzcd}
 \end{tabular}
 \end{center}
-We now consider what happens if we reduce both sides using the normal form algorithm. This is called \IndexDefinition{resolve critical pair}\emph{resolving} the critical pair. Let's call the destination words of our rewrite steps $(t_1, t_2)$. We first apply \AlgRef{alg:trie normal form} to compute the normal form of $t_1$ and $t_2$ using the rewrite rules we have so far. Then, we compare the normal forms with our reduction order. There are several possible outcomes:
+We now consider what happens if we reduce both sides using the normal form algorithm. This is called \IndexDefinition{resolving a critical pair}\emph{resolving} the critical pair. Let's call the destination words of our rewrite steps $(t_1, t_2)$. We first apply \AlgRef{alg:trie normal form} to compute the normal form of $t_1$ and $t_2$ using the rewrite rules we have so far. Then, we compare the normal forms with our reduction order. There are several possible outcomes:
 \begin{enumerate}
 \item If $t_1$ and $t_2$ reduce to the same word, we say the \IndexDefinition{trivial critical pair}critical pair is \emph{trivial}.
 \item If $t_1\Red \Lambda(t_1)$ and $t_2\Red \Lambda(t_2)$ with $\Lambda(t_1)\neq \Lambda(t_2)$, we found two distinct \index{irreducible word}irreducible words in the same \index{equivalence class!of terms}equivalence class: a \index{confluence violation}\emph{confluence violation}.
@@ -396,13 +396,13 @@ However, it is possible that the ``repeatedly'' part might not terminate, if eve
 \item Left-simplify all rules with \AlgRef{alg:simplify left}.
 \item For each overlap in the list produced by Step~1, resolve the critical pair with \AlgRef{critical pair algo}. If this algorithm reports that a rule was added, set the flag.
 \item Right-simplify all rewrite rules with \AlgRef{alg:simplify right}.
-\item Substitution-simplify all rewrite rules with \AlgRef{alg:subst simplification}.
+\item Substitution-simplify all rewrite rules with \AlgRef{alg:simplify subst}.
 \item Check if the rule count, rule length, or concrete nesting limits have been exceeded; if so, report failure.
 \item If the flag is set, go back to Step~1. Otherwise, report success.
 \end{enumerate}
 \end{algorithm}
 
-\paragraph{Termination.} The \index{termination check}termination check is controlled by a handful of \index{frontend flag}frontend flags:
+\paragraph{Termination.} \label{label:completion termination}The \index{termination check}termination check is controlled by a handful of \index{frontend flag}frontend flags:
 \begin{itemize}
 \item \IndexFlag{requirement-machine-max-rule-count} \texttt{-requirement-machine-max-rule-count=<value>} sets the maximum number of local rules to \texttt{value}. The default is a maximum of 4000 local rules. Imported rules do not count toward this total, so this is hard to hit with realistic code.
 
@@ -421,7 +421,7 @@ The following protocol presents the monoid $\mathbb{Z}_{14}$. The initial set of
 If completion fails to build a rewriting system for a \index{requirement minimization}minimization machine, we have a source location associated with some protocol or generic declaration. We diagnose an error at this source location, and minimization outputs an empty list of requirements, allowing the remainder of compilation to proceed and possibly produce more errors. However, if completion fails with a query machine, we don't have a good source location for diagnostics, so the compiler dumps the entire rewriting system so far, and aborts with a fatal error. The latter scenario is unusual; if we successfully constructed a rewriting system from user-written requirements, we should be able construct a rewriting system from those requirements again when we build a query machine.
 
 \paragraph{Debugging flags.}
-A pair of debugging options can help us understand the operation of the completion procedure; both can be set together\footnote{With a single \texttt{-debug-requirement-machine=} flag, separating the subflags with commas.}, but be warned that they produce a large volume of output:
+A pair of debugging options are helpful for understanding the Knuth-Bendix completion procedure; both can also be set together by separating the options with commas in a single \texttt{-debug-requirement-machine=} flag. Be warned that they produce a large volume of output:
 \begin{itemize}
 \item \IndexTwoFlag{debug-requirement-machine}{completion} \texttt{-debug-requirement-machine=completion} will dump all overlapping rules and critical pairs.
 \item \IndexTwoFlag{debug-requirement-machine}{add} \texttt{-debug-requirement-machine=add} will dump rewrite rules that are recorded as a result of resolving critical pairs.
@@ -482,7 +482,7 @@ Takes the list of local rules as input. Has side effects.
 \end{enumerate}
 \end{algorithm}
 
-Recall that \AlgRef{alg:knuthbendix} repeatedly runs both passes during completion, once per round. This is advantageous for performance. To ensure correctness, we must perform left simplification after we collect overlaps, but \emph{before} we resolve the corresponding critical pairs. This ensures that for any rule we delete, the corresponding overlap of the first kind is still considered. Right simplification is fine to run at any time, so we run it after \index{resolve critical pair}resolving critical pairs. Recall that the Requirement Machine also performs a third \emph{substitution simplification} pass. Substitution simplification reduces the terms that appear in superclass, concrete type, and concrete conformance symbols. We will discuss it in \ChapRef{chap:property map}.
+Recall that \AlgRef{alg:knuthbendix} repeatedly runs both passes during completion, once per round. This is advantageous for performance. To ensure correctness, we must perform left simplification after we collect overlaps, but \emph{before} we resolve the corresponding critical pairs. This ensures that for any rule we delete, the corresponding overlap of the first kind is still considered. Right simplification is fine to run at any time, so we run it after \index{resolving a critical pair}resolving critical pairs. Recall that the Requirement Machine also performs a third \emph{substitution simplification} pass. Substitution simplification reduces the terms that appear in superclass, concrete type, and concrete conformance symbols. We will discuss it in \ChapRef{chap:property map}.
 
 \section{Associated Types}\label{sec:associated types}
 
@@ -821,7 +821,7 @@ Observe that applying \AlgRef{build term generic} to the \index{reduced type par
 \texttt{\rT.A}&$\rT\cdot\nA$
 \end{tabular}
 \end{center}
-For this reason, the implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query has to do more work than simply translating associated type symbols back into bound type parameters. The exact procedure will be described in \SecRef{implqueries}.
+For this reason, the implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query has to do more work than simply translating associated type symbols back into bound type parameters. The exact procedure will be described in \SecRef{sec:queries impl}.
 
 Finally, let's change the declaration of \texttt{Bot} to \index{restated associated type}\emph{restate} the associated type:
 \begin{Verbatim}
@@ -1378,7 +1378,7 @@ However, this somewhat indirect formulation works:
 \end{example}
 
 \paragraph{Morphocompletion.}
-The Requirement Machine uses a simple strategy to introduce generators in a fixed manner, and then it runs completion with a fixed reduction order; our multiple ``attempts'' above were just illustrative. However, it is possible to construct a more advanced completion implementation which really does make multiple completion attempts, applying different heuristics for choosing generators and reduction orders on each attempt. This is known as \emph{morphocompletion}~\cite{morph}. Searching for a finite complete presentation is an extremely hard problem in general. At the end of \SecRef{sec:normal form algorithm}, we mentioned that it is unknown if every one-relation monoid admits a finite complete presentation. To drive this point home, here is a concrete instance which is unsolved at the time of writing:
+The Requirement Machine uses a simple strategy to introduce new generators in a fixed manner, and then it runs completion with a fixed reduction order; our multiple ``attempts'' above were just illustrative. However, it is possible to construct a more advanced completion implementation which really does make multiple completion attempts, applying different heuristics for choosing generators and reduction orders on each attempt. This is known as \emph{morphocompletion}~\cite{morph,morph2}. Searching for a finite complete presentation is an extremely hard problem in general. At the end of \SecRef{sec:normal form algorithm}, we mentioned that it is unknown if every one-relation monoid admits a finite complete presentation. To drive this point home, here is a concrete instance which is \index{unsolved problem}unsolved at the time of writing:
 \begin{quote}
 Does the monoid $\Pres{a,b}{abbaab \Eq ba}$ admit a finite complete presentation over any alphabet?
 \end{quote}
@@ -2191,6 +2191,12 @@ Finally, consider the words $\lambda \delta \beta$ and $\lambda \delta \beta \ga
 \end{alignat*}
 We found two distinct irreducible words in the same equivalence class, a contradiction. Our original assumption that $\Pres{C}{S}$ is both finite and complete cannot stand.
 \end{proof}
+
+\paragraph{Future directions.}
+It would certainly be nice if the Requirement Machine could solve the word problem in~$M$. There has been some research into techniques for constructing infinite presentations with unique normal forms for finitely-presented \index{group}\emph{groups}, which as we recall are monoids where each element $x$ has a two-sided inverse $y$ such that $xy \Eq yx \Eq \varepsilon$ \cite{NEEDHAM1996195,prefixrewriting,groupsinfinitelyrules}. However, it appears that in the more general setting of finitely-presented monoids, the following problem is still \index{unsolved problem}unsolved:
+\begin{quote}
+Is there a generalization of Knuth-Bendix completion which outputs some description of the infinite complete presentation $\Pres{A}{\RInf}$, when given our original presentation of monoid $M$?
+\end{quote}
 
 \section{Source Code Reference}\label{src:completion}
 

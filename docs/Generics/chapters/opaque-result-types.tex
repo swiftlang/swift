@@ -8,7 +8,7 @@
 
 The fundamental idea behind opaque result types is that they ``reverse'' the usual relationship between the caller and callee of a generic declaration. While an ordinary ``input'' generic parameter abstracts over a generic argument provided by the caller, an opaque result type is like an ``output'' generic parameter in that it abstracts over a fixed concrete type that is only known to the \emph{callee}. We refer to this concrete type as the \IndexDefinition{underlying type!opaque result type}\emph{underlying type} of the opaque result type.
 
-Like ordinary generic parameters, opaque result types can be subject to requirements. When type checking the body of a declaration with an opaque result type, we infer its underlying type from the statements in the body, and we ensure this underlying type satisfies the requirements imposed upon it. If we then encounter a call to a declaration with an opaque result type, we say that result type of the call is an \emph{opaque archetype} subject to these requirements; the caller does not know the underlying type.
+Like ordinary generic parameters, opaque result types can be subject to requirements. When type checking the body of a declaration with an opaque result type, we infer its underlying type from the statements in the body, and we ensure this underlying type satisfies the requirements imposed upon it. If we then encounter a call to a declaration with an opaque result type, we say that the result type of the call is an \emph{opaque archetype} subject to these requirements; the caller does not know the underlying type.
 
 \paragraph{Opaque result declarations.}
 Recall how in parameter position, the \texttt{some} keyword denotes an \index{opaque parameter}opaque \emph{parameter} declaration, which was simply syntax sugar for an unnamed generic parameter together with a single conformance requirement (\SecRef{generic params}). Now, when \texttt{some} appears in the \emph{return type} of a \index{function declaration!opaque result type}function or \index{subscript declaration!opaque result type}subscript declaration, or as the type of a \index{variable declaration!opaque result type}variable declaration, we get an \IndexDefinition{opaque result declaration}opaque \emph{result} declaration instead:
@@ -456,7 +456,7 @@ To actually observe a concrete type in Step~3 or an outer type parameter in Step
 The following is a fancier variant of \ExRef{opaque type witness example}:
 \begin{Verbatim}
 func someSequenceOfInt() -> some Sequence<Int> {
-  return [n]
+  return [1, 2, 3]
 }
 
 func pick<S: Sequence>(_ s: S) -> S.Element {...}
@@ -485,15 +485,15 @@ func someSequenceOfT<T>(_ t: T) -> some Sequence<T> {
 
 func pick<S: Sequence>(_ s: S) -> S.Element {...}
 
-print(pick(sequenceOfT(true)))
+print(pick(someSequenceOfT(true)))
 \end{Verbatim}
-The generic signature of \texttt{sequenceOfT()} is \texttt{<\rT>}, and we call it with the substitution map $\Sigma := \SubstMap{\SubstType{\rT}{Bool}}$ on the final line of the above. Also, let $d$ be the opaque result declaration of \texttt{someSequenceOfT()}, and let~$O$ be the opaque result generic signature:
+The generic signature of \texttt{someSequenceOfT()} is \texttt{<\rT>}, and we call it with the substitution map $\Sigma := \SubstMap{\SubstType{\rT}{Bool}}$ on the last line above. We let $d$ be the opaque result declaration of \texttt{someSequenceOfT()}, and let~$O$ be the opaque result generic signature:
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.Element, τ_1_0: Sequence>
 \end{verbatim}
 \end{quote}
-The return type of \texttt{sequenceOfT(true)}, and hence the argument type of \texttt{pick()}, is the opaque archetype $\Oy \otimes \Sigma$. Hence, we can obtain the return type of \texttt{pick()} by projecting the type witness for $\AElement$ from the conformance $\ConfReq{$(\Oy \otimes \Sigma)$}{Sequence}$.
+The return type of \texttt{someSequenceOfT(true)}, and hence the argument type of \texttt{pick()}, is the opaque archetype $\Oy \otimes \Sigma$. Hence, we can obtain the return type of \texttt{pick()} by projecting the type witness for $\AElement$ from the conformance $\ConfReq{$(\Oy \otimes \Sigma)$}{Sequence}$.
 
 To get this type witness, we map \texttt{\rO.Element} into the opaque generic environment $(d,\Sigma)$, and to do that, we must first compute $\Query{getReducedType}{O,\,\texttt{\rO.Element}}$. The result is \rT, which is an outer type parameter of $d$, so we end up in Step~5 of \AlgRef{map into opaque alg}. We apply $\Sigma$ to \rT\ and arrive at our answer:
 \begin{gather*}
@@ -509,7 +509,7 @@ To get this type witness, we map \texttt{\rO.Element} into the opaque generic en
 We use protocol \texttt{N} from \ExRef{protocol n example} in the below, but in fact, any protocol that allows us to state a reduced type parameter of \index{type parameter length}length $> 2$ will do. (Also, we take \texttt{pick()} from the previous two examples.)
 \begin{Verbatim}
 func someSequenceOfLong<T: N>() -> some Sequence<T.A.A> {
-  return Array<T.A.A>
+  return Array<T.A.A>()
 }
 
 print(pick(someSequenceOfLong(...)))
@@ -558,7 +558,7 @@ func unsupportedNesting() -> some Sequence<some Equatable> {...}
 
 In fact, the above has a clear interpretation in terms of the following opaque result generic signature:
 \begin{verbatim}
-<τ_0_0, τ_1_0 where τ_0_0: Sequence, τ_0_1: Equatable,
+<τ_0_0, τ_0_1 where τ_0_0: Sequence, τ_0_1: Equatable,
                     τ_0_1 == τ_0_0.Element>
 \end{verbatim}
 This one could be resolved with relatively little effort.
@@ -729,7 +729,7 @@ public struct Horses : Swift.Sequence {
     @_opaqueReturnTypeOf("$s5horse6HorsesV12makeIteratorQryF", 0) __
 }
 \end{Verbatim}
-We use the ``\texttt{some}'' syntax when we print out the return type of \texttt{Horse.makeIterator()}, because this denotes the declaration of a new opaque result type. The underlying types of our two type aliases, on the other hand, use the \verb|@_opaqueReturnTypeOf| syntax to refer to existing opaque archetypes. Note that ``\verb|$s5horse6HorsesV12makeIteratorQryF|'' is the mangled name of our \texttt{makeIterator()} method.
+We use the ``\texttt{some}'' syntax to print the return type of \texttt{Horses.makeIterator()}, because this denotes the declaration of a new opaque result type. The underlying types of our two type aliases, on the other hand, use the \verb|@_opaqueReturnTypeOf| syntax to refer to existing opaque archetypes. Note that ``\verb|$s5horse6HorsesV12makeIteratorQryF|'' is the mangled name of our \texttt{makeIterator()} method.
 \end{example}
 
 \begin{example}
@@ -843,10 +843,10 @@ The underlying type of $\Opaque{\rO.Element} \otimes \Sigma$ is:
 \end{example}
 
 \paragraph{Runtime entry points.} The Swift runtime exports a pair of entry points that receive an opaque type descriptor, and project the \index{runtime type metadata!opaque result type}type metadata and \index{witness table!opaque result type}witness tables for the replacement types and conformances of its underlying type \index{substitution map!runtime type metadata}substitution map:
-\begin{itemize}
+\begin{enumerate}
 \item \verb|swift_getOpaqueTypeMetadata2()| takes an opaque type descriptor and the index of an opaque result type in the opaque result generic signature, and returns type metadata for the corresponding underlying type.
 \item \verb|swift_getOpaqueTypeConformance2()| takes an opaque type descriptor and the index of a conformance requirement in the opaque result generic signature, and returns the witness table for the corresponding underlying conformance.
-\end{itemize}
+\end{enumerate}
 Since the underlying type substitution map depends on the \index{outer generic signature!runtime type metadata}outer generic signature, each runtime entry point also takes the full set of type metadata and witness tables that would be passed to a generic function with the same signature. Thus, the caller of a function with an opaque result type must invoke these entry points with the same substitution map that was used for the call. This will yield type metadata and witness tables describing the opaque archetype, and from that point on, instances of this opaque archetype can be manipulated like instances of ordinary type parameters.
 
 \begin{example}
@@ -859,15 +859,15 @@ print(pick(someSequence2(123)))
 
 The entry point for \texttt{someSequence2()} takes three parameters: a buffer to hold the return value of type $\Oy$, the type metadata for \rT\ which here is \texttt{Int}, and a pointer to a value of type \rT.
 
-To determine the \index{size of value}size of the return value buffer, we generate a call to the appropriate Swift runtime entry point, handing it the opaque type descriptor for \texttt{someSequence2()}, and the type metadata for \rT. At run time, this outputs type metadata for the underlying type, which is \texttt{Array<Int>}. We recover the type's size from its metadata, and generate a dynamic stack allocation with the result.
+To determine the \index{size of value}size of the return value buffer, we generate a call to the first Swift runtime entry point above, handing it the opaque type descriptor for \texttt{someSequence2()}, and the type metadata for \rT. At run time, this outputs type metadata for the underlying type, which is \texttt{Array<Int>}. We recover the type's size from its metadata, and generate a dynamic stack allocation with the result.
 
-We then hand the result of \texttt{someSequence2()} to \texttt{pick()}. The entry point for \texttt{pick()} takes four parameters: a buffer for the return value of type \texttt{\rT.Element}, the type metadata for \rT, and a witness table for $\ConfReq{\rT}{Sequence}$. For the latter, we must pass in the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$. To obtain this witness table, we generate a call to the other Swift runtime entry point, again handing it the opaque type descriptor, and the type metadata for \texttt{Int}. This runtime entry point outputs the witness table for the underlying conformance, $\ConfReq{Array<Int>}{Sequence}$.
+We then hand the result of \texttt{someSequence2()} to \texttt{pick()}. The entry point for \texttt{pick()} takes four parameters: a buffer for the return value of type \texttt{\rT.Element}, the type metadata for \rT, a witness table for $\ConfReq{\rT}{Sequence}$, and a pointer to the argument of type \rT. To obtain the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$, we generate a call to the second Swift runtime entry point, again handing it the opaque type descriptor, and the type metadata for \texttt{Int}. This runtime entry point outputs the witness table for the underlying conformance, $\ConfReq{Array<Int>}{Sequence}$.
 
 Finally, to abstractly manipulate the return value of \texttt{pick()}, and in particular, to recover the size of a \texttt{\rT.Element}, we generate a call to the \index{metadata access function}metadata access function for the \nElement\ associated type in the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$.
 \end{example}
 
 \paragraph{Specialization.}
-This implementation strategy is \index{resilience!opaque result type}resilient to library evolution. If the callee is in a shared library and the callee links against this library, we can freely change the callee's underlying type. As long as the opaque result generic signature does not change, the layout of the generated opaque type descriptor remains the same, and binary compatibility with the caller is maintained.
+This implementation strategy is \index{resilience!opaque result type}resilient to library evolution. If the callee is in a shared library and the caller links against this library, we can freely change the callee's underlying type. As long as the opaque result generic signature does not change, the layout of the generated opaque type descriptor remains the same, and binary compatibility with the caller is maintained.
 
 On the other hand, there are many situations where the caller and callee are always compiled together---for example, if they're declared in the same \index{source file}source file. In this case, the type checker must continue to maintain the illusion that the underlying type of an opaque archetype is hidden from the caller. However, in code generation, we can avoid the abstraction penalty imposed by runtime type metadata, instead manipulating values of the opaque archetype as if they were the underlying type.
 
@@ -938,7 +938,7 @@ Receives a type expansion context and substitution map $\Sigma$.
 \end{algorithm}
 
 \paragraph{Circularity.}
-We encountered \index{termination}\index{non-terminating computation}non-terminating compile-time computation in our prior discussion of conditional and recursive conformances (\SecRef{sec:conditional conformances}, \SecRef{recursive conformances}). This issue can also arise with opaque result types, because nothing in our discussion so far precludes the possibility of an \index{opaque result type!circularity}opaque result type whose underlying type is \index{circular reference}defined in terms of itself. If this were to happen, our algorithm for replacing an opaque archetype with its underlying type would run forever, if implemented as described. However, in reality, we attempt to \index{termination check}detect this and \index{diagnostic!opaque result type}diagnose an error, as we will see now.
+We encountered \index{termination}\index{non-terminating computation}non-terminating compile-time computation in our prior discussion of conditional and recursive conformances (\SecRef{sec:conditional conformances}, \SecRef{sec:recursive conformances}). This issue can also arise with opaque result types, because nothing in our discussion so far precludes the possibility of an \index{opaque result type!circularity}opaque result type whose underlying type is \index{circular reference}defined in terms of itself. If this were to happen, our algorithm for replacing an opaque archetype with its underlying type would run forever, if implemented as described. However, in reality, we attempt to \index{termination check}detect this and \index{diagnostic!opaque result type}diagnose an error, as we will see now.
 
 \begin{example}
 The simplest example is when a function with an opaque result type calls itself on all control flow paths. Here, the opaque result types of \texttt{f1a()} and \texttt{f1b()} are defined in terms of each other:
@@ -967,7 +967,7 @@ func f2() -> some Any {
 \end{Verbatim}
 \end{example}
 
-Beyond these simple examples, the technique in \SecRef{sec:halting problem} of encoding a \index{tag system}tag system in terms of type substitution can be modified slightly to use opaque result types instead, so in fact, opaque archetype specialization is Turing-complete, and it an \index{undecidable problem!halting problem}undecidable in general if this process terminates. Thus, the only way to prevent non-terminating computation is to impose an upper bound on the total amount of work we can do, and signal an error if this limit is breached:
+Beyond these simple examples, the technique in \SecRef{sec:halting problem} of encoding a \index{tag system}tag system in terms of type substitution can be modified slightly to use opaque result types instead, so in fact, opaque archetype specialization is Turing-complete, and it is an \index{undecidable problem!halting problem}undecidable problem if this process terminates in general. Thus, the only way to prevent non-terminating computation is to impose an upper bound on the total amount of work we can do, and signal an error if this limit is breached:
 \begin{enumerate}
 \item To catch most cases, we eagerly attempt to fully specialize every declared opaque result type from the \index{type-check primary file request}\Request{type-check primary file request}. If this happens, we emit a diagnostic, as shown with the two examples above.
 

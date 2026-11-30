@@ -263,7 +263,7 @@ We can always write down a principal derivation for a conformance path, and like
 \begin{example}
 Once again, here is our favorite conformance path:
 \[\SelfSequence \otimes \SelfSubSequence \otimes \rTCollection\]
-Here is the principal derivation of $G\vdash\ConfReq{T.[Collection]SubSequence}{Sequence}$:
+Here is a principal derivation of $G\vdash\ConfReq{\rT.[Collection]SubSequence}{Sequence}$:
 \begin{gather*}
 \ConfStep{\rT}{Collection}{1}\\
 \AssocConfStep{1}{\rT.[Collection]SubSequence}{Collection}{2}\\
@@ -290,7 +290,7 @@ Let $G$ be a \index{well-formed generic signature}well-formed generic signature,
 \[
 \texttt{T.V} := \texttt{T.$\nA_1$...$\nA_n$} \qquad \texttt{and} \qquad \texttt{U.V} := \texttt{U.$\nA_1$...$\nA_n$}
 \]
-Also, suppose that at least one of \texttt{T.U} or \texttt{U.V} is valid, so $G\vdash\texttt{T.V}$ or $G\vdash\texttt{U.V}$. Then:
+Also, suppose that at least one of \texttt{T.V} or \texttt{U.V} is valid, so $G\vdash\texttt{T.V}$ or $G\vdash\texttt{U.V}$. Then:
 \[
 G\vdash\SameReq{T.V}{U.V}
 \]
@@ -314,7 +314,7 @@ If \texttt{T.V} is \texttt{$\tTp$.[P]A} and \texttt{U.V} is \texttt{$\tUp$.[P]A}
 \begin{gather*}
 \SameDeclStep{1}{2}{$\tTp$.[P]A}{$\tUp$.[P]A}{3}
 \end{gather*}
-If \texttt{U.V} is \texttt{$\tTp$.A} and \texttt{U.V} is \texttt{$\tUp$.A}, we apply \IndexStep{SameName}\textsc{SameName} to (1) and (2) instead:
+If \texttt{T.V} is \texttt{$\tTp$.A} and \texttt{U.V} is \texttt{$\tUp$.A}, we apply \IndexStep{SameName}\textsc{SameName} to (1) and (2) instead:
 \begin{gather*}
 \SameNameStep{1}{2}{$\tTp$.A}{$\tUp$.A}{3}
 \end{gather*}
@@ -537,12 +537,7 @@ In Step~1, we bail out if the given type parameter~\tT\ does not actually confor
 
 \begin{example}\label{free monoid first time}
 Termination is great, but how large is ``finite''? In the worst case, the running time of \AlgRef{find conformance path algorithm} is \index{asymptotic complexity}exponential in the \index{type parameter length}length of the subject type parameter. Consider the protocol generic signature $G_\texttt{M}$, with \texttt{M} as below:
-\begin{Verbatim}
-protocol M {
-  associatedtype A: M
-  associatedtype B: M
-}
-\end{Verbatim}
+\VerbInput{monoids/free_monoid.swift}
 A conformance path in $G_{\texttt{M}}$ consists of $\ConfReq{\rT}{M}$ followed by an arbitrary combination of $\AssocConf{Self.A}{M}$ and $\AssocConf{Self.B}{M}$. For example, the following conformance path represents $\ConfReq{\rT.A.A.B.B}{M}$:
 \[
 \AssocConf{Self.B}{M} \otimes \AssocConf{Self.B}{M} \otimes \AssocConf{Self.A}{M} \otimes \AssocConf{Self.A}{M} \otimes \ConfReq{\rT}{M}
@@ -558,9 +553,9 @@ func caller<T: M>(_: T.Type) {
 For now at least, this combinatorial explosion seems to be rare in practice. In realistic programs, conformance graphs tend to be relatively simple, and type parameters tend not to be overly long.
 \end{example}
 
-Now, we pause to take a breather. Our implementation of \AlgRef{alg:substitute type} is almost completely filled in, except for the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ and \IndexQuery{requiresProtocol}$\Query{requiresProtocol}{}$ generic signature queries, whose implementation is explained in \PartRef{part:rqm}. It is worth noting that the pathological protocol~\texttt{M} shown above is quite interesting for other reasons, and it will reappear in \SecRef{monoidsasprotocols}.
+Now, we pause to take a breather. Our implementation of \AlgRef{alg:substitute type} is almost completely filled in, except for the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ and \IndexQuery{requiresProtocol}$\Query{requiresProtocol}{}$ generic signature queries, whose implementation is explained in \SecRef{sec:queries impl}. It is worth noting that the pathological protocol~\texttt{M} shown above is quite interesting for other reasons, and it will reappear in \SecRef{monoidsasprotocols}.
 
-\section{Recursive Conformances}\label{recursive conformances}
+\section{Recursive Conformances}\label{sec:recursive conformances}
 
 In \SecRef{sec:archetype builder}, we classified generic signatures into three families of increasing complexity. To review, a generic signature may have a finite set of type parameters in all, an infinite set of type parameters that collapse down to a finite set of equivalence classes, or most generally, an infinite set of equivalence classes.
 
@@ -653,10 +648,10 @@ Let $X:=(V_X,E_X)$ and $Y:=(V_Y,E_Y)$ be directed graphs. A \index{homomorphism}
 f_v(\Src(e)) = \Src(f_e(e))\\
 f_v(\Dst(e)) = \Dst(f_e(e))
 \end{gather*}
-Note that $f_e$ is permitted to map $\Src(e)$ and $\Dst(e)$ to the same vertex as long as $Y$ has a \index{loop!graph homomorphism}loop---an edge with the same source and destination---at this vertex.
+Note that $f_v$ is permitted to map $\Src(e)$ and $\Dst(e)$ to the same vertex as long as $Y$ has a \index{loop!graph homomorphism}loop---an edge with the same source and destination---at this vertex.
 \end{definition}
 
-We can also apply our graph homomorphism to a \index{path!graph homomorphism}path in~$G_1$, by first applying it to the source vertex, and then to each successive edge. By induction, the result is a valid path in~$G_2$. In particular, if we apply~$\pi$ to a \index{path!conformance graph}path in the conformance graph, we get a path in the protocol dependency graph. A \index{path!protocol dependency graph}path in the protocol dependency graph is a sequence of \index{associated conformance projection}associated conformance projections, so it's like a conformance path but without the first step. The general form of a path from $\tP_1$ to $\tP_n$ can be denoted by:
+We can also apply our graph homomorphism to a \index{path!graph homomorphism}path in~$X$, by first applying it to the source vertex, and then to each successive edge. By induction, the result is a valid path in~$Y$. In particular, if we apply~$\pi$ to a \index{path!conformance graph}path in the conformance graph, we get a path in the protocol dependency graph. A \index{path!protocol dependency graph}path in the protocol dependency graph is a sequence of \index{associated conformance projection}associated conformance projections, so it's like a conformance path but without the first step. The general form of a path from $\tP_1$ to $\tP_n$ can be denoted by:
 \[\AssocConf{Self.$\tU_n$}{$\tP_n$} \otimes \cdots \otimes \AssocConf{Self.$\tU_1$}{$\tP_1$}\]
 We can now state this interesting fact.
 
@@ -700,7 +695,7 @@ If we instead count equivalence classes, we get a stronger result.
 \begin{proof}
 $(1 \Rightarrow 2)$ We take the reduced type parameter from each equivalence class, and discard the finite subset of generic parameter types, so we're left with an infinite set of reduced \index{dependent member type!recursive conformance}dependent member types. Consider the function $f$ that maps a dependent member type \texttt{T.[P]A} to the abstract conformance $\TP$. Every conformance only has a finite set of type witnesses, so applying $f$ to an infinite set of reduced bound dependent member types must output an infinite set of reduced abstract conformances. We can then find a conformance path for each reduced abstract conformance, to obtain an infinite set of inequivalent conformance paths.
 
-$(2 \Rightarrow 1)$ We choose an conformance path from each equivalence class, and find the reduced abstract conformance for each one. This gives us an infinite set of reduced abstract conformances. Consider a function $g$ that maps an abstract conformance to its subject type. There can only be finitely many distinct reduced abstract conformances with the same subject type, because there are only finitely many protocols in $\ProtoObj$. Thus, $g$ maps the infinite set of reduced abstract conformances to an infinite set of reduced type parameters.
+$(2 \Rightarrow 1)$ We choose a conformance path from each equivalence class, and find the reduced abstract conformance for each one. This gives us an infinite set of reduced abstract conformances. Consider a function $g$ that maps an abstract conformance to its subject type. There can only be finitely many distinct reduced abstract conformances with the same subject type, because there are only finitely many protocols in $\ProtoObj$. Thus, $g$ maps the infinite set of reduced abstract conformances to an infinite set of reduced type parameters.
 \end{proof}
 
 To summarize, we can refine our classification of generic signatures into \emph{four} families, by considering the \index{type parameter graph}type parameter graph and \index{conformance graph}conformance graph together:
@@ -771,13 +766,13 @@ The \IndexDefinition{substituted conformance graph}\emph{substituted conformance
 With this construction, \index{local conformance lookup!graph homomorphism}local conformance lookup becomes a \index{graph homomorphism!local conformance lookup}graph homomorphism from the conformance graph of $G$ to the substituted conformance graph of $\Sigma$. The substituted conformance graph also explains the instantiation of \index{witness table}witness tables in the Swift runtime. A generic function receives a witness table for each explicit conformance requirement of its generic signature to start. Witness tables then refer to the witness tables for their associated conformances; this is lazily populated with a runtime entry point, so we explore some finite subgraph of the substituted conformance graph.
 \end{definition}
 
-We now ask, if $\XN$ is a conformance to \IndexProto{N}\tN, what does the substituted conformance graph of $\Sigma_{\XN}$ look like? Another classic result from graph theory tells us that the image of a \index{ray!graph homomorphism}ray under graph homomorphism must be one the following:
+We now ask, if $\XN$ is a conformance to \IndexProto{N}\tN, what does the substituted conformance graph of $\Sigma_{\XN}$ look like? Another classic result from graph theory tells us that the image of a \index{ray!graph homomorphism}ray under graph homomorphism must be one of the following:
 \begin{enumerate}
 \item A \index{cycle}cycle.
 \item Another infinite ray.
 \item A finite path leading to a cycle.
 \end{enumerate}
-Therefore, if start with $\XN$ and repeatedly apply $\SelfAToN$, one of three things will eventually happen:
+Therefore, if we start with $\XN$ and repeatedly apply $\SelfAToN$, one of three things will eventually happen:
 \begin{enumerate}
 \item We end up back at $\XN$.
 \item We produce an infinite sequence of distinct conformances to \tN.
@@ -786,12 +781,7 @@ Therefore, if start with $\XN$ and repeatedly apply $\SelfAToN$, one of three th
 We will now construct an example of each behavior, followed by a surprise.
 
 \paragraph{Recursive normal conformances.} We can form a cycle out of \index{normal conformance!recursive}normal conformances:
-\begin{Verbatim}
-struct Toe: N { typealias A = Tie }
-struct Tie: N { typealias A = Pie }
-struct Pie: N { typealias A = Poe }
-struct Poe: N { typealias A = Toe }
-\end{Verbatim}
+\VerbInput{conformance-paths/subst_conf_graph_cycle.swift}
 We note that:
 \begin{gather*}
 \SelfAToN \otimes \ConfReq{Toe}{N} = \ConfReq{Tie}{N}\qquad\SelfAToN \otimes \ConfReq{Pie}{N} = \ConfReq{Poe}{N}\\
@@ -818,11 +808,7 @@ Here is the substituted conformance graph for $\Sigma_{\ConfReq{Toe}{N}}$:
 
 \paragraph{Recursive specialized conformances.}
 To get an infinite substituted conformance graph, we start with a generic nominal type conforming to \tN:
-\begin{Verbatim}
-struct G<T>: N {
-  typealias A = G<G<T>>
-}
-\end{Verbatim}
+\VerbInput{conformance-paths/subst_conf_graph_infinite.swift}
 Here, the associated conformance requirement is witnessed by a \index{specialized conformance!recursive}specialized conformance. Let's denote \rT\ by just $\uptau$, so if we let $\Sigma := \SubstMap{\SubstType{$\uptau$}{G<$\uptau$>}}$, we see that:
 \[
 \SelfAToN \otimes \ConfReq{G<$\uptau$>}{N} = \ConfReq{G<G<$\uptau$>>}{N} = \ConfReq{G<$\uptau$>}{N} \otimes \Sigma
@@ -847,11 +833,7 @@ Here is the substituted conformance graph for $\Sigma_{\ConfReq{G<$\uptau$>}{N}}
 
 \paragraph{Recursive abstract conformances.}
 Here we have a generic nominal type where the associated conformance is witnessed by an \index{abstract conformance!recursive}abstract conformance:
-\begin{Verbatim}
-struct H<T: N>: N {
-  typealias A = T
-}
-\end{Verbatim}
+\VerbInput{conformance-paths/subst_conf_graph_finite.swift}
 Once again, it is convenient to write $\uptau$ instead of \rT. Notice that:
 \[\SelfAToN \otimes \HN = \TauN\]
 Now, we take the nominal types \texttt{Toe}, \texttt{Tie}, \texttt{Pie}, and \texttt{Poe} from before, and consider the specialized conformance $\ConfReq{H<H<Toe>>}{N}$. We give a name to two substitution maps, since they will appear multiple times below:
@@ -1256,7 +1238,7 @@ Let $\SigmaA$, $\SigmaB$, and $\SigmaC$ be as in \LemmaRef{tag end lemma}. We ha
 \end{gather*}
 \end{lemma}
 \begin{proof}
-From looking the declaration of \texttt{AA} in \ListingRef{collatz listing}, we can write the type witness for $\AssocTypeB$ and associated conformance for $\AssocConfBTag$ in terms of $\SigmaB$:
+By looking at the declaration of \texttt{AA} in \ListingRef{collatz listing}, we see that we can write the type witness for $\AssocTypeB$ and associated conformance for $\AssocConfBTag$ in terms of $\SigmaB$:
 \begin{gather*}
 \AssocTypeB \otimes \ConfAATag = \texttt{AA<$\uptau$.B>} = \texttt{AA<$\uptau$>} \otimes \SigmaB\\
 \AssocConfBTag \otimes \ConfAATag = \ConfReq{AA<$\uptau$.B>}{Tag} = \ConfAATag \otimes \SigmaB

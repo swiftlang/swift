@@ -24,7 +24,7 @@ In addition, we have two more entry points related to protocol declarations:
 \item To \textbf{build a new requirement signature} for a protocol written in source, we construct a requirement machine from the list of user-written requirements; we call this a \emph{protocol minimization machine}. We compute the minimal associated requirements as a side-effect of the construction process.
 \end{itemize}
 
-A requirement machine's rewrite rules are divided into \IndexDefinition{local rule}\emph{local rules}, corresponding to the initial requirements the machine was built from, and \emph{imported rules}, which as we see shortly, describe associated requirements of protocols referenced by the local rules. We now look at each of the four requirement machine kinds in detail.
+A requirement machine's rewrite rules are divided into \IndexDefinition{local rule}\emph{local rules}, corresponding to the initial requirements the machine was built from, and \emph{imported rules}, which, as we will see shortly, describe associated requirements of protocols referenced by the local rules. We now look at each of the four requirement machine kinds in detail.
 
 \paragraph{Query machines.}
 We maintain a table of \IndexDefinition{query machine}\emph{query machine} instances inside a singleton object, called the \IndexDefinition{rewrite context}\emph{rewrite context}, which itself is part of the \index{AST context}AST context. We can use \index{canonical generic signature}\emph{canonical} generic signatures as keys, because the translation of requirements into rewrite rules ignores \index{sugared type!in requirement machine}type sugar. Once built, a query machine remains live for the duration of the compilation session. We build a query machine from a \index{generic signature!query machine}generic signature like so:
@@ -74,7 +74,7 @@ To compute the list of \index{minimal requirement}minimal requirements for a new
 \item Completion also records \emph{rewrite loops}, which describe relations between rewrite rules---in particular, this describes which rules are redundant because they are a consequence of existing rules.
 \item When constructing the property map, we note any \index{conflicting requirement}conflicting requirements, to be diagnosed if this generic signature has a source location.
 \item After completion and property map construction, we process the rewrite loops to find a minimal subset of local rules which imply the rest. This is the topic of \ChapRef{chap:minimization}.
-\item Finally, we translate the minimal rules into requirements to get the list of minimal requirements that we output. This is explained in \SecRef{requirement builder}.
+\item Finally, we translate the minimal rules into requirements to get the list of minimal requirements that we output. This is explained in \SecRef{sec:build requirements}.
 \end{enumerate}
 Here is the flowchart:
 
@@ -137,7 +137,7 @@ For this optimization to work, the requirements as the user wrote them must gene
 
 \item As we will see in \SecRef{sec:word problem}, completion may fail if the user-written requirements are too complex to reason about. In this case the minimization machine outputs an empty list of minimal requirements.
 
-\item If a conformance requirement is made redundant by a same-type requirement that fixes a type parameter to a concrete type (such as $\TP$ and $\SameReq{T}{X}$ where \tX\ is a concrete type conforming to \tP), we drop the conformance requirement, but this changes the theory; we will talk about this in \SecRef{sec:concrete types}.
+\item If a conformance requirement is made redundant by a same-type requirement that fixes a type parameter to a concrete type (such as $\TP$ and $\SameReq{T}{X}$ where \tX\ is a concrete type conforming to \tP), we drop the conformance requirement, but this changes the theory; we will talk about this in \SecRef{sec:concrete contraction}.
 \end{enumerate}
 
 If any of these conditions hold, we record this fact while building the minimization machine. This prevents the minimization machine from being installed into the rewrite context, forcing us to discard it instead. The \IndexFlag{disable-requirement-machine-reuse}\texttt{-disable-requirement-machine-reuse} frontend flag is intended for debugging. It disables this optimization entirely, forcing us to discard all minimization machines immediately without attempting to install them.
@@ -165,11 +165,11 @@ In the absence of error conditions, we install the protocol minimization machine
 \begin{example}
 We talked about these declarations from the start of \ChapRef{chap:generic signatures} most recently in \ExRef{same name rule example}:
 \VerbInput{generic-signatures/minimization.swift}
-We remarked that \texttt{sameElt()} and \texttt{sameEltAndIter()} have the same generic signature, while \texttt{sameIter()} is distinct from the other two. Suppose we type check the declarations in order as written above:
+We remarked that \texttt{sameIter()} and \texttt{sameEltAndIter()} have the same generic signature, while \texttt{sameElt()} is distinct from the other two. Suppose we type check the declarations in order as written above:
 \begin{enumerate}
 \item We construct a minimization machine from the requirements of \texttt{sameElt()}. We have two conformance requirements to \texttt{Sequence}, so we must first construct the protocol machine for \texttt{Sequence}. Since \texttt{Sequence} states an associated conformance requirement to \texttt{IteratorProtocol}, we also construct the protocol machine for \texttt{IteratorProtocol}.
 \item Once we get the generic signature of \texttt{sameElt()}, we associate the generic signature with this minimization machine in the rewrite context. While type checking the body of \texttt{sameElt()}, we will issue queries against this generic signature, reusing the minimization machine we already built.
-\item Next, we construct a minimization machine from the requirements of \texttt{sameIter()}. We import rules from the protocol machines for \texttt{Sequence} and \texttt{IteratorProtocol}, which we already built, saving some work. We get our new generic signature and install it in the rewrite context.
+\item Next, we construct a minimization machine from the requirements of \texttt{sameIter()}. We import rules from the protocol machines for \texttt{Sequence} and \texttt{IteratorProtocol}, which we already built, saving some work. We get our new generic signature and install its minimization machine in the rewrite context.
 \item Finally, we construct a minimization machine to build the generic signature of \texttt{sameEltAndIter()}. We get the same generic signature as \texttt{sameIter()}, and we already have a query machine for it in the rewrite context. We discard the new minimization machine.
 \end{enumerate}
 If we pass the \texttt{-debug-requirement-machine=timers} frontend flag, we can watch this happen in real time:
@@ -216,7 +216,7 @@ To continue the historical sketch of \SecRef{sec:archetype builder}: the Require
 
 \section{Protocol Components}\label{protocol component}
 
-In this section, we take a closer look at how generic signatures and protocols depend on other protocols, and fully explain how protocol machines work. We begin by revisiting the \index{protocol dependency graph}protocol dependency graph, from \DefRef{protocol dependency graph def}. We recall that the \index{vertex}vertices are protocol declarations, and the \index{edge}edges are \index{associated conformance requirement!protocol dependency}associated conformance requirements. That is, if $\AssocConfReq{Self.U}{P}{Q}$ is some associated conformance requirement, we define:
+In this section, we take a closer look at how generic signatures and protocols depend on other protocols, and fully explain how protocol machines work. We begin by revisiting the \index{protocol dependency graph}protocol dependency graph, from \DefRef{protocol dependency graph def}. We recall that the \index{vertex}vertices are protocol declarations, and the \index{edge}edges are \index{associated conformance requirement!protocol dependency}associated conformance requirements. That is, if $\AssocConfReq{Self.U}{Q}{P}$ is some associated conformance requirement, we define:
 \begin{align*}
 \Src(\AssocConfReq{Self.U}{Q}{P})&:=\tP,\\
 \Dst(\AssocConfReq{Self.U}{Q}{P})&:=\tQ.
@@ -242,11 +242,11 @@ In fact, $\prec$ is exactly the \index{reachability relation}reachability relati
 Let \tP\ and \tQ\ be protocols. Then, $\tP\prec\tQ$ if and only if \tQ\ is reachable from \tP\ by a \index{path}path in the protocol dependency graph.
 \end{proposition}
 \begin{proof}
-A non-empty path in the protocol dependency graph is determined by the edges visited, that is, by a sequence of associated conformance requirements. This sequence of requirements has the property that each consecutive associated requirement has to be declared in the protocol named by the previous requirement. Also, when a derivation contains a sequence of consecutive \textsc{AssocConf} steps, the sequence of requirements referenced by each step obeys the same compatibility condition.
+We begin with a remark. A non-empty path in the protocol dependency graph is determined by the edges visited, that is, by a sequence of associated conformance requirements. This sequence of requirements has the property that each consecutive associated requirement has to be declared in the protocol named by the previous requirement. Also, when a derivation contains a sequence of consecutive \textsc{AssocConf} steps, the sequence of requirements referenced by each step obeys the same compatibility condition.
 
-$(\Leftarrow)$ Suppose that $\tP\prec\tQ$. By definition, there exists a type parameter~\SelfU\ such that $\GP\vdash\ConfReq{Self.U}{Q}$. By \ThmRef{conformance paths theorem}, we can find a type parameter $\SelfU'$ such that $\GP\vdash\SameReq{Self.U}{$\SelfU'$}$, and the derivation of $\ConfReq{$\SelfU'$}{Q}$ takes a particularly simple form: it begins with a \textsc{Conf} step for the explicit requirement $\ConfReq{Self}{P}$, followed by a series of \IndexStep{AssocConf}\textsc{AssocConf} derivation steps. By the previous remark, this sequence of steps give us a path from \tP\ to \tQ\ in the protocol dependency graph.
+$(\Rightarrow)$ Suppose that $\tP\prec\tQ$. By definition, there exists a type parameter~\SelfU\ such that $\GP\vdash\ConfReq{Self.U}{Q}$. By \ThmRef{conformance paths theorem}, we can find a type parameter $\SelfU'$ such that $\GP\vdash\SameReq{Self.U}{$\SelfU'$}$, and the derivation of $\ConfReq{$\SelfU'$}{Q}$ takes a particularly simple form: it begins with a \textsc{Conf} step for the explicit requirement $\ConfReq{Self}{P}$, followed by a series of \IndexStep{AssocConf}\textsc{AssocConf} derivation steps. By the remark at the start of the proof, this sequence of steps gives us a path from \tP\ to \tQ\ in the protocol dependency graph.
 
-$(\Rightarrow)$ Suppose there is a path from \tP\ to \tQ\ in the protocol dependency graph. Consider the sequence of visited edges. We construct a derivation of a conformance requirement in $\GP$ by starting with a \IndexStep{Conf}\textsc{Conf} step for the explicit requirement $\ConfReq{Self}{P}$, and adding a series of \textsc{AssocConf} steps for each edge visited in our path. By the previous remark, this is a valid derivation. We see that $\GP\vdash\ConfReq{Self.U}{Q}$ for some type parameter \SelfU, showing that $\tP\prec\tQ$.
+$(\Leftarrow)$ Suppose there is a path from \tP\ to \tQ\ in the protocol dependency graph. Consider the sequence of visited edges. We construct a derivation of a conformance requirement in $\GP$ by starting with a \IndexStep{Conf}\textsc{Conf} step for the explicit requirement $\ConfReq{Self}{P}$, and adding a series of \textsc{AssocConf} steps for each edge visited in our path. By the previous remark, this is a valid derivation. We see that $\GP\vdash\ConfReq{Self.U}{Q}$ for some type parameter \SelfU, showing that $\tP\prec\tQ$.
 \end{proof}
 
 \begin{wrapfigure}[12]{r}{3.6cm}
@@ -273,7 +273,7 @@ $(\Rightarrow)$ Suppose there is a path from \tP\ to \tQ\ in the protocol depend
 \end{wrapfigure}
 
 \paragraph{Recursive conformances.}
-In \SecRef{recursive conformances}, we defined a \emph{recursive} conformance requirement as one that is part of a cycle in the protocol dependency graph. \ListingRef{protocol component listing} shows some protocol declarations. The protocol dependency graph for this example, drawn on the right, contains a cycle.
+In \SecRef{sec:recursive conformances}, we defined a \emph{recursive} conformance requirement as one that is part of a cycle in the protocol dependency graph. \ListingRef{protocol component listing} shows some protocol declarations. The protocol dependency graph for this example, drawn on the right, contains a cycle.
 
 Each one of \texttt{Foo}~and~\texttt{Bar} points at the other via a pair of mutually-recursive associated conformance requirements. Based on our description so far, we cannot build one protocol machine without first building the other: a circular dependency.
 
@@ -291,7 +291,7 @@ Suppose $(V, E)$ is any \index{directed graph!strongly connected components}dire
 \item \index{transitive relation}(Transitivity) If $x\equiv y$ and $y\equiv z$, then in particular $x\prec y$ and $y\prec z$, so $x\prec z$, because $\prec$ is transitive. By the same argument, we also have $y\prec x$ and $z\prec y$, hence $z\prec x$. Therefore, $x\equiv z$.
 \end{itemize}
 
-The \index{equivalence class}equivalence classes of $\equiv$ are called the \emph{strongly connected components} of $(V, E)$. We can then construct a graph whose \emph{vertices} are the strongly connected components of the original graph; two components are joined by an edge if and only if some vertex in the first component is joined by a path with another vertex in the second component in the original graph. (This is \index{well-defined mapping}well-defined, because if $x_1\equiv x_2$ and $y_1\equiv y_2$, then $x_1\prec y_1$ if and only if $x_2\prec y_2$.) The graph of strongly connected components is always acyclic. Furthermore, if our original graph is acyclic, we have $x\equiv y$ if and only if $x$~and~$y$ are in fact the same vertex; in other words, the graph of strongly-connected components of a directed acyclic graph is isomorphic to the original graph itself.
+The \index{equivalence class}equivalence classes of $\equiv$ are called the \emph{strongly connected components} of $(V, E)$. We can then construct a graph whose \emph{vertices} are the strongly connected components of the original graph; two components are joined by an edge if and only if some vertex in the first component is joined by an edge with another vertex in the second component of the original graph. (This is \index{well-defined mapping}well-defined, because if $x_1\equiv x_2$ and $y_1\equiv y_2$, then $x_1\prec y_1$ if and only if $x_2\prec y_2$.) The graph of strongly connected components is always acyclic. Furthermore, if our original graph is acyclic, we have $x\equiv y$ if and only if $x$~and~$y$ are in fact the same vertex; in other words, the graph of strongly-connected components of a directed acyclic graph is isomorphic to the original graph itself.
 
 \begin{wrapfigure}{l}{3.3cm}
 \begin{tikzpicture}[x=1cm, y=1.3cm]
@@ -380,7 +380,7 @@ We return to the protocol dependency graph from \ListingRef{protocol component l
 
 When we visit a vertex $v$, we look at each edge $e\in E$ with $\Src(e)=v$. Suppose that $\Dst(e)$ is some other vertex~$w$; we consider the state of $\Number{w}$, and classify the edge~$e$ as a tree edge, ignored edge, frond, or cross-link.
 
-If $\Number{w}$ has not yet been set, we say that $e$ is a \emph{tree edge}; the tree edges define a \IndexDefinition{spanning tree}\emph{spanning tree} of the subgraph explored by the search. Otherwise, we saw~$w$ earlier in our search, and the edge $e$ has one of the three remaining kinds. If $\Number{w}\geq\Number{v}$, (with equality corresponding to an edge from $v$ to itself, which we allow) any path from $v$ to $w$ must pass through a common ancestor of $v$ and $w$ in the spanning tree. We say that $e$ is an \emph{ignored edge}, because $e$ cannot generate any new strongly connected components. The final two kinds arise when $\Number{w}<\Number{v}$. We say that $e$ is a \emph{frond} if $w$ is also an ancestor of $v$ in the spanning tree; otherwise, $e$ is a \emph{cross-link}. (While the distinction between the final two kinds plays a role in Tarjan's correctness proof, we'll see that algorithm handles fronds and cross-links uniformly.)
+If $\Number{w}$ has not yet been set, we say that $e$ is a \emph{tree edge}; the tree edges define a \IndexDefinition{spanning tree}\emph{spanning tree} of the subgraph explored by the search. Otherwise, we saw~$w$ earlier in our search, and the edge $e$ has one of the three remaining kinds. If $\Number{w}\geq\Number{v}$, (with equality corresponding to an edge from $v$ to itself, which we allow) any path from $v$ to $w$ must pass through a common ancestor of $v$ and $w$ in the spanning tree. We say that $e$ is an \emph{ignored edge}, because $e$ cannot generate any new strongly connected components. The next two kinds arise when $\Number{w}<\Number{v}$. We say that $e$ is a \emph{frond} if $w$ is also an ancestor of $v$ in the spanning tree; otherwise, $e$ is a \emph{cross-link}. (While the distinction between fronds and cross-links plays a role in Tarjan's correctness proof, we will see that the algorithm handles them uniformly.)
 
 \begin{wrapfigure}[11]{l}{2.7cm}
 \begin{tikzpicture}[x=1cm, y=1.3cm]
@@ -442,11 +442,11 @@ We push each vertex onto the stack before visiting its successors, but we only p
 The algorithm also needs a cheap way to check if a vertex is currently on the stack. We associate one more piece of state with each vertex $v$, a single bit denoted $\OnStack{v}$, to be set when $v$ is pushed and cleared when $v$ is popped.
 
 \begin{algorithm}[Tarjan's algorithm]\label{tarjan}
-As input, takes a vertex $v$, and a callback to output the successor vertices of an arbitrary vertex reachable from~$v$. Upon returning, $v$ will have a component ID assigned. The algorithm updates two maps: to each vertex, we assign a component ID, and to each component ID, we assign a list of member vertices. Also uses a stack, and two global incrementing counters: the next unused vertex ID, and the next component ID.
+As input, takes a vertex $v$, and a callback to output the successor vertices of an arbitrary vertex reachable from~$v$. Upon returning, $v$ will have a component ID assigned. The algorithm updates two maps: to each vertex, we assign a component ID, and to each component ID, we assign a list of member vertices. Also uses a stack of vertices, and two global incrementing counters: the next unused vertex ID, and the next component ID.
 \begin{enumerate}
 \item (Memoize) If $v$ already has a component ID assigned, return this component ID, which can be used to look up its members.
 \item (Invariant) Otherwise, ensure that $\Number{v}$ has not been set. If it is set but $v$ does not have a component ID, we performed an invalid re-entrant call (see below).
-\item (Visit) Set $\Number{v}$ to the next vertex ID. Set $\Lowlink{v}\leftarrow\Number{v}$. Set $\OnStack{v}\leftarrow \textrm{true}$. Push $\Number{v}$ on the stack.
+\item (Visit) Set $\Number{v}$ to the next vertex ID. Set $\Lowlink{v}\leftarrow\Number{v}$. Set $\OnStack{v}\leftarrow \textrm{true}$. Push $v$ on the stack.
 \item (Successors) For each successor $w$ of $v$:
 \begin{enumerate}
 \item If $\Number{w}$ is not set, we have a tree edge. Recursively invoke the algorithm on $w$, and set $\Lowlink{v}\leftarrow\min(\Lowlink{v}, \Lowlink{w})$.
@@ -493,7 +493,7 @@ Takes a list of protocols that are the immediate successors of a generic signatu
 \item (Component) Use \AlgRef{tarjan} to compute the component ID for \tP.
 \item (Machine) Let $m$ be the requirement machine for this protocol component, creating it first if necessary. If $m\notin M$, set $M\leftarrow M\cup\{m\}$.
 \item (Successors) Add each protocol dependency of \tP\ to the worklist.
-\item (Loop) Go back to Step~1.
+\item (Loop) Go back to Step~2.
 \item (Collect) Collect the local rules from each $m\in M$ and return.
 \end{enumerate}
 \end{algorithm}
@@ -518,14 +518,15 @@ More generally, the argument to this flag is a comma-separated list of options, 
 \item \texttt{simplify}: \SecRef{sec:rqm normal form}.
 \item \texttt{add}, \texttt{completion}: \ChapRef{chap:completion}.
 \item \texttt{property-map}: \ChapRef{chap:property map}.
-\item \texttt{concrete-unification}, \texttt{conflicting-rules}, \texttt{concretize-nested-types},\\
-\texttt{conditional-requirements}: \SecRef{sec:concrete types}.
-\item \texttt{concrete-contraction}: \SecRef{concrete contraction}.
+\item \texttt{concrete-unification}, \texttt{conflicting-rules}: \SecRef{sec:concrete types}
+\item \texttt{concretize-nested-types},\\
+\texttt{conditional-requirements}: \SecRef{sec:concrete conformances}.
+\item \texttt{concrete-contraction}: \SecRef{sec:concrete contraction}.
 \item \texttt{homotopy-reduction}, \texttt{homotopy-reduction-detail},\\
-\texttt{propagate-requirement-ids}: \SecRef{homotopy reduction}.
-\item \texttt{minimal-conformances}, \texttt{minimal-conformances-detail}: \SecRef{minimal conformances}.
+\texttt{propagate-requirement-ids}: \ChapRef{chap:minimization}.
+\item \texttt{minimal-conformances}, \texttt{minimal-conformances-detail}: \SecRef{sec:minimal conformances}.
 \item \texttt{minimization},  \texttt{redundant-rules}, \texttt{redundant-rules-detail},\\
-\texttt{split-concrete-equiv-class}: \ChapRef{requirement builder}.
+\texttt{split-concrete-equiv-class}: \SecRef{sec:build requirements}.
 \end{itemize}
 
 There are two final debugging flags. We maintain some \index{histogram}histograms in the rewrite context. The \IndexFlag{analyze-requirement-machine}\texttt{-analyze-requirement-machine} flag dumps them at the end of the compilation session. They can be helpful when working on performance optimizations:
@@ -533,7 +534,7 @@ There are two final debugging flags. We maintain some \index{histogram}histogram
 \item A count of the unique symbols allocated, by kind (\SecRef{sec:rqm symbols}).
 \item A count of the number of terms allocated, by length (\SecRef{sec:rqm terms}).
 \item Statistics about the rule trie (\SecRef{sec:rqm normal form}) and property map trie (\ChapRef{chap:property map}).
-\item Statistics about the minimal conformances algorithm (\SecRef{minimal conformances}).
+\item Statistics about the minimal conformances algorithm (\SecRef{sec:minimal conformances}).
 \end{itemize}
 
 The \IndexFlag{dump-requirement-machine}\texttt{-dump-requirement-machine} flag prints each requirement machine before and after the \index{completion}completion procedure runs. The printed representation includes a list of rewrite rules, the property map, and all \index{rewrite loop}rewrite loops. The output will begin to make sense after \ChapRef{chap:symbols terms rules}.
@@ -561,15 +562,14 @@ The global singleton \IndexSource{AST context}AST context for a single frontend 
 \item \texttt{getRewriteContext()} returns the global singleton \texttt{RewriteContext} for this frontend instance.
 \end{itemize}
 
-\IndexSource{rewrite context}
 \apiref{rewriting::RewriteContext}{class}
-A singleton object to manage requirement machines, construct the protocol component graph, and uniquely allocate symbols and terms. See also \SecRef{src:symbols terms rules}.
+A \IndexSource{rewrite context}singleton object to manage requirement machines, construct the protocol component graph, and uniquely allocate symbols and terms. See also \SecRef{src:symbols terms rules}.
 \begin{itemize}
 \item \texttt{getRequirementMachine(CanGenericSignature)} returns a \IndexSource{query machine}query machine for the given generic signature, creating one first if necessary.
 \item \texttt{getRequirementMachine(ProtocolDecl *)} returns a \IndexSource{protocol machine}protocol machine for the protocol component of the given protocol, creating one first if necessary.
 \IndexSource{protocol dependency graph}
 \item \texttt{getProtocolComponentImpl()} is a private helper which returns the \IndexSource{protocol component}protocol component containing the given protocol.
-\item \texttt{getProtocolComponentRec()} implements \IndexSource{Tarjan's algorithm}Tarjan's algorithm (\AlgRef{tarjan}) for computing the \IndexSource{strongly connected component}strongly connected components of the protocol component graph.
+\item \texttt{getProtocolComponentRec()} implements \IndexSource{Tarjan's algorithm}Tarjan's algorithm (\AlgRef{tarjan}) for computing the \IndexSource{strongly connected component}strongly connected components of the protocol dependency graph.
 \item \texttt{isRecursivelyConstructingRequirementMachine(CanGenericSignature)}\\
 returns true if we are currently constructing a query machine for this generic signature.
 \item \texttt{isRecursivelyConstructingRequirementMachine(ProtocolDecl *)}\\
@@ -596,7 +596,7 @@ This method is used by the implementation of \IndexSource{generic signature quer
 
 \IndexSource{protocol dependencies request}
 \apiref{ProtocolDependenciesRequest}{class}
-A request evaluator request which computes the  all protocols referenced from a given protocol's associated conformance requirements. These are precisely the successors of the protocol's vertex in the \IndexSource{protocol dependency graph}protocol dependency graph.
+A request evaluator request which collects all protocols referenced by a given protocol's associated conformance requirements. These are precisely the successors of the protocol's vertex in the \IndexSource{protocol dependency graph}protocol dependency graph.
 
 \apiref{ProtocolDecl}{class}
 See also \SecRef{src:declarations}.
@@ -620,7 +620,7 @@ Taking a requirement machine apart:
 \end{itemize}
 Miscellaneous:
 \begin{itemize}
-\item \texttt{verify()} checks various invariants. We call this after constructing this requirement machine.
+\item \texttt{verify()} checks various invariants after construction.
 \item \texttt{dump()} dumps the \texttt{RewriteSystem} and \texttt{PropertyMap}.
 \end{itemize}
 
@@ -671,7 +671,7 @@ An \texttt{OptionSet} of debugging flags to control various forms of debug outpu
 \apiref{rewriting::Histogram}{class}
 A utility class for collating points into a histogram. Each histogram consists of a fixed number of buckets, a minimum value, and an ``overflow'' bucket. Points are mapped to buckets by subtracting the minimum value and comparing against the total number of buckets. If the result exceeds the total number of buckets, it is recorded in the ``overflow'' bucket.
 
-If the compiler is invoked with the \texttt{-analyze-requirement-machine} frontend flag, various histograms stored in the \texttt{RequirementMachine} instance are printed when the compiler exits.
+Invoking the compiler with the \texttt{-analyze-requirement-machine} frontend flag will print various histograms stored in the \texttt{RewriteContext} when the compiler exits.
 \begin{itemize}
 \item \texttt{Histogram(unsigned size, unsigned start)} creates a new histogram.
 \item \texttt{add(unsigned)} records a point in the histogram.

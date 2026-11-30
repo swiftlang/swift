@@ -2,79 +2,198 @@
 
 \begin{document}
 
-\chapter[]{Minimization}\label{chap:minimization}
+\chapter{Minimization}\label{chap:minimization}
 
-\ifWIP
+\textbf{This chapter is still a rough draft.}
+
+\lettrine{R}{equirement minimization} is the final step when building a generic signature, so it is quite fitting that it is the final topic we discuss in this book.
+
 TODO:
 \begin{itemize}
-\item Theory: parallel paths
 \item Rule appears once in empty context
-\item I want to delete a rule without changing the rewrite system
+\item I want to delete a rule without changing the monoid congruence
 \item Two parallel paths; one is the rule itself, the other does not involve the rule
 \item I can replace one parallel path with another in a rewrite loop
 \item Specifically, I can replace my rule with its defining path
 \item Now no loops mention the rule
 \item What happens to the original loop?
-\item Geometric space: we have a hole, and a loop that winds around it. we cannot shrink the loop down to a single point.
-\item We fill in the hole, now the loop shrinks to a single point.
-\item Homotopy relation
 \end{itemize}
 
-
-\fi
-
-\ifWIP
 \paragraph{Related concepts.}
-We previously saw in \SecRef{minimal requirements} that the same-type requirements in a generic signature are subject to similar conditions of being left-reduced and right-reduced. There is a connection here, because as we will see in \SecRef{requirement builder}, the minimal requirements of a generic signature are ultimately constructed from the rules of a reduced rewriting system. However, there are a few notational differences:
+We previously saw in \SecRef{minimal requirements} that the same-type requirements in a generic signature are subject to similar conditions of being left-reduced and right-reduced. There is a connection here, because as we will see in \SecRef{sec:build requirements}, the minimal requirements of a generic signature are ultimately constructed from the rules of a reduced rewriting system. However, there are a few notational differences:
 \begin{itemize}
 \item The roles of ``left'' and ``right'' are reversed because requirements use a different convention; in a reduced same-type requirement $\SameReq{U}{V}$, we have $\texttt{U} < \texttt{V}$, whereas in a rewrite rule $(u, v)$ we have $v<u$.
 \item Reduced same-type requirements have the ``shortest'' distance between the left-hand and right-hand side, so if \tT, \texttt{U} and \texttt{V} are all equivalent and $\tT<\texttt{U}<\texttt{V}$, the corresponding requirements are $\TU$, $\SameReq{U}{V}$. On the other hand, if we have three terms $t$, $u$ and $v$ with $t<u<v$, then the two corresponding rewrite rules would be $(u, t)$ and $(v, t)$.
 \end{itemize}
-These differences are explained by the original \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} minimization algorithm, described as finding a minimum \index{spanning tree}spanning tree for a graph of connected components. The notion of reduced requirement output by this algorithm became part of the Swift stable \index{ABI}ABI. In \SecRef{requirement builder} we show that a list of rewrite rules in a reduced rewriting system defines a list of reduced requirements via a certain transformation.
+These differences are explained by the original \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} minimization algorithm, described as finding a minimum \index{spanning tree}spanning tree for a graph of connected components. The notion of reduced requirement output by this algorithm became part of the Swift stable \index{ABI}ABI. In \SecRef{sec:build requirements} we show that a list of rewrite rules in a reduced rewriting system defines a list of reduced requirements via a certain transformation.
 
-\section{Tietze Transformations}\label{tietze transformations}
+We describe an algorithm, based on \cite{loggedrewriting} and \cite{homotopicalcompletion}, to find rewrite rules that can be deleted without changing the term equivalence relation.
 
-Both the \index{Knuth-Bendix algorithm}Knuth-Bendix completion and the \index{left-hand side simplification}rule simplification algorithms preserve the equivalence relation on terms. When completion adds a new rewrite rule, it is because the corresponding pair of terms are already joined by a \index{rewrite path}rewrite path. There is an analogous guarantee when \index{right simplification}rule simplification deletes a rewrite rule: the two terms are known to be joined by at least one other rewrite path that does not involve this rule. These transformations knead the \index{reduction relation}reduction relation into a better form, while the equivalence relation on terms remains completely determined by the rewrite rules of our initial \index{monoid presentation}monoid presentation.
-
-Mathematically speaking, both algorithms are defined as a transformation on monoid presentations. This transformation decomposes into a composition of sequential steps, where at each step the monoid presentation is changed in such a way that \index{monoid isomorphism}monoid isomorphism is preserved. So far, we've seen two of the four isomorphism-preserving transformations below, so named after \index{Heinrich Tietze}Heinrich Tietze, who introduced them in 1908:
-\begin{definition}
-Let $\AR$ be a finitely-presented monoid. An \IndexDefinition{Tietze transformation}\emph{elementary Tietze transformation}, or just Tietze transformation, is one of the following:
+Once we obtain the set of all such rewrite loops, we iterate a series of steps until fixed point, repeatedly deleting rewrite rules and updating the remaining rewrite loops:
 \begin{enumerate}
-\item (Adding a rewrite rule) If a pair of terms $u$, $v\in A^*$ are already joined by a rewrite path from $u$ to $v$---that is, if $u\Eq v$ as elements of $\AR$---we can add $(u,v)$:
-\[\Pres{A}{R\cup\{(u,v)\}}\]
-\item (Removing a rewrite rule) If $(u,v)\in R$ and we have a rewrite path from $u$ to $v$ that does not contain the \index{rewrite step!Tietze transformation}rewrite step $x(u\Red v)y$ or $x(v\Red u)y$ for any $x$, $y\in A^*$, we can remove $(u,v)$:
-\[\Pres{A}{R\setminus\{(u,v)\}}\]
-\item (Adding a generator) If $a$ is some symbol distinct from all other symbols of $A$, and $t\in A^*$ is any term, we can simultaneously add $a$ and make it equivalent to $t$:
-\[\Pres{A\cup\{a\}}{R\cup\{(t,a)\}}\]
-\item (Removing a generator) If $a\in A$, $(t,a)\in R$ for some term $t$ not involving $a$, and no other $(u,v)\in R$ has a term $u$ or $v$ involving $a$, we can simultaneously remove $a$ and $(t,a)$:
-\[\Pres{A\setminus\{a\}}{R\setminus\{(t,a)\}}\]
+\item All rewrite loops are simplified into canonical form.
+\item All rules that could be deleted are identified by analyzing each rewrite loop.
+\item The best candidate for deletion is picked using a linear order, and a defining rewrite path is constructed from the candidate's rewrite loop.
+\item Finally, any occurrences of this rewrite rule in other rewrite loops are substituted with its defining rewrite path.
 \end{enumerate}
-The following is the key result here: two finitely-presented monoids are isomorphic if and only if they are \emph{Tietze-equivalent}, meaning we can obtain one from the other by a finite sequence of elementary Tietze transformations.
+Note that after deleting a rewrite rule, the potential candidates for deletion can change, now being described by the remaining rewrite loops after substitution. We now detail each step.
+\begin{definition}[Simplification]
+Let $\ell$ be some \index{rewrite loop}rewrite loop. We reduce $\ell$ to left-canonical normal form using the following simplification operations described in \cite{homotopyreduction}:
+\begin{enumerate}
+\item If $\ell=p_1\circ s \circ s^{-1} \circ p_2$ where $s$ is some rewrite step, then $\Dst p_1=\Src p_2$, and we delete $s\circ s^{-1}$ to obtain $p_1\circ p_2$.
+\item If $\ell=s\circ p\circ s^{-1}$ where $s$ is some rewrite step, then $p$ is itself a rewrite loop; we delete $s$ and $s^{-1}$ to obtain $p$.
+\item If $\ell$ contains two consecutive rewrite steps $s_1$, $s_2$ that are \index{orthogonal critical pair}\emph{orthogonal}, meaning that they rewrite disjoint factors, we \emph{interchange} the steps if the second step rewrites the leftmost factor. That is, we replace
+$(x\cdot \Src s_2 \cdot y) \otimes s_1 \otimes z \circ x\otimes s_2 \otimes (y \cdot \Dst s_1 \cdot z)$
+with
+$x\otimes s_2 \otimes (y \cdot \Src s_1 \cdot z) \circ (x\cdot \Dst s_2 \cdot y) \otimes s_1 \otimes z$. 
+\end{enumerate}
 \end{definition}
-Some finer points:
+
+\begin{figure}\captionabove{Freely reducing a rewrite loop with basepoint $t_0$}
+\begin{ceqn}
+\[
+\begin{tikzcd}
+&t_1\arrow[rd, Rightarrow]& \\
+\bigstar\, t_0\arrow[ru, Rightarrow]&&t_2\arrow[ld, Rightarrow]\arrow[r, Rightarrow, yshift=5pt, "s"]&t_{2'}\arrow[l, Rightarrow, yshift=-5pt, "s^{-1}"] \\
+&t_3\arrow[lu, Rightarrow]&
+\end{tikzcd}
+\qquad
+\Longrightarrow
+\qquad
+\begin{tikzcd}
+&t_1\arrow[rd, Rightarrow]& \\
+\bigstar\, t_0\arrow[ru, Rightarrow]&&t_2\arrow[ld, Rightarrow] \\
+&t_3\arrow[lu, Rightarrow]&
+\end{tikzcd}
+\]
+\end{ceqn}
+\end{figure}
+
+\begin{figure}\captionabove{Cyclically reducing a rewrite loop with basepoint $t_0'$}
+\begin{ceqn}
+\[
+\begin{tikzcd}
+&&t_1\arrow[rd, Rightarrow]& \\
+\bigstar\, t_{0'}\arrow[r, Rightarrow, yshift=5pt, "s"]&t_0\arrow[ru, Rightarrow]\arrow[l, Rightarrow, yshift=-5pt, "s^{-1}"]&&t_2\arrow[ld, Rightarrow] \\
+&&t_3\arrow[lu, Rightarrow]&
+\end{tikzcd}
+\qquad
+\Longrightarrow
+\qquad
+\begin{tikzcd}
+&t_1\arrow[rd, Rightarrow]& \\
+\bigstar\, t_0\arrow[ru, Rightarrow]&&t_2\arrow[ld, Rightarrow] \\
+&t_3\arrow[lu, Rightarrow]&
+\end{tikzcd}
+\]
+\end{ceqn}
+\end{figure}
+
+\begin{figure}\captionabove{Interchanging two orthogonal rewrite steps}
+\begin{ceqn}
+\[
+\begin{array}{|c|c|c|}
+\hline
+\multicolumn{3}{|c|}{\vdots}\\
+\hline
+\hline
+\multicolumn{3}{|c|}{uxu'}\\
+\hline
+\hline
+&&u'\\
+u&y&\Downarrow\\
+&&v'\\
+\hline
+\hline
+\multicolumn{3}{|c|}{uxv'}\\
+\hline
+\hline
+u&&\\
+\Downarrow&y&v'\\
+v'&&\\
+\hline
+\hline
+\multicolumn{3}{|c|}{vxv'}\\
+\hline
+\hline
+\multicolumn{3}{|c|}{\vdots}\\
+\hline
+\end{array}
+\qquad
+\Longrightarrow
+\qquad
+\begin{array}{|c|c|c|}
+\hline
+\multicolumn{3}{|c|}{\vdots}\\
+\hline
+\hline
+\multicolumn{3}{|c|}{uxu'}\\
+\hline
+\hline
+u&&\\
+\Downarrow&y&u'\\
+v&&\\
+\hline
+\hline
+\multicolumn{3}{|c|}{vxu'}\\
+\hline
+\hline
+&&u'\\
+v&y&\Downarrow\\
+&&v'\\
+\hline
+\hline
+\multicolumn{3}{|c|}{vxv'}\\
+\hline
+\hline
+\multicolumn{3}{|c|}{\vdots}\\
+\hline
+\end{array}
+\]
+\end{ceqn}
+\end{figure}
+
+\begin{definition}[Candidates for deletion]
+Let $\ell$ be a rewrite loop. We say a rewrite rule $(u,v)\in R$ appears \emph{once with empty context} in~$\ell$ if $\ell=p_1\circ (u\Rightarrow v)\circ p_2$ or $\ell=p_1\circ (v\Rightarrow u)\circ p_2$ for some pair of rewrite paths $p_1$ and $p_2$, where neither $p_1$ nor $p_2$ involve a rewrite step derived from $(u,v)$.
+
+Now, we define a rewrite path $p$ such that $\Src p=u$ and $\Dst p=v$. If $\ell=p_1\circ (u\Rightarrow v)\circ p_2$, let $p:=(p_2\circ p_1)^{-1}$; otherwise, let $p:=p_2\circ p_1$. We say $p$ is the \emph{defining rewrite path} for $(u,v)$ over $\langle A;R\setminus \{(u,v)\}\rangle$; it proves that $(u,v)$ can be deleted without changing the term equivalence relation.
+\end{definition}
+\begin{definition}[Deletion order]
+Associated type rules $(\pP\cdot\nA,\aPA)$ are not considered for deletion at all, and any other name reduction rule $(v\cdot\nA,u)$ can always be deleted, because it is a consequence of an overlap between a conformance rule $(v\cdot\pP,v)$ and associated type rule $(\pP\cdot\nA,\aPA)$. We thus perform a pass to delete all name reduction rules first, before considering same-type rules.
+
+After deleting a same-type rule, past candidates for deletion may no longer have a defining rewrite path, thus the order in which we delete same-type rules determines one of several possible minimal subsets. We define this subset by comparing the left-hand sides of same-type rules with the reduction order, with rules having larger left-hand sides prioritized for deletion first.
+\end{definition}
+\begin{definition}[Substitution]
+After deleting a rule $(u,v)$ with defining rewrite path $p$, we obtain a new set of rewrite loops over $\langle A;R\setminus \{(u,v)\}\rangle$ by walking over all remaining rewrite loops, and replacing any rewrite steps derived from $(u,v)$ with rewrite paths derived from $p$:
 \begin{itemize}
-\item For every Tietze transformation, there is a complementary transformation which undoes the change; in this way (1) and (2) are inverses, and similarly (3) and (4).
-
-\item We already know that changing the order of the terms in a rewrite rule---replacing $(u,v)\in R$ with $(v,u)$---does not change the set of rewrite steps generated, and thus presents the same monoid. Now we see this operation is actually a composition of two elementary Tietze transformations; we first add $(v,u)$, and remove $(u,v)$.
-
-\item Some definitions of (4) drop the condition that the removed symbol $a$ not appear in any other rewrite rule $(u,v)\in R$. Our restriction does not cost us any generality, because if $a$ occurs in any other rewrite rule, we can always first perform a series of Tietze transformations to eliminate such occurrences: for each such $(u,v)$, we replace occurrences of $a$ with $t$ in $u$ and $v$, add the new rewrite rule, and finally remove the old rule $(u,v)$. However, we must still require that $a$ not occur in $t$; otherwise, replacing $a$~with~$t$ does not eliminate all occurrences of~$a$.
+\item For any $x$, $y\in A^*$, $x(u\Rightarrow v)y$ is replaced with $x\WL p\WR y$.
+\item For any $x$, $y\in A^*$, $x(v\Rightarrow u)y$ is replaced with $x\WL p^{-1}\WR y$.
 \end{itemize}
+\end{definition}
 
-\paragraph{Associated type symbols.} Tietze transformations give us a new way to understand associated type symbols. The ultimate equivalence between rewriting systems built from user-written requirements and \index{requirement minimization}minimal requirements, shown in \SecRef{critical pairs}, means we could have defined Algorithms \ref{build term generic}~and~\ref{build term protocol} to only ever build terms from \index{protocol symbol}protocol and \index{name symbol}name symbols. After completion, we end up with the same rewriting system, it just takes a little bit more work to get there. In this setup, among the initial rewrite rules, the only occurrences of \index{associated type symbol}associated type symbols are on the right-hand sides of \index{associated type rule}associated type rules:
-\[\pP\cdot\nA\Red\aPA\]
-Thus, we can understand the associated type rules as having been added by a sequence of Tietze transformations of the third kind, applied to some monoid presentation. This ``primordial'' monoid presentation involves only protocol and name symbols, and it encodes the same monoid that ours does, up to isomorphism. So why do we bother with associated type symbols at all? In the next section, we will see the answer has to do with the interaction between recursive conformance requirements and completion.
+\begin{example}
+Consider the protocol generic signature $\GM$:
+\begin{Verbatim}
+protocol M {
+  associatedtype A: M
+  associatedtype B: M
+  associatedtype C: M
+    where A.B == A, B.C == B
+}
+\end{Verbatim}
+The complete rewriting system includes the same-type rule $(\aMA\cdot\aMC,\aMA)$, corresponding to the same-type requirement $\SameReq{\rT.A.C}{\rT.A}$. The two rules $(\aMA\cdot\aMB,\aMA)$, $(\aMB\cdot\aMC,\aMB)$ define a critical pair, and the rewrite loop $\ell$ describing this critical pair contains the rule $(\aMA\cdot\aMC,\aMA)$ once in empty context:
+\begin{align*}
+p_1 &:= (\aMA\cdot\aMC\Rightarrow\aMA)\\
+p_2 &:= (\aMA\cdot\aMB\Rightarrow\aMA)\\
+\ell &:= p_1 \circ p_2^{-1} \circ \aMA(\aMB\Rightarrow\aMB\cdot\aMC) \circ (\aMA\cdot\aMB\Rightarrow\aMA)\aMC
+\end{align*}
 
-\paragraph{Further discussion.}
-The elementary Tietze transformations are ``higher dimensional'' rewrite steps, in that they define an edge relation on a graph whose vertices are \emph{monoid presentations}. A path in this graph witnesses the fact that the source and destination define an isomorphic pair of monoids. The problem of deciding if two presentations are joined by a path is the \index{monoid isomorphism problem}\emph{monoid isomorphism problem}. Like the \index{word problem}word problem, this is of course \index{undecidable problem!monoid isomorphism}undecidable in general.
-
-\fi
-
-\section[]{Homotopy Reduction}\label{homotopy reduction}
+Homotopy reduction deletes the name reduction rules, such as $(\rT\cdot\nA,\rT\cdot\aMA)$,  $(\rT\cdot\nB,\rT\cdot\aMB)$,  $(\rT\cdot\nC,\rT\cdot\aMC)$, $(\aMA\cdot\nA,\aMA\cdot\aMA)$, $(\aMA\cdot\nB,\aMA\cdot\aMB)$, $(\aMA\cdot\nC,\aMA\cdot\aMC)$, \ldots, followed by the same-type rule $(\aMA\cdot\aMC,\aMA)$. Thus we obtain a minimal form identical to what was written in source. We also get the same result if instead we explicitly state the associated same-type requirement $\AssocSameReq{Self.A.C}{Self.A}{M}$ in source, another way of proving this requirement is redundant.
+\end{example}
 
 \IndexTwoFlag{debug-requirement-machine}{homotopy-reduction}
 \IndexTwoFlag{debug-requirement-machine}{homotopy-reduction-detail}
 
-\ifWIP
 TODO:
 \begin{itemize}
 \item Finding rules appearing once in empty context, caching this per-rewrite loop
@@ -88,9 +207,15 @@ TODO:
 \item propagating explicit flag
 \item propagating explicit ID
 \end{itemize}
-\fi
 
-\ifWIP
+\begin{algorithm}[Find candidate rules for elimination]\label{alg:homotopy candidates}
+  
+\end{algorithm}
+
+\begin{algorithm}[Eliminate rewrite rule]\label{alg:homotopy eliminate}
+  
+\end{algorithm}
+
 \cite{homotopyreduction}
 \IndexFlag{disable-requirement-machine-loop-normalization}
 
@@ -104,30 +229,100 @@ TODO:
 \item cyclic reduction example from adding a rewrite rule where critical pair resolves trivially
 \item ``homotopy relation generated by empty set''
 \end{itemize}
-\fi
 
-\section[]{The Elimination Order}\label{elimination order}
+\begin{algorithm}[Freely reduce rewrite path]\label{alg:freely reduce path}
+  
+\end{algorithm}
 
-\ifWIP
+
+\begin{algorithm}[Cyclically reduce rewrite loop]\label{alg:freely reduce loop}
+  
+\end{algorithm}
+
+\begin{algorithm}[Compute left canonical form of rewrite path]\label{alg:left canonical path}
+  
+\end{algorithm}
+
+
+\begin{algorithm}[Compute normal form of rewrite loop]\label{alg:normal form path}
+  
+\end{algorithm}
+
 TODO:
 \begin{itemize}
 \item three passes
 \item each pass considers (rule, loop) pairs by certain order
 \item describe each heuristic
 \end{itemize}
-\fi
 
-\section[]{Conformance Minimization}\label{minimal conformances}
+\begin{algorithm}[Homotopy reduction procedure]\label{alg:homotopy reduction}
+  
+\end{algorithm}
 
-\ifWIP
+\section{Conformance Minimization}\label{sec:minimal conformances}
 
 \IndexTwoFlag{debug-requirement-machine}{minimal-conformances}
 \IndexTwoFlag{debug-requirement-machine}{minimal-conformances-detail}
 
+Applying homotopy reduction to a set of conformance rules may produce a set that is too minimal, violating the invariant that every derived conformance requirement has a conformance path. Instead, the conformance minimization algorithm analyzes the list of rewrite rules to build a list of conformance equations, then finds a minimal set of conformance requirements using these equations.
+
+\begin{definition}
+A \emph{conformance term} is a term $t\cdot\pP$ such that $t$ is an irreducible type term, and $t\cdot\pP\sim t$. A conformance term $t\cdot\pP$ is \emph{primitive} if $(t\cdot\pP,t)\in R$.
+\end{definition}
+\begin{definition}
+If an irreducible type term $t$ starts with a protocol or associated type symbol, the \emph{domain} of $t$ is the protocol declaration referenced by this symbol.
+\end{definition}
+
+A conformance term can be written as the concatenation of one or more primitive conformance terms. If a conformance term $t\cdot\pP$ is not primitive, then $t\cdot\pP$ reduces to $t$ via a rewrite rule $(v\cdot\pP,v)$ where $t=u\cdot v$ and $|u|>0$. In this case, $u$ is also an irreducible type term. By the validity of $G$, we have $u\cdot\protosym{Q}\sim u$ where \texttt{Q} is the domain of $v$, so we obtain the factorization $(u\cdot\protosym{Q})(v\cdot\pP)$. By recursively factoring $u\cdot\protosym{Q}$ we obtain the \emph{conformance chain} of $t\cdot\pP$.
+
+\begin{definition}
+A conformance equation $v\cdot\pP := C$ is a primitive conformance term $v\cdot\pP$ and a conformance chain $C$ that is \emph{equivalent} to $v\cdot\pP$. The equivalence condition is that a) the concatenation of $C$ is equivalent to $t$, b) the last term in $C$ is a conformance to \texttt{P}, c) each previous term is a conformance to the domain of the next term.
+\end{definition}
+
+Conformance equations are obtained from a complete rewriting system $\AR$ by considering critical pairs in a manner analogous to completion and homotopy reduction:
+\begin{enumerate}
+\item Each pair of rules $(t\cdot\pP,t)$ and $(\pP\cdot\protosym{Q},\pP)\in R$, where $t\cdot\protosym{Q}$ is a primitive conformance term, defines an equation:
+\[t\cdot\protosym{Q} := (t\cdot\pP)(\pP\cdot\protosym{Q})\]
+\item Each pair of rules $(u\cdot v,x)$ and $(v\cdot w\cdot\protosym{Q},v\cdot w)\in R$, where $t$ is the normal form of $x\cdot w$, $t\cdot\protosym{Q}$ is a primitive conformance term, and \texttt{P} is the domain of $v$, defines an equation:
+\[t\cdot\protosym{Q} := (u\cdot\pP)(v\cdot w\cdot\protosym{Q})\]
+\end{enumerate}
+Let $E$ be a set of conformance equations. We use these equations to find a set of redundant requirements~$U$, initially empty. Given a primitive conformance term $v\cdot\pP$, we attempt to find an equivalent conformance chain that does not involve $v\cdot\pP$ or any element of $U$. In this case, we say that $v\cdot\pP$ is \emph{recoverable}, and add $v\cdot\pP$ to $U$. We define what it means for a conformance to be recoverable recursively, using a ``visited'' set $V$ initially containing only $v\cdot\pP$. Generally, $v\cdot\pP$ is \emph{recoverable without} $V$ if one of the following holds:
+\begin{itemize}
+\item If $v\cdot\pP\not\in U\cup V$, then $v\cdot\pP$ is recoverable without $V$.
+\item If $v\cdot\pP\in U$ and there is at least one equation $v\cdot\pP := C$ in $E$ where each element of $C$ is recoverable without $V\cup\{v\cdot\pP\}$, then $v\cdot\pP$ is recoverable without $V$.
+\item Otherwise, $v\cdot\pP$ is not recoverable.
+\end{itemize}
+
+As there can be multiple distinct minimal sets, we define a canonical set by deleting primitive conformance terms in decreasing reduction order.
+
+FIXME: This is one of the ``hook'' examples from building generic signatures.
+
+\begin{example}\label{conformance equation example}
+Consider the generic signature of \texttt{f()}, with \IndexProto{N}protocol \tN:
+\begin{Verbatim}
+protocol N {
+  associatedtype A: N
+}
+
+func f<T, U>(_: T, _: U) where T: N, U: N, T.A == U, U.A == T {}
+\end{Verbatim}
+Each one of $\ConfReq{\rT}{N}$ and $\ConfReq{\rU}{N}$ has a conformance path defined in terms of the other. This is reflected in the rewrite rules, as the same-type rules $(\rT\cdot\aNA,\rU)$ and $(\rU\cdot\aNA,\rT)$ overlap with $(\aNA\cdot\pN,\aNA)$, so we get a pair of conformance equations:
+\begin{gather*}
+(\rT\cdot\pN) := (\rU\cdot\pN)(\aNA\cdot\pN)\\
+(\rU\cdot\pN) := (\rT\cdot\pN)(\aNA\cdot\pN)
+\end{gather*}
+From these equations, we see that either one of $(\rT\cdot\pN,\rT)$ or $(\rU\cdot\pN,\rU)$ can be deleted, but not both. We choose $(\rU\cdot\pN,\rU)$ because $\rU\cdot\pN>\rT\cdot\pN$. At this point, we have a minimal set because the other conformance rule is no longer redundant.
+
+On the other hand, attempting homotopy reduction with conformance rules would produce incorrect results in this example. Each conformance rule has a defining rewrite path not involving the other, so homotopy reduction would in fact delete both:
+\begin{gather*}
+(\rT\cdot\pN,\rT) := (\rT\Rightarrow\rU\cdot\aNA)\pN \circ \rT(\aNA\cdot\pN\Rightarrow\aNA) \circ (\rT\cdot\aNA\Rightarrow\rU)\\
+(\rU\cdot\pN,\rU) := (\rU\Rightarrow\rT\cdot\aNA)\pN \circ \rU(\aNA\cdot\pN\Rightarrow\aNA) \circ (\rU\cdot\aNA\Rightarrow\rT)\\
+\end{gather*}
+\end{example}
+
 TODO:
 \begin{itemize}
 \item example where homotopy reduction minimizes too much
-\item invariant: relate to conformance paths, and reducing the unbound term to bound term
 \item protocol inheritance
 \item concrete conformances
 \item fake completion algorithm
@@ -137,23 +332,55 @@ TODO:
 \item Revisit the soundness issue from \SecRef{sec:conditional conformances}. Preserving same-type requirements between same-name associated types.
 \end{itemize}
 
-\fi
+\begin{algorithm}[Propagate explicit rules]\label{alg:explicit rules}
+  
+\end{algorithm}
 
-\section[]{Building Requirements}\label{requirement builder}
+\begin{example}
+The Foundation example with the two mutually-dependent error bridging protocols...  
+\end{example}
 
-\ifWIP
+\begin{algorithm}[Build conformance chain for term]\label{alg:conformance chain}
+  
+\end{algorithm}
 
-\IndexFlag{requirement-machine-max-split-concrete-equiv-class-attempts}
+\begin{algorithm}[Collect conformance equations]\label{alg:conformance equations}
+  
+\end{algorithm}
+
+\begin{algorithm}[Minimal conformances procedure]\label{alg:minimal conformances}
+  
+\end{algorithm}
+
+Pathological case:
+\begin{example}
+\begin{Verbatim}
+protocol P {
+  associatedtype Z: R
+}
+
+protocol Q {
+  associatedtype V: P
+}
+
+protocol R {
+  associatedtype Y: P
+}
+
+struct G1<X, U> where X: R, U: Q, X.Y.Z == X, X.Y == U.V {}
+struct G2<U, X> where X: R, U: Q, X.Y.Z == X, X.Y == U.V {}
+\end{Verbatim}
+\end{example}
+
+\section{Building Requirements}\label{sec:build requirements}
+
 \IndexTwoFlag{debug-requirement-machine}{minimization}
 \IndexTwoFlag{debug-requirement-machine}{redundant-rules}
 \IndexTwoFlag{debug-requirement-machine}{redundant-rules-detail}
-\IndexTwoFlag{debug-requirement-machine}{split-concrete-equiv-class}
 
 TODO:
 \begin{itemize}
 \item same-type requirements: connected component thing
-\item type alias requirements: the concrete equiv class splitting equivalent
-\item splitting concrete equivalence classes: describe the problem, give example, say which generic signature invariant is violated. alternative formulation would work but breaks \index{ABI}ABI, so for GSB compatibility we split equivalence classes.
 \end{itemize}
 
 The minimization algorithm outputs the ``circuit,''
@@ -173,16 +400,45 @@ T.A == T.D
 \end{verbatim}
 \end{quote}
 
-\fi
+\begin{algorithm}[Compute same-type requirement components]\label{alg:same type components}
+  
+\end{algorithm}
 
-\section[]{Concrete Contraction}\label{concrete contraction}
+\begin{algorithm}[Build requirement from generic signature rule]\label{alg:build requirement generic signature}
+  
+\end{algorithm}
+
+\begin{algorithm}[Build requirement from protocol rule]\label{alg:build requirement protocol}
+  
+\end{algorithm}
+
+How does this example work? \ExRef{ex:reduced type vs reduced parameter}
+
+\section{Compatibility Hacks}\label{sec:concrete contraction}
 
 \IndexFlag{disable-requirement-machine-concrete-contraction}
 \IndexTwoFlag{debug-requirement-machine}{concrete-contraction}
 
 \IndexDefinition{concrete contraction}
 
-\ifWIP
+Our final example looks at the interaction between \index{conformance requirement!concrete conformance}conformance and concrete \index{same-type requirement!concrete conformance}same-type requirements. Consider the generic signature of the \index{extension declaration}extension of \texttt{Box}:
+\begin{Verbatim}
+struct Box<Contents: Sequence> {}
+extension Box where Contents == Array<Int> {}
+\end{Verbatim}
+To build the generic signature of the extension, we take the generic signature of \texttt{Box}, and add the requirement $\SameReq{Contents}{Array<Int>}$, so requirement minimization starts with this list of requirements:
+\[\{\ConfReq{Contents}{Sequence},\,\SameReq{Contents}{Array<Int>}\}\]
+By \DefRef{conflicting req def}, we can understand the interaction between the two requirements by desugaring the requirement $\ConfReq{Array<Int>}{Sequence}$. We look up the conformance and see that this requirement is satisfied, so our original requirement $\ConfReq{Contents}{Sequence}$ is redundant. We're left with the same-type requirement $\SameReq{Contents}{Array<Int>}$, so here is our extension's generic signature:
+\begin{quote}
+\begin{verbatim}
+<Contents where Contents == Array<Int>>
+\end{verbatim}
+\end{quote}
+
+This generic signature certainly generates a different, much smaller theory than the original list of requirements that includes $\ConfReq{Contents}{Sequence}$. For example, the dependent member type \texttt{Contents.Element} is not a valid type parameter in the new generic signature, precisely because we cannot derive $\ConfReq{Contents}{Sequence}$. This gives us another example where requirement minimization does not preserve equivalence of generic signatures, because of gaps in our theoretical understanding.
+
+This is one of those \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} behaviors that proved to be slightly obnoxious in hindsight; it would have been nicer if the conformance requirement was not actually considered to be redundant here. As a practical matter, it means that a valid type parameter of the extended type's generic signature might no longer be a valid type parameter in the generic signature of the extension. The implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query makes a special exception to allow such type parameters anyway, by attempting to resolve the \index{concrete conformance}concrete conformance (\SecRef{sec:queries impl}).
+
 TODO:
 \begin{itemize}
 \item Doesn't actually appear in signature so should not impact minimization
@@ -192,22 +448,32 @@ TODO:
 \item Also GSB compatibility: T.A, T == C, C.A is a concrete typealias that's not an associated type. this doesn't add a rule
 \item Open question: can we do this in a more principled way
 \end{itemize}
-\fi
 
-\section[]{Source Code Reference}\label{src:minimization}.
+\IndexFlag{requirement-machine-max-split-concrete-equiv-class-attempts}
+\IndexTwoFlag{debug-requirement-machine}{split-concrete-equiv-class}
 
-\ifWIP
+\begin{itemize}
+\item type alias requirements: the concrete equiv class splitting equivalent
+\item splitting concrete equivalence classes: describe the problem, give example, say which generic signature invariant is violated. alternative formulation would work but breaks \index{ABI}ABI, so for GSB compatibility we split equivalence classes.
+\end{itemize}
+
+\begin{example}
+The experimental-string-processing generic signature that motivated concrete equivalence class splitting.
+\end{example}
+
+\section{Source Code Reference}\label{src:minimization}.
+
 Key source files:
 \begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/HomotopyReduction.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/MinimalConformances.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/NormalizeRewritePath.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/RequirementBuilder.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/RequirementMachine.cpp}
 \item \SourceFile{lib/AST/RequirementMachine/RewriteSystem.cpp}
 \end{itemize}
 
 \apiref{rewriting::RewriteSystem}{class}
 See also \SecRef{src:symbols terms rules} and \SecRef{src:completion}.
-\begin{itemize}
-\item \texttt{addRule()} implements \AlgRef{add rule derived algo}.
-\end{itemize}
-
-\fi
 
 \end{document}

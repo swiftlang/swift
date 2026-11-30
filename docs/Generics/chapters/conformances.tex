@@ -63,7 +63,7 @@ When building the conformance lookup table for a subclass, we wrap each supercla
 \draw [arrow] (SquareShape) -- (Square);
 \end{tikzpicture}
 \end{center}
-We denote this inherited conformance by $\ConfReq{Square}{Shape}$. It behaves identically to the superclass conformance $\ConfReq{Polygon}{Shape}$, except if ask for its \index{conforming type!inherited conformance}conforming type, we get back \texttt{Square} instead of \texttt{Polygon}. In \ExRef{inherited specialized conf}, we will see that more complex behaviors can manifest when the \index{superclass declaration}superclass declaration has generic parameters.
+We denote this inherited conformance by $\ConfReq{Square}{Shape}$. It behaves identically to the normal conformance $\ConfReq{Polygon}{Shape}$, except if we ask for its \index{conforming type!inherited conformance}conforming type, we get back \texttt{Square} instead of \texttt{Polygon}. In \ExRef{inherited specialized conf}, we will see that more complex behaviors can manifest when the \index{superclass declaration}superclass declaration has generic parameters.
 
 \section{Conformance Lookup}\label{conformance lookup}
 
@@ -133,13 +133,15 @@ extension Alfalfa: Crop {}
 \end{Verbatim}
 Now, if the vendor subsequently conforms \texttt{Hay} to \texttt{Crop} in a future version of \texttt{Farm}, and the client runs their binary without recompiling, the client binary will now observe two overlapping conformances of \texttt{Alfalfa} to \texttt{Crop} at run time: the conformance declared in \texttt{Farm} that they inherited from \texttt{Hay}, and their local conformance of \texttt{Alfalfa} to \texttt{Crop}.
 
-\paragraph{Future directions.} Extending the language implementation to guarantee correctness in the presence of overlapping conformances is a major undertaking, as it would require several architectural changes in the compiler and runtime.
+\paragraph{Future directions.} Extending the language implementation to guarantee correctness in the presence of overlapping conformances would be a major undertaking.
 
 Global conformance lookup would need a disambiguation rule, perhaps by taking additional \index{source location}source location information into account. Parts of the compiler that require coherence would need to be redesigned to perform each lookup exactly once and save the result for later, instead of freely performing another lookup and assuming the same conformance will be found.
 
 For example, after we resolve a generic nominal type written in source, we use global conformance lookup to construct its context substitution map, which we use to determine the types of its stored properties, for example. If we serialize this type in a \index{binary module}binary module and deserialize it from another compiler invocation, global conformance lookup might produce different results, giving us a different context substitution map. To ensure coherence, we would need to change the representation of a generic nominal type to store its context substitution map, avoiding the second lookup.
 
 Dynamic casts at runtime pose similar challenges. One valid (but source-breaking) design would exclude retroactive conformances from dynamic cast behavior entirely. Another option is to introduce a new runtime entry point for dynamic casting that takes the reified lexical environment into account, allowing a shared library to use its own private conformances without changing the behavior of binaries that link against it.
+
+Some issues around coherence in Swift, \index{Rust}Rust, and \index{Haskell}Haskell are explored in \cite{coherence}.
 
 \section{Conformance Substitution}\label{conformance subst}
 
@@ -244,7 +246,7 @@ When we build the conformance lookup table of \texttt{Mid}, we look up the confo
 \end{center}
 Suppose we ask global conformance lookup for the conformance of $\texttt{Mid<Int, Bool>}$~to~\tP. We need the context substitution map of \texttt{Mid<Int, Bool>}:
 \[\Sigma_2 := \SubstMap{\SubstType{\rT}{Int},\,\SubstType{\rU}{Bool}}\]
-We first find the inherited conformance $\ConfReq{Top<\rT, \rU>}{P}$ from the conformance lookup table of~\texttt{Mid}, and then we apply $\Sigma_2$ to this inherited conformance, which will in turn apply $\Sigma_2$ to its subclass type \texttt{Mid<\rT, \rU>} and specialized conformance $\ConfReq{Top<(\rU, \rT)>}{P}$. For the latter, we note $\Sigma_1 \otimes \Sigma_2 = \SubstMap{\SubstType{\rT}{(Bool, Int)}}$:
+We first find the inherited conformance $\ConfReq{Mid<\rT, \rU>}{P}$ from the conformance lookup table of~\texttt{Mid}, and then we apply $\Sigma_2$ to this inherited conformance, which will in turn apply $\Sigma_2$ to its subclass type \texttt{Mid<\rT, \rU>} and specialized conformance $\ConfReq{Top<(\rU, \rT)>}{P}$. For the latter, we note $\Sigma_1 \otimes \Sigma_2 = \SubstMap{\SubstType{\rT}{(Bool, Int)}}$:
 \begin{gather*}
 \texttt{Mid<\rT, \rU>} \otimes \Sigma_2 = \texttt{Mid<Int, Bool>}\\
 \ConfReq{Top<(\rU, \rT)>}{P} \otimes \Sigma_2 = \ConfReq{Top<(Bool, Int)>}{P}
@@ -736,10 +738,10 @@ Our first example involves this protocol:
 protocol Meal {
   associatedtype Chef
   associatedtype Main
-  associatedtype Desert
+  associatedtype Dessert
 
-  func eat(_: Main, _: Desert)
-  func prepare(_: Chef) -> Desert
+  func eat(_: Main, _: Dessert)
+  func prepare(_: Chef) -> Dessert
 }
 \end{Verbatim}
 In the below conformance, we are asked to infer all three associated types:
@@ -771,29 +773,29 @@ Given the declarations from \ExRef{assoc type inference example 1}, the below ta
 \toprule
 \textbf{Name}&\textbf{Requirement}&\textbf{Witnesses}\\
 \midrule
-\verb|eat()|&\verb|(Self.Main, Self.Desert) -> ()|&\verb|(Int, Bool) -> ()|\\
+\verb|eat()|&\verb|(Self.Main, Self.Dessert) -> ()|&\verb|(Int, Bool) -> ()|\\
 &&\verb|(Bool, Float) -> ()|\\
 &&\verb|(Int, Float) -> String|\\
 \midrule
-\verb|prepare()|&\verb|(Self.Chef) -> Self.Desert|&\verb|(Void) -> String|\\
+\verb|prepare()|&\verb|(Self.Chef) -> Self.Dessert|&\verb|(Void) -> String|\\
 &&\verb|(String) -> Bool|\\
 \bottomrule
 \end{tabular}
 \end{center}
-Consider the first candidate for \verb|eat()|. If it were the witness, then replacing \tSelf\ with \texttt{Meal} in the type of the value requirement should give us \verb|(Int, Bool) -> ()|, which could only happen if the type witness for \texttt{Main} was \texttt{Int}, and the type witness for \texttt{Desert} was \texttt{Bool}. We denote this partial solution by $\{ \SubstType{Main}{Int},\, \SubstType{Desert}{Bool} \}$. On the other hand, the third candidate value witness for \verb|eat()| doesn't match the return type of the requirement, so it does not contribute a partial solution to the disjunction. After we analyze all candidate value witnesses, we see that our problem instance has two disjunctions, with two partial solutions in each disjunction, and two type witness assignments in each partial solution:
+Consider the first candidate for \verb|eat()|. If it were the witness, then replacing \tSelf\ with \texttt{Lunch} in the type of the value requirement should give us \verb|(Int, Bool) -> ()|, which could only happen if the type witness for \texttt{Main} was \texttt{Int}, and the type witness for \texttt{Dessert} was \texttt{Bool}. We denote this partial solution by $\{ \SubstType{Main}{Int},\, \SubstType{Dessert}{Bool} \}$. On the other hand, the third candidate value witness for \verb|eat()| doesn't match the return type of the requirement, so it does not contribute a partial solution to the disjunction. After we analyze all candidate value witnesses, we see that our problem instance has two disjunctions, with two partial solutions in each disjunction, and two type witness assignments in each partial solution:
 \begin{gather*}
-\{\{ \SubstType{Main}{Int},\, \SubstType{Desert}{Bool} \},\,
-\{ \SubstType{Main}{Bool},\, \SubstType{Desert}{Float} \}\}\\
-\{\{ \SubstType{Chef}{Void},\, \SubstType{Desert}{String} \},\,
-\{ \SubstType{Chef}{String},\, \SubstType{Desert}{Bool} \}\}
+\{\{ \SubstType{Main}{Int},\, \SubstType{Dessert}{Bool} \},\,
+\{ \SubstType{Main}{Bool},\, \SubstType{Dessert}{Float} \}\}\\
+\{\{ \SubstType{Chef}{Void},\, \SubstType{Dessert}{String} \},\,
+\{ \SubstType{Chef}{String},\, \SubstType{Dessert}{Bool} \}\}
 \end{gather*}
-We can solve this instance by hand, by observing that \texttt{Desert} must be one of \texttt{Bool}, \texttt{Float}, or \texttt{String}. However, \texttt{Bool} is the only one that appears in both disjunctions, so in fact \texttt{Desert} is \texttt{Bool}. There is only one solution, formed from the first partial solution in the first disjunction and the second partial solution in the second disjunction:
+We can solve this instance by hand, by observing that \texttt{Dessert} must be one of \texttt{Bool}, \texttt{Float}, or \texttt{String}. However, \texttt{Bool} is the only one that appears in both disjunctions, so in fact \texttt{Dessert} is \texttt{Bool}. There is only one solution, formed from the first partial solution in the first disjunction and the second partial solution in the second disjunction:
 \begin{gather*}
-\{ \SubstType{Main}{Int},\, \SubstType{Desert}{Bool} \}
+\{ \SubstType{Main}{Int},\, \SubstType{Dessert}{Bool} \}
 \cup
-\{ \SubstType{Chef}{String},\, \SubstType{Desert}{Bool} \}\\
+\{ \SubstType{Chef}{String},\, \SubstType{Dessert}{Bool} \}\\
 \qquad {} =
-\{ \SubstType{Chef}{String},\, \SubstType{Main}{Int},\, \SubstType{Desert}{Bool} \}
+\{ \SubstType{Chef}{String},\, \SubstType{Main}{Int},\, \SubstType{Dessert}{Bool} \}
 \end{gather*}
 This determines all type \emph{and} value witnesses in the conformance $\ConfReq{Lunch}{Meal}$.
 \end{example}
@@ -802,24 +804,7 @@ We can observe more subtle behaviors when a candidate value witness is a member 
 
 \begin{example}
 We will determine which of the three candidate value witnesses for \verb|P.f()| is the actual witness, based on the possible type witness assignments:
-\begin{Verbatim}
-protocol P {
-  associatedtype A
-  associatedtype B
-  func f(_: A, _: B)
-  func g(_: B)
-}
-
-struct S: P {
-  func f(_: String, _: Float) {}                                 // (1)
-  func g(_: Bool) {}
-}
-
-extension P {
-  func f(_: Int, _: B) {}                                        // (2)
-  func f(_: Void, _: Array<B>) {}                                // (3)
-}
-\end{Verbatim}
+\VerbInput{conformances/assoc_type_inference.swift}
 This table shows the interface type of each requirement and candidate witness:
 \begin{center}
 \begin{tabular}{lll}
@@ -835,7 +820,7 @@ This table shows the interface type of each requirement and candidate witness:
 \end{tabular}
 \end{center}
 
-Consider the second candidate for \verb|f()|. If this were the witness, then \texttt{A} would have to be \texttt{Int}, but we cannot say anything about \texttt{B}. We omit the \emph{tautological} assignment $\SubstType{B}{B}$, so our partial solution is just $\{\SubstType{A}{Int}\}$. The third candidate appears similar, but unlike the second, it does not contribute a partial solution to the disjunction at all. We cannot represent the assignment $\SubstType{B}{Array<Self.[P]B>}$ because it really involves the infinite type \texttt{Array<Array<Array<...>>>}. Thus, we do not need to consider the possibility that $\SubstType{A}{Void}$, either. The disjunction for \verb|foo()| therefore only has two partial solutions. Here is our problem instance:
+Consider the second candidate for \verb|f()|. If this were the witness, then \texttt{A} would have to be \texttt{Int}, but we cannot say anything about \texttt{B}. We omit the \emph{tautological} assignment $\SubstType{B}{B}$, so our partial solution is just $\{\SubstType{A}{Int}\}$. The third candidate appears similar, but unlike the second, it does not contribute a partial solution to the disjunction at all. We cannot represent the assignment $\SubstType{B}{Array<Self.[P]B>}$ because it really involves the infinite type \texttt{Array<Array<Array<...>>>}. Thus, we do not need to consider the possibility that $\SubstType{A}{Void}$, either. The disjunction for \verb|f()| therefore only has two partial solutions. Here is our problem instance:
 \begin{gather*}
 \{ \{ \SubstType{A}{String},\, \SubstType{B}{Float} \},\, \{ \SubstType{A}{Int} \}\}\\
 \{ \{ \SubstType{B}{Bool} \} \}
@@ -902,7 +887,7 @@ func inspect(_: Permutations<Int>.Element) {...}
 \end{example}
 
 \begin{example}\label{ex:restate assoc type default}
-For the third behavior, we recall the \texttt{IndexingIterator} type from \ExRef{indexing iterator example}. We saw that \texttt{IndexingIterator} has the interesting property that it can witness the \texttt{Iterator} associated type of \tSequence\ for an \emph{arbitrary} \tCollection, so it could be a default type witness for conformances to \tCollection. However, it cannot be the default for all \tSequence\ conformances, because it's generic argument must be a \IndexProto{Collection}\tCollection. The standard library models this by having \tCollection\ \index{restated associated type}restate \texttt{Iterator} to give it a \index{default type witness}default type witness:
+For the third behavior, we recall the \texttt{IndexingIterator} type from \ExRef{indexing iterator example}. We saw that \texttt{IndexingIterator} has the interesting property that it can witness the \texttt{Iterator} associated type of \tSequence\ for an \emph{arbitrary} \tCollection, so it could be a default type witness for conformances to \tCollection. However, it cannot be the default for all \tSequence\ conformances, because its generic argument must be a \IndexProto{Collection}\tCollection. The standard library models this by having \tCollection\ \index{restated associated type}restate \texttt{Iterator} to give it a \index{default type witness}default type witness:
 \begin{Verbatim}
 associatedtype Iterator = IndexingIterator<Self>
 \end{Verbatim}
@@ -1044,7 +1029,7 @@ A quick calculation confirms that $\{x_1 := 0, x_2 := 1, x_3 := 1\}$ is a satisf
 \[
 (\neg 0 \vee 1 \vee 1) \wedge (\neg 0 \vee 1 \vee \neg 1) \wedge (\neg 1 \vee 1) \wedge (0 \vee 1) \wedge (\neg 0 \vee \neg 1) = 1
 \]
-There is one caveat with how we interpret the output of our ``SAT solver.'' Formally, SAT is a \emph{decision problem} with a true or false answer; it just asks if at least one satisfying assignment \emph{exists}. On the other hand, associate type inference will enumerate \emph{all} valid solutions and attempt to pick the best one. Our example formula was not only satisfiable, but it happened to have a unique satisfying assignment. In general, if associated type inference finds a unique solution, \emph{or} if it diagnoses an ambiguity because there is more than one valid solution, we can conclude that our Boolean formula is satisfiable. If there is no solution, there is no satisfying assignment. But what does this all \emph{mean}?
+There is one caveat with how we interpret the output of our ``SAT solver.'' Formally, SAT is a \emph{decision problem} with a true or false answer; it just asks if at least one satisfying assignment \emph{exists}. On the other hand, associated type inference will enumerate \emph{all} valid solutions and attempt to pick the best one. Our example formula was not only satisfiable, but it happened to have a unique satisfying assignment. In general, if associated type inference finds a unique solution, \emph{or} if it diagnoses an ambiguity because there is more than one valid solution, we can conclude that our Boolean formula is satisfiable. If there is no solution, there is no satisfying assignment. But what does this all \emph{mean}?
 
 \begin{listing}\captionabove{Boolean satisfiability encoded with associated type inference}\label{listing:sat}
 \VerbInput{conformances/sat.swift}
@@ -1322,7 +1307,7 @@ A partial solution.
 \apiref{InferredAssociatedTypesByWitnesses}{type alias}
 A disjunction, represented as an \verb|llvm::SmallVector| of partial solutions.
 
-\apiref{InferredAssociatedTypesByWitnesses}{type alias}
+\apiref{InferredAssociatedTypes}{type alias}
 The problem instance, represented as an \verb|llvm::SmallVector| of pairs, where the first element in each pair is a value requirement and the second is a disjunction.
 
 \apiref{AssociatedTypeInference}{class}

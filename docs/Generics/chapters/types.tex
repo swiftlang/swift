@@ -544,16 +544,7 @@ This instructs the type checker to treat the corresponding argument in the calle
 In the usual functional languages such as \index{ML}ML and \index{Haskell}Haskell, a function type always has a single parameter. This is not the case in Swift, however. \FigRef{function param tuple fig} illustrates the distinction between \verb|(Int, Float) -> Bool| and \verb|((Int, Float)) -> Bool|; the first has two parameters, and the second has a single parameter that is of tuple type.
 
 For convenience, the type checker defines an implicit conversion, called a \index{tuple splat}``tuple splat,'' between function types taking a single tuple and function types of multiple arguments. This implicit conversion is only available when passing a function value as an argument to a call, and only when the function type's parameter list can be represented as a tuple (hence, it has no parameter attributes). An example:
-\begin{Verbatim}
-func apply<T, U>(fn: (T) -> U, arg: T) -> U {
-  return fn(arg)
-}
-
-// Tuple splat conversion:
-// - the type of (+) is (Int, Int) -> (),
-// - but apply() expects ((Int, Int)) -> ().
-print(apply(fn: (+), arg: (1, 2)))
-\end{Verbatim}
+\VerbInput{types/tuple_splat.swift}
 
 Another subtle point with function types is that \index{argument label}argument labels are part of a function declaration's \emph{name}, not a function declaration's \emph{type}. A closure, being an anonymous function, is always called without argument labels. This includes a \index{expression}\index{closure expression}closure formed from an \index{unapplied function reference}unapplied reference to a function declaration---even if the function declaration \emph{does} have argument labels:
 \begin{Verbatim}
@@ -617,7 +608,7 @@ let myPets: Array<_> = ["Zelda", "Giblet"]
 Placeholder types were introduced in \IndexSwift{5.6}Swift 5.6~\cite{se0315}.
 
 \paragraph{Unbound generic types.}
-\IndexDefinition{unbound generic type}Unbound generic types predate placeholder types, and can be seen as a special case. An unbound generic type is written as a named reference to a generic type declaration, without generic arguments applied. An unbound generic type behaves like a generic nominal type where all generic arguments are placeholder types. In previous example, we wrote the generic nominal type \verb|Array<_>| with a placeholder type. The unbound generic type \texttt{Array} could have been used instead:
+\IndexDefinition{unbound generic type}Unbound generic types predate placeholder types, and can be seen as a special case. An unbound generic type is written as a named reference to a generic type declaration, without generic arguments applied. An unbound generic type behaves like a generic nominal type where all generic arguments are placeholder types. In the previous example, we wrote the generic nominal type \verb|Array<_>| with a placeholder type. The unbound generic type \texttt{Array} could have been used instead:
 \begin{Verbatim}
 let myPets: Array = ["Zelda", "Giblet"]
 \end{Verbatim}
@@ -667,7 +658,7 @@ A \IndexDefinition{type variable type}type variable represents the future inferr
 \item \textbf{Multiple solutions}---the expression is ambiguous, because there is more than one possible assignment of concrete types that satisfies the constraints.
 \end{itemize}
 
-If there is exactly one solution, we update each expression in the AST with its concrete type. In the case of multiple solutions, we attempt to rank the solutions using a heuristic; if one is clearly ``better'' than the others, we proceed as in the case of one solution. If there was no solution, or the are multiple ambiguous solutions and none is better than the rest, we \index{diagnostic!multiple solutions}diagnose an error.
+If there is exactly one solution, we update each expression in the AST with its concrete type. In the case of multiple solutions, we attempt to rank the solutions using a heuristic; if one is clearly ``better'' than the others, we proceed as in the case of one solution. If there was no solution, or there are multiple ambiguous solutions and none of them are better than the rest, we \index{diagnostic!multiple solutions}diagnose an error.
 
 The compiler usually allocates the data structures that represent types in the \IndexDefinition{permanent arena}\emph{permanent arena} of the \IndexDefinition{AST context}AST context, with the exception of type variable types, which live in the \IndexDefinition{constraint solver arena}\emph{constraint solver arena}. The constraint solver arena is reset after each invocation of the expression type checker. Structures that \emph{contain} type variables, such as other \index{type!containing type variables}types and \index{substitution map!containing type variables}substitution maps, also live in the constraint solver arena. References to type variable types must never ``escape'' from the constraint solver arena---doing so leads to difficult to debug compiler crashes. The printed representation of a type variable is \texttt{\$Tn}, where \texttt{n} is an incrementing integer local to the constraint system. To see type variables and constraint solving in action, try passing the \IndexFlag{debug-constraints}\texttt{-debug-constraints} compiler flag. To learn more about the expression type checker, see \cite{typechecker,diagnosticsblog}.
 
@@ -930,7 +921,7 @@ An instance is formed from a nominal type declaration, and generic argument type
 \item \texttt{getDecl()} returns this type's \texttt{NominalTypeDecl}. This returns the same result as calling \texttt{TypeBase::getAnyNominal()}, but it avoids dynamic dispatch.
 \item \texttt{getParent()} returns this type's parent type. This returns the same result as calling \texttt{TypeBase::getNominalParent()}, but it avoids dynamic dispatch.
 \item \texttt{hasGenericArgs()} answers if this type has generic arguments. This is almost always the wrong thing to check; consider using \texttt{TypeBase::isSpecialized()} instead.
-\item \texttt{getGenericArgs()} returns a array holding the type's generic arguments.
+\item \texttt{getGenericArgs()} returns an array holding the type's generic arguments.
 \end{itemize}
 As we will see in \SecRef{sec:nominal types}, nominal types are usually formed by applying a substitution map to the declared interface type of a nominal type declaration. However, they can also be formed directly by calling a static method on \texttt{NominalType}:
 \begin{itemize}

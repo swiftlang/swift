@@ -114,7 +114,7 @@ In \SecRef{valid type params}, we defined the reduced type equality relation on 
 
 \item If $G\vdash\TX$ for some type parameter~\tT\ and concrete type~\tX, then we define $\MapIn(\tT):=\MapIn(\tX)$. A type parameter fixed to a concrete type is not represented by an archetype; instead, we map it into the environment by recursively mapping the concrete type.
 
-\item If \tT\ is some interface type, then $\MapOut(\MapIn(\tT))$ is canonically equal to the reduced type of~\tT\ when computed with \AlgRef{reduced type algorithm}.
+\item If \tT\ is any interface type, then $\MapOut(\MapIn(\tT))$ is canonically equal to the result of \IndexQuery{getReducedType}$\Query{getReducedType}{G,\,\tT}$.
 
 \item If two interface types are equivalent under reduced type equality, the corresponding contextual types are equivalent under canonical type equality.
 \end{enumerate}
@@ -170,7 +170,7 @@ When the subject type of an abstract conformance is an archetype, we define type
 
 \section{Primary Archetypes}\label{archetypesubst}
 
-Recall that $\SubMapObj{G}{H}$ is set of substitution maps with input generic signature $G$ and output generic signature $H$, that is, their replacement types are interface types. To understand how type substitution behaves when the original type is a contextual type, we define a new form of our $\otimes$ operator:
+Recall that $\SubMapObj{G}{H}$ is the set of substitution maps with input generic signature~$G$, and whose replacement types are interface types with output generic signature~$H$. To understand how type substitution behaves when the original type is a contextual type, we define a new form of our $\otimes$ operator:
 \[
 \TypeObjCtx{G}\otimes\SubMapObj{G}{H}\longrightarrow\TypeObj{H}
 \]
@@ -257,7 +257,7 @@ A finite directed graph can be visualized by plotting each vertex as a point, an
 Let $(V,E)$ be a directed graph. A \IndexDefinition{path}\emph{path} $p := (v,\,(e_1,\,\ldots,\,e_n))$ starts at a source vertex $v\in V$ and follows a sequence of zero or more edges $(e_1,\,\ldots,\,e_n)$, not necessarily distinct, which must satisfy the following conditions:
 \begin{enumerate}
 \item If the path contains at least one edge, the source of the first edge must equal the source vertex: $\Src(e_1)=v$.
-\item If the path contains at least two edges, the source of each subsequent edge must equal the destination of the preceding edge: $\Src(e_{i+1})=\Dst(e_i)$ for $0<i\leq n$.
+\item If the path contains at least two edges, the source of each subsequent edge must equal the destination of the preceding edge: $\Src(e_{i+1})=\Dst(e_i)$ for $0<i<n$.
 \end{enumerate}
 Each path also has a \IndexDefinition{source vertex!path}\emph{source} and \IndexDefinition{destination vertex!path}\emph{destination}. If $p := (v,\,(e_1,\,\ldots,\,e_n))$ as above, its source is~$v$, and the destination is either the source vertex $v$ again if the sequence of edges is empty, or the destination of the final edge otherwise:
 \begin{gather*}
@@ -553,7 +553,7 @@ The protocol generic signature $G_\texttt{Indexable}$ defines an infinite set of
 \end{center}
 \end{example}
 
-If $v$ and $w$ are vertices in some directed graph $(V, E)$, we say that $v$ is a \IndexDefinition{successor!of vertex}\emph{successor} of $w$ if there is an edge~$e\in E$ having $\Src(e)=v$ and $\Dst(e)=w$. Likewise, $w$~is a \IndexDefinition{predecessor}\emph{predecessor} of~$v$. A vertex in the type parameter graph always has a finite set of successors, because all edges that share a source vertex correspond to distinct associated type declarations. The \texttt{Indexable} example above shows that we cannot make the same claim about the \emph{predecessor} set of a vertex, because the vertex $\archetype{\rT.Index}$ has an infinite set of predecessors in $G_\texttt{Indexable}$.
+If $v$ and $w$ are vertices in some directed graph $(V, E)$, we say that $w$ is a \IndexDefinition{successor!of vertex}\emph{successor} of~$v$ if there is an edge~$e\in E$ having $\Src(e)=v$ and $\Dst(e)=w$. Likewise, $v$~is a \IndexDefinition{predecessor}\emph{predecessor} of~$w$. A vertex in the type parameter graph always has a finite set of successors, because all edges that share a source vertex correspond to distinct associated type declarations. The \texttt{Indexable} example above shows that we cannot make the same claim about the \emph{predecessor} set of a vertex, because the vertex $\archetype{\rT.Index}$ has an infinite set of predecessors in $G_\texttt{Indexable}$.
 
 \begin{definition}\label{locally finite def}
 A directed graph $(V,E)$ is \IndexDefinition{locally finite graph}\emph{locally finite} if every vertex has a finite set of successors, so for every $v\in V$, there are finitely many $e\in E$ with $\Src(e)=v$.
@@ -657,7 +657,7 @@ We're now ready to look at the main algorithm. We visit each requirement written
 \item (Check) If the pending list is still empty, go to Step~8.
 \item (Resolve) Remove a requirement from the pending list.
 \item (Conformance) For a conformance requirement $\TP$, invoke \AlgRef{archetype builder lookup} to resolve \tT\ to a potential archetype. If this potential archetype does not exist, add $\TP$ to the delayed list. Otherwise, invoke \AlgRef{archetype builder expand} to expand the conformance requirement, and set the flag.
-\item (Same-type) For a same-type requirement $\TU$, invoke \AlgRef{archetype builder lookup} to resolve each one of \tT\ and \tU\ to an potential archetype. If either potential archetype does not exist, add $\TU$ to the delayed list. Otherwise, invoke \AlgRef{archetype builder merge} to merge the two potential archetypes, and set the flag.
+\item (Same-type) For a same-type requirement $\TU$, invoke \AlgRef{archetype builder lookup} to resolve each one of \tT\ and \tU\ to a potential archetype. If either potential archetype does not exist, add $\TU$ to the delayed list. Otherwise, invoke \AlgRef{archetype builder merge} to merge the two potential archetypes, and set the flag.
 \item (Repeat) Go back to Step~2.
 \item (Diagnose) If we end up here, there are no more pending requirements. Any requirements remaining on the delayed list reference type parameters which cannot be resolved; diagnose them as invalid.
 \end{enumerate}

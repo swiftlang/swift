@@ -863,7 +863,7 @@ Takes two \IndexDefinition{superclass symbol!reduction order}superclass or \Inde
 
 While superclass and concrete type symbols may contain terms, those terms cannot themselves contain superclass and concrete type symbols, because terms corresponding to type parameters only contain generic parameter, name, protocol, and associated type symbols.
 
-\paragraph{Concrete conformance symbols.} The notation for a \index{concrete conformance symbol}concrete conformance symbol looks like a concrete type symbol, but it also stores a protocol declaration. We will see in \SecRef{sec:concrete types} that when a type parameter \tT\ is subject to the combination of a \index{conformance requirement!concrete conformance}conformance requirement $\TP$ and a concrete \index{same-type requirement!concrete conformance}same-type requirement $\TX$, we introduce a rewrite rule containing a concrete conformance symbol:
+\paragraph{Concrete conformance symbols.} The notation for a \index{concrete conformance symbol}concrete conformance symbol looks like a concrete type symbol, but it also stores a protocol declaration. We will see in \SecRef{sec:concrete conformances} that when a type parameter \tT\ is subject to the combination of a \index{conformance requirement!concrete conformance}conformance requirement $\TP$ and a concrete \index{same-type requirement!concrete conformance}same-type requirement $\TX$, we introduce a rewrite rule containing a concrete conformance symbol:
 \[\Term(\tT)\cdot\concretesym{\tX\colon\texttt{P};\,\ldots} \Eq \Term(\tT)\]
 To compare two concrete conformance symbols, we first compare their protocol, then we compare their pattern type and substitution terms.
 \begin{algorithm}[Concrete conformance reduction order]\label{concrete conformance reduction order}
@@ -910,7 +910,7 @@ If the two symbols have different kinds, map their kinds to natural numbers as a
 
 Recall that a \emph{term} is the Requirement Machine lingo for a \emph{word} in a \index{free monoid}free monoid. In the implementation, \IndexDefinition{term}terms come in two flavors. A \IndexDefinition{mutable term}\emph{mutable term} is a value type which stores its own heap-allocated buffer. Mutable terms are cheap to modify, but expensive to copy and store. An \IndexDefinition{immutable term}\emph{immutable term} is expensive to allocate, because it is uniqued by the \index{rewrite context!immutable terms}rewrite context, but cheap to compare for equality, because immutable terms with the same length and symbols are equal as pointers. The \index{normal form algorithm!mutable terms}normal form algorithm and \index{Knuth-Bendix algorithm!mutable terms}Knuth-Bendix completion use mutable terms for intermediate results. Immutable terms are used for storing the left-hand and right-hand sides of a rewrite rule.
 
-In the next section, we will see that the rewrite rules in a requirement machine always have non-empty terms on both sides. For this reason, there is no immutable term representation of the empty term~$\varepsilon$. Mutable terms may be empty though, and that is the initial state of a mutable term upon creation, before any symbols are added.
+In the next section, we will see that the rewrite rules in a requirement machine always have non-empty terms on both sides. For this reason, there is no immutable term representation of the empty word~$\varepsilon$. Mutable terms may be empty though, and this is the initial state of a mutable term upon creation, before any symbols are added.
 
 We now describe a pair of algorithms for translating type parameters to mutable terms, implementing the ``$\Term$'' and ``$\TermP{P}$'' mappings from the start of this chapter. We start with the ``$\Term$'' mapping, used for building terms in a \index{query machine}\textbf{query machine} or \index{minimization machine}\textbf{minimization machine}. (Recall the four machine kinds from \ChapRef{chap:basic operation}.) We extend this mapping to handle \index{bound type parameter!in requirement machine}bound dependent member types, which translate to associated type symbols. They appear when we're building a query machine from the minimal requirements of an existing generic signature. Here is the general idea:
 
@@ -1188,7 +1188,7 @@ Similarly, rules 5 and $\CRule{5}$ are interchangeable via a pair of rewrite pat
 [\texttt{Self.[Sequence]Element ==}\\
 \qquad\qquad\texttt{Self.[Sequence]Iterator.[IteratorProtocol]Element}]_\tSequence
 \end{gather*}
-At the end of the rule minimization process, we translate rules $\CRule{4}$~and~$\CRule{5}$ back into requirements, and we get exactly the two requirements above (we will address this reverse translation in \SecRef{requirement builder}). This gives us the requirement signature of \tSequence. We serialize this representation inside the \index{binary module}binary module for the \index{standard library}standard library.
+At the end of the rule minimization process, we translate rules $\CRule{4}$~and~$\CRule{5}$ back into requirements, and we get exactly the two requirements above (we will address this reverse translation in \SecRef{sec:build requirements}). This gives us the requirement signature of \tSequence. We serialize this representation inside the \index{binary module}binary module for the \index{standard library}standard library.
 \end{example}
 
 \begin{example}
@@ -1438,9 +1438,9 @@ A requirement machine stores its rewrite rules in an \IndexDefinition{rule array
 \begin{itemize}
 \item The \IndexDefinition{permanent rule}\textbf{permanent} flag is set if the rule is an \index{associated type rule}associated type rule. Permanent rules are not considered for rule minimization.
 \item The \index{left-simplified rule}\textbf{left-simplified}, \index{right-simplified rule}\textbf{right-simplified}, and \index{substitution-simplified rule}\textbf{substitution-simplified} flags are set when a rule is replaced by a simpler rule (\SecRef{sec:rule simplification}).
-\item The \index{conflicting rule}\textbf{conflicting} and \index{recursive rule}\textbf{recursive} flags are set during property map construction if the rule represents a \index{conflicting requirement}conflicting or recursive requirement (\ChapRef{chap:property map}).
-\item The \IndexDefinition{explicit rule}\textbf{explicit} flag is set on the initial rules created from user-written requirements. Rule minimization also propagates this flag to other rules in a specific way. Explicit rules have a special behavior with the minimal conformances algorithm (\SecRef{minimal conformances}).
-\item The \index{redundant rule}\textbf{redundant} flag is set by rule minimization if the rewrite rule is a consequence of other non-redundant rules. When we build requirements from rules at the end of the minimization process, we only consider those rules not marked as redundant (\ChapRef{requirement builder}).
+\item The \index{conflicting rule}\textbf{conflicting} and \index{recursive rule}\textbf{recursive} flags are set during property map construction if the rule represents a \index{conflicting requirement}conflicting or recursive requirement (\SecRef{sec:concrete types}).
+\item The \IndexDefinition{explicit rule}\textbf{explicit} flag is set on the initial rules created from user-written requirements. Rule minimization also propagates this flag to other rules in a specific way. Explicit rules have a special behavior with the minimal conformances algorithm (\SecRef{sec:minimal conformances}).
+\item The \index{redundant rule}\textbf{redundant} flag is set by rule minimization if the rewrite rule is a consequence of other non-redundant rules. When we build requirements from rules at the end of the minimization process, we only consider those rules not marked as redundant (\SecRef{sec:build requirements}).
 \item The \index{frozen rule}\textbf{frozen} flag prevents any of the other flags from being set. Imported rules are always marked frozen. Local rules are marked frozen after the construction of the requirement machine is complete.
 \end{itemize}
 Once a flag has been set, it cannot be cleared, and the frozen flag prevents any more flags from being set.
@@ -1808,14 +1808,14 @@ The above share some common logic:
 \end{itemize}
 
 \apiref{rewriting::Trie}{template class}
-A template class implementing the \IndexSource{trie}trie data structure. Used by the \texttt{RewriteSystem} and \texttt{PropertyMap}. The keys are terms, while the value type is a template parameter. Another template parameter selects between a shortest or longest match lookup strategy. We use shortest match for the normal form algorithm. See also \SecRef{src:completion} and \SecRef{src:property map}.
+A template class implementing the \IndexSource{trie}trie data structure. Used by the \texttt{RewriteSystem} to store the \IndexSource{rule trie}rule trie. The keys are terms, while the value type is a template parameter. The \texttt{MatchKind} template parameter selects between a shortest or longest match lookup strategy. We use \texttt{MatchKind::Shortest} for the normal form algorithm. See also \SecRef{src:completion} and \SecRef{src:property map}.
 \begin{itemize}
 \item \texttt{find()} finds an existing entry with \AlgRef{trie lookup algo}.
 \item \texttt{insert()} inserts a new entry with \AlgRef{trie insert algo}.
 \end{itemize}
 
 \apiref{rewriting::RewriteStep::Kind}{enum}
-The \texttt{RewriteStep::Kind::Rule} kind represents the application of a rewrite rule to a term. Other rewrite step kinds appear in \SecRef{src:property map}.
+The \texttt{RewriteStep::Kind::Rule} kind represents the application of a rewrite rule to a term. The other rewrite step kinds represent transformations of \IndexSource{substitution term}substitution terms that appear in superclass, concrete type, and concrete conformance symbols. They are summarized in \SecRef{src:property map}.
 
 \apiref{rewriting::RewriteStep}{struct}
 A compact encoding of a \IndexSource{rewrite step!in requirement machine}rewrite step.
