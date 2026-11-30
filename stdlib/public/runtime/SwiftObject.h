@@ -33,7 +33,13 @@
 
 // Source code: "SwiftObject"
 // Real class name: mangled "Swift._SwiftObject"
+#ifdef SWIFT_RUNTIME_TESTS_RENAME_OBJC_CLASSES
+// The runtime unit tests compile their own copy of this file; give the class a
+// different name so that it doesn't clash with the one in libswiftCore.
+#define SwiftObject _TtCs12_SwiftObjectForTests
+#else
 #define SwiftObject _TtCs12_SwiftObject
+#endif
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wobjc-root-class"
