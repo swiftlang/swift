@@ -429,7 +429,6 @@ static std::optional<CountedLoopExit> getMaxLoopTripCountBoundedByExitingBlock(
   SILPhiArgument *RecArg;
 
   // Extra iterations implied by the structure of the loop.
-  // Adjust : [0, 2]
   uint64_t Adjust = 0;
   auto *RecNextArg = dyn_cast<SILPhiArgument>(RecNext);
   if (RecNextArg) {
@@ -484,9 +483,13 @@ static std::optional<CountedLoopExit> getMaxLoopTripCountBoundedByExitingBlock(
   if (RecArg->getParent() != Header)
     return std::nullopt;
 
+  // Whether the loop exit condition implies the loop will have an extra
+  // iteration, given the direction of iteration.
+  bool InequalityAdjust = false;
+
   // Identify the exit block and account for extra iterations due to the branch
   // condition's boundary cases. When stepping with sub, the handling of
-  // "greater" and "less" are reversed.
+  // "greater" and "less" is reversed.
   SILBasicBlock *Exit = CondBr->getTrueBB();
   if (stepWithAdd) {
     switch (CmpBuiltinKind) {
@@ -494,11 +497,11 @@ static std::optional<CountedLoopExit> getMaxLoopTripCountBoundedByExitingBlock(
     case BuiltinValueKind::ICMP_SGE:
       break;
     case BuiltinValueKind::ICMP_SGT:
-      Adjust += 1;
+      InequalityAdjust = true;
       break;
     case BuiltinValueKind::ICMP_SLE:
       Exit = CondBr->getFalseBB();
-      Adjust += 1;
+      InequalityAdjust = true;
       break;
     case BuiltinValueKind::ICMP_NE:
     case BuiltinValueKind::ICMP_SLT:
@@ -513,11 +516,11 @@ static std::optional<CountedLoopExit> getMaxLoopTripCountBoundedByExitingBlock(
     case BuiltinValueKind::ICMP_SLE:
       break;
     case BuiltinValueKind::ICMP_SLT:
-      Adjust += 1;
+      InequalityAdjust = true;
       break;
     case BuiltinValueKind::ICMP_SGE:
       Exit = CondBr->getFalseBB();
-      Adjust += 1;
+      InequalityAdjust = true;
       break;
     case BuiltinValueKind::ICMP_NE:
     case BuiltinValueKind::ICMP_SGT:
@@ -542,6 +545,20 @@ static std::optional<CountedLoopExit> getMaxLoopTripCountBoundedByExitingBlock(
 
   if (RecNext != RecArg->getIncomingPhiValue(Latch))
     return std::nullopt;
+
+  // If stepping past End overflows, a wrapping counter never takes the exit.
+  if (InequalityAdjust) {
+    bool Overflow;
+    APInt One(End->getValue().getBitWidth(), 1);
+    if (stepWithAdd)
+      (void)End->getValue().sadd_ov(One, Overflow);
+    else
+      (void)End->getValue().ssub_ov(One, Overflow);
+    if (Overflow)
+      return std::nullopt;
+    // Add the extra iteration implied by the exit condition.
+    Adjust += 1;
+  }
 
   APInt MinVal, MaxVal;
   if (stepWithAdd) {
