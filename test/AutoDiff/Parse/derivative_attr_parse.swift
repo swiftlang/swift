@@ -127,6 +127,11 @@ func testLocalDerivativeRegistration() {
   func dsin()
 }
 
+// The C++ parser rejects a type-qualified accessor here: it backtracks over the
+// whole base type when it sees the accessor label (see the FIXME in
+// `parseBaseTypeForQualifiedDeclName`). ASTGen reads it as intended, as base
+// `nestedType`, name `name`, accessor `set`. This difference is intentional;
+// see test/ASTGen/derivative_qualified_accessor.swift.
 // expected-cparser-error @+2 {{expected ',' separator}}
 // expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: nestedType.name.set)
