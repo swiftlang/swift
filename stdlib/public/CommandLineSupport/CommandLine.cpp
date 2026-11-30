@@ -367,6 +367,16 @@ ArgvGrabber::ArgvGrabber() : argv(nullptr), argc(0) {
 #endif
 }
 
+// Run before default-priority static constructors, which may call setenv()
+// and move environ off the initial stack (for example, compiler-rt's profile
+// runtime does this). 101 is the earliest priority not reserved for the
+// implementation, the same one used by captureEarlyCWD() below, and
+// ArgvGrabber depends only on libc.
+#if defined(__has_attribute)
+#if __has_attribute(init_priority)
+__attribute__((init_priority(101)))
+#endif
+#endif
 ArgvGrabber argvGrabber;
 
 } // namespace
@@ -377,7 +387,26 @@ static char **swift::getUnsafeArgvArgc(int *outArgLen) {
 }
 
 template <typename F>
-static void swift::enumerateUnsafeArgv(const F& body) { }
+static void swift::enumerateUnsafeArgv(const F& body) {
+  // ArgvGrabber could not find argv on the initial stack (for example, because
+  // environ was moved before it ran, or because the runtime was loaded with
+  // dlopen() after the program started). Read the arguments from procfs
+  // instead, and leave them empty if that is not possible either.
+  FILE *cmdline = fopen("/proc/self/cmdline", "rb");
+  if (!cmdline) {
+    ARGVDEBUG("unable to open /proc/self/cmdline - %d\n", errno);
+    return;
+  }
+
+  char *arg = nullptr;
+  size_t size = 0;
+  while (getdelim(&arg, &size, '\0', cmdline) != -1) {
+    body(-1, arg);
+  }
+  free(arg);
+
+  fclose(cmdline);
+}
 #elif defined(__CYGWIN__)
 static char **swift::getUnsafeArgvArgc(int *outArgLen) {
   return nullptr;
