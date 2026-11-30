@@ -139,6 +139,22 @@ inline void releaseSharedObject(SharedObject *) {}
 
 struct DerivedFromSharedObject : SharedObject {};
 
+// Swift retains an unretained foreign reference result, so 'lifetimebound' on
+// its source does not make the API unsafe.
+class SharedParent {
+public:
+  SharedObject *getChild() const SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimebound() const [[clang::lifetimebound]] SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimeboundRetained() const [[clang::lifetimebound]] SWIFT_RETURNS_RETAINED;
+} SWIFT_SHARED_REFERENCE(retainSharedParent, releaseSharedParent);
+
+inline void retainSharedParent(SharedParent *) {}
+inline void releaseSharedParent(SharedParent *) {}
+
+SharedObject *childOfSharedParent(SharedParent *p [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwner(const Owner &o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwnerByValue(Owner o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+
 // Unsafety of a reference type is inherited by the types derived from it, just
 // like for value types.
 struct HasUnsafeReferenceBase : UnsafeReference {}; // expected-note {{'UnsafeReference' is annotated unsafe in C++}}
@@ -364,6 +380,16 @@ func useSharedReference(frt: SharedObject, x: OwnedData) {
   let _ = frt.getView() // expected-note{{reference to unsafe instance method 'getView()'}}
   // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
   let _ = getViewFromSharedObject(frt) // expected-note{{reference to unsafe global function 'getViewFromSharedObject'}}
+}
+
+@available(SwiftStdlib 5.8, *)
+func useLifetimeboundSharedReference(p: SharedParent, o: Owner) {
+  let _ = p.getChild()
+  let _ = p.getChildLifetimebound()
+  let _ = p.getChildLifetimeboundRetained()
+  let _ = childOfSharedParent(p)
+  let _ = childOfOwner(o)
+  let _ = childOfOwnerByValue(o)
 }
 
 @available(SwiftStdlib 5.8, *)
