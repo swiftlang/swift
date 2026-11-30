@@ -301,7 +301,7 @@ SWIFT_INLINE_THUNK void _retainClassValue(void *_Nullable value) noexcept {
 #if defined(__APPLE__)
     swift_unknownObjectRetain(value);
 #else
-    swift_retain(value);
+    swift_retain(reinterpret_cast<void *_Nonnull>(value));
 #endif
   }
 }
@@ -311,7 +311,7 @@ SWIFT_INLINE_THUNK void _releaseClassValue(void *_Nullable value) noexcept {
 #if defined(__APPLE__)
     swift_unknownObjectRelease(value);
 #else
-    swift_release(value);
+    swift_release(reinterpret_cast<void *_Nonnull>(value));
 #endif
   }
 }
@@ -372,19 +372,19 @@ FnTy _loadWitness(const void *_Nonnull wt) {
   return s->fn;
 }
 
-// --- Conditional conversion to Any ---
+// --- Combined conversion/storage base ---
 //
-// CRTP base for the implicit conversion to Any (SwiftExistentialType<>).
-// Only the <Derived, true> specialization declares the operator, so Any
-// itself and ~Copyable existentials never declare a conversion to self.
-// A partial specialization is used instead of a SFINAE-constrained member
-// to keep -Wclass-conversion quiet.
+// One base for both jobs: the conversion operator lives only in the
+// <Derived, true, N> specialization (a partial specialization keeps
+// -Wclass-conversion quiet), and the trailing storage comes from
+// WitnessTableStorage. A single base keeps witness-less wrappers to one
+// empty base, which every ABI leaves at zero size.
 template <typename... Tags> class SwiftExistentialType;
 
-template <typename Derived, bool Enable>
-struct SwiftExistentialAnyConversion {};
-template <typename Derived>
-struct SwiftExistentialAnyConversion<Derived, true> {
+template <typename Derived, bool Enable, size_t N>
+struct SwiftExistentialBase : WitnessTableStorage<N> {};
+template <typename Derived, size_t N>
+struct SwiftExistentialBase<Derived, true, N> : WitnessTableStorage<N> {
   SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
 };
 
@@ -393,16 +393,18 @@ struct SwiftExistentialAnyConversion<Derived, true> {
 /// C++ wrapper for a Swift opaque existential container.
 /// Layout: [value buffer: 3 words][type metadata][witness tables...]
 template <typename... Tags>
-class SwiftExistentialType : public SwiftExistentialAnyConversion<
+class SwiftExistentialType : public SwiftExistentialBase<
                                  SwiftExistentialType<Tags...>,
                                  (sizeof...(Tags) > 0 &&
                                      ExistentialTagTraits<Tags...>::
-                                         IsCopyable)>,
-                             private WitnessTableStorage<
+                                         IsCopyable),
                                  ExistentialTagTraits<Tags...>::
                                      NumWitnessTables> {
   using Traits = ExistentialTagTraits<Tags...>;
-  using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
+  using Storage = SwiftExistentialBase<
+      SwiftExistentialType<Tags...>,
+      (sizeof...(Tags) > 0 && Traits::IsCopyable),
+      Traits::NumWitnessTables>;
   static_assert((... && IsValidExistentialTag<Tags>::value),
       "SwiftExistentialType tags must be protocol tags (with a WitnessTable "
       "typedef), marker tags (with an IsMarker member), or NonCopyable. See "
@@ -411,7 +413,8 @@ class SwiftExistentialType : public SwiftExistentialAnyConversion<
   // SwiftClassExistentialType::operator Any writes result._type/_buffer;
   // the CRTP conversion operator touches Derived and result privates.
   template <typename... U> friend class SwiftClassExistentialType;
-  template <typename D, bool B> friend struct SwiftExistentialAnyConversion;
+  template <typename D, bool B, size_t N>
+  friend struct SwiftExistentialBase;
 
   // Defined out-of-line; needs complete VWT and arm64e ptrauth.
   SWIFT_INLINE_PRIVATE_HELPER const ValueWitnessTable *_Nonnull
@@ -436,10 +439,9 @@ public:
   operator=(SwiftExistentialType &&other) noexcept;
   SWIFT_INLINE_THUNK ~SwiftExistentialType() noexcept;
 
-  /// Implicit conversion to Any comes from the public
-  /// SwiftExistentialAnyConversion base above: only inhabited for copyable
-  /// non-Any existentials, so Any itself never declares a conversion to
-  /// self (drops witness tables).
+  /// Implicit conversion to Any comes from the public SwiftExistentialBase
+  /// above: only inhabited for copyable non-Any existentials, so Any itself
+  /// never declares a conversion to self (drops witness tables).
 
 protected:
   struct uninit_t {};

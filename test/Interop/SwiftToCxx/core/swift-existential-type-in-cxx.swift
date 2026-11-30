@@ -87,11 +87,11 @@
 // CHECK: }
 
 // --- Conversion operator to Any (SwiftExistentialType<>) ---
-// Defined on the SwiftExistentialAnyConversion<Derived, true> partial
+// Defined on the SwiftExistentialBase<Derived, true, N> partial
 // specialization; Any and ~Copyable existentials inherit the empty primary.
 
-// CHECK: template <typename Derived>
-// CHECK: SwiftExistentialAnyConversion<Derived, true>::operator SwiftExistentialType<>() const noexcept {
+// CHECK: template <typename Derived, size_t N>
+// CHECK: SwiftExistentialBase<Derived, true, N>::operator SwiftExistentialType<>() const noexcept {
 // CHECK:   SwiftExistentialType<> result(
 // CHECK:       typename SwiftExistentialType<>::uninit_t{});
 // CHECK:   auto *self = static_cast<const Derived *>(this);

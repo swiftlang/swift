@@ -443,12 +443,12 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "}\n\n";
 
   // Implicit conversion to Any (SwiftExistentialType<>).
-  // Defined on the SwiftExistentialAnyConversion<Derived, true> partial
+  // Defined on the SwiftExistentialBase<Derived, true, N> partial
   // specialization: Any itself and ~Copyable existentials inherit the empty
   // primary template, so they never declare a conversion to self.
-  os << "template <typename Derived>\n";
+  os << "template <typename Derived, size_t N>\n";
   os << "SWIFT_INLINE_THUNK\n";
-  os << "SwiftExistentialAnyConversion<Derived, true>::operator "
+  os << "SwiftExistentialBase<Derived, true, N>::operator "
         "SwiftExistentialType<>() const noexcept {\n";
   os << "  SwiftExistentialType<> result(\n";
   os << "      typename SwiftExistentialType<>::uninit_t{});\n";
