@@ -243,7 +243,7 @@ Prior discussion of name lookup from protocol contexts appeared in \SecRef{proto
 
 \section{Member Type Representations}\label{member type repr}
 
-A \IndexDefinition{member type representation}\emph{member type representation} consists of a \emph{base} type representation together with an identifier, joined by ``\verb|.|'' in the concrete syntax. The base might be an identifier type representation, or recursively, another member type representation. The base may also have generic arguments. The general procedure for resolving a member type representation is the following. We start by recursively resolving the base type representation; then, we issue an \index{qualified lookup}qualified lookup (\SecRef{name lookup}) to look for a member type declaration with the given name, inside the resolved base type. This finds the resolved type declaration, from which we compute the resolved type by applying a substitution map.
+A \IndexDefinition{member type representation}\emph{member type representation} consists of a \emph{base} type representation together with an identifier, joined by ``\verb|.|'' in the concrete syntax. The base might be an identifier type representation, or recursively, another member type representation. The base may also have generic arguments. The general procedure for resolving a member type representation is the following. We start by recursively resolving the base type representation; then, we issue a \index{qualified lookup}qualified lookup (\SecRef{name lookup}) to look for a member type declaration with the given name, inside the resolved base type. This finds the resolved type declaration, from which we compute the resolved type by applying a substitution map.
 
 The resolved types obtained this way include nominal types, dependent member types, and type alias types. We classify the various behaviors by considering each kind of base type in turn, and describing its member types.
 
@@ -260,7 +260,6 @@ As we alluded at the beginning of this chapter, the behavior of member type reso
 \smallskip
 
 \emph{Interface resolution stage.} In this stage we interpret the type parameter relative to the current \index{declaration context}declaration context's \index{generic signature!type resolution}generic signature. The \index{derived requirement!type resolution}requirements imposed on this type parameter give a list of protocols, and possibly a superclass bound, or a concrete type. The member type declarations of these types are the member type declarations of our type parameter. This includes:
-\label{label:type parameter base}
 \begin{enumerate}
 \item Associated type declarations from all conformed protocols.
 \item Type alias declarations from all conformed protocols and their extensions.
@@ -360,7 +359,7 @@ struct G<T: Provider> where T.Object: Equatable {}
 
 \smallskip
 
-\emph{Remaining cases.} We now wrap up the case where we have a type parameter base, the type parameter is subject to a concrete same-type or superclass requirement, and the resolved type declaration is a member of this concrete type. We compute the resolved type from this type declaration by proceeding as if the base type was this concrete type or superclass bound instead of the type parameter spelled by the user. Once again, various limitations surface if this type representation is also resolved in structural resolution stage. The \index{concrete contraction}``concrete contraction'' pass allows certain cases to work (\SecRef{concrete contraction}).
+\emph{Remaining cases.} We now wrap up the case where we have a type parameter base, the type parameter is subject to a concrete same-type or superclass requirement, and the resolved type declaration is a member of this concrete type. We compute the resolved type from this type declaration by proceeding as if the base type was this concrete type or superclass bound instead of the type parameter spelled by the user. Once again, various limitations surface if this type representation is also resolved in structural resolution stage. The \index{concrete contraction}``concrete contraction'' pass allows certain cases to work (\SecRef{sec:concrete contraction}).
 
 \paragraph{Concrete base.} Now, consider a member type representation where the base resolves to \index{fully-concrete type}something that's not a type parameter. The only interesting possibilities are when the base type is a \index{nominal type}nominal type or \Index{dynamic Self type@dynamic \tSelf\ type}dynamic \tSelf\ type, because function types and such do not have member types. (The dynamic \tSelf\ type is simply unwrapped to its underlying nominal type, allowing member types of the innermost class declaration to be referenced by ``\texttt{Self.Foo}'', which is perhaps slightly more explicit than the almost equivalent ``\texttt{Foo}''.)
 
@@ -503,6 +502,7 @@ Dictionary<String, Array<Int>>
 Big<Int>.Small<String>
 \end{Verbatim}
 To resolve a type representation with generic arguments, we begin by finding the resolved type declaration using name lookup, and then perform a few additional steps not present in the non-generic case. Let's say that $d$ is the resolved type declaration, $G$ is the \index{generic signature!checking requirements}generic signature of $d$, and $G'$ is the generic signature of the parent context of~$d$. If the parent generic signature $G'$ is \index{empty generic signature}empty, then we're referencing a top-level generic declaration, like \texttt{Array<Int>} for example. (If $G$ is \emph{also} empty, then~$d$ is not actually generic at all; we will diagnose below.) Notice there are several new semantic checks here, each of which can diagnose errors and return an \index{error type}error type:
+\label{label:check generic arguments}
 \begin{enumerate}
 \item We check that $d$ has a \index{generic parameter list}generic parameter list, and ensure we have the correct number of generic arguments.
 \item We recursively resolve all generic argument type representations, to form an array of generic argument types.
@@ -548,7 +548,7 @@ Note that the \rT\ on the left-hand side is interpreted relative to the generic 
 \end{example}
 
 \paragraph{Checking generic arguments.}
-Returning to Step~4 of the list on page~\pageref{label:type parameter base}, we're given a substitution map $\Sigma\in\SubMapObj{G}{H}$ and we must decide if $\Sigma$ satisfies the requirements of $G$, the generic signature of the referenced type declaration. We apply $\Sigma$ to each explicit requirement of $G$ to get a series of \index{substituted requirement}\emph{substituted requirements}. A substituted requirement is a statement about concrete types that is either true or false; we proceed to check each one by global conformance lookup, canonical type comparison, and so on, as will be described below. If any substituted requirements are unsatisfied, we \index{diagnostic!unsatisfied requirement}diagnose an error. This checking of substituted requirements is a generally useful operation, used not only by type resolution; we discuss other applications at the end of the section.
+Returning to Step~4 of the list on page~\pageref{label:check generic arguments}, we're given a substitution map $\Sigma\in\SubMapObj{G}{H}$ and we must decide if $\Sigma$ satisfies the requirements of $G$, the generic signature of the referenced type declaration. We apply $\Sigma$ to each explicit requirement of $G$ to get a series of \index{substituted requirement}\emph{substituted requirements}. A substituted requirement is a statement about concrete types that is either true or false; we proceed to check each one by global conformance lookup, canonical type comparison, and so on, as will be described below. If any substituted requirements are unsatisfied, we \index{diagnostic!unsatisfied requirement}diagnose an error. This checking of substituted requirements is a generally useful operation, used not only by type resolution; we discuss other applications at the end of the section.
 
 Our generic argument types can contain type parameters of $H$ (the generic signature of the current context), and checking a substituted requirement may raise questions about~$H$. To avoid separately passing in~$H$, we require that a substituted requirement's types are expressed in terms of \index{archetype type}\emph{archetypes} instead (see \SecRef{archetypesubst} for a refresher). Thus, we begin by mapping $\Sigma$ into the \index{primary generic environment}primary generic environment of $H$, and assume henceforth that $\Sigma\in\SubMapObjCtx{G}{H}$.
 
@@ -843,7 +843,7 @@ A client of \IndexSource{type resolution}type resolution must first create a \te
 \apiref{TypeResolutionOptions}{class}
 Encodes \IndexSource{type resolution options}the semantic behavior of type resolution, consisting of a base context, a current context, and flags. The base context and context are initially identical. When type resolution recurses on a nested type representation, it preserves the base context, possibly changes the current context, and clears the \texttt{Direct} flag. Thus, the base context encodes the overall syntactic position of the type representation, while the context encodes the role of the current type representation.
 \begin{itemize}
-\item \texttt{TypeResolutionOptions(TypeResolutionContext)} creates a new instance with the given base context, and no flags.
+\item \texttt{TypeResolutionOptions(TypeResolverContext)} creates a new instance with the given base context, and no flags.
 \item \texttt{getBaseContext()} returns the base \texttt{TypeResolverContext}.
 \item \texttt{getContext()} returns the current \texttt{TypeResolverContext}.
 \item \texttt{getFlags()} returns the \texttt{TypeResolutionFlags}.
@@ -869,7 +869,7 @@ The \IndexSource{type resolution context}type resolution context, which encodes 
 \item \texttt{TypeResolverContext::ExplicitCastExpr}: the target type of an \texttt{as} cast expression.
 \item \texttt{TypeResolverContext::EnumElementDecl}: the base context of an \IndexSource{enum element declaration}enum element parameter list.
 \item \texttt{TypeResolverContext::EnumPatternPayload}: the payload type of an enum element pattern, in a \texttt{switch} or \texttt{if~case} statement. Tweaks the behavior of tuple element labels.
-\item \texttt{TypeResolverContext::TypeAliasDecl}: the underlying type of a non-generic \IndexSource{type alias declaration}type alias. This can be an \IndexSource{unbound generi type}unbound generic type
+\item \texttt{TypeResolverContext::TypeAliasDecl}: the underlying type of a non-generic \IndexSource{type alias declaration}type alias. This can be an \IndexSource{unbound generic type}unbound generic type.
 \item \texttt{TypeResolverContext::GenericTypeAliasDecl}: the underlying type of a generic type alias. This cannot be an unbound generic type.
 \item \texttt{TypeResolverContext::ExistentialConstraint}: the constraint type of an \IndexSource{existential type}existential type (\ChapRef{chap:existential types}).
 \item \texttt{TypeResolverContext::GenericRequirement}: the constraint type of a \IndexSource{conformance requirement}conformance requirement in a \texttt{where} clause.
@@ -956,7 +956,7 @@ Type representations store a source location and kind:
 \end{itemize}
 Each \texttt{TypeReprKind} corresponds to a subclass of \texttt{TypeRepr}. Instances of subclasses support safe downcasting via the \verb|isa<>|, \verb|cast<>| and \verb|dyn_cast<>| template functions,
 \begin{Verbatim}
-if (auto *indentRepr = dyn_cast<IdentTypeRepr>(typeRepr))
+if (auto *identRepr = dyn_cast<IdentTypeRepr>(typeRepr))
   ...
 
 auto *funcRepr = cast<FunctionTypeRepr>(typeRepr);
@@ -1063,6 +1063,6 @@ Checking requirements:
 \end{itemize}
 
 \apiref{checkGenericArgumentsForDiagnostics()}{function}
-Uses \texttt{Requirement::checkRequirement()} to implements a variant of \AlgRef{check generic arguments algorithm} that records additional information for diagnostics. This is used by type resolution and the \IndexSource{conformance checker}conformance checker.
+Uses \texttt{Requirement::checkRequirement()} to implement a variant of \AlgRef{check generic arguments algorithm} that records additional information for diagnostics. This is used by type resolution and the \IndexSource{conformance checker}conformance checker.
 
 \end{document}

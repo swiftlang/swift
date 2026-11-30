@@ -111,9 +111,9 @@ struct Outer<T> {
   func f() where T == Int {...}
 }
 \end{Verbatim}
-And this:
+Also, this restriction does not apply to extensions, so we allow this:
 \begin{Verbatim}
-extension Outer where Element == Int {
+extension Outer where T == Int {
   func f() {...}
 }
 \end{Verbatim}
@@ -269,7 +269,7 @@ func f<E>(_: () throws(E) -> ()) /* where E: Error */ {...}
 \end{enumerate}
 (From this list, we see that types appearing in the \emph{body} of a declaration do not participate in requirement inference; it would be quite unfortunate if the interface type of a function, for example, could not be determined without type checking the function body.)
 
-We resolve each of the enumerated type representations in the \index{structural resolution stage}structural resolution stage, because the generic signature of the current declaration isn't known; we're building it right now. Let's say that $H$ is the generic signature being built; we can still talk about $H$ in the abstract, we just can't define anything concrete to depend on generic signature queries against~$H$. The resolved type possibly contains type parameters of $H$, so it is element of $\TypeObj{H}$. From the resolved type, we obtain a set of inferred requirements by walking its child types recursively. We look for children that are generic nominal types or generic type alias types, and extract a \index{substitution map}substitution map from each one:
+We resolve each of the enumerated type representations in the \index{structural resolution stage}structural resolution stage, because the generic signature of the current declaration isn't known; we're building it right now. Let's say that $H$ is the generic signature being built; we can still talk about $H$ in the abstract, we just can't define anything concrete to depend on generic signature queries against~$H$. The resolved type possibly contains type parameters of $H$, so it is an element of $\TypeObj{H}$. From the resolved type, we obtain a set of inferred requirements by walking its child types recursively. We look for children that are generic nominal types or generic type alias types, and extract a \index{substitution map}substitution map from each one:
 \begin{itemize}
 \item For a \index{generic nominal type}generic nominal type, we use the context substitution map, constructed from the type's list of generic arguments (\SecRef{sec:nominal types}).
 \item For a generic \index{type alias type}type alias type, we similarly construct a substitution map from the generic arguments of the type alias type.
@@ -325,7 +325,7 @@ Mostly of theoretical interest is the fact that the underlying type of a type al
 typealias SequenceOf<T, E> = Any
     where T: Sequence, T.Element == E
 \end{Verbatim}
-The underlying type of \texttt{SequenceOf} is just \texttt{Any}, and it's generic signature has the two requirements $\rTSequence$ and $\SameReq{\rU}{\rT.Element}$. Now, we can state this type alias in the inheritance clause of a generic parameter declaration:
+The underlying type of \texttt{SequenceOf} is just \texttt{Any}, and its generic signature has the two requirements $\rTSequence$ and $\SameReq{\rU}{\rT.Element}$. Now, we can state this type alias in the inheritance clause of a generic parameter declaration:
 \begin{Verbatim}
 func sum<S: SequenceOf<S, Int>>(_: T) {...}
 \end{Verbatim}
@@ -338,12 +338,12 @@ The inheritance clause entry introduces the requirement $\ConfReq{\rT}{Any}$; th
 To get our two inferred requirements, we apply $\Sigma$ to each requirement in the generic signature of \texttt{SequenceOf}:
 \begin{gather*}
 \rTSequence\otimes\Sigma = \rTSequence\\
-\SameReq{\rU}{\rT.Element}\otimes\Sigma = \SameReq{\rU}{Int}
+\SameReq{\rU}{\rT.Element}\otimes\Sigma = \SameReq{Int}{\rT.Element}
 \end{gather*}
-These requirements survive minimization and appear in the generic signature of \texttt{sum()}. We get the same generic signature as both of the following:
+These requirements survive minimization and appear in the generic signature of \texttt{sum()}. We get the same generic signature as in both of the following:
 \begin{Verbatim}
-func sum<S: Sequence<Int>>(_: T) {...}
-func sum<S: Sequence>(_: T) where S.Element == Int {...}
+func sum<S: Sequence<Int>>(_: S) {...}
+func sum<S: Sequence>(_: S) where S.Element == Int {...}
 \end{Verbatim}
 
 \paragraph{Protocols.}
@@ -356,7 +356,7 @@ protocol Cloud {
 }
 \end{Verbatim}
 
-The technical reason for this restriction is the following. Before we can build the requirement signature of a protocol, we must construct the \index{protocol dependency graph}\emph{protocol dependency graph}. This graph, which we will meet in \SecRef{recursive conformances}, encodes the relation between each protocol, and any protocols that appear on the right-hand sides of its \index{associated conformance requirement!protocol dependency}associated conformance requirements. A key property is that this graph can be recovered by performing name lookup operations alone, without queries against other requirement signatures or generic signatures. If we could infer requirements in protocols, this would no longer hold; we could define \texttt{Cloud} as above without explicit mention of \texttt{Hashable}, so our protocol dependency graph would have a ``non-obvious'' edge relation.
+The technical reason for this restriction is the following. Before we can build the requirement signature of a protocol, we must construct the \index{protocol dependency graph}\emph{protocol dependency graph}. This graph, which we will meet in \SecRef{sec:recursive conformances}, encodes the relation between each protocol, and any protocols that appear on the right-hand sides of its \index{associated conformance requirement!protocol dependency}associated conformance requirements. A key property is that this graph can be recovered by performing name lookup operations alone, without queries against other requirement signatures or generic signatures. If we could infer requirements in protocols, this would no longer hold; we could define \texttt{Cloud} as above without explicit mention of \texttt{Hashable}, so our protocol dependency graph would have a ``non-obvious'' edge relation.
 
 \section{Decomposition and Desugaring}\label{requirement desugaring}
 
@@ -391,7 +391,7 @@ We now present requirement decomposition in the form of an algorithm. Mostly thi
 \item (Loop) Remove a conformance requirement $\ConfReq{T}{X}$ from the worklist, where \tX\ is a ``protocol-like'' type, with one of the three kinds below.
 \item (Base case) If \tX\ is a \index{protocol type!decomposition}protocol type, output the conformance requirement $\ConfReq{T}{X}$.
 \item (Composition) If \tX\ is a \index{protocol composition type!decomposition}protocol composition type \texttt{$\texttt{M}_1$ \& ...~\& $\texttt{M}_n$}, visit each member $\texttt{M}_i\in\tX$. If $\texttt{M}_i$ is a class type, output the superclass requirement $\ConfReq{T}{$\texttt{M}_i$}$. If $\texttt{M}_i$ is \texttt{AnyObject}, output the layout requirement $\TAnyObject$. Otherwise, $\texttt{M}_i$ is either a protocol type, or it can be decomposed further. Add the conformance requirement $\ConfReq{T}{$\texttt{M}_i$}$ to the worklist.
-\item (Parameterized) If \tX\ is a \index{parameterized protocol type!decomposition}parameterized protocol type \texttt{P<$\texttt{B}_1$, ..., $\texttt{B}_n$>} with base protocol type \tP\ and generic arguments $\texttt{B}_i$, decompose the requirement as follows:
+\item (Parameterized) If \tX\ is a \index{parameterized protocol type!decomposition}parameterized protocol type \texttt{P<$\tX_1$, ..., $\tX_n$>} with base protocol type \tP\ and generic arguments $\tX_i$, decompose the requirement as follows:
 \begin{enumerate}
 \item Output the conformance requirement $\TP$.
 \item For each \index{primary associated type}primary associated type $\nA_i$ of \tP, apply the \index{protocol substitution map}protocol substitution map for \tT\ to the declared interface type of $\nA_i$:
@@ -399,18 +399,18 @@ We now present requirement decomposition in the form of an algorithm. Mostly thi
 \texttt{Self.[P]A}_i \otimes \SubstMapC{&\SubstType{Self}{T}}{\\
 &\SubstConf{Self}{T}{P}} = \texttt{T.[P]A}_i
 \end{align*}
-Output the same-type requirement $\SameReq{$\texttt{T.[P]A}_i$}{$\texttt{G}_i$}$.
+Output the same-type requirement $\SameReq{$\texttt{T.[P]A}_i$}{$\tX_i$}$.
 \end{enumerate}
 \item (Error) If \tX\ is anything else, we have an invalid requirement, for example $\ConfReq{T}{Int}$. \index{diagnostic!invalid requirement}Diagnose an error.
 \item (Next) Go back to Step~3.
 \end{enumerate}
 \end{algorithm}
-Usually \tT\ will be a type parameter in Step~7, and the substituted type becomes the dependent member type $\texttt{T.[P]A}_i$. Our algorithm relies on type substitution to also cope with \tT\ being a concrete type. When \tT\ is a concrete type, the subject type of each introduced same-type requirement has to be the \index{type witness}type witness for $\nA_i$ in the concrete conformance $\TP$. For example, given $\ConfReq{Array<\rT>}{Sequence<Int>}$, we output $\ConfReq{Array<\rT>}{Sequence}$ and $\SameReq{\rT}{Int}$. Admittedly, this is a rather a silly edge case. One might think that requirement inference would exercise this scenario:
+Usually \tT\ will be a type parameter in Step~7, and the substituted type becomes the dependent member type $\texttt{T.[P]A}_i$. Our algorithm relies on type substitution to also cope with \tT\ being a concrete type. When \tT\ is a concrete type, the subject type of each introduced same-type requirement has to be the \index{type witness}type witness for $\nA_i$ in the concrete conformance $\TP$. For example, given $\ConfReq{Array<\rT>}{Sequence<Int>}$, we output $\ConfReq{Array<\rT>}{Sequence}$ and $\SameReq{\rT}{Int}$. Admittedly, this is a very narrow edge case. One might expect that requirement inference would exercise this scenario:
 \begin{Verbatim}
 typealias G<T: Sequence<Int>> = T
 func f<E>(_: G<Array<E>>) {}
 \end{Verbatim}
-However, we build the generic signature of \texttt{G} first, so we've already decomposed the requirement $\ConfReq{\rT}{Sequence<Int>}$ by the time we get around to building the generic signature of \texttt{f()}; when we visit \texttt{G<Array<\rT>} in requirement inference, we substitute the decomposed and desugared (and indeed, the minimal) requirements of \texttt{G}. In fact, the only way to exercise this is to write it down directly:
+However, we build the generic signature of \texttt{G} first, so we've already decomposed the requirement $\ConfReq{\rT}{Sequence<Int>}$ by the time we get around to building the generic signature of \texttt{f()}; when we visit \texttt{G<Array<\rT>>} in requirement inference, we substitute the decomposed and desugared (and indeed, the minimal) requirements of \texttt{G}. In fact, the only way to exercise the edge case is to write something like this directly:
 \begin{Verbatim}
 func f<E>(_: Array<E>) where Array<E>: Sequence<Int> {}
 \end{Verbatim}
@@ -582,7 +582,7 @@ The derived requirements (1)~and~(2) are not well-formed because their subject t
 After we build the generic signature for \texttt{Bad}, we revisit the \texttt{where} clause again, and resolve the requirement in the \index{interface resolution stage}interface resolution stage. As the subject type is not a valid type parameter, type resolution \index{diagnostic!invalid type parameter}diagnoses an error and returns an \index{error type}error type:
 \begin{Verbatim}
 bad.swift:1:23: error: `Element' is not a member type of type `C'
-struct Bad<C> where C.Element: Sequence {}
+struct Bad<C> where C.Element: Collection {}
                       ^
 \end{Verbatim}
 
@@ -633,7 +633,7 @@ Suppose that \texttt{myComplicatedAlgorithm()} makes use of \texttt{Self.SubSequ
 We apply our substitution map to (3) and (4). Of course, we have yet to explain how to apply a substitution map to a dependent member type! We will get to that in the next chapter, but for now, let's make the simplifying assumption that we're performing a syntactic replacement of ``\tSelf'' with ``\texttt{\rT.Element}''. This gives us:
 \begin{gather*}
 \texttt{\rT.Element.SubSequence.Index}\\
-\ConfReq{\rT.Element.Self.SubSequence.Index}{Comparable}
+\ConfReq{\rT.Element.SubSequence.Index}{Comparable}
 \end{gather*}
 We can show that the first is a valid type parameter of $G$, and the second a derived requirement of~$G$, by taking our original derivation in $G_\texttt{Collection}$, and replacing \tSelf\ with \texttt{\rT.Element} throughout:
 \begin{gather*}
@@ -695,7 +695,7 @@ A few words about the above proof. To be completely rigorous, we should go throu
 \item The \IndexDefinition{base case}\emph{base case}, that $P(0)$ is true.
 \item The \IndexDefinition{inductive step}\emph{inductive step}, where we \emph{assume} that $P(n)$ is true for a fixed but arbitrary~$n$, and then prove that $P(n+1)$ is true as a consequence.
 \end{itemize}
-For example, let's say $P(n)$ is the statement that $0+1+2+\cdots+n=n(n+1)/2$ for some given~$n\in\NN$. We can show this statement is always true it by induction:
+For example, let's say $P(n)$ is the statement that $0+1+2+\cdots+n=n(n+1)/2$ for some given~$n\in\NN$. We can show this statement is always true by induction:
 \begin{itemize}
 \item To show that $P(0)$, we substitute $n=0$ into our formula. The left-hand side is zero, and the right-hand side is $n(n+1)/2=0(0+1)/2=0$.
 \item To show the inductive step, we assume $P(n)$, so, $0+1+2+\cdots+n=n(n+1)/2$. We add $n+1$ to both sides. The right-hand side simplifies as follows, establishing $P(n+1)$:
@@ -737,7 +737,7 @@ We're given a requirement~$R$ such that $G\vdash R$, and a type parameter contai
 \SuperStepDef\\
 \LayoutStepDef
 \end{gather*}
-A requirement proved by an elementary statement is an explicit requirement of $G$. The first assumption in our theorem was that all explicit requirements of~$G$ are well-formed, so we're done. The \IndexStep{Reflex}\textsc{Reflex} inference rule is the other base case because it's assumption is a type parameter and not a requirement:
+A requirement proved by an elementary statement is an explicit requirement of $G$. The first assumption in our theorem was that all explicit requirements of~$G$ are well-formed, so we're done. The \IndexStep{Reflex}\textsc{Reflex} inference rule is the other base case, because its assumption is a type parameter and not a requirement:
 \begin{gather*}
 \ReflexStepDef
 \end{gather*}
@@ -813,34 +813,34 @@ Furthermore, if \tT\ is a \index{reduced type parameter}reduced type parameter, 
 \begin{proof}
 We proceed by \index{induction}induction on the length of the type parameter~\tT. In the base case, we prove that the property holds for all generic parameters; in the inductive step, we prove it holds for any dependent member type whose base type again has the property.
 
-\BaseCase If \tT\ is a generic parameter type \ttgp{d}{i}, we can set both $\tT^*$ and $\tT_*$ to~\tT, so $\tT^*\le\tT\le\tT_*$ holds. Then, we derive a trivial same-type requirement twice:
+\BaseCase If \tT\ is a generic parameter type \ttgp{d}{i}, we set $\tT^* := \tT$ and $\tT_* := \tT$, so $\tT^*\le\tT\le\tT_*$ holds. Then, we derive a trivial same-type requirement twice:
 \begin{gather*}
 \GenericStep{\ttgp{d}{i}}{1}\\
 \ReflexStep{1}{\ttgp{d}{i}}{2}\\
 \ReflexStep{1}{\ttgp{d}{i}}{3}
 \end{gather*}
 
-\InductiveStep Assume that \tT\ is a dependent member type, either \texttt{U.[P]A} (bound) or \texttt{U.A} (unbound), for some \tU\ and \nA\ of~\tP. We have $G\vdash\ConfReq{U}{P}$ because \tT\ is valid, and $G\vdash\tU$ because $\ConfReq{U}{P}$ is well-formed. The length of \tU\ is one less than the length of \tT, so the induction hypothesis then gives us a pair of same-type requirements $\SameReq{U}{$\tU^*$}$ and $\SameReq{U}{$\tU_*$}$, such that $\tU^*\le\tU\le\tU_*$. We set $\tT^*:=\tU^*\texttt{.[P]A}$ and $\tT_*:=\tU_*\texttt{.A}$, and derive three new same-type requirements via \IndexStep{SameDecl}\textsc{SameDecl}, \IndexStep{AssocBind}\textsc{AssocBind} and \IndexStep{SameName}\textsc{SameName}:
+\InductiveStep Assume that \tT\ is a dependent member type, so $\tT = \texttt{U.[P]A}$ (bound) or $\tT = \texttt{U.A}$ (unbound), for some \tU, and \nA\ of~\tP. We have $G\vdash\ConfReq{U}{P}$ because \tT\ is valid, and $G\vdash\tU$ because $\ConfReq{U}{P}$ is well-formed. The length of \tU\ is one less than the length of \tT, so the induction hypothesis then gives us a pair of same-type requirements $\SameReq{U}{$\tU^*$}$ and $\SameReq{U}{$\tU_*$}$, such that $\tU^*\le\tU\le\tU_*$. We set $\tT^*:=\tU^*\texttt{.[P]A}$ and $\tT_*:=\tU_*\texttt{.A}$, and derive a pair of same-type requirements via \IndexStep{SameDecl}\textsc{SameDecl}, \IndexStep{AssocBind}\textsc{AssocBind}, and \IndexStep{SameName}\textsc{SameName}:
 \begin{gather*}
-\SameDeclStep{$\SameReq{U}{$\tU^*$}$}{$\ConfReq{U}{P}$}{U.[P]A}{$\tT^*$}{1}\\
+\SameDeclStep{$\ConfReq{U}{P}$}{$\SameReq{U}{$\tU^*$}$}{U.[P]A}{$\tT^*$}{1}\\
 \AssocBindStep{$\ConfReq{U}{P}$}{U.[P]A}{U.A}{2}\\
-\SameNameStep{$\SameReq{U}{$\tU_*$}$}{$\ConfReq{U}{P}$}{U.A}{$\tT_*$}{3}
+\SameNameStep{$\ConfReq{U}{P}$}{$\SameReq{U}{$\tU_*$}$}{U.A}{$\tT_*$}{3}
 \end{gather*}
 From the definition of the type parameter order in \SecRef{reduced types}, we also see that:
-\[\tT^*\le\texttt{U.[P]A}<\texttt{U.A}\le\tT_*\]
+\[\tT^* = \tU^*\texttt{.[P]A} \le\texttt{U.[P]A}<\texttt{U.A}\le\tT_* = \tU_*\texttt{.A}\]
 
-If $\tT$ is the bound dependent member type $\texttt{U.[P]A}$, we already have $\SameReq{T}{$\tT^*$}$ as~(1), but we must \IndexStep{Trans}derive $\SameReq{T}{$\tT_*$}$:
-\[
-\TransStep{2}{3}{T}{$\tT_*$}{4}
-\]
-
-If $\tT$ is the unbound dependent member type $\texttt{U.A}$, we find ourselves in the opposite situation. We already have $\SameReq{T}{$\tT_*$}$ as~(3), but we derive $\SameReq{T}{$\tT^*$}$ with \IndexStep{Sym}\textsc{Sym} and \IndexStep{Trans}\textsc{Trans}:
+If $\tT$ is the bound dependent member type $\texttt{U.[P]A}$, we already have $\SameReq{T}{$\tT^*$}$ as~(1), but we must derive $\SameReq{T}{$\tT_*$}$ via \IndexStep{Trans}\textsc{Trans}:
 \begin{gather*}
-\SymStep{2}{U.[P]A}{T}{5}\\
+\TransStep{2}{3}{T}{$\tT_*$}{4}
+\end{gather*}
+
+If $\tT$ is the unbound dependent member type $\texttt{U.A}$, we find ourselves in the opposite situation. We already have $\SameReq{T}{$\tT_*$}$ as~(3), but we must derive $\SameReq{T}{$\tT^*$}$ with \IndexStep{Sym}\textsc{Sym} and \IndexStep{Trans}\textsc{Trans}:
+\begin{gather*}
+\SymStep{2}{T}{U.[P]A}{5}\\
 \TransStep{5}{1}{T}{$\tT^*$}{6}
 \end{gather*}
 
-This completes the induction. To prove the second part of the theorem, we further assume that \tT\ is reduced. By the preceding argument, we get a bound type parameter~$\tT^*$ such that $\tT^*\le\tT$. On the other hand, a reduced type parameter is the smallest element in its equivalence class, so $\tT\le\tT^*$. We conclude that $\tT^*$ is canonically equal to $\tT$ if~\tT\ is reduced.
+This completes the induction. To prove the second part of the theorem, we further assume that \tT\ is reduced. By the preceding argument, we get a bound type parameter~$\tT^*$ such that $\tT^*\le\tT$. On the other hand, a reduced type parameter is the smallest element in its equivalence class, so $\tT\le\tT^*$. We conclude that if \tT\ is reduced, then $\tT^*$ is canonically equal to $\tT$.
 \end{proof}
 
 \section{Requirement Minimization}\label{minimal requirements}
@@ -856,7 +856,7 @@ Type substitution only accepts bound dependent member types. To ensure that we c
 
 \item Generic signatures describe the calling convention of generic functions, the layout of nominal type metadata, the \index{mangling}mangling of symbol names, and so on. To ensure that trivial syntactic changes do not affect ABI, each requirement in a generic signature is \emph{reduced} into the simplest possible form, redundant requirements are dropped to produce a \emph{minimal} list, and this list is sorted in canonical order.
 
-\item We need to detect and \index{diagnostic!conflicting requirement}diagnose generic signatures with \emph{conflicting requirements} that cannot be satisfied by any \index{well-formed substitution map}well-formed substitution map. This allows us to assume that all generic signatures in the \index{main module}main module are satisfiable as long as no diagnostics are emitted during type checking.
+\item We need to detect and \index{diagnostic!conflicting requirement}diagnose generic signatures with \emph{conflicting requirements} that cannot be satisfied by any \index{well-formed substitution map}well-formed substitution map. This allows us to assume that all generic signatures in the \index{main module}main module are satisfiable as long as no diagnostics are emitted during type checking. This is explained in \SecRef{sec:concrete types}.
 \end{enumerate}
 
 \paragraph{Equivalence of requirements.} In our derived requirements formalism, a generic signature is just a list of requirements. We saw in the previous section that the only real assumption we need from those requirements is that they are \index{desugared requirement}desugared requirements. Thus, when taken with the list of generic parameter types, the desugared requirements given to minimization already form a generic signature in our theory.
@@ -977,7 +977,7 @@ To better understand this generic signature, note that we can derive $\ConfReq{T
 \ConfStep{U}{N}{1}\\
 \AssocConfStep{1}{U.[N]A}{N}{2}\\
 \SameStep{T.[N]A}{U.[N]A}{3}\\
-\SameConfStep{1}{3}{T.[N]A}{N}{4}\\
+\SameConfStep{2}{3}{T.[N]A}{N}{4}\\
 \SameStep{T}{T.[N]A}{5}\\
 \SameConfStep{4}{5}{T}{N}{6}
 \end{gather*}
@@ -1008,7 +1008,7 @@ And vice versa:
 \begin{gather*}
 \SameStep{T.[N]A}{U.[N]A}{1}\\
 \SameStep{T}{T.[N]A}{2}\\
-\TransStep{1}{2}{T}{U.[N]A}{3}\\
+\TransStep{2}{1}{T}{U.[N]A}{3}\\
 \SymStep{3}{U.[N]A}{T}{4}
 \end{gather*}
 This shows that \texttt{Hook1} and \texttt{Hook2} actually have the same minimal generic signature, which \texttt{-debug-generic-signatures} will confirm.
@@ -1114,183 +1114,14 @@ We are no longer able to derive $\ConfReq{T}{N}$ from the \emph{remaining} requi
 \end{verbatim}
 \end{quote}
 
-The fact that \texttt{Knot2} has a distinct generic signature from the other two was actually due to a quirk of the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder}, and this behavior is now part of the Swift \index{ABI}ABI. The stronger form of requirement minimization that guarantees uniqueness would actually be \emph{simpler} to implement. A minor complication caused by the legacy behavior will be explained in \SecRef{minimal conformances}.
+The fact that \texttt{Knot2} has a distinct generic signature from the other two was actually due to a quirk of the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder}, and this behavior is now part of the Swift \index{ABI}ABI. The stronger form of requirement minimization that guarantees uniqueness would actually be \emph{simpler} to implement. A minor complication caused by the legacy behavior will be explained in \SecRef{sec:minimal conformances}.
 
 There is another downside, from a theoretical standpoint. With type parameters, we are able to \index{reduced type equality}check equivalence by comparing their reduced types. However, we cannot check two lists of requirements for ``theory equivalence'' by comparing minimal generic signatures, because they are not unique. In practice though, nothing seems to call for this equivalence check; this is unlike type parameters, which are checked for reduced type equality all over the place.
 
 The important invariant that we do maintain, to make \index{textual interface}textual interfaces work for example, is \emph{idempotence}: meaning that when we pass from user-written requirements to minimal requirements for the first time, we are allowed to make choices amongst multiple minimal subsets, but if we take this output and build a new generic signature from those minimal requirements \emph{again}, we must arrive at the \emph{same} minimal generic signature. This also justifies the optimization to ``install'' requirement machines in~\ChapRef{chap:basic operation}.
 
-\paragraph{Conflicting requirements.} In the previous section, we related the idea of the \index{well-formed substitution map}well-formed substitution map (\DefRef{valid subst map}) and the well-formed generic signature (\DefRef{valid generic signature def}); a necessary condition for a generic signature to have any well-formed substitution maps at all, is for it to be a well-formed generic signature.
-
-If we limit ourselves to the subset of the language with only \index{conformance requirement!conflicts}conformance requirements and \index{same-type requirement!conflicts}same-type requirements between type parameters, this condition is also sufficient, meaning we can mechanically construct a well-formed substitution map for a well-formed generic signature. We first declare a single concrete nominal type, call it struct~\texttt{S}, and conform \texttt{S} to each protocol $\tP_i$ that our generic signature~$G$ depends on:
-\begin{itemize}
-\item Any \index{function declaration}method, \index{variable declaration}variable and \index{subscript declaration}subscript requirements of $\tP_i$ can be witnessed by stub implementations that call \texttt{fatalError()}.
-\item Any \index{associated type declaration!type witness}associated types of $\tP_i$ can be witnessed by type alias members of~\texttt{S} declared to have underlying type \texttt{S}.
-\end{itemize}
-We then build a substitution map for $G$ by replacing each generic parameter type with \texttt{S} and each conformance requirement with the corresponding \index{normal conformance}normal conformance $\ConfReq{S}{$\tP_i$}$. Every derived requirement of~$G$ has the form $\ConfReq{T}{$\tP_i$}$ for some type parameter \tT\ and protocol $\tT_i$, or $\TU$ for a pair of type parameters \tT\ and \tU. Applying our substitution map, we always get either $\ConfReq{S}{$\tP_i$}$ or $\SameReq{S}{S}$. Both requirements are satisfied no matter what, so our substitution map is well-formed.
-
-With \index{superclass requirement!conflicts}superclass, \index{layout requirement!conflicts}layout, and concrete \index{same-type requirement!conflicts}same-type requirements, the picture is more complicated. When type parameters are required to have specific concrete types, we cannot ``collapse'' the entire generic signature down to a single point. Indeed, as we saw, \index{conflicting requirement}\emph{conflicting requirements} might prevent our generic signature from being \index{satisfied requirement}satisfied by \emph{any} substitution map. There is another complication. While we can write derivations involving these ``exotic'' \index{requirement kind}requirement kinds, \index{limitation!of derived requirements}certain \index{inference rule}inference rules are missing. The \index{type substitution}type substitution algebra will fill in some of these gaps.
-
-Suppose that $\Sigma$ is a substitution map where all replacement types are \index{fully-concrete type}fully concrete, so we can apply $\Sigma$ to a requirement and then apply \AlgRef{reqissatisfied} to check if its satisfied. Further, let's say that we can derive two concrete \index{same-type requirement!conflicts}same-type requirements, where both have the same subject type parameter~\tT\ of $G$:
-\begin{gather*}
-\AnyStep{\SameReq{T}{$\tX_1$}}{1}\\
-\AnyStep{\SameReq{T}{$\tX_2$}}{2}
-\end{gather*}
-(Note that with our existing inference rules, each requirement is either explicit, or an associated requirement of a protocol after substitution of \tSelf; there are no other ways to ``compose'' concrete same-type requirements right now.) We can apply $\Sigma$ to both requirements to get a pair of substituted requirements:
-\[ \SameReq{$\tT\otimes\Sigma$}{$\tX_1\otimes\Sigma$}\qquad\text{and}\qquad
-   \SameReq{$\tT\otimes\Sigma$}{$\tX_2\otimes\Sigma$}. \]
-If $\Sigma$ is a \index{well-formed substitution map}well-formed substitution map, it must satisfy both substituted requirements; that is, $\tT\otimes\Sigma$ must be \index{canonical type equality!same-type requirement}canonically equal to $\tX_1\otimes\Sigma$, and also $\tT\otimes\Sigma$ must be canonically equal to $\tX_2\otimes\Sigma$. But canonical type equality is \index{transitive relation}transitive, so it follows that $\tX_1\otimes\Sigma$ must be canonically equal to $\tX_2\otimes\Sigma$.
-
-In other words, a necessary condition for $\Sigma$ to be well-formed is that it must satisfy the requirement $\SameReq{$\tX_1$}{$\tX_2$}\otimes\Sigma$. Now, $\SameReq{$\tX_1$}{$\tX_2$}$ is not a derived requirement of~$G$, because it has a concrete type on both sides. However, we know what to do if the user writes such a requirement directly; we apply \AlgRef{desugar same type algo}. If we do the same here, each of the possible outcomes gives us further information about~$G$:
-\begin{itemize}
-\item If $\tX_1$ does not match $\tX_2$ in the sense used by the desugaring algorithm, then no substitution map $\Sigma$ can simultaneously satisfy both $\SameReq{T}{$\tX_1$}$ and $\SameReq{T}{$\tX_2$}$, so these two requirements are in conflict with each other, and~$G$ must be rejected.
-
-\item Otherwise, we always obtain a simpler list of requirements $\{R_1,\ldots,R_n\}$ with the property that $\Sigma$ satisfies $\SameReq{$\tX_1$}{$\tX_2$}$ if and only if it satisfies $R_i$ for all $1\le i\le n$. If one of the original derived requirements was actually an explicit requirement of~$G$, we can replace it with $\{R_1,\ldots,R_n\}$ without changing the ``intended meaning'' of the generic signature. (This might change the theory though, but only because our theory is missing some \index{inference rule!concrete types}inference rules, as we already said.)
-\end{itemize}
-Let's revisit \ExRef{concrete type query example}. We declare a protocol \texttt{Foo} with two associated types, together with an associated same-type requirement $\AssocSameReq{Self.A}{Array<Self.B>}{Foo}$:
-\begin{Verbatim}
-protocol Foo {
-  associatedtype A where A == Array<B>
-  associatedtype B
-}
-\end{Verbatim}
-Now, consider this function:
-\begin{Verbatim}
-func f1<T: Foo>(_: T) where T.A == Array<Int> {}
-\end{Verbatim}
-We can derive two concrete same-type requirements involving \tT; the first one is explicit, the second is a consequence of the associated same-type requirement in~\texttt{Foo}:
-\begin{gather*}
-\ConcreteStep{T.A}{Array<Int>}{1}\\
-\ConfStep{T}{Foo}{2}\\
-\AssocConcreteStep{2}{T.A}{Array<T.B>}{3}
-\end{gather*}
-As per our discussion above, a substitution map satisfying these requirements must also satisfy $\SameReq{Array<Int>}{Array<T.B>}$, which desugars to $\SameReq{T.B}{Int}$. We can, in fact, replace our explicit same-type requirement with this desugared requirement, so the final generic signature is this:
-\begin{quote}
-\begin{verbatim}
-<T where T: Foo, T.[Foo]B == Int>
-\end{verbatim}
-\end{quote}
-Notice how these two lists of requirements are \emph{not} equivalent by \PropRef{equiv generic signatures}, because we cannot derive $\SameReq{T.B}{Int}$ from the first list of requirements; once the derived requirements formalism has been fully fleshed out, these ought to become equivalent:
-\begin{gather*}
-\{ \ConfReq{T}{Foo},\, \SameReq{T.A}{Array<Int>} \}\\
-\{ \ConfReq{T}{Foo},\, \SameReq{T.B}{Int} \}
-\end{gather*}
-
-Next, we're going to change our example slightly to get a pair of conflicting requirements, and we see that we \index{diagnostic!conflicting requirement}diagnose an error:
-\begin{Verbatim}
-func f2<T: Foo>(_: T) where T.A == Set<Int> {}
-
-// error: no type for `T.A' can satisfy both `T.A == Set<Int>' and
-// `T.A == Array<T.C>'
-\end{Verbatim}
-
-What if \emph{both} same-type requirements are explicit? Let's declare this protocol:
-\begin{Verbatim}
-protocol Foe {
-  associatedtype X
-  associatedtype Y
-}
-\end{Verbatim}
-Now, consider this function:
-\begin{Verbatim}
-func f3<T: Foe>(_: T) where T.X == Set<T.Y>, T.X == Set<Int> {}
-\end{Verbatim}
-In \texttt{f3()}, we can replace \emph{either} requirement with $\SameReq{T.X}{Int}$ without changing the ``meaning'' of our generic signature, but since the first requirement's subject type is not reduced, we replace it first. Thus, we get the following generic signature:
-\begin{quote}
-\begin{verbatim}
-<T where T: Foe, T.[Foe]X == Set<Int>, T.[Foe]Y == Int>
-\end{verbatim}
-\end{quote}
-
-\begin{definition}\label{conflicting req def}
-Let $G$ be a \index{well-formed generic signature}well-formed generic signature. If $G$ has a pair of \index{derived requirement!conflicts}derived requirements $R_1$~and~$R_2$ such that for any substitution map $\Sigma$, at least one of $R_1\otimes\Sigma$ or $R_2\otimes\Sigma$ is always \index{satisfied requirement!conflicts}unsatisfied, then $R_1$~and~$R_2$ are \IndexDefinition{conflicting requirement}\emph{conflicting requirements}. We can also characterize conflicting requirements in terms of \index{desugared requirement}requirement desugaring:
-\begin{enumerate}
-\item For two concrete \index{same-type requirement!conflicts}same-type requirements $\SameReq{T}{$\tX_1$}$ and $\SameReq{T}{$\tX_2$}$, we desugar the ``combined'' requirement $\SameReq{$\tX_1$}{$\tX_2$}$ using \AlgRef{desugar same type algo}. Desugaring will either detect a conflict, or produce a simpler list of requirements to replace one of the two original requirements, in which case we can look for conflicts again.
-\item For a concrete same-type requirement $\TX$ and superclass requirement $\TC$, we desugar $\ConfReq{X}{C}$. Desugaring will succeed if and only if \tX~is a class type that is also a subclass of~\tC, otherwise it will detect a conflict.
-\item For a same-type requirement $\TX$ and a \index{layout requirement!conflicts}layout requirement $\TAnyObject$, we desugar $\ConfReq{X}{AnyObject}$. This will succeed if and only if \tX~is any \index{class type}class type.
-\item For a same-type requirement $\TX$ and a \index{conformance requirement!conflicts}conformance requirement $\TP$, we desugar $\ConfReq{X}{P}$. This will succeed if and only if \tX\ conforms to \tP.
-\item For two \index{superclass requirement!conflicts}superclass requirements $\ConfReq{T}{$\tC_1$}$ and $\ConfReq{T}{$\tC_2$}$, we must consider the \index{superclass type}superclass relationship between the declarations of $\tC_1$~and~$\tC_2$:
-\begin{enumerate}
-\item If the \index{class declaration!superclass requirement}class declaration of $\tC_1$ is a subclass of the declaration of $\tC_2$, we desugar $\ConfReq{$\tC_1$}{$\tC_2$}$, and $\ConfReq{T}{$\tC_2$}$ becomes redundant.
-\item If the class declaration of $\tC_2$ is a subclass of the declaration of $\tC_1$, we desugar $\ConfReq{$\tC_2$}{$\tC_1$}$, and $\ConfReq{T}{$\tC_1$}$ becomes redundant.
-\item If the two declarations are unrelated, we have a conflict.
-\end{enumerate}
-\item For a superclass requirement $\TC$ and a layout requirement $\TAnyObject$, we desugar $\ConfReq{C}{AnyObject}$, which is always satisfied and cannot conflict.
-\item For a superclass requirement $\TC$ and a conformance requirement $\TP$, we desugar $\ConfReq{C}{P}$. If \tC\ conforms to \tP, the conformance requirement $\TP$ becomes redundant. However, if \tC\ does not conform to \tP, there is no conflict; the generic signature just requires that \tT\ is a subclass of \tC\ that \emph{also} conforms to \tP.
-\end{enumerate}
-We say $G$ is \emph{conflict-free} if it does not have any pairs of conflicting requirements.
-\end{definition}
-
-We will investigate the compiler's implementation of superclass, layout, and concrete same-type requirements in \ChapRef{chap:property map}, but in this section, we're just going to look at a couple of examples.
-
-\smallskip
-
-\begin{wrapfigure}[8]{r}{4cm}
-\quad\begin{tikzpicture}[node distance=0.5cm]
-\node (Shape) [class] {\texttt{\vphantom{Sp}Shape}};
-\node (Polygon) [class, below=of Shape] {\texttt{Polygon}};
-\node (Star) [class, right=of Polygon] {\texttt{\vphantom{Sp}Star}};
-\node (Pentagon) [class, below=of Polygon] {\texttt{Pentagon}};
-
-\draw [arrow] (Shape) -- (Polygon);
-\draw [arrow] (Shape) -- (Star);
-\draw [arrow] (Polygon) -- (Pentagon);
-\end{tikzpicture}
-\end{wrapfigure}
-
-Our next example involves superclass requirements. While a description of generic classes awaits us in \ChapRef{sec:subclassing}, we only need non-generic classes to demonstrate the key ideas in requirement minimization. Since it is such a clich\'e at this point, we're going to follow the trend and go with the classic object oriented ``shape hierarchy'', shown on the right. We also introduce a \texttt{Canvas} protocol, which subjects it associated type to an \index{associated superclass requirement}associated superclass requirement $\AssocConfReq{Self.Boundary}{Polygon}{Canvas}$:
-
-\begin{Verbatim}
-class Shape {}
-class Polygon: Shape {}
-class Pentagon: Polygon {}
-class Star: Shape {}
-
-protocol Canvas {
-  associatedtype Boundary: Polygon
-}
-\end{Verbatim}
-
-Our first function imposes a more general superclass bound on \texttt{C.Boundary} than what is implied by the conformance requirement $\ConfReq{C}{Canvas}$:
-\begin{Verbatim}
-func h1<C: Canvas>(_: C) where C.Boundary: Shape {}
-\end{Verbatim}
-Because every \texttt{Polygon} is also a \texttt{Shape}, the requirement $\ConfReq{C.Boundary}{Shape}$ is redundant, so we're just left with $\ConfReq{C}{Canvas}$.
-
-The second function tightens the superclass bound on \texttt{C.Boundary}:
-\begin{Verbatim}
-func h2<C: Canvas>(_: C) where C.Boundary: Pentagon {}
-\end{Verbatim}
-Not every \texttt{Polygon} is a \texttt{Pentagon}, so the minimal generic signature of \texttt{h2()} includes the requirement $\ConfReq{C.[Canvas]Boundary}{Pentagon}$ in addition to $\ConfReq{C}{Canvas}$.
-
-Finally, if we attempt to impose an unrelated superclass bound, we get an error \index{diagnostic!conflicting requirement}diagnosing the conflict:
-\begin{Verbatim}
-func h3<C: Canvas>(_: C) where C.Boundary: Star {}
-
-// error: no type for `C.Boundary' can satisfy both `C.Boundary : Star'
-// and `C.Boundary : Polygon'
-\end{Verbatim}
-
-Our final example looks at the interaction between \index{conformance requirement!concrete conformance}conformance and concrete \index{same-type requirement!concrete conformance}same-type requirements. Consider the generic signature of the \index{extension declaration}extension of \texttt{Box}:
-\begin{Verbatim}
-struct Box<Contents: Sequence> {}
-extension Box where Contents == Array<Int> {}
-\end{Verbatim}
-To build the generic signature of the extension, we take the generic signature of \texttt{Box}, and add the requirement $\SameReq{Contents}{Array<Int>}$, so requirement minimization starts with this list of requirements:
-\[\{\ConfReq{Contents}{Sequence},\,\SameReq{Contents}{Array<Int>}\}\]
-By \DefRef{conflicting req def}, we can understand the interaction between the two requirements by desugaring the requirement $\ConfReq{Array<Int>}{Sequence}$. We look up the conformance and see that this requirement is satisfied, so our original requirement $\ConfReq{Contents}{Sequence}$ is redundant. We're left with the same-type requirement $\SameReq{Contents}{Array<Int>}$, so here is our extension's generic signature:
-\begin{quote}
-\begin{verbatim}
-<Contents where Contents == Array<Int>>
-\end{verbatim}
-\end{quote}
-
-This generic signature certainly generates a different, much smaller theory than the original list of requirements that includes $\ConfReq{Contents}{Sequence}$. For example, the dependent member type \texttt{Contents.Element} is not a valid type parameter in the new generic signature, precisely because we cannot derive $\ConfReq{Contents}{Sequence}$. This gives us another example where requirement minimization does not preserve equivalence of generic signatures, because of gaps in our theoretical understanding.
-
-This is one of those \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} behaviors that proved to be slightly obnoxious in hindsight; it would have been nicer if the conformance requirement was not actually considered to be redundant here. As a practical matter, it means that a valid type parameter of the extended type's generic signature might no longer be a valid type parameter in the generic signature of the extension. The implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query makes a special exception to allow such type parameters anyway, by attempting to resolve the \index{concrete conformance}concrete conformance (Section~\ref{implqueries}).
-
 \paragraph{Requirement order.}
-Once we have our minimal requirements, the last step is to sort them in a canonical way. As defined, the below algorithm is a \index{partial order}partial order because it can return \index{incomparable elements}``$\bot$'', but this can only happen if both requirements have the same subject type and same kind, and they're not conformance requirements. Consulting \DefRef{conflicting req def}, we see this if two minimal requirements have this property, they must conflict. Thus, the requirements of a minimal conflict-free generic signature can be linearly ordered without ambiguity.
+Once we have our minimal requirements, the last step is to sort them in a canonical way. As defined, the below algorithm is a \index{partial order}partial order because it can return \index{incomparable elements}``$\bot$'', but this can only happen if neither requirements is a conformance requirement and both have the same subject type. In \SecRef{sec:concrete types}, we will see that this can only happen when the two requirements are in conflict with each other, in which case we diagnose an error. Thus, the requirements of a minimal conflict-free generic signature can be linearly ordered without ambiguity.
 
 \begin{algorithm}[Requirement order]\label{requirement order}
 \IndexDefinition{requirement order} Takes two requirements as input, and returns one of ``$<$'', ``$>$'', ``$=$'' or \index{$\bot$}``$\bot$'' as output.
@@ -1304,11 +1135,15 @@ Otherwise, both requirements have the same subject type and the same kind.
 \end{enumerate}
 \end{algorithm}
 
-\paragraph{Requirement signatures.} The \index{associated requirement}associated requirements in a protocol's \index{requirement signature}requirement signature are minimized just like the explicit requirements of a generic signature. The proof of \PropRef{equiv generic signatures} can be tweaked slightly to instead use a \index{equivalence relation}equivalence relation on requirement signatures. (The key idea is that for every associated requirement of a protocol~\tP, we can derive the corresponding requirement in the \index{protocol generic signature}protocol generic signature~$\GP$.) Minimal and reduced associated requirements are defined in the same way, and the \index{requirement signature request}\Request{requirement signature request} always outputs a \IndexDefinition{minimal requirement signature}minimal requirement signature. We can describe the \index{conflicting requirement}conflicts among the associated requirements using \DefRef{conflicting req def}, and finally, sort the minimal associated requirements in a requirement signature using \AlgRef{requirement order}.
+\paragraph{Requirement signatures.} The \index{associated requirement}associated requirements in a protocol's \index{requirement signature}requirement signature are minimized just like the explicit requirements of a generic signature. While we omit the details, here is a summary:
+\begin{enumerate}
+\item \PropRef{equiv generic signatures} also applies to requirement signatures. The key idea is that for every associated requirement of a protocol~\tP, we can derive the corresponding requirement in the \index{protocol generic signature}protocol generic signature~$\GP$, and then proceed with the same proof.
+\item Reduced associated requirements and minimal associated requirements can also be defined in the same way as in the generic signature case.
+\item \AlgRef{requirement order} can be used to sort associated requirements.
+\end{enumerate}
+One additional complication is that we must minimize all requirement signatures of a set of mutually-dependent protocols, or a \index{protocol component}\emph{protocol component}, simultaneously. We will discuss protocol components in \SecRef{protocol component} and see an example of such simultaneous minimization in \ChapRef{chap:minimization}.
 
-The major difference is that we must minimize all requirement signatures of a set of mutually-dependent protocols, or a \index{protocol component}\emph{protocol component}, simultaneously. We will discuss this again in \SecRef{protocol component} and see an example in \SecRef{homotopy reduction}.
-
-\ifWIP
+\iffalse
 
 \section{Overriding Class Methods}\label{sec:overriding class methods}
 
@@ -1453,7 +1288,7 @@ The request evaluator request for building a generic signature from requirements
 \IndexSource{requirement resolution}
 \IndexSource{where clause@\texttt{where} clause}
 \apiref{WhereClauseOwner}{class}
-A reference to a \texttt{where} clause attached to a declaration, This is a wrapper type used by requirement resolution, which is the first step in building the generic signature in \texttt{InferredGenericSignatureRequest}. Constructed with one of the following:
+A reference to a \texttt{where} clause attached to a declaration. This wrapper type appears in requirement resolution, which is the first step in building the generic signature in \texttt{InferredGenericSignatureRequest}. Constructed with one of the following:
 \begin{itemize}
 \item A \texttt{GenericContext} representing a generic declaration.
 \item An \texttt{AssociatedTypeDecl}, which can also have a \texttt{where} clause despite not being a \texttt{GenericContext}.
@@ -1486,7 +1321,7 @@ A utility function wrapping the \texttt{AbstractGenericSignatureRequest}. It che
 Error flags returned by \texttt{AbstractGenericSignatureRequest}. We will see these conditions again in \ChapRef{chap:basic operation}; they prevent the requirement machine for this signature from being \emph{installed}.
 \begin{itemize}
 \item \texttt{HasInvalidRequirements}: the original requirements were not \IndexSource{well-formed requirement}well-formed, or were in \IndexSource{conflicting requirement}conflict with each other. Any errors in the requirements handed to this request usually mean there was another error diagnosed elsewhere, like an invalid conformance, so this flag being set is not really actionable to the rest of the compiler. Without \IndexSource{source location}source location information, this error cannot be diagnosed in a friendly manner.
-\item \texttt{HasConcreteConformances}: the generic signature had non-redundant concrete conformance requirements, which is an internal flag used to prevent the requirement machine from being installed. It does not indicate an error condition to the caller. See \SecRef{concrete contraction} for discussion.
+\item \texttt{HasConcreteConformances}: the generic signature had non-redundant concrete conformance requirements, which is an internal flag used to prevent the requirement machine from being installed. It does not indicate an error condition to the caller. See \SecRef{sec:concrete conformances} for discussion.
 \item \texttt{CompletionFailed}: the \index{completion}completion procedure could not construct a \index{complete presentation}\index{finite complete presentation}finite complete rewriting system within the maximum number of steps (see the discussion of termination that immediately follows \AlgRef{alg:knuthbendix}). This is actually fatal, so the \texttt{buildGenericSignature()} wrapper function aborts the compiler in this case.
 \end{itemize}
 
@@ -1503,11 +1338,11 @@ The \texttt{ProtocolDecl::getRequirementSignature()} method (\SecRef{src:generic
 
 \IndexSource{structural requirements request}
 \apiref{StructuralRequirementsRequest}{class}
-The \texttt{ProtocolDecl::getStructuralRequirements()} method evaluates this request to resolve the user-written requirements from which the protocol's requirement signature is formed.
+The \texttt{ProtocolDecl::getStructuralRequirements()} method evaluates this request. It resolves the user-written requirements from which the protocol's requirement signature is formed.
 
 \IndexSource{type alias requirements request}
 \apiref{TypeAliasRequirementsRequest}{class}
-The \texttt{ProtocolDecl::getTypeAliasRequirements()} method evaluates this request to collect same-type requirements implied by a type aliases in protocol extensions that have the same name as an associated type of an \IndexSource{protocol inheritance}inherited protocol. This implements a source compatibility behavior, because normally, protocol extension type alises do not participate in rewriting, unlike type aliases declared in the protocol itself (\ExRef{ex:gsb legacy type alias}).
+The \texttt{ProtocolDecl::getTypeAliasRequirements()} method evaluates this request. It collects same-type requirements arising from type aliases in protocol extensions that have the same names as associated types of \IndexSource{protocol inheritance}inherited protocols. This implements a specific source compatibility behavior; usually, protocol extension type aliases do not participate in rewriting, unlike type aliases declared in the protocol itself (\ExRef{ex:gsb legacy type alias}).
 
 \subsection*{Requirement Resolution}
 

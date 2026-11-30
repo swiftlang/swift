@@ -96,7 +96,7 @@ If an extension declares a nested generic type, the depth of the nested type's g
 \end{quote}
 The \index{declared interface type!extension declaration}declared interface type of an extension is the declared interface type of the extended type; the \index{self interface type!extension declaration}self interface type of an extension is the self interface type of the extended type. The two concepts coincide except when the extended type is a \index{protocol extension}protocol, in which case the declared interface type is the protocol type, whereas the self interface type is the \IndexSelf protocol \tSelf\ type.
 
-\paragraph{Other behaviors.} An extension member generally behaves as if were declared inside the extended type itself, with some differences:
+\paragraph{Other behaviors.} An extension member generally behaves as if it were declared inside the extended type itself, with some differences:
 \begin{itemize}
 \item Members of \index{protocol extension}\emph{protocol extensions} are not requirements imposed on the concrete type in the way that members of a protocol declaration are; they actually have a body.
 
@@ -157,7 +157,7 @@ The worklist-driven extension binding algorithm was introduced in \IndexSwift{5.
 
 \paragraph{Invalid extensions.} If extension binding fails to resolve the extended type of an extension, it simply remains on the delayed list without any diagnostics emitted. Invalid extensions are \index{diagnostic!extension binding}diagnosed later, when the \index{type-check primary file request}\Request{type-check primary file request} visits all \index{primary file}primary files and attempts to resolve the extended types of any extensions again.
 
-Extension binding uses a more limited form of type resolution, because we only need to resolve the type representation to a \emph{type declaration} and not a \emph{type}. This type declaration must be a \index{nominal type}nominal type declaration, so the extended type is typically written as an \index{identifier type representation}\emph{identifier} or \index{member type representation}\emph{member} type representation (Sections \ref{identtyperepr}~and~\ref{member type repr}). Extension binding runs early in the type checking process, immediately after parsing and import resolution. We cannot build \index{generic signature!extension binding}generic signatures or \index{conformance checker!extension binding}check conformances in extension binding, because those requests assume that extension binding has already taken place, freely relying on qualified lookup to find members of arbitrary extensions.
+Extension binding uses a more limited form of type resolution, because we only need to resolve the type representation to a \emph{type declaration} and not a \emph{type}. This type declaration must be a \index{nominal type}nominal type declaration, so the extended type is typically written as an \index{identifier type representation}\emph{identifier} or \index{member type representation}\emph{member} type representation (\SecRef{identtyperepr}~and~\SecRef{member type repr}). Extension binding runs early in the type checking process, immediately after parsing and import resolution. We cannot build \index{generic signature!extension binding}generic signatures or \index{conformance checker!extension binding}check conformances in extension binding, because those requests assume that extension binding has already taken place, freely relying on qualified lookup to find members of arbitrary extensions.
 
 In particular, extension binding \index{limitation!extension binding}cannot find declarations \index{synthesized declaration}synthesized by the compiler, including type aliases created by \index{associated type inference!extension binding}associated type inference. Also, it cannot perform type substitution; this rules out extensions of \index{generic type alias}generic type aliases whose underlying type is itself a type parameter.
 
@@ -236,7 +236,7 @@ Because extensions can only appear at the top level of a source file, the extend
 
 \section{Direct Lookup}\label{direct lookup}
 
-Now we're going to take closer look at \IndexDefinition{direct lookup}\emph{direct lookup}, the primitive operation that looks for a \index{value declaration}value declaration with the given name inside of a nominal type and its extensions. This was first introduced in \SecRef{name lookup} as the layer below qualified \index{name lookup}name lookup, which performs direct lookups into the base type, its conformed protocols, and superclasses.
+Now we're going to take a closer look at \IndexDefinition{direct lookup}\emph{direct lookup}, the primitive operation that looks for a \index{value declaration}value declaration with the given name inside of a nominal type and its extensions. This was first introduced in \SecRef{name lookup} as the layer below qualified \index{name lookup}name lookup, which performs direct lookups into the base type, its conformed protocols, and superclasses.
 
 Nominal type declarations and extensions are \IndexDefinition{iterable declaration context}\emph{iterable declaration contexts}, meaning they contain member declarations. Before discussing direct lookup, let's consider what happens if we ask an iterable declaration context to list its members. This is a lazy operation which triggers work the first time it is called:
 \begin{itemize}
@@ -389,7 +389,7 @@ Lazy member loading was introduced in \IndexSwift{4.1}Swift~4.1 to avoid wasted 
 
 \section{Constrained Extensions}\label{constrained extensions}
 
-An extension can impose its own requirements on the generic parameters of the extended type; we say this as a \IndexDefinition{constrained extension}\emph{constrained extension}. These requirements are always additive; the generic signature of a constrained extension is built from the generic signature of the extended type, together with the new requirements. The members of a constrained extension are then only available on specializations of the extended type that satisfy these requirements. There are three ways to declare a constrained extension:
+An extension can impose its own requirements on the generic parameters of the extended type; we say this is a \IndexDefinition{constrained extension}\emph{constrained extension}. These requirements are always additive; the generic signature of a constrained extension is built from the generic signature of the extended type, together with the new requirements. The members of a constrained extension are then only available on specializations of the extended type that satisfy these requirements. There are three ways to declare a constrained extension:
 \begin{enumerate}
 \item using a \Index{where clause@\texttt{where} clause!extension declaration}\texttt{where} clause,
 \item by writing a \index{generic nominal type!extended type}generic nominal type with generic arguments as the extended type,
@@ -401,7 +401,7 @@ Here is a constrained extension of \texttt{Set} which constrains the \texttt{Ele
 \begin{Verbatim}
 extension Set where Element == Int {...}
 \end{Verbatim}
-The generic signature of \texttt{Set} is \verb|<Element where Element: Hashable>|. Adding the same-type requirement $\SameReq{Element}{Int}$ makes the requirement $\ConfReq{Element}{Hashable}$ redundant, since \texttt{Int} conforms \texttt{Hashable}, so the extension's generic signature becomes \verb|<Element where Element == Int>|.
+The generic signature of \texttt{Set} is \verb|<Element where Element: Hashable>|. However, \texttt{Int} conforms to \texttt{Hashable}, so the same-type requirement $\SameReq{Element}{Int}$ renders the conformance requirement $\ConfReq{Element}{Hashable}$ redundant, and the extension's generic signature becomes \verb|<Element where Element == Int>|.
 
 This example demonstrates that while the requirements of the constrained extension abstractly imply those of the extended type, they are not a ``syntactic'' subset---the $\ConfReq{Element}{Hashable}$ requirement does not appear in the constrained extension's generic signature, because it became redundant when $\SameReq{Element}{Int}$ was added.
 
@@ -421,27 +421,27 @@ This shorthand was introduced in \IndexSwift{5.7}Swift 5.7 \cite{se0361}.
 \paragraph{Extending a generic type alias.}
 A \index{generic type alias}generic type alias is called a \IndexDefinition{pass-through type alias}``pass-through type alias'' if it satisfies the following three conditions:
 \begin{enumerate}
-\item The underlying type its a generic nominal type.
+\item The underlying type of the type alias is a generic nominal type.
 \item The type alias has the same number of generic parameters as the underlying type declaration.
 \item The type alias substitutes each generic parameter of the underlying type declaration with the corresponding generic parameter of the type alias (where the correspondence means they have the same depth and index).
 \end{enumerate}
-A pass-through type alias essentially equivalent to the underlying generic nominal type, except that it may introduce additional requirements via a \texttt{where} clause. An extension of a pass-through type alias is equivalent to a constrained extension of the underlying nominal type which states these additional requirements. Note that the pass-through type alias is not required to give its generic parameters the same names as its underlying type, which is slightly confusing, because the names used by the type alias declaration do not matter to the extension at all; the generic parameter list of the extension is always cloned from the extended nominal type, and not the type alias.
+A pass-through type alias is essentially equivalent to the underlying generic nominal type, except that it may introduce additional requirements via a \texttt{where} clause. An extension of a pass-through type alias is equivalent to a constrained extension of the underlying nominal type which states these additional requirements. Note that the pass-through type alias is not required to give its generic parameters the same names as its underlying type, which is slightly confusing, because the names used by the type alias declaration do not matter to the extension at all; the generic parameter list of the extension is always cloned from the extended nominal type, and not the type alias.
 
 \begin{example}
 While it is a generally useful feature, the ability to extend a pass-through type alias was motivated by the desire to maintain source compatibility after a specific standard library change.
 
-The \index{standard library}standard library defines a generic struct named \texttt{Range} with a single \texttt{Bound} generic parameter conforming to \texttt{Comparable}:
+The \index{standard library}standard library defines a generic struct named \texttt{Range} with a single \texttt{Bound} generic parameter conforming to \IndexProto{Comparable}\texttt{Comparable}:
 \begin{Verbatim}
 struct Range<Bound: Comparable> {...}
 \end{Verbatim}
 Prior to \IndexSwift{4.2}Swift 4.2, the standard library also had a separate \texttt{CountableRange} type with a different set of requirements:
 \begin{Verbatim}
-struct CountableRange<Bound: Stridable>
+struct CountableRange<Bound: Strideable>
     where Bound.Stride: SignedInteger {}
 \end{Verbatim}
-The \texttt{Stridable} protocol inherits from \texttt{Comparable}, so a generic argument satisfying the requirements of \texttt{CountableRange} also satisfies the requirements of \texttt{Range}. The only difference between the two types was that \texttt{CountableRange} conformed to more protocols than \texttt{Range}. After conditional conformances were added to the language, \texttt{CountableRange} no longer made sense to keep around as a separate type. To preserve source compatibility, Swift~4.2 replaced \texttt{CountableRange} with a generic type alias:
+The \IndexProto{Strideable}\texttt{Strideable} protocol inherits from \texttt{Comparable}, so a generic argument satisfying the requirements of \texttt{CountableRange} also satisfies the requirements of \texttt{Range}. The only difference between the two types was that \texttt{CountableRange} conformed to more protocols than \texttt{Range}. After conditional conformances were added to the language, \texttt{CountableRange} no longer made sense to keep around as a separate type. To preserve source compatibility, Swift~4.2 replaced \texttt{CountableRange} with a generic type alias:
 \begin{Verbatim}
-typealias CountableRange<Bound: Stridable> = Range<Bound>
+typealias CountableRange<Bound: Strideable> = Range<Bound>
     where Bound.Stride: SignedInteger
 \end{Verbatim}
 In \IndexSwift{4.1}Swift 4.1, the following were two extensions of different nominal types:
@@ -453,7 +453,7 @@ extension CountableRange {...}
 As of Swift 4.2, the second extension is interpreted as a constrained extension of \texttt{Range} via the pass-through type alias \texttt{CountableRange}:
 \begin{Verbatim}
 extension Range
-    where Bound: Stridable,
+    where Bound: Strideable,
           Bound.Stride: SignedInteger {...}
 \end{Verbatim}
 \end{example}
@@ -615,14 +615,14 @@ The conformance $\ConfReq{Pair}{Derived}$ satisfies the $\ConfReq{Self}{Base}$ a
 
 To each associated requirement, we apply the \index{protocol substitution map}protocol substitution map for the normal conformance, followed by the forwarding substitution map for the generic signature of the conformance. In our example, this gives us the following substituted requirement:
 \[
-\ConfReq{Self}{Base}\otimes\Sigma_{\ConfReq{Pair}{Derived}}\otimes 1_{\EquivClass{G_2}} = \ConfReq{Pair<$\archetype{T}$, Int>}{Base}
+\ConfReq{Self}{Base}\otimes\Sigma_{\ConfReq{Pair}{Derived}}\otimes 1_{\EquivClass{G_2}} = \ConfReq{Pair<Int, $\archetype{U}$>}{Base}
 \]
 
 Next, we ask \AlgRef{reqissatisfied} if the substituted requirement is satisfied. This performs a global conformance lookup and checks its conditional requirements:
 \[
-\Proto{Base}\otimes \texttt{Pair<$\archetype{T}$, Int>} = \ConfReq{\texttt{Pair<$\archetype{T}$, Int>}}{Base}
+\Proto{Base}\otimes \texttt{Pair<Int, $\archetype{U}$>} = \ConfReq{\texttt{Pair<Int, $\archetype{U}$>}}{Base}
 \]
-Since $\texttt{Pair<$\archetype{T}$, Int>}\in\TypeObj{\EquivClass{G_2}}$, we get $\Proto{Base}\otimes \texttt{Pair<$\archetype{T}$, Int>}\in\ConfObj{\EquivClass{G_2}}$. The conditional requirements of this conformance are the requirements of $G_1$ substituted with the \index{primary archetype}primary archetypes of $G_2$. We must check if they are satisfied to determine the validity of the conformance to \texttt{Derived}. We now look at three different definitions of the conformance $\ConfReq{Pair}{Base}$, and see how each one impacts the validity of the conformance $\ConfReq{Pair}{Derived}$.
+Since $\texttt{Pair<Int, $\archetype{U}$>}\in\TypeObj{\EquivClass{G_2}}$, we get $\Proto{Base}\otimes \texttt{Pair<Int, $\archetype{U}$>}\in\ConfObj{\EquivClass{G_2}}$. The conditional requirements of this conformance are the requirements of $G_1$ substituted with the \index{primary archetype}primary archetypes of $G_2$. We must check if they are satisfied to determine the validity of the conformance to \texttt{Derived}. We now look at three different definitions of the conformance $\ConfReq{Pair}{Base}$, and see how each one impacts the validity of the conformance $\ConfReq{Pair}{Derived}$.
 
 \Case{1} The conditional requirements of the \texttt{Base} conformance might be identical to those of \texttt{Derived}:
 \begin{Verbatim}
@@ -686,7 +686,7 @@ Unfortunately, this would still not allow our example to type check. The next is
 So \texttt{G<S>} conditionally conforms to \texttt{P} if the conditional requirement $\ConfReq{G<S>}{P}$ is satisfied; this conditional requirement is satisfied if \texttt{G<S>} conditionally conforms to \texttt{P}. At this point, we are stuck in a loop, again. For now, the compiler crashes on this example while constructing the conformance substitution map; hopefully a future update to this book will describe the eventual resolution of this bug by imposing an iteration limit.
 \end{example}
 
-Our example only encodes an infinite loop, but conditional conformances can actually express arbitrary computation. This is shown for the \index{Rust}Rust programming language, which also has conditional conformances, in \cite{rustturing}. We will study a different but related encoding of non-terminating compile-time computation in \SecRef{recursive conformances}.
+Our example only encodes an infinite loop, but conditional conformances can actually express arbitrary computation. This is shown for the \index{Rust}Rust programming language, which also has conditional conformances, in \cite{rustturing}. We will study a different but related encoding of non-terminating compile-time computation in \SecRef{sec:recursive conformances}.
 
 \paragraph{Soundness.}
 In a valid program, we expect every substitution map to correctly model its input generic signature.
@@ -711,49 +711,13 @@ $\Sigma:=\SubstMapC{\SubstType{\rT}{Bad}}{\SubstConf{\rT}{Bad}{Sequence}}$ satis
 
 \begin{example}
 Unfortunately, we can write down a substitution map that is not well-formed, and yet \AlgRef{check generic arguments algorithm} does not produce any diagnostics at all, including during conformance checking. This reveals a \index{limitation!conditional conformance}soundness hole with conditional conformances that remains unfixed for the time being. We start with two protocols, and a generic struct:
-\begin{Verbatim}
-Protocol Bar {
-  associatedtype Beer
-  func brew() -> Beer
-}
-
-protocol Pub {
-  associatedtype Beer
-  func pour() -> Beer
-}
-
-struct BrewPub<T> {}
-\end{Verbatim}
+\VerbInput{extensions/soundness_hole_setup.swift}
 If \texttt{BrewPub} conforms to these protocols unconditionally, Swift's \index{redeclaration checking}redeclaration checking rules prevent us from declaring the two conformances with distinct type witnesses:
-\begin{Verbatim}
-extension BrewPub: Bar {
-  typealias Beer = String
-  func brew() -> String { return "" }
-}
-
-extension BrewPub: Pub {
-  typealias Beer = Float  // error: invalid redeclaration
-  func pour() -> Float { return 1.0 }
-}
-\end{Verbatim}
+\VerbInput{extensions/soundness_hole_unconditional_attempt.swift}
 If the conformances are conditional on the other hand, neither type alias is visible from the other \index{constrained extension}constrained extension, so the second one is not rejected as a redeclaration:
-\begin{Verbatim}
-extension BrewPub: Bar where T: Equatable {
-  typealias Beer = String
-  func brew() -> String { return "" }
-}
-
-extension BrewPub: Pub where T: Numeric {
-  typealias Beer = Float  // okay
-  func pour() -> Float { return 1.0 }
-}
-\end{Verbatim}
+\VerbInput{extensions/soundness_hole_conditional_attempt.swift}
 Next, we declare a function generic over types that conform to both \texttt{Bar} and \texttt{Pub}:
-\begin{Verbatim}
-func both<T: Bar & Pub>(_ t: T) -> (T.Beer, T.Beer) {
-  return (t.brew(), t.pour())
-}
-\end{Verbatim}
+\VerbInput{extensions/soundness_hole_demo.swift}
 Here is the generic signature of \texttt{both()}:
 \begin{quote}
 \texttt{<\rT\ where \rT:~Bar, \rT:~Pub>}:
@@ -773,18 +737,18 @@ This call is valid, because \texttt{BrewPub<Int>} conforms to both \texttt{Bar} 
 \end{align*}
 Now, applying $\Sigma$ to \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer} projects the \index{type witness}type witness for \texttt{Beer} from each conformance:
 \begin{gather*}
-\texttt{\rT.[Bar]Beer}\otimes\Sigma = \AssocType{Bar}{Beer}\otimes\ConfReq{BrewPub<Int>}{Bar} = \texttt{Float}\\
-\texttt{\rT.[Pub]Beer}\otimes\Sigma = \AssocType{Pub}{Beer}\otimes\ConfReq{BrewPub<Int>}{Pub} = \texttt{String}
+\texttt{\rT.[Bar]Beer}\otimes\Sigma = \AssocType{Bar}{Beer}\otimes\ConfReq{BrewPub<Int>}{Bar} = \texttt{String}\\
+\texttt{\rT.[Pub]Beer}\otimes\Sigma = \AssocType{Pub}{Beer}\otimes\ConfReq{BrewPub<Int>}{Pub} = \texttt{Float}
 \end{gather*}
 
-In the generic signature of \texttt{both()}, we can derive a same-type requirement between the \index{bound dependent member type!equivalence}bound dependent member types \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer}, because both are equivalent to the \index{unbound dependent member type!equivalence}unbound dependent type \texttt{\rT.Beer}. This means that within the body of \texttt{both()}, we can freely assume the calls to \texttt{brew()} and \texttt{pour()} return the same type. However, in reality, the first call returns a \texttt{Float}, while the second call returns a \texttt{String}. This results in undefined behavior. The complete example is shown in \ListingRef{listing:unsound conditional conformance}, and the reader can verify it produces a segmentation fault at runtime.
+In the generic signature of \texttt{both()}, we can derive a same-type requirement between the \index{bound dependent member type!equivalence}bound dependent member types \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer}, because both are equivalent to the \index{unbound dependent member type!equivalence}unbound dependent type \texttt{\rT.Beer}. This means that within the body of \texttt{both()}, we can freely assume the calls to \texttt{brew()} and \texttt{pour()} return the same type. However, in reality, the first call returns a \texttt{String}, while the second call returns a \texttt{Float}. This results in undefined behavior. The complete example is shown in \ListingRef{listing:unsound conditional conformance}, and the reader can verify it produces a segmentation fault at runtime.
 \end{example}
 
 \begin{listing}\captionabove{Unsound behavior with conditional conformances}\label{listing:unsound conditional conformance}
-\VerbInput{extensions/unsound.swift}
+\VerbInput{extensions/soundness_hole_full.swift}
 \end{listing}
 
-There are two potential solutions to our soundness problem in the implementation conditional conformances:
+There are two potential solutions to this soundness problem in the implementation of conditional conformances:
 \begin{enumerate}
 \item We could tighten the rules for \index{redeclaration checking}redeclaration checking of type aliases in constrained extensions, requiring that all such type aliases have canonically equal underlying types. This would \textsl{reject the conditional conformances} above as invalid.
 \item We could extend \AlgRef{check generic arguments algorithm} to detect conformances having incompatible type witnesses in the given substitution map. This would instead \textsl{reject the call} to \texttt{both()} written above.

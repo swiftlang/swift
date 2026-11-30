@@ -51,7 +51,7 @@ The book makes use of internal hyperlinks so it is best to use PDF reader with s
 
 ## Current Status
 
-This is a work in progress. The following chapters have not yet been written:
+This is a work in progress. The following chapters are unfinished:
 
 - Part III:
   - The Property Map
@@ -64,6 +64,6 @@ To cite this book with BibTeX, use something like the following, and please ensu
     @misc{csg,
       title  = "Compiling {S}wift {G}enerics",
       author = "Slava Pestov",
-      url    = "https://download.swift.org/docs/assets/generics.pdf",
+      url    = "https://github.com/swiftlang/swift/tree/main/docs/Generics",
       year   = {2026}
     }
