@@ -649,8 +649,8 @@ public:
     return stripSignedPointer(classMeta->Superclass);
   }
 
-  /// Given a remote pointer to class metadata, attempt to discover its class
-  /// instance size and whether fields should use the resilient layout strategy.
+  /// Given a remote pointer to class metadata, attempt to read the offset at
+  /// which the stored properties declared by that class begin.
   std::optional<unsigned>
   readInstanceStartFromClassMetadata(RemoteAddress MetadataAddress) {
     auto meta = readMetadata(MetadataAddress);
@@ -677,28 +677,20 @@ public:
       // All swift class instances start with an isa pointer,
       // followed by the retain counts (which are the size of a long long).
       size_t isaAndRetainCountSize = sizeof(StoredSize) + sizeof(long long);
-      size_t start = isaAndRetainCountSize;
 
       auto classMeta = cast<TargetClassMetadata>(meta);
-      unsigned i = 0;
-      while (stripSignedPointer(classMeta->Superclass)) {
-        if (i++ >= maxSuperclassChainLength)
-          return std::nullopt;
+      auto superclassAddress = stripSignedPointer(classMeta->Superclass);
+      if (!superclassAddress)
+        return isaAndRetainCountSize;
 
-        meta = readMetadata(stripSignedPointer(classMeta->Superclass));
-        if (!meta || meta->getKind() != MetadataKind::Class)
-          return std::nullopt;
+      meta = readMetadata(superclassAddress);
+      if (!meta || meta->getKind() != MetadataKind::Class)
+        return std::nullopt;
 
-        classMeta = cast<TargetClassMetadata>(meta);
-
-        // Subtract the size contribution of the isa and retain counts from
-        // the super class. A superclass claiming to be smaller than its own
-        // header is malformed, and subtracting would wrap.
-        if (classMeta->InstanceSize < isaAndRetainCountSize)
-          return std::nullopt;
-        start += classMeta->InstanceSize - isaAndRetainCountSize;
-      }
-      return start;
+      auto superclassSize = cast<TargetClassMetadata>(meta)->InstanceSize;
+      if (superclassSize < isaAndRetainCountSize)
+        return std::nullopt;
+      return superclassSize;
     }
   }
 
