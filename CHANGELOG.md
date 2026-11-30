@@ -7,8 +7,8 @@
 
 * [#94769]:
 
-  Discarded values now always correctly evaluate their side-effects. Previously
-  the compiler could skip evaluating side-effects on a discarded value if it 
+  Unused values now always correctly evaluate their side-effects. Previously
+  the compiler could skip evaluating side-effects on an unused value if it
   were mutable such as:
 
   ```swift
@@ -16,8 +16,11 @@
   x!
   ```
 
-  Previously `x!` would not have been evaluated here, now it crashes. An
-  equivalent `let` declaration always crashed.
+  Previously `x!` would not have been evaluated here, now it crashes at runtime.
+  An equivalent `let` declaration was always evaluated. Explicitly discarding
+  with `_ = x!` was also always evaluated.
+
+## Swift 6.5
 
 * [SE-0564][]:
   A new form of `withContinuation` that accepts an `async` body and passes two halves of a
