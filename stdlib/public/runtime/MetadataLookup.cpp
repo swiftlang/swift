@@ -299,7 +299,7 @@ namespace {
   private:
     const char *Name;
     size_t NameLength;
-    const ContextDescriptor *Description;
+    const ContextDescriptor *__ptrauth_swift_type_descriptor Description;
 
   public:
     NominalTypeDescriptorCacheEntry(const llvm::StringRef name,
@@ -1090,7 +1090,7 @@ namespace {
   private:
     const char *Name;
     size_t NameLength;
-    const ProtocolDescriptor *Description;
+    const ProtocolDescriptor *__ptrauth_swift_protocol_descriptor Description;
 
   public:
     ProtocolDescriptorCacheEntry(const llvm::StringRef name,
