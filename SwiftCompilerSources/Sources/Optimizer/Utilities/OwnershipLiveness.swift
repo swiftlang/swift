@@ -704,17 +704,6 @@ extension InteriorUseWalker: AddressUseVisitor {
     if apply is BeginApplyInst {
       return scopedAddressUse(of: operand)
     }
-    // Like a load_borrow, a borrow accessor borrows the memory location of an @in_guaranteed self over the scope of
-    // its result.
-    if let apply = apply as? ApplyInst, let borrow = BeginBorrowValue(apply),
-       let selfAddress = apply.selfAddressOfGuaranteedBorrowAccessorResult, selfAddress == operand.value {
-      if handleInner(borrowed: apply) == .abortWalk {
-        return .abortWalk
-      }
-      return borrow.scopeEndingOperands.walk {
-        useVisitor($0)
-      }
-    }
     return leafAddressUse(of: operand)
   }
 
@@ -730,6 +719,15 @@ extension InteriorUseWalker: AddressUseVisitor {
         return .abortWalk
       }
       return ba.token.uses.walk {
+        useVisitor($0)
+      }
+    case let apply as ApplyInst:
+      assert(apply.selfAddressOfGuaranteedBorrowAccessorResult! == operand.value)
+      let borrow = BeginBorrowValue(apply)!
+      if handleInner(borrowed: apply) == .abortWalk {
+        return .abortWalk
+      }
+      return borrow.scopeEndingOperands.walk {
         useVisitor($0)
       }
     case let sb as StoreBorrowInst:

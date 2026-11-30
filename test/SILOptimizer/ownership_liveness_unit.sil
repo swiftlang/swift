@@ -2137,6 +2137,33 @@ bb0(%0 : @guaranteed $WrapperBox):
   return %7
 }
 
+sil @borrow_klass_address_from_address : $@convention(method) (@in_guaranteed Wrapper) -> @guaranteed_address Klass
+
+// The address result of a borrow accessor with an @in_guaranteed self is a pointer escape of self.
+// CHECK-LABEL: begin running test 1 of 2 on test_borrow_accessor_address_self_address_result: interior_liveness with: %0
+// CHECK: Interior liveness: %0 = argument of bb0 : $WrapperBox
+// CHECK: Complete liveness
+// CHECK: last user:   end_borrow %4 : $Klass
+// CHECK-LABEL: end running test 1 of 2 on test_borrow_accessor_address_self_address_result: interior_liveness with: %0
+// CHECK-LABEL: begin running test 2 of 2 on test_borrow_accessor_address_self_address_result: interior_liveness_swift with: %0
+// CHECK: Interior liveness: %0 = argument of bb0 : $WrapperBox
+// CHECK-NEXT: Pointer escape:   %3 = apply %2(%1) : $@convention(method) (@in_guaranteed Wrapper) -> @guaranteed_address Klass
+// CHECK-LABEL: end running test 2 of 2 on test_borrow_accessor_address_self_address_result: interior_liveness_swift with: %0
+sil [ossa] @test_borrow_accessor_address_self_address_result : $@convention(thin) (@guaranteed WrapperBox) -> () {
+bb0(%0 : @guaranteed $WrapperBox):
+  specify_test "interior_liveness %0"
+  specify_test "interior_liveness_swift %0"
+  %1 = ref_element_addr %0, #WrapperBox.w
+  %2 = function_ref @borrow_klass_address_from_address : $@convention(method) (@in_guaranteed Wrapper) -> @guaranteed_address Klass
+  %3 = apply %2(%1) : $@convention(method) (@in_guaranteed Wrapper) -> @guaranteed_address Klass
+  %4 = load_borrow %3
+  %5 = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %4
+  %8 = tuple ()
+  return %8
+}
+
 // A trivial borrow accessor result has no scope. The apply is a regular use of self.
 // CHECK-LABEL: begin running test 1 of 2 on test_borrow_accessor_trivial_result: interior_liveness with: %1
 // CHECK: Interior liveness:   %1 = begin_borrow %0 : $Wrapper
