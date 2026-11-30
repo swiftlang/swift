@@ -562,7 +562,6 @@ final class ReproducerFile {
           """)
     }
     path = path.parentDir!.appending(defaultFileName)
-    try? write()
   }
 
   func write() throws {
