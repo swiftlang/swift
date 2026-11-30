@@ -180,7 +180,7 @@
                 "swift-integration-tests": "main",
                 "swift-xcode-playground-support": "main",
                 "ninja": "v1.13.1",
-                "cmake": "v3.30.2",
+                "cmake": "v3.31.7",
                 "indexstore-db": "main",
                 "sourcekit-lsp": "main",
                 "swift-format": "main",
