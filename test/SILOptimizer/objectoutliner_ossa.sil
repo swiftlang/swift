@@ -635,3 +635,46 @@ bb0(%0 : $Builtin.RawPointer):
 }
 
 
+
+// Check that a huge constant tail count doesn't let the pass allocate an array with one slot per element.
+// CHECK-LABEL: sil [ossa] @huge_tail_count :
+// CHECK:         alloc_ref
+// CHECK-NOT:     global_value
+// CHECK:       } // end sil function 'huge_tail_count'
+sil [ossa] @huge_tail_count : $@convention(thin) () -> @owned Obj {
+bb0:
+  %0 = integer_literal $Builtin.Word, 4294967296
+  %1 = integer_literal $Builtin.Int64, 27
+  %2 = struct $Int64 (%1 : $Builtin.Int64)
+  %3 = alloc_ref [tail_elems $Int64 * %0 : $Builtin.Word] $Obj
+  %b = begin_borrow %3
+  %4 = ref_element_addr %b : $Obj, #Obj.value
+  store %2 to [trivial] %4 : $*Int64
+  %6 = ref_tail_addr %b : $Obj, $Int64
+  store %2 to [trivial] %6 : $*Int64
+  end_borrow %b
+  %10 = end_cow_mutation %3 : $Obj
+  return %10 : $Obj
+}
+
+// Check that the number of tuple element stores doesn't overflow.
+// CHECK-LABEL: sil [ossa] @tail_count_overflow :
+// CHECK:         alloc_ref
+// CHECK-NOT:     global_value
+// CHECK:       } // end sil function 'tail_count_overflow'
+sil [ossa] @tail_count_overflow : $@convention(thin) () -> @owned Obj {
+bb0:
+  %0 = integer_literal $Builtin.Word, 4611686018427387904
+  %1 = integer_literal $Builtin.Int64, 27
+  %2 = struct $Int64 (%1 : $Builtin.Int64)
+  %3 = alloc_ref [tail_elems $(Int64, Int64) * %0 : $Builtin.Word] $Obj
+  %b = begin_borrow %3
+  %4 = ref_element_addr %b : $Obj, #Obj.value
+  store %2 to [trivial] %4 : $*Int64
+  %6 = ref_tail_addr %b : $Obj, $(Int64, Int64)
+  %7 = tuple_element_addr %6 : $*(Int64, Int64), 0
+  store %2 to [trivial] %7 : $*Int64
+  end_borrow %b
+  %10 = end_cow_mutation %3 : $Obj
+  return %10 : $Obj
+}
