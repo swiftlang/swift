@@ -145,6 +145,11 @@ public class Instruction : CustomStringConvertible, Hashable {
     return bridged.mayRelease()
   }
 
+  /// True if this instruction allocates memory on the stack, e.g. an `alloc_stack`.
+  public final var isAllocatingStack: Bool {
+    return bridged.isAllocatingStack()
+  }
+
   public final var hasUnspecifiedSideEffects: Bool {
     return bridged.mayHaveSideEffects()
   }
@@ -755,6 +760,10 @@ final public class DebugValueInst : Instruction, DebugVariableInstruction, MetaI
   public var debugVariable: DebugVariable? {
     return bridged.DebugValue_hasVarInfo() ? bridged.DebugValue_getVarInfo() : nil
   }
+
+  /// The type of the variable: the stored variable type, the return type of the debug
+  /// reconstruction block or, otherwise, the operand type.
+  public var varType: Type { bridged.DebugValue_getVarType().type }
 
   public var debugReconstructionBlock: BasicBlock? {
     bridged.DebugValue_getDebugReconstructionBlock().block
@@ -1918,6 +1927,9 @@ final public class CopyableToMoveOnlyWrapperAddrInst
 final public class MoveOnlyWrapperToCopyableAddrInst
   : SingleValueInstruction, UnaryInstruction {}
 
+final public class ValueToAddressInst
+  : SingleValueInstruction, UnaryInstruction {}
+
 final public class UncheckedOwnershipInst: SingleValueInstruction, UnaryInstruction {}
 
 final public class ObjectInst : SingleValueInstruction {
@@ -2207,6 +2219,16 @@ final public class BeginAccessInst : SingleValueInstruction, UnaryInstruction {
     context.notifyInstructionsChanged()
     bridged.BeginAccess_setAccessKind(accessKind.rawValue)
     context.notifyInstructionChanged(self)
+  }
+
+  /// True if the access scope forbids mutating the memory.
+  public var isReadOnly: Bool {
+    switch accessKind {
+    case .modify, .deinit:
+      return false
+    case .read, .`init`:
+      return true
+    }
   }
 
   // The raw values must match SILAccessEnforcement.

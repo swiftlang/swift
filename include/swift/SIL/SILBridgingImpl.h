@@ -444,6 +444,10 @@ bool BridgedType::mayHaveCustomDeinit(BridgedFunction f) const {
   return unbridged().mayHaveCustomDeinit(*f.getFunction());
 }
 
+bool BridgedType::isOrContainsRawLayout(BridgedFunction f) const {
+  return unbridged().isOrContainsRawLayout(*f.getFunction());
+}
+
 SwiftInt BridgedType::getCaseIdxOfEnumType(BridgedStringRef name) const {
   return unbridged().getCaseIdxOfEnumType(name.unbridged());
 }
@@ -572,6 +576,28 @@ BridgedType BridgedType::getFunctionTypeWithCalleeConvention(
   auto fnType = unbridged().castTo<swift::SILFunctionType>();
   auto newType =
       fnType->getWithCalleeConvention(getParameterConvention(convention));
+  return swift::SILType::getPrimitiveObjectType(newType);
+}
+
+BridgedOptionalExecutionSemantics
+BridgedType::getFunctionExecutionSemantics() const {
+  if (auto semantics =
+          unbridged().castTo<swift::SILFunctionType>()->getExecutionSemantics())
+    return *semantics;
+  return {};
+}
+
+BridgedType BridgedType::getFunctionTypeWithExecutionSemantics(
+    bool hasExecutionSemantics,
+    swift::ExecutionSemantics executionSemantics) const {
+  auto fnType = unbridged().castTo<swift::SILFunctionType>();
+  auto newType = fnType->getWithExtInfo(
+      fnType->getExtInfo()
+          .intoBuilder()
+          .withExecutionSemantics(hasExecutionSemantics
+                                      ? std::optional(executionSemantics)
+                                      : std::nullopt)
+          .build());
   return swift::SILType::getPrimitiveObjectType(newType);
 }
 
@@ -1412,6 +1438,10 @@ bool BridgedInstruction::mayHaveSideEffects() const {
 
 bool BridgedInstruction::maySuspend() const {
   return unbridged()->maySuspend();
+}
+
+bool BridgedInstruction::isAllocatingStack() const {
+  return unbridged()->isAllocatingStack();
 }
 
 bool BridgedInstruction::shouldBeForwarding() const {
@@ -2421,6 +2451,14 @@ bool BridgedSILDebugVariable::isLet() const {
   return unbridge().isLet();
 }
 
+void BridgedSILDebugVariable::clearType() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->Type = std::nullopt;
+}
+
+void BridgedSILDebugVariable::clearDIExpr() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->DIExpr = {};
+}
+
 OptionalBridgedDeclObj BridgedInstruction::DebugValue_getDecl() const {
   return {getAs<swift::DebugValueInst>()->getDecl()};
 }
@@ -2446,6 +2484,9 @@ bool BridgedInstruction::DebugValue_hasVarInfo() const {
 }
 BridgedSILDebugVariable BridgedInstruction::DebugValue_getVarInfo() const {
   return BridgedSILDebugVariable(getAs<swift::DebugValueInst>()->getVarInfo().value());
+}
+BridgedType BridgedInstruction::DebugValue_getVarType() const {
+  return getAs<swift::DebugValueInst>()->getVarType();
 }
 
 OptionalBridgedBasicBlock BridgedInstruction::DebugValue_getDebugReconstructionBlock() const {
@@ -3088,6 +3129,12 @@ BridgedInstruction BridgedBuilder::createUncheckedOwnershipConversion(BridgedVal
                                                                       BridgedValue::Ownership ownership) const {
   return {unbridged().createUncheckedOwnershipConversion(regularLoc(), op.getSILValue(),
                                                          BridgedValue::unbridge(ownership))};
+}
+
+BridgedInstruction BridgedBuilder::createUncheckedOwnership(BridgedValue op,
+                                                            BridgedValue::Ownership forwardingOwnership) const {
+  return {unbridged().createUncheckedOwnership(regularLoc(), op.getSILValue(),
+                                               BridgedValue::unbridge(forwardingOwnership))};
 }
 
 BridgedInstruction BridgedBuilder::createLoadBorrow(BridgedValue op) const {

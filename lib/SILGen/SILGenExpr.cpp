@@ -4689,8 +4689,6 @@ getOrCreateKeyPathEqualsAndHash(SILGenModule &SGM,
         SubstitutionMap(), C);
 
     // Mangle the name of the thunk to see if we already created it.
-    SmallString<64> nameBuf;
-    
     auto name = Mangle::ASTMangler(SGM.getASTContext())
       .mangleKeyPathHashHelper(indexTypes, genericSig, expansion);
     SILGenFunctionBuilder builder(SGM);
@@ -7003,7 +7001,13 @@ public:
     // and abort or we continue and destroy the ultimate reference.
     auto isEscaping = SGF.B.createDestroyNotEscapedClosure(
         l, v, DestroyNotEscapedClosureInst::WithoutActuallyEscaping);
-    SGF.B.createCondFail(l, isEscaping, "non-escaping closure has escaped");
+    // A trap needs its own line entry, which IRGen doesn't emit for a cleanup
+    // location. Keep pointing at the end of the scope, like the cleanup does.
+    RegularLocation trapLoc(l);
+    if (l.isASTNode())
+      trapLoc.pointToEnd();
+    SGF.B.createCondFail(trapLoc, isEscaping,
+                         "non-escaping closure has escaped");
   }
 
   void dump(SILGenFunction &) const override {

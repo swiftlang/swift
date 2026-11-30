@@ -591,6 +591,26 @@ static bool sdkIsOlderThan(const clang::DarwinSDKInfo *sdkInfo,
   }
 }
 
+static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
+                                  const LangOptions &LangOpts,
+                                  const llvm::Triple &triple) {
+  // Swift generates position-independent code by default, so establish `-fPIC`
+  // as the baseline for any code Clang emits (e.g. inline functions). `-fPIC`
+  //
+  // Embedded Swift targeting a bare-metal ("-none-" OS) triple is an
+  // exception: we let Clang use the target's default relocation model
+  // (typically static) rather than forcing firmware into PIC. Users can still
+  // opt in explicitly with -Xcc -fPIC.
+  //
+  // This is only a default: because the last PIC-related flag wins, a
+  // subsequent `-Xcc -fno-pic` (etc.) overrides it, and the resulting
+  // relocation model is read back from Clang for Swift's own code generation.
+  bool bareMetalEmbedded =
+      LangOpts.hasFeature(Feature::Embedded) && triple.getOSName() == "none";
+  if (!triple.isOSWindows() && !bareMetalEmbedded)
+    llvm::append_values(invocationArgStrs, "-fPIC");
+}
+
 void importer::getNormalInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool ignoreClangTarget) {
@@ -647,21 +667,7 @@ void importer::getNormalInvocationArguments(
     llvm::append_values(invocationArgStrs, "-D__swift_embedded__");
   }
 
-  // Swift generates position-independent code by default, so establish `-fPIC`
-  // as the baseline for any code Clang emits (e.g. inline functions). `-fPIC`
-  //
-  // Embedded Swift targeting a bare-metal ("-none-" OS) triple is an
-  // exception: we let Clang use the target's default relocation model
-  // (typically static) rather than forcing firmware into PIC. Users can still
-  // opt in explicitly with -Xcc -fPIC.
-  //
-  // This is only a default: because the last PIC-related flag wins, a
-  // subsequent `-Xcc -fno-pic` (etc.) overrides it, and the resulting
-  // relocation model is read back from Clang for Swift's own code generation.
-  bool bareMetalEmbedded =
-      LangOpts.hasFeature(Feature::Embedded) && triple.getOSName() == "none";
-  if (!triple.isOSWindows() && !bareMetalEmbedded)
-    llvm::append_values(invocationArgStrs, "-fPIC");
+  addDefaultPICArgument(invocationArgStrs, LangOpts, triple);
 
   // Enable modules.
   llvm::append_values(invocationArgStrs, "-fmodules", "-Xclang",
@@ -985,6 +991,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
 
     "-x", "ir"
   );
+
+  addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
 void importer::addCommonInvocationArguments(
@@ -3186,7 +3194,8 @@ bool ClangImporter::Implementation::DiagnosticWalker::TraverseParmVarDecl(
   // types, we avoid diagnosing these types as a type diagnosis without a
   // "parameter not imported" note on the referencing param decl is inconsistent
   // behaviour and could be confusing.
-  if (Impl.ImportDiagnostics[D].size()) {
+  if (auto it = Impl.ImportDiagnostics.find(D);
+      it != Impl.ImportDiagnostics.end() && !it->second.empty()) {
     // Since the parameter decl in question has been diagnosed (we didn't bail
     // before importing this param) continue the traversal as normal.
     return clang::RecursiveASTVisitor<DiagnosticWalker>::TraverseParmVarDecl(D);
@@ -3380,13 +3389,13 @@ ClangModuleUnit *ClangImporter::Implementation::getClangModuleForDecl(
 void ClangImporter::Implementation::addImportDiagnostic(
     ImportDiagnosticTarget target, Diagnostic &&diag,
     clang::SourceLocation loc) {
-  ImportDiagnostic importDiag = ImportDiagnostic(target, diag, loc);
   if (SwiftContext.LangOpts.DisableExperimentalClangImporterDiagnostics)
     return;
-  auto [_, inserted] = CollectedDiagnostics.insert(importDiag);
+  auto [it, inserted] = CollectedDiagnostics.insert(
+      ImportDiagnostic(target, std::move(diag), loc));
   if (!inserted)
     return;
-  ImportDiagnostics[target].push_back(importDiag);
+  ImportDiagnostics[target].push_back(*it);
 }
 
 #pragma mark Source locations
@@ -6236,8 +6245,9 @@ ClangImporter::Implementation::importDiagnosticTargetFromLookupTableEntry(
                    "MacroInfo or ModuleMacro pointer");
 }
 
-static void diagnoseForeignReferenceTypeFixit(ClangImporter::Implementation &Impl,
-                                              HeaderLoc loc, Diagnostic diag) {
+static void
+diagnoseForeignReferenceTypeFixit(ClangImporter::Implementation &Impl,
+                                  HeaderLoc loc, const Diagnostic &diag) {
   auto importedLoc =
     Impl.SwiftContext.getClangModuleLoader()->importSourceLocation(loc.clangLoc);
   Impl.diagnose(loc, diag).fixItInsert(
@@ -6246,7 +6256,11 @@ static void diagnoseForeignReferenceTypeFixit(ClangImporter::Implementation &Imp
 
 bool ClangImporter::Implementation::emitDiagnosticsForTarget(
     ImportDiagnosticTarget target, clang::SourceLocation fallbackLoc) {
-  for (const auto &entry : llvm::reverse(ImportDiagnostics[target])) {
+  auto diagsIt = ImportDiagnostics.find(target);
+  if (diagsIt == ImportDiagnostics.end())
+    return false;
+  const auto &diags = diagsIt->second;
+  for (const auto &entry : llvm::reverse(diags)) {
     clang::SourceLocation loc = entry.loc.isValid() ? entry.loc : fallbackLoc;
     HeaderLoc hdrLoc(loc);
     if (const auto *declTarget = target.dyn_cast<const clang::Decl *>()) {
@@ -6269,7 +6283,7 @@ bool ClangImporter::Implementation::emitDiagnosticsForTarget(
       diagnose(hdrLoc, entry.diag);
     }
   }
-  return ImportDiagnostics[target].size();
+  return !diags.empty();
 }
 
 /// The indices of the template parameters that a std type's escapability and
@@ -6826,7 +6840,6 @@ getCalledBaseCxxMethod(const FuncDecl *baseMember) {
 // Construct a Swift method that represents the synthesized C++ method
 // that invokes the base C++ method.
 static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &impl,
-                                                ASTContext &ctx,
                                                 NominalTypeDecl *derivedStruct,
                                                 NominalTypeDecl *baseStruct,
                                                 FuncDecl *baseMember) {
@@ -6840,8 +6853,8 @@ static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &impl,
           ForwardingMethodKind::Base);
   if (!newClangMethod)
     return nullptr;
-  auto *forwardingMethod = cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(newClangMethod));
+  auto *forwardingMethod =
+      cast_or_null<FuncDecl>(impl.importDeclDirectly(newClangMethod));
 
   // Switch C array projections if we got the wrong one.
   return importer::getDeclForCArrayProjectionMatching(forwardingMethod,
@@ -6865,8 +6878,8 @@ synthesizeBaseClassMethodBody(AbstractFunctionDecl *afd, void *context) {
       cast<NominalTypeDecl>(baseMember->getDeclContext()->getAsDecl());
 
   auto forwardedFunc = synthesizeBaseFunctionDeclCall(
-      *static_cast<ClangImporter *>(ctx.getClangModuleLoader()), ctx,
-      derivedStruct, baseStruct, baseMember);
+      *static_cast<ClangImporter *>(ctx.getClangModuleLoader()), derivedStruct,
+      baseStruct, baseMember);
   if (!forwardedFunc) {
     ctx.Diags.diagnose(SourceLoc(), diag::failed_base_method_call_synthesis,
                          funcDecl, baseStruct);
@@ -7009,8 +7022,10 @@ static clang::CXXMethodDecl *synthesizeCxxBaseGetterAccessorMethod(
 
     clang::CastKind Kind;
     clang::CXXCastPath Path;
+    // Swift access control already allowed this access, so bypass C++ base
+    // access, e.g., for fields inherited via private inheritance.
     clangSema.CheckPointerConversion(thisExpr, baseClassPtr, Kind, Path,
-                                     /*IgnoreBaseAccess=*/false,
+                                     /*IgnoreBaseAccess=*/true,
                                      /*Diagnose=*/true);
     auto conv = clangSema.ImpCastExprToType(thisExpr, baseClassPtr, Kind,
                                             clang::VK_PRValue, &Path);
@@ -7047,7 +7062,36 @@ static clang::CXXMethodDecl *synthesizeCxxBaseGetterAccessorMethod(
         clang::SourceLocation(), {fieldExpr}, clang::SourceLocation());
     if (!retainCall.isUsable())
       return nullptr;
-    body.push_back(retainCall.get());
+    clang::Stmt *retainStmt = retainCall.get();
+    // A pointer field may be null; only retain the object it points to,
+    // unless the field is non-null or the retain function accepts null.
+    auto hasNullability = [](clang::QualType ty, clang::NullabilityKind kind) {
+      auto nullability = ty->getNullability();
+      return nullability && *nullability == kind;
+    };
+    // Clang propagates parameter nullability to later redeclarations, so the
+    // most recent one has it even if the declaration we found doesn't.
+    auto *retainDecl = retainFn->getMostRecentDecl();
+    bool retainAcceptsNull =
+        retainDecl->getNumParams() == 1 &&
+        hasNullability(retainDecl->getParamDecl(0)->getType(),
+                       clang::NullabilityKind::Nullable);
+    if (field->getType()->isPointerType() &&
+        !hasNullability(field->getType(), clang::NullabilityKind::NonNull) &&
+        !retainAcceptsNull) {
+      auto nullCheckField = createFieldAccess();
+      if (!nullCheckField)
+        return nullptr;
+      auto cond = clangSema.CheckBooleanCondition(clang::SourceLocation(),
+                                                  nullCheckField);
+      if (!cond.isUsable())
+        return nullptr;
+      retainStmt = clang::IfStmt::Create(
+          clangCtx, clang::SourceLocation(), clang::IfStatementKind::Ordinary,
+          /*Init=*/nullptr, /*Var=*/nullptr, cond.get(),
+          clang::SourceLocation(), clang::SourceLocation(), retainStmt);
+    }
+    body.push_back(retainStmt);
   }
 
   // Construct the method's body.
@@ -7089,6 +7133,7 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
   assert(kind == AccessorKind::Get || kind == AccessorKind::Address ||
          kind == AccessorKind::MutableAddress);
   ASTContext &ctx = afd->getASTContext();
+  auto &importer = *static_cast<ClangImporter *>(ctx.getClangModuleLoader());
 
   AccessorDecl *getterDecl = cast<AccessorDecl>(afd);
   AbstractStorageDecl *baseClassVar = static_cast<AbstractStorageDecl *>(context);
@@ -7108,21 +7153,19 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
     // Subscript operator, or `.pointee` wrapper is represented through a
     // generated C++ method call that calls the base operator.
     baseGetterCxxMethod =
-        SwiftDeclSynthesizer(
-            static_cast<ClangImporter *>(ctx.getClangModuleLoader()))
-            .synthesizeCXXForwardingMethod(
-                cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
-                cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), md,
-                ForwardingMethodKind::Base,
-                getterDecl->getResultInterfaceType()->isForeignReferenceType()
-                    ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                          RemoveReferenceIfPointer
-                    : (kind != AccessorKind::Get
-                           ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                                 KeepReference
-                           : ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                                 RemoveReference),
-                /*forceConstQualifier=*/kind != AccessorKind::MutableAddress);
+        SwiftDeclSynthesizer(&importer).synthesizeCXXForwardingMethod(
+            cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
+            cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), md,
+            ForwardingMethodKind::Base,
+            getterDecl->getResultInterfaceType()->isForeignReferenceType()
+                ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                      RemoveReferenceIfPointer
+                : (kind != AccessorKind::Get
+                       ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                             KeepReference
+                       : ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                             RemoveReference),
+            /*forceConstQualifier=*/kind != AccessorKind::MutableAddress);
   } else if (auto *fd = dyn_cast_or_null<clang::FieldDecl>(baseClangDecl)) {
     const clang::FunctionDecl *retainFn = nullptr;
     // Check if this field getter is returning a retainable FRT.
@@ -7132,18 +7175,15 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
                            ->getClassDecl();
       if (auto *frtClangDecl = dyn_cast_or_null<clang::RecordDecl>(
               frtClass ? frtClass->getClangDecl() : nullptr)) {
-        retainFn = ctx.getClangModuleLoader()
-                       ->getForeignReferenceTypeOperations(frtClangDecl)
-                       .first;
+        retainFn =
+            importer.getForeignReferenceTypeOperations(frtClangDecl).first;
       }
     }
     // Field getter is represented through a generated
     // C++ method call that returns the value of the base field.
     baseGetterCxxMethod = synthesizeCxxBaseGetterAccessorMethod(
-        *static_cast<ClangImporter *>(ctx.getClangModuleLoader()),
-        cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
-        cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), fd,
-        retainFn,
+        importer, cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
+        cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), fd, retainFn,
         kind == AccessorKind::Get
             ? ReferenceReturnTypeBehaviorForBaseAccessorSynthesis::ReturnByValue
             : (kind == AccessorKind::Address
@@ -7160,8 +7200,8 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
                                   /*implicit=*/true);
     return {body, true};
   }
-  auto *baseGetterMethod = cast<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(baseGetterCxxMethod));
+  auto *baseGetterMethod =
+      cast<FuncDecl>(importer.importDeclDirectly(baseGetterCxxMethod));
 
   Argument selfArg = [&]() {
     auto selfDecl = getterDecl->getImplicitSelfDecl();
@@ -7473,8 +7513,11 @@ static void handleAmbiguousOverrides(ClangImporter::Implementation &Impl,
 
 static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
                                       ValueDecl *decl, DeclContext *newContext,
-                                      ClangInheritanceInfo inheritance) {
-  AccessLevel access = inheritance.accessForBaseDecl(decl);
+                                      ClangInheritanceInfo inheritance,
+                                      std::optional<AccessLevel> memberAccess) {
+  AccessLevel access = memberAccess
+                           ? inheritance.accessForBaseMember(*memberAccess)
+                           : inheritance.accessForBaseDecl(decl);
   ASTContext &context = decl->getASTContext();
 
   if (auto fn = dyn_cast<FuncDecl>(decl)) {
@@ -7518,6 +7561,7 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
         fn->hasAsync(), fn->hasThrows(), fn->getThrownInterfaceType(),
         fn->getGenericParams(), ParameterList::create(context, params),
         fn->getResultInterfaceType(), newContext, /*isSynthesized=*/true);
+    out->setImplicitlyUnwrappedOptional(fn->isImplicitlyUnwrappedOptional());
     cloneImportedAttributes(decl, out);
     out->setAccess(access);
     auto markedUnavailable = inheritance.setUnavailableIfNecessary(decl, out);
@@ -7534,6 +7578,9 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
         subscript->getStaticSpelling(), subscript->getSubscriptLoc(),
         subscript->getIndices(), subscript->getNameLoc(), subscript->getElementInterfaceType(),
         newContext, subscript->getGenericParams());
+    out->setImplicitlyUnwrappedOptional(
+        subscript->isImplicitlyUnwrappedOptional());
+    cloneImportedAttributes(decl, out);
     out->setAccess(access);
     inheritance.setUnavailableIfNecessary(decl, out);
     auto accessors = makeBaseClassMemberAccessors(newContext, out, subscript);
@@ -7557,8 +7604,10 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
         new (rawMemory) VarDecl(var->isStatic(), var->getIntroducer(),
                                 var->getLoc(), var->getName(), newContext);
     out->setInterfaceType(var->getInterfaceType());
+    out->setImplicitlyUnwrappedOptional(var->isImplicitlyUnwrappedOptional());
     out->setIsObjC(var->isObjC());
     out->setIsDynamic(var->isDynamic());
+    cloneImportedAttributes(decl, out);
     out->setAccess(access);
     inheritance.setUnavailableIfNecessary(decl, out);
     out->getASTContext().evaluator.cacheOutput(HasStorageRequest{out}, false);
@@ -8625,7 +8674,11 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
     return nullptr;
   }
 
-  sema.InstantiateFunctionDefinition(clang::SourceLocation(), spec);
+  // Importing the specialization only needs its declaration, unless the
+  // return type has to be deduced from the body. IRGen instantiates the
+  // definition when it emits the function.
+  if (spec->getReturnType()->isUndeducedType())
+    sema.DeduceReturnType(spec, spec->getLocation());
   // Even if the declaration can be instantiated, the definition may contain
   // a substitution failure that renders spec invalid as a side-effect.
   if (spec->isInvalidDecl()) {
@@ -9020,14 +9073,11 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
   // non-empty ConcreteDeclRef.
   auto failurePlaceholder = [&]() { return ConcreteDeclRef(decl); };
 
-  auto *newFn =
-      decl->getASTContext()
-          .getClangModuleLoader()
-          ->instantiateCXXFunctionTemplate(
-              decl->getASTContext(),
-              const_cast<clang::FunctionTemplateDecl *>(
-                  cast<clang::FunctionTemplateDecl>(decl->getClangDecl())),
-              subst);
+  auto *newFn = instantiateCXXFunctionTemplate(
+      decl->getASTContext(),
+      const_cast<clang::FunctionTemplateDecl *>(
+          cast<clang::FunctionTemplateDecl>(decl->getClangDecl())),
+      subst);
   if (!newFn)
     return failurePlaceholder();
 
@@ -9054,8 +9104,7 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
                                                         mangledNewFn));
   }
 
-  auto *newDecl = cast_or_null<ValueDecl>(
-      decl->getASTContext().getClangModuleLoader()->importDeclDirectly(newFn));
+  auto *newDecl = cast_or_null<ValueDecl>(importDeclDirectly(newFn));
   if (!newDecl)
     return failurePlaceholder();
 
@@ -9284,7 +9333,7 @@ Decl *ClangImporter::lookupImportedDecl(const clang::NamedDecl *decl) {
 
 ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
     ValueDecl *decl, DeclContext *newContext, ClangInheritanceInfo inherit,
-    CArrayProjection projection) {
+    CArrayProjection projection, std::optional<AccessLevel> memberAccess) {
   decl = getDeclForCArrayProjection(decl, projection);
   if (!decl)
     return nullptr;
@@ -9294,7 +9343,8 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
   std::pair<ValueDecl *, DeclContext *> key = {decl, newContext};
   auto known = clonedBaseMembers.find(key);
   if (known == clonedBaseMembers.end()) {
-    ValueDecl *cloned = cloneBaseMemberDecl(*this, decl, newContext, inherit);
+    ValueDecl *cloned =
+        cloneBaseMemberDecl(*this, decl, newContext, inherit, memberAccess);
     known = clonedBaseMembers.try_emplace(key, cloned).first;
     clonedMembers.try_emplace(cloned, decl);
   }
@@ -9304,6 +9354,15 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
 
 ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
     ValueDecl *decl, DeclContext *newContext, ClangInheritanceInfo inherit) {
+  // If decl is itself a clone (e.g., of a base member redeclared by a
+  // using-declaration in an intermediate class), clone its original instead,
+  // keeping the access of the clone.
+  std::optional<AccessLevel> memberAccess;
+  if (auto *original = getOriginalForClonedMember(decl)) {
+    memberAccess = decl->getFormalAccess();
+    decl = original;
+  }
+
   // We don't need to clone a hidden storage projection because the modern
   // projection will forward to its base decl, not its counterpart. Fortunately,
   // this overload of `forEachCArrayProjection()` only asks for legacy
@@ -9311,7 +9370,8 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
   auto *modernClone = forEachCArrayProjection(
       decl->getAttrs().hasAttribute<CArrayProjectionAttr>(),
       [&](CArrayProjection projection) {
-        return importBaseMemberDecl(decl, newContext, inherit, projection);
+        return importBaseMemberDecl(decl, newContext, inherit, projection,
+                                    memberAccess);
       },
       /*addAlternate=*/false);
 
@@ -9466,13 +9526,6 @@ std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
 ClangImporter::getForeignReferenceTypeOperations(
     const clang::RecordDecl *decl) {
   return Impl.getForeignReferenceTypeOperations(decl);
-}
-
-LibkernSubclass
-ClangImporter::getLibkernSubclass(const clang::RecordDecl *decl) {
-  if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(decl))
-    return Impl.getLibkernSubclass(cxxRecord);
-  return LibkernSubclass::None;
 }
 
 void ClangImporter::diagnoseTopLevelValue(const DeclName &name) {
@@ -10029,6 +10082,93 @@ struct SafetyResult {
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
 
+/// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
+/// points to a function or to a foreign reference type, whose lifetime is
+/// managed by reference counting.
+static bool isUnsafePointee(clang::QualType pointeeType,
+                            Evaluator &evaluator) {
+  if (pointeeType->isFunctionType())
+    return false;
+  auto *recordDecl = pointeeType->getAsRecordDecl();
+  return !(recordDecl &&
+           importer::isForeignReferenceRecord(recordDecl, evaluator));
+}
+
+/// The first non-empty result of \p fn over the type template arguments of
+/// \p spec, including those in parameter packs.
+template <typename Fn>
+static auto
+findInTypeTemplateArguments(const clang::ClassTemplateSpecializationDecl *spec,
+                            Fn fn) -> decltype(fn(clang::QualType())) {
+  for (auto &arg : spec->getTemplateArgs().asArray()) {
+    auto args = arg.getKind() == clang::TemplateArgument::Pack
+                    ? arg.getPackAsArray()
+                    : ArrayRef<clang::TemplateArgument>(arg);
+    for (auto &typeArg : args)
+      if (typeArg.getKind() == clang::TemplateArgument::Type)
+        if (auto result = fn(typeArg.getAsType()))
+          return result;
+  }
+  return {};
+}
+
+/// Why the class template specialization \p spec, imported as a class, is
+/// unsafe because of its template arguments, if it is.
+///
+/// A templated foreign reference type behaves as if it was annotated with
+/// SWIFT_SELF_CONTAINED_IF over all of its template parameters, so each type
+/// argument is judged as that annotation would judge it on a value type: an
+/// Escapable argument is fine, a non-Escapable one would make the type a view,
+/// which a Swift class cannot be, and one of unknown escapability is fine unless
+/// it is itself unsafe.
+static std::optional<importer::CxxUnsafetyExplanation>
+getClassTemplateArgumentUnsafety(
+    Evaluator &evaluator, const clang::ClassTemplateSpecializationDecl *spec) {
+  using importer::CxxUnsafetyReason;
+  return findInTypeTemplateArguments(
+      spec,
+      [&](clang::QualType type)
+          -> std::optional<importer::CxxUnsafetyExplanation> {
+        auto because = [&](CxxUnsafetyReason reason,
+                           const clang::NamedDecl *culprit) {
+          return importer::CxxUnsafetyExplanation{reason, culprit,
+                                                  type.getTypePtr()};
+        };
+        switch (evaluateOrDefault(
+            evaluator,
+            ClangTypeEscapability(
+                {type->getUnqualifiedDesugaredType(), nullptr}),
+            CxxEscapability::Unknown)) {
+        case CxxEscapability::Escapable:
+          return std::nullopt;
+        case CxxEscapability::NonEscapable:
+          return because(CxxUnsafetyReason::NonEscapableTemplateArgument,
+                         type->getAsRecordDecl());
+        case CxxEscapability::Unknown:
+          break;
+        }
+
+        // The same rules as for the template arguments of a value type. A
+        // foreign reference type is always escapable, so this is a pointer, a
+        // reference or a value type.
+        auto pointeeType = type->getPointeeType();
+        if (!pointeeType.isNull()) {
+          if (isUnsafePointee(pointeeType, evaluator))
+            return because(CxxUnsafetyReason::UnsafeTemplateArgument, nullptr);
+          return std::nullopt;
+        }
+        auto *recordDecl = type->getAsRecordDecl();
+        if (recordDecl &&
+            evaluateOrDefault(evaluator,
+                              ClangDeclExplicitSafety({recordDecl, false}),
+                              ExplicitSafety::Unspecified) ==
+                ExplicitSafety::Unsafe)
+          return because(CxxUnsafetyReason::UnsafeTemplateArgument,
+                         recordDecl);
+        return std::nullopt;
+      });
+}
+
 /// The shared implementation of ClangDeclExplicitSafety.
 ///
 /// Deriving the reason here, rather than in a parallel walk, is what keeps an
@@ -10050,7 +10190,8 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
   // base classes, and template type parameters are unsafe. Types imported as
   // classes are treated differently: the lifetime of their storage is managed
   // automatically and safely by reference counting, so their fields do not make
-  // them unsafe; only annotations on themselves and on their base classes do.
+  // them unsafe; only annotations on themselves and on their base classes, and
+  // their template arguments, do.
   // We use a stack for this recursive traversal.
   //
   // Invariant: if any Decl in the stack is unsafe, then desc.decl is unsafe.
@@ -10062,15 +10203,8 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
   // Check whether a type is unsafe. This function may also push to the stack.
   auto isUnsafe = [&](clang::QualType type) -> bool {
     auto pointeeType = type->getPointeeType();
-    if (!pointeeType.isNull()) {
-      if (pointeeType->isFunctionType())
-        return false; // Function pointers are not unsafe
-      auto *recordDecl = pointeeType->getAsRecordDecl();
-      // Pointers are ok if imported as foreign reference types,
-      // all other pointers are considered unsafe.
-      return !(recordDecl &&
-               importer::isForeignReferenceRecord(recordDecl, evaluator));
-    }
+    if (!pointeeType.isNull())
+      return isUnsafePointee(pointeeType, evaluator);
     if (auto *decl = type->getAsTagDecl()) {
       // We need to check the safety of the TagDecl corresponding to this type
       if (seen.insert(decl).second)
@@ -10109,9 +10243,20 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
 
     if (desc.isClass) {
       // Safety for class types is handled a bit differently than other types:
-      // unsafety is inherited from the base classes, but nothing else makes a
+      // unsafety is inherited from the base classes and, for a class template
+      // specialization, from the template arguments, but nothing else makes a
       // class unsafe. Note that the bases of a type imported as a class are
       // imported as classes as well.
+      if (auto *spec = dyn_cast<clang::ClassTemplateSpecializationDecl>(decl)) {
+        if (auto unsafe =
+                getClassTemplateArgumentUnsafety(evaluator, spec)) {
+          // Name the specialization only when it is a base, not the class
+          // itself.
+          if (decl != desc.decl)
+            unsafe->base = spec;
+          return SafetyResult{ExplicitSafety::Unsafe, unsafe};
+        }
+      }
       auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(decl);
       if (!cxxRecordDecl || !cxxRecordDecl->hasDefinition())
         continue;
@@ -10169,27 +10314,15 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
     // Note that this does not rely on the record being defined.
     if (auto *specDecl =
             dyn_cast<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
-      for (auto arg : specDecl->getTemplateArgs().asArray()) {
-        switch (arg.getKind()) {
-        case clang::TemplateArgument::Type:
-          if (isUnsafe(arg.getAsType()))
-            return unsafeBecause(
+      if (auto *argument = findInTypeTemplateArguments(
+              specDecl, [&](clang::QualType type) -> const clang::Type * {
+                return isUnsafe(type) ? type.getTypePtr() : nullptr;
+              }))
+        return SafetyResult{
+            ExplicitSafety::Unsafe,
+            importer::CxxUnsafetyExplanation{
                 importer::CxxUnsafetyReason::UnsafeTemplateArgument,
-                arg.getAsType()->getAsRecordDecl());
-          break;
-        case clang::TemplateArgument::Pack:
-          for (auto pkArg : arg.getPackAsArray()) {
-            if (pkArg.getKind() == clang::TemplateArgument::Type &&
-                isUnsafe(pkArg.getAsType()))
-              return unsafeBecause(
-                  importer::CxxUnsafetyReason::UnsafeTemplateArgument,
-                  pkArg.getAsType()->getAsRecordDecl());
-          }
-          break;
-        default:
-          continue;
-        }
-      }
+                argument->getAsRecordDecl(), argument}};
     }
 
     recordDecl = recordDecl->getDefinition();
@@ -10385,12 +10518,19 @@ AccessLevel
 ClangInheritanceInfo::accessForBaseDecl(const ValueDecl *baseDecl) const {
   if (!isInheriting())
     return AccessLevel::Public;
+  return accessForBaseMember(baseDecl->getFormalAccess());
+}
+
+AccessLevel
+ClangInheritanceInfo::accessForBaseMember(AccessLevel memberAccess) const {
+  if (!isInheriting())
+    return memberAccess;
 
   static_assert(AccessLevel::Private < AccessLevel::Public &&
                 "std::min() relies on this ordering");
   auto inherited =
       access ? importer::convertClangAccess(*access) : AccessLevel::Private;
-  return std::min(baseDecl->getFormalAccess(), inherited);
+  return std::min(memberAccess, inherited);
 }
 
 bool ClangInheritanceInfo::setUnavailableIfNecessary(
@@ -10527,6 +10667,22 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
         return annotationName;
 
   return attr->getAttribute();
+}
+
+/// Whether \p attr is one of the attributes in \c ConflictingSwiftAttrs[group].
+static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
+                               unsigned group) {
+  return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
+    return attr->getAttribute().starts_with(attrAndName.first);
+  });
+}
+
+bool importer::isEscapabilityAnnotation(const clang::SwiftAttrAttr *attr) {
+  return isInSwiftAttrGroup(attr, 0);
+}
+
+bool importer::isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr) {
+  return isInSwiftAttrGroup(attr, 1);
 }
 
 void ClangImporter::Implementation::validateSwiftAttributes(

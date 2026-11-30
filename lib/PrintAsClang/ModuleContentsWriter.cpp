@@ -509,8 +509,7 @@ public:
       seenTypes[D] = { EmissionState::Defined, true };
       return true;
     }
-    auto &state = seenTypes[D];
-    return state.first == EmissionState::Defined;
+    return seenTypes.lookup(D).first == EmissionState::Defined;
   }
 
   bool require(const TypeDecl *D) { return requireTypes(D, declsToWrite); }
@@ -801,7 +800,7 @@ public:
     if (addImport(CD))
       return true;
 
-    if (seenTypes[CD].first == EmissionState::Defined)
+    if (seenTypes.lookup(CD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -880,7 +879,7 @@ public:
     if (addImport(PD))
       return true;
 
-    if (seenTypes[PD].first == EmissionState::Defined)
+    if (seenTypes.lookup(PD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -945,7 +944,7 @@ public:
       forwardDeclareCxxValueTypeIfNeeded(ED);
     }
 
-    if (seenTypes[ED].first == EmissionState::Defined)
+    if (seenTypes.lookup(ED).first == EmissionState::Defined)
       return true;
 
     addImportsForReferencedAvailabilityDomains(ED);
@@ -1114,13 +1113,15 @@ public:
     // ambiguities because of the arithmetic types that conflict with types we
     // already have in `swift::` namespace. Also skip `Error` protocol from
     // stdlib, we have experimental support for it. Also skip explicitly exluded
-    // declarations.
+    // declarations. Also skip special names: a top-level `init` or `subscript`
+    // only exists in invalid code, and has no C++ name.
     removedVDList.erase(
         llvm::remove_if(
             removedVDList,
             [&](const ValueDecl *vd) {
               return !printer.isVisible(vd) || vd->isObjC() ||
-                     (vd->isStdlibDecl() && !vd->getName().isSpecial() &&
+                     vd->getName().isSpecial() ||
+                     (vd->isStdlibDecl() &&
                       vd->getBaseIdentifier().hasUnderscoredNaming()) ||
                      (vd->isStdlibDecl() && isa<StructDecl>(vd)) ||
                      (vd->isStdlibDecl() &&

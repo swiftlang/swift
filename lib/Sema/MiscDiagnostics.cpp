@@ -1710,38 +1710,37 @@ static void diagnoseIgnoredLiteral(ASTContext &Ctx, LiteralExpr *LE) {
 }
 
 void TypeChecker::checkIgnoredExpr(Expr *E) {
-  // Skip checking if there is no type, which presumably means there was a
-  // type error.
-  if (!E->getType()) {
+  // Skip if we failed to type-check.
+  auto Ty = E->getType();
+  if (!Ty || Ty->hasError())
     return;
-  }
 
-  // Complain about l-values that are neither loaded nor stored.
-  auto &Context = E->getType()->getASTContext();
+  auto &Context = Ty->getASTContext();
   auto &DE = Context.Diags;
-  if (E->getType()->hasLValueType()) {
+
+  // Ignored expressions are always allowed in the playground and debugger.
+  if (Context.LangOpts.Playground || Context.LangOpts.DebuggerSupport)
+    return;
+
+  // Complain about unused l-values.
+  if (auto *LE = dyn_cast<LoadExpr>(E->getSemanticsProvidingExpr())) {
     // This must stay in sync with diag::expression_unused_lvalue.
     enum {
       SK_Variable = 0,
       SK_Property,
       SK_Subscript
     } storageKind = SK_Variable;
-    if (auto declRef = E->getReferencedDecl()) {
+    if (auto declRef = LE->getReferencedDecl()) {
       auto decl = declRef.getDecl();
       if (isa<SubscriptDecl>(decl))
         storageKind = SK_Subscript;
       else if (decl->getDeclContext()->isTypeContext())
         storageKind = SK_Property;
     }
-    DE.diagnose(E->getLoc(), diag::expression_unused_lvalue, storageKind)
-        .highlight(E->getSourceRange());
+    DE.diagnose(LE->getLoc(), diag::expression_unused_lvalue, storageKind)
+        .highlight(LE->getSourceRange());
     return;
   }
-
-  // Stash the type of the original expression for display: the precise
-  // expression we're looking for might have an intermediary, non-user-facing
-  // type, such as an opened archetype.
-  const Type TypeForDiag = E->getType();
 
   // Drill through expressions we don't care about.
   auto valueE = E;
@@ -1979,7 +1978,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
       DE.diagnose(fn->getLoc(), diagID, callee).highlight(SR1).highlight(SR2);
     } else
       DE.diagnose(fn->getLoc(), diag::expression_unused_result_unknown,
-                  isa<ClosureExpr>(fn), TypeForDiag)
+                  isa<ClosureExpr>(fn), Ty)
           .highlight(SR1)
           .highlight(SR2);
 
@@ -1987,7 +1986,7 @@ void TypeChecker::checkIgnoredExpr(Expr *E) {
   }
 
   // Produce a generic diagnostic.
-  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, TypeForDiag)
+  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, Ty)
       .highlight(valueE->getSourceRange());
 }
 

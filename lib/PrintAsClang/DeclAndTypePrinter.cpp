@@ -689,7 +689,7 @@ private:
                              "sizeof(result));\n";
               outOfLineOS << "    return result;\n  ";
             } else {
-              bool isOptional = false;
+              bool isOptional = optKind != OTK_None;
               if (!objectTypeDecl) {
                 objectTypeDecl = paramType->getNominalDecl();
                 isOptional = true;
@@ -851,7 +851,8 @@ private:
                   if (isTriviallyCopyable(objectTypeDecl, optKind)) {
                     outOfLineOS << "    memcpy(" << resultStorage
                                 << ", &val, sizeof(val));\n";
-                  } else if (isa_and_nonnull<ClassDecl>(objectTypeDecl)) {
+                  } else if (optKind == OTK_None &&
+                             isa_and_nonnull<ClassDecl>(objectTypeDecl)) {
                     outOfLineOS
                         << "    auto op = swift::"
                         << cxx_synthesis::getCxxImplNamespaceName()
@@ -1187,7 +1188,7 @@ private:
         std::string typeStr;
         llvm::raw_string_ostream typeOS(typeStr);
         owningPrinter.printTypeName(typeOS, type, emittedModule);
-        result.push_back(typeStr);
+        result.push_back(std::move(typeStr));
       }
     }
     return result;
@@ -1220,13 +1221,8 @@ private:
     if (!canPrintInheritedFunctionName(funcDecl, cxxName))
       return false;
     auto paramTypes = getCxxParamTypes(funcDecl);
-    auto [overloadIt, inserted] = overloads.try_emplace(
-        cxxName,
-        llvm::SmallVector<CxxDeclEmissionScope::EmittedFunctionOverload, 2>(
-            {{funcDecl, paramTypes}}));
-    if (inserted)
-      return true;
-    for (const auto &overload : overloadIt->second) {
+    auto &overloadList = overloads[cxxName];
+    for (const auto &overload : overloadList) {
       if (overload.cxxParamTypes == paramTypes) {
         owningPrinter.getCxxDeclEmissionScope()
             .additionalUnrepresentableDeclarations.insert(
@@ -1236,7 +1232,7 @@ private:
         return false;
       }
     }
-    overloadIt->second.push_back({funcDecl, paramTypes});
+    overloadList.push_back({funcDecl, std::move(paramTypes)});
     return true;
   }
 
@@ -3225,6 +3221,11 @@ bool DeclAndTypePrinter::shouldInclude(const ValueDecl *VD,
       return false;
     if (!isEnumExposableToCxx(VD, *this))
       return false;
+    // A stub only fills the vtable slot of an initializer the class does not
+    // inherit; calling it traps.
+    if (auto *ctor = dyn_cast<ConstructorDecl>(VD))
+      if (ctor->hasStubImplementation())
+        return false;
     // Nested types are only printed as part of their enclosing type.
     if (isa<NominalTypeDecl>(VD) && !VD->hasClangNode())
       if (auto *parent = VD->getDeclContext()->getSelfNominalTypeDecl())

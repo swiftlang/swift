@@ -1,7 +1,6 @@
 // RUN: %target-run-simple-swift(-enable-experimental-feature SubscriptParametersWithOwnership) | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil -sil-verify-all -enable-experimental-feature SubscriptParametersWithOwnership %s -o /dev/null
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_SubscriptParametersWithOwnership
 
 // Ownership specifiers on subscript parameters, at runtime.
 //

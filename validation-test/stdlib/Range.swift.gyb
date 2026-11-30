@@ -565,8 +565,8 @@ ${TestSuite}.test("overlaps(${OtherSelf})/semantics")
   expectEqual(!rhs.isEmpty, rhs.overlaps(rhs))
 }
 
-// ClosedRange.contains(_: Range) is only available for stridable bounds
-%      if Self == 'Range' or (Self == 'ClosedRange' and OtherSelf == 'ClosedRange') or 'Stridable' in Bound:
+// ClosedRange.contains(_: Range) is only available for strideable bounds
+%      if Self == 'Range' or (Self == 'ClosedRange' and OtherSelf == 'ClosedRange') or 'Strideable' in Bound:
 ${TestSuite}.test("contains(${OtherSelf})/semantics")
   .forEach(in: containsRangeTests) {
   (test) in

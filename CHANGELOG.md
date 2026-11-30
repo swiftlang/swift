@@ -5,6 +5,23 @@
 
 ## Swift (next)
 
+* [#94769]:
+
+  Unused values now always correctly evaluate their side-effects. Previously
+  the compiler could skip evaluating side-effects on an unused value if it
+  were mutable such as:
+
+  ```swift
+  var x: Int?
+  x!
+  ```
+
+  Previously `x!` would not have been evaluated here, now it crashes at runtime.
+  An equivalent `let` declaration was always evaluated. Explicitly discarding
+  with `_ = x!` was also always evaluated.
+
+## Swift 6.5
+
 * [SE-0564][]:
   A new form of `withContinuation` that accepts an `async` body and passes two halves of a
   continuation: the `Continuation` that resumes it, and a new
@@ -34,10 +51,23 @@
   )
   ```
 
-  Priority escalation handlers, including the handler of
-  `withTaskPriorityEscalationHandler`, are now called once with the task's
-  current priority as both arguments when they are installed. Thus, an
-  escalation that happens before the handler is installed is not missed.
+* [SE-0462][], [SE-0564][]:
+  Swift 6.5 changes the behavior of task priority escalation handlers: a
+  handler is now called once with the task's current priority as soon as it is
+  installed, so an escalation that happens between reading
+  `Task.currentPriority` and installing the handler is no longer lost:
+
+  ```swift
+  let priority = Task.currentPriority
+  let job = queue.enqueue(request, priority: priority)
+  return try await withTaskPriorityEscalationHandler {
+    try await job.value
+  } onPriorityEscalated: { _, newPriority in
+    // Also called on install; only react to an actual escalation.
+    guard newPriority > priority else { return }
+    queue.escalate(job, to: newPriority)
+  }
+  ```
 
 * [#88082][]:
 
@@ -11434,4 +11464,5 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [#71075]: <https://github.com/apple/swift/pull/71075>
 [#78389]: <https://github.com/swiftlang/swift/pull/78389>
 [#88082]: <https://github.com/swiftlang/swift/pull/88082>
+[#94769]: <https://github.com/swiftlang/swift/pull/94769>
 [swift-syntax]: https://github.com/apple/swift-syntax

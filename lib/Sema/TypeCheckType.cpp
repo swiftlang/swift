@@ -2662,8 +2662,7 @@ TypeResolver::resolveQualifiedIdentTypeRepr(Type parentTy,
   // e.g. `func foo(_: (some P).S)`, is sugar for a generic parameter and is
   // well-formed.
   auto *baseRepr = repr->getBase()->getWithoutParens();
-  if ((isa<OpaqueReturnTypeRepr>(baseRepr) ||
-       isa<NamedOpaqueReturnTypeRepr>(baseRepr)) &&
+  if (isa<OpaqueReturnTypeRepr>(baseRepr) &&
       parentTy->is<OpaqueTypeArchetypeType>()) {
     if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
       diagnose(repr->getNameLoc(), diag::opaque_type_member_type,
@@ -2981,16 +2980,6 @@ bool swift::diagnoseMissingOwnership(ParamSpecifier ownership,
   auto loc = repr->getLoc();
   repr->setInvalid();
 
-  // Without SubscriptParametersWithOwnership there is no ownership specifier
-  // to suggest for a subscript parameter, so say that the type simply cannot
-  // be used here.
-  if (options.hasBase(TypeResolverContext::SubscriptDecl) &&
-      !resolution.getASTContext().LangOpts.hasFeature(
-          Feature::SubscriptParametersWithOwnership)) {
-    diags.diagnose(loc, diag::noncopyable_parameter_subscript_unsupported);
-    return true;
-  }
-
   diags.diagnose(loc, diag::noncopyable_parameter_requires_ownership, ty);
 
   diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
@@ -3176,48 +3165,6 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
   case TypeReprKind::Existential: {
     auto *existential = cast<ExistentialTypeRepr>(repr);
     return resolveExistentialType(existential, options);
-  }
-
-  case TypeReprKind::NamedOpaqueReturn: {
-    // If the named opaque result type is in a valid position, resolution
-    // should happen in the context of an `OpaqueTypeDecl`. This decl is
-    // implicit in the source and is created in such contexts by evaluation of
-    // an `OpaqueResultTypeRequest`.
-    auto opaqueRepr = cast<NamedOpaqueReturnTypeRepr>(repr);
-    if (auto opaqueDecl = dyn_cast<OpaqueTypeDecl>(getDeclContext())) {
-      // Resolve the base type within this context.
-
-      // FIXME: Temporary hack to resolve an identifier type to one of the
-      // generic parameters of the opaque return type. This should be subsumed
-      // be proper name lookup, OF COURSE.
-      auto *unqualIdentRepr =
-          dyn_cast<UnqualifiedIdentTypeRepr>(opaqueRepr->getBase());
-      if (unqualIdentRepr && !unqualIdentRepr->hasGenericArgList()) {
-        Identifier name = unqualIdentRepr->getNameRef().getBaseIdentifier();
-        if (auto gpDecl = opaqueRepr->getGenericParams()
-                ->lookUpGenericParam(name)) {
-          auto outerGenericSignature = opaqueDecl->getNamingDecl()
-                                           ->getInnermostDeclContext()
-                                           ->getGenericSignatureOfContext();
-
-          SubstitutionMap subs;
-          if (outerGenericSignature)
-            subs = outerGenericSignature->getIdentitySubstitutionMap();
-
-          return OpaqueTypeArchetypeType::get(
-              opaqueDecl, gpDecl->getDeclaredInterfaceType(), subs);
-        }
-      }
-
-      return resolveType(opaqueRepr->getBase(), options);
-    }
-
-    // We are not inside an `OpaqueTypeDecl`, so diagnose an error.
-    if (!(options & TypeResolutionFlags::SilenceDiagnostics)) {
-      diagnose(repr->getStartLoc(), diag::unsupported_opaque_type);
-    }
-
-    return ErrorType::get(getASTContext());
   }
 
   case TypeReprKind::Placeholder: {
@@ -6007,12 +5954,8 @@ TypeResolver::resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
                                        TypeResolutionOptions options) {
   auto ownershipRepr = dyn_cast<OwnershipTypeRepr>(repr);
 
-  // Ownership is valid on function, initializer, yields, and subscript parameters,
-  // but not on enum case payloads. Subscript parameters are only allowed
-  // ownership under the SubscriptParametersWithOwnership feature.
-  bool ownershipOnSubscriptParams =
-      getASTContext().LangOpts.hasFeature(
-          Feature::SubscriptParametersWithOwnership);
+  // Ownership is valid on function, initializer, yields, and subscript
+  // parameters, but not on enum case payloads.
   bool isCoroutineInOutYield =
     (options.hasBase(TypeResolverContext::FunctionResult) || // decls
      options.is(TypeResolverContext::FunctionResult)) && // function types
@@ -6021,9 +5964,7 @@ TypeResolver::resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
      ownershipRepr->getSpecifier() == ParamSpecifier::InOut);
   
   if (!(options.is(TypeResolverContext::FunctionInput) &&
-      !options.hasBase(TypeResolverContext::EnumElementDecl) &&
-      !(options.hasBase(TypeResolverContext::SubscriptDecl) &&
-        !ownershipOnSubscriptParams)) &&
+        !options.hasBase(TypeResolverContext::EnumElementDecl)) &&
       !isCoroutineInOutYield) {
     decltype(diag::attr_only_on_parameters) diagID;
     if (options.is(TypeResolverContext::VariadicFunctionInput)) {
@@ -7489,7 +7430,6 @@ private:
     case TypeReprKind::Ownership:
     case TypeReprKind::Composition:
     case TypeReprKind::OpaqueReturn:
-    case TypeReprKind::NamedOpaqueReturn:
     case TypeReprKind::Existential:
     case TypeReprKind::UnqualifiedIdent:
     case TypeReprKind::QualifiedIdent:

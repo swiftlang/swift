@@ -312,6 +312,7 @@ struct BridgedType {
   BRIDGED_INLINE SWIFT_IMPORT_UNSAFE BridgedASTType getRawLayoutSubstitutedLikeType() const;
   BRIDGED_INLINE SWIFT_IMPORT_UNSAFE BridgedASTType getRawLayoutSubstitutedCountType() const;
   BRIDGED_INLINE bool mayHaveCustomDeinit(BridgedFunction f) const;
+  BRIDGED_INLINE bool isOrContainsRawLayout(BridgedFunction f) const;
   BRIDGED_INLINE SwiftInt getCaseIdxOfEnumType(BridgedStringRef name) const;
   static BRIDGED_INLINE SwiftInt getMaxNumFieldsToExpand();
   static BRIDGED_INLINE SwiftInt getNumBoxFields(BridgedCanType boxTy);
@@ -347,6 +348,12 @@ struct BridgedType {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
   getFunctionTypeWithCalleeConvention(
       BridgedArgumentConvention convention) const;
+  BRIDGED_INLINE BridgedOptionalExecutionSemantics
+  getFunctionExecutionSemantics() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
+  getFunctionTypeWithExecutionSemantics(
+      bool hasExecutionSemantics,
+      swift::ExecutionSemantics executionSemantics) const;
   BRIDGED_INLINE BridgedArgumentConvention getCalleeConvention() const;
 
   BRIDGED_INLINE SwiftInt getNumPackElements() const;
@@ -779,6 +786,8 @@ struct BridgedSILDebugVariable {
   BRIDGED_INLINE swift::SILDebugVariable unbridge() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDebugScope getScope() const;
   BRIDGED_INLINE bool isLet() const;
+  BRIDGED_INLINE void clearType();
+  BRIDGED_INLINE void clearDIExpr();
 };
 
 struct BridgedInstruction {
@@ -810,6 +819,7 @@ struct BridgedInstruction {
   BRIDGED_INLINE bool mayRelease() const;
   BRIDGED_INLINE bool mayHaveSideEffects() const;
   BRIDGED_INLINE bool maySuspend() const;
+  BRIDGED_INLINE bool isAllocatingStack() const;
   BRIDGED_INLINE bool shouldBeForwarding() const;
   BRIDGED_INLINE bool isIdenticalTo(BridgedInstruction inst) const;
   BRIDGED_INLINE SwiftInt getRawIndexInBlock() const;
@@ -1115,6 +1125,7 @@ struct BridgedInstruction {
 
   BRIDGED_INLINE bool DebugValue_hasVarInfo() const;
   BRIDGED_INLINE BridgedSILDebugVariable DebugValue_getVarInfo() const;
+  BRIDGED_INLINE BridgedType DebugValue_getVarType() const;
 
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedBasicBlock
   DebugValue_getDebugReconstructionBlock() const;
@@ -1466,6 +1477,8 @@ struct BridgedBuilder{
       BridgedCanType targetFormalType, bool isCopy) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedOwnershipConversion(
         BridgedValue op, BridgedValue::Ownership ownership) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedOwnership(
+        BridgedValue op, BridgedValue::Ownership forwardingOwnership) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createLoad(BridgedValue op, SwiftInt ownership) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createLoadBorrow(BridgedValue op) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createBeginDeallocRef(BridgedValue reference,

@@ -6779,14 +6779,21 @@ bool ConstraintSystem::repairFailures(
       return true;
     }
 
-    if (hasAnyRestriction())
-      return false;
-
     if (isExpr<ArrayExpr>(anchor) || isExpr<DictionaryExpr>(anchor)) {
       // If we could record a generic arguments mismatch instead of this fix,
       // don't record a ContextualMismatch here.
       if (hasConversionOrRestriction(ConversionRestrictionKind::DeepEquality))
         break;
+
+      // If there are restrictions, let's add an element mismatch fix as an
+      // alternative to them. It would only be selected if none of the
+      // restrictions apply e.g. `let _: [Int?] = ["a"]`.
+      if (hasAnyRestriction()) {
+        conversionsOrFixes.push_back(
+            CollectionElementContextualMismatch::create(
+                *this, lhs, rhs, getConstraintLocator(locator)));
+        break;
+      }
 
       // We already have a fix for trying to initialize/assign an array literal
       // to a dictionary type. In this case elements mismatch only add extra
@@ -6818,6 +6825,9 @@ bool ConstraintSystem::repairFailures(
           *this, lhs, rhs, getConstraintLocator(locator)));
       break;
     }
+
+    if (hasAnyRestriction())
+      return false;
 
     // Drop the `tuple element` locator element so that all tuple element
     // mismatches within the same tuple type can be coalesced later.
@@ -6968,6 +6978,9 @@ bool ConstraintSystem::repairFailures(
   }
 
   case ConstraintLocator::ImplicitlyUnwrappedDisjunctionChoice: {
+    if (lhs->is<HoleType>() || rhs->is<HoleType>())
+      return true;
+
     // If this is an attempt to use readonly IUO as a destination
     // of an assignment e.g.
     //
@@ -8375,13 +8388,10 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
         // UnsafeMutablePointer can be converted from an inout reference to a
         // scalar or array.
         if (auto inoutType1 = dyn_cast<InOutType>(desugar1)) {
-          // With SubscriptParametersWithOwnership, a subscript index declared
-          // `inout` takes the exclusive access itself, and these implicit
-          // pointer conversions do not apply in that position.
-          bool inoutSubscriptArg =
-              getASTContext().LangOpts.hasFeature(
-                  Feature::SubscriptParametersWithOwnership) &&
-              isArgumentOfSubscript(locator);
+          // A subscript index declared `inout` takes the exclusive access
+          // itself, and these implicit pointer conversions do not apply in
+          // that position.
+          bool inoutSubscriptArg = isArgumentOfSubscript(locator);
           if (!isAutoClosureArgument && !inoutSubscriptArg) {
             auto inoutBaseType = getFixedTypeRecursive(
                 inoutType1->getInOutObjectType(), /*wantRValue=*/true);
@@ -17247,7 +17257,6 @@ ConstraintSystem::simplifyConstraint(const Constraint &constraint) {
   case ConstraintKind::SyntacticElement:
     return simplifySyntacticElementConstraint(
         constraint.getSyntacticElement(), constraint.getElementContext(),
-        constraint.isDiscardedElement(),
         /*flags=*/std::nullopt, constraint.getLocator());
 
   case ConstraintKind::BindTupleOfFunctionParams:
