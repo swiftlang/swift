@@ -3,7 +3,7 @@
 > [!NOTE]
 > This is in reverse chronological order, so newer entries are added to the top.
 
-## Swift (next)
+## Swift 6.5
 
 * [SE-0558][]:
   Introduced bulk update operations for `MutableSpan` and `MutableRawSpan`.
