@@ -3300,7 +3300,6 @@ IRGenFunction::emitAsyncResumeProjectContext(llvm::Value *calleeContext) {
   auto  callerContext = popAsyncContext(calleeContext);
 
   // TODO: remove this once all platforms support lowering the intrinsic.
-  // At the time of this writing only arm64 supports it.
   if (IGM.TargetInfo.canUseSwiftAsyncContextAddrIntrinsic()) {
     llvm::Value *storedCallerContext = callerContext;
     auto contextLocationInExtendedFrame =
