@@ -14,8 +14,10 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Option/Options.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "gtest/gtest.h"
 
@@ -236,8 +238,11 @@ TEST(DriverToolArgs, InitializesEnvironmentWhenRemainingFrontendArgsEmpty) {
 
   EXPECT_EQ(Invocation.getFrontendOptions().ModuleName,
             "swift_synthesize_interface");
+  // The resource directory is derived with native path separators.
+  llvm::SmallString<128> ExpectedResourcePath("/toolchain/usr");
+  llvm::sys::path::append(ExpectedResourcePath, "lib", "swift");
   EXPECT_EQ(Invocation.getSearchPathOptions().RuntimeResourcePath,
-            "/toolchain/usr/lib/swift");
+            std::string(ExpectedResourcePath));
   EXPECT_FALSE(
       Invocation.getSearchPathOptions().getRuntimeLibraryImportPaths().empty());
   EXPECT_FALSE(
