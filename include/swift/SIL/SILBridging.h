@@ -1909,6 +1909,9 @@ using SwiftNativeFunctionTestThunk =
 void registerTestThunk(SwiftNativeFunctionTestThunk);
 void registerTest(BridgedStringRef, void *_Nonnull nativeSwiftContext);
 
+/// Returns the value of the `-mutation-test` option. Used by the mutation-tester utility.
+SwiftInt getMutationTestValue();
+
 SWIFT_END_NULLABILITY_ANNOTATIONS
 
 #ifndef PURE_BRIDGING_MODE
