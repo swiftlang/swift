@@ -61,9 +61,9 @@ func testNoEscapeConversionThroughThunk(_ f: @escaping (Big) -> Void, _ big: Big
 }
 
 // CHECK-LABEL: sil hidden [ossa] @$s15once_attr_thunk37testGenericCalledExactlyOnceParameteryyyAA3BigVXEn_ADtF : $@convention(thin) (@owned @noescape @once @callee_owned (Big) -> (), Big) -> () {
-// CHECK: [[F_PROJ:%.*]] = project_box {{.*}} : ${ let @noescape @once @callee_owned (Big) -> () }, 0
-// CHECK: [[F_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[F_PROJ]] : $*@noescape @once @callee_owned (Big) -> ()
-// CHECK: [[F_VALUE:%.*]] = load [copy] [[F_ADDR]] : $*@noescape @once @callee_owned (Big) -> ()
+// CHECK: [[F:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] {{%.*}} : $@noescape @once @callee_owned (Big) -> ()
+// CHECK: [[F_BORROW:%.*]] = begin_borrow [[F]] : $@noescape @once @callee_owned (Big) -> ()
+// CHECK: [[F_VALUE:%.*]] = copy_value [[F_BORROW]] : $@noescape @once @callee_owned (Big) -> ()
 // CHECK: [[THUNK:%.*]] = function_ref @$s15once_attr_thunk3BigVIOxy_ACIeOxn_TR
 // CHECK: partial_apply [called_once] [[THUNK]]([[F_VALUE]]) : $@convention(thin) (@in_guaranteed Big, @owned @noescape @once @callee_owned (Big) -> ()) -> ()
 // CHECK: function_ref @$s15once_attr_thunk30acceptGenericCalledExactlyOnceyyyxXEn_xtlF

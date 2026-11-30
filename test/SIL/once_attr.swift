@@ -41,7 +41,7 @@ func testDoubleCall(_ f: @once () -> Void) { // expected-error {{'f' consumed mo
 
 func testCalledInLoop(_ f: @once () -> Void) { // expected-error {{'f' consumed in a loop}}
   for _ in 0..<10 {
-    f() // expected-note {{consumed here}}
+    f() // expected-note {{consumed in loop here}}
   }
 }
 

@@ -3,10 +3,15 @@
 // REQUIRES: swift_feature_OnceFunctions
 
 // Exactly-once parameters are `@owned` and `@callee_owned`, just like
-// at-most-once parameters, and calling one consumes it.
+// at-most-once parameters, and calling one consumes it. A non-escaping
+// parameter is bound as a value, not a box, so it's never stored to memory.
 // CHECK-LABEL: sil hidden [ossa] @$s9once_attr19testCallExactlyOnceyyyyXEnF : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> () {
 // CHECK: bb0([[F:%.*]] : @owned $@noescape @once @callee_owned () -> ()):
-// CHECK:   [[VALUE:%.*]] = load [copy] {{%.*}} : $*@noescape @once @callee_owned () -> ()
+// CHECK-NOT: alloc_box
+// CHECK:   [[MOVE:%.*]] = move_value [lexical] [[F]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[MOVE]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[BORROW:%.*]] = begin_borrow [[MARK]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[VALUE:%.*]] = copy_value [[BORROW]] : $@noescape @once @callee_owned () -> ()
 // CHECK:   apply [[VALUE]]() : $@noescape @once @callee_owned () -> ()
 // CHECK: } // end sil function '$s9once_attr19testCallExactlyOnceyyyyXEnF'
 func testCallExactlyOnce(_ f: @once () -> Void) {

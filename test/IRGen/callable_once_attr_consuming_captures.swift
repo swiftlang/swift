@@ -15,10 +15,10 @@ public func dontCallAtMostOnce(_ f: @callable(once) () -> ()) { /* never called 
 public func callAtMostOnceEscaping(_ f: @escaping @callable(once) () -> ()) { f() }
 public func dontCallAtMostOnceEscaping(_ f: @escaping @callable(once) () -> ()) { /* never called */ }
 
+// A non-escaping parameter isn't stored to memory, so its context is released
+// directly.
 // CHECK-LABEL: define{{.*}} swiftcc void @"$s4test18dontCallAtMostOnceyyyyXEnF"(ptr %0, ptr %1)
-// CHECK: [[CTX_ADDR:%.*]] = getelementptr inbounds{{.*}} %swift.function, ptr %f, i32 0, i32 1
-// CHECK: [[CTX:%.*]] = load ptr, ptr [[CTX_ADDR]]
-// CHECK: call void @swift_release(ptr [[CTX]])
+// CHECK: call void @swift_release(ptr %1)
 
 // CHECK-LABEL: define{{.*}} swiftcc void @"$s4test26dontCallAtMostOnceEscapingyyyyXOonF"(ptr %0, ptr %1)
 // CHECK: [[CTX_ADDR:%.*]] = getelementptr inbounds{{.*}} %swift.function, ptr %f, i32 0, i32 1

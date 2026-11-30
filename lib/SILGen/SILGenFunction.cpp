@@ -900,6 +900,14 @@ void SILGenFunction::emitCaptures(SILLocation loc,
         break;
       }
 
+      // A consumed capture that's bound as a value is captured as a copy, which
+      // the move checker turns into a move of the value, or diagnoses as
+      // consuming it again.
+      if (!val->getType().isAddress()) {
+        captureCopyOfLet(val);
+        break;
+      }
+
       // Otherwise, the value is in local storage. Sema doesn't let the closure
       // consume a value that the function only captured immutably.
       ASSERT(val->getType().isAddress() && !isImmutableCapture(val) &&
