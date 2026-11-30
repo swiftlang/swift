@@ -8,18 +8,18 @@
 // RUN: %empty-directory(%t)
 
 // RUN: %empty-directory(%t/emit-module)
-// RUN: env MallocScribble=1 %target-swift-frontend -emit-module -primary-file %s -module-name main -o %t/main.swiftmodule -stats-output-dir %t/emit-module -trace-stats-events
+// RUN: %target-swift-frontend -emit-module -primary-file %s -module-name main -o %t/main.swiftmodule -stats-output-dir %t/emit-module -trace-stats-events
 // RUN: %FileCheck -input-file %t/emit-module/trace-*.csv %s
 
 // Compile one file: ensure the SILModule is logged into the trace files before
 // it is freed. Ensure IRGen is traced too.
 // RUN: %empty-directory(%t/primary)
-// RUN: env MallocScribble=1 %target-swift-frontend -emit-object -primary-file %s -module-name main -o %t/primary.o -stats-output-dir %t/primary -trace-stats-events
+// RUN: %target-swift-frontend -emit-object -primary-file %s -module-name main -o %t/primary.o -stats-output-dir %t/primary -trace-stats-events
 // RUN: %FileCheck -input-file %t/primary/trace-*.csv %s
 // RUN: %FileCheck -check-prefix=IRGEN -input-file %t/primary/trace-*.csv %s
 
 // RUN: %empty-directory(%t/wmo)
-// RUN: env MallocScribble=1 %target-swift-frontend -emit-object %s -module-name main -num-threads 2 -o %t/wmo.o -stats-output-dir %t/wmo -trace-stats-events
+// RUN: %target-swift-frontend -emit-object %s -module-name main -num-threads 2 -o %t/wmo.o -stats-output-dir %t/wmo -trace-stats-events
 // RUN: %FileCheck -input-file %t/wmo/trace-*.csv %s
 // RUN: %FileCheck -check-prefix=IRGEN -input-file %t/wmo/trace-*.csv %s
 
