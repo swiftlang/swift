@@ -41,6 +41,23 @@ def parse_args():
         "--sccache", action="store_true",
         help="Build with sccache to speed up the toolchain build")
     parser.add_argument(
+        "--enable-caching", action="store_true",
+        help="Enable compilation caching using clang-cache and swift "
+             "cache-compile-job (incompatible with --sccache). Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-cas-path", metavar="PATH",
+        help="The path to the CAS directory for caching builds. Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-depscan-socket", metavar="PATH",
+        help="The socket path for the clang-cache depscan daemon. Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-plugin-path", metavar="PATH",
+        help="The path to the CAS plugin for caching builds. Passed "
+             "through to build-script.")
+    parser.add_argument(
         "--preset-file", action="append", default=[], metavar="FILE",
         help="Load build-script presets from the specified file. May be "
              "passed multiple times.")
@@ -115,6 +132,13 @@ def main():
         cmd.append("--preset-file={}".format(preset_file))
     if args.sccache:
         cmd.append("--sccache")
+    if args.enable_caching:
+        cmd.append("--enable-caching")
+    for flag in ("caching_cas_path", "caching_depscan_socket",
+                 "caching_plugin_path"):
+        value = getattr(args, flag)
+        if value is not None:
+            cmd.append("--{}={}".format(flag.replace("_", "-"), value))
     cmd += [
         "--preset={}".format(preset),
         "install_destdir={}".format(install_dir),
