@@ -286,7 +286,8 @@ ExpandResolvedSymbolicReferences::operator()(SymbolicReferenceKind kind,
 
 namespace {
   struct TypeMetadataSection {
-    const TypeMetadataRecord *Begin, *End;
+    const TypeMetadataRecord *__ptrauth_swift_type_metadata_section Begin;
+    const TypeMetadataRecord *__ptrauth_swift_type_metadata_section End;
     const TypeMetadataRecord *begin() const {
       return Begin;
     }
@@ -1076,7 +1077,8 @@ void swift::_swift_registerConcurrencyRuntime(
 #pragma mark Protocol descriptor cache
 namespace {
   struct ProtocolSection {
-    const ProtocolRecord *Begin, *End;
+    const ProtocolRecord *__ptrauth_swift_protocol_section Begin;
+    const ProtocolRecord *__ptrauth_swift_protocol_section End;
 
     const ProtocolRecord *begin() const {
       return Begin;

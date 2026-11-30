@@ -1873,6 +1873,12 @@ namespace SpecialPointerAuthDiscriminators {
   /// Functions accessible at runtime (i.e. distributed method accessors).
   const uint16_t AccessibleFunctionRecord = 0x438c; // = 17292
 
+  /// The bounds of a metadata record section the runtime scans: protocol
+  /// conformances, type metadata records, and protocol records.
+  const uint16_t ConformanceSection = 0xc467;  // = 50279
+  const uint16_t TypeMetadataSection = 0xe1f3; // = 57843
+  const uint16_t ProtocolSection = 0x5fb6;     // = 24502
+
   /// C type GetExtraInhabitantTag function descriminator
   const uint16_t GetExtraInhabitantTagFunction = 0x392e; // = 14638
 
