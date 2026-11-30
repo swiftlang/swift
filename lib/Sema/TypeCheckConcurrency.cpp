@@ -8904,6 +8904,39 @@ bool swift::isAccessibleAcrossActors(
       value, isolation, fromDC, options, actorInstance);
 }
 
+bool swift::isAsyncWitnessUsableAcrossActors(ValueDecl *requirement,
+                                             ValueDecl *witness) {
+  if (!witness->isAsync())
+    return false;
+
+  auto *dc = witness->getInnermostDeclContext();
+  auto isSendable = [&](Type type) {
+    return dc->mapTypeIntoEnvironment(type)->isSendableType();
+  };
+
+  if (auto *witnessParams = witness->getParameterList()) {
+    auto *requirementParams = requirement->getParameterList();
+    if (!requirementParams ||
+        requirementParams->size() != witnessParams->size())
+      return false;
+
+    for (unsigned i : indices(*witnessParams)) {
+      if (!requirementParams->get(i)->isSending() &&
+          !isSendable(witnessParams->get(i)->getInterfaceType()))
+        return false;
+    }
+  }
+
+  if (auto *func = dyn_cast<FuncDecl>(witness))
+    return func->hasSendingResult() ||
+           isSendable(func->getResultInterfaceType());
+  if (auto *subscript = dyn_cast<SubscriptDecl>(witness))
+    return isSendable(subscript->getElementInterfaceType());
+  if (auto *var = dyn_cast<VarDecl>(witness))
+    return isSendable(var->getValueInterfaceType());
+  return true;
+}
+
 ActorReferenceResult ActorReferenceResult::forSameConcurrencyDomain(
     ActorIsolation isolation, Options options) {
   return ActorReferenceResult{SameConcurrencyDomain, options, isolation};
@@ -9550,6 +9583,13 @@ ActorIsolation swift::inferConformanceIsolation(
     if (!witnessIsolation.isActorIsolated() ||
         isAccessibleAcrossActors(witness, witnessIsolation, dc) ||
         equivalentIsolationContexts(witnessIsolation, requirementIsolation))
+      continue;
+
+    // Nor does it if the witness is 'async', since an isolated 'async'
+    // function hops to its actor in preamble, so every call through the
+    // conformance already runs on the witness's actor, as long as the values
+    // passed in and out of it can cross.
+    if (isAsyncWitnessUsableAcrossActors(valueReq, witness))
       continue;
 
     anyIsolatedWitness = true;
