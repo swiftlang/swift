@@ -106,32 +106,71 @@ private func optimize(load: LoadInst, _ context: FunctionPassContext) -> Bool {
 
   // If the loaded address is a projection of a borrowed reference, the borrow scope of that reference
   // must enclose the whole lifetime of the new `load_borrow`.
-  if let baseReference = load.address.accessBase.reference,
-     let baseBorrow = BeginBorrowValue(baseReference.lookThroughForwardingInstructions)
-  {
-    // The `end_borrow`s of `baseBorrow` are not considered to be writes here, because that borrow scope is
-    // extended beyond the load's liverange below. If it cannot be extended, this function bails out.
-    if mayWriteOrEndAccess(toAddressOf: load, within: collectedUses, ignoreEndBorrowsOf: baseBorrow, context) {
-      return false
-    }
+  let baseBorrow = load.address.beginBorrowOfAddress
 
-    var liverange = InstructionRange(begin: load, context)
-    defer { liverange.deinitialize() }
-    liverange.insert(contentsOf: collectedUses.destroys.lazy.map { $0.next! })
-    collectedUses.insertNonDestroyingEnds(into: &liverange)
+  // The liverange of the loaded value, including the liveranges of all forwarded values.
+  //
+  //   %1 = load [copy] %addr      -+ liverangeOfLoadedValue  -+ loadBorrowLiverange
+  //   cond_br %c, bb2, bb3         |                          | (= sub-range of liverangeOfLoadedValue)
+  // bb2:                           |                          |
+  //   use(%1)                      |                          |
+  //   destroy_value %1             |                         -+
+  //   br bb4                       |
+  // bb3: // = exit block           |                         -+ memoryOverwrittenBlocks
+  //   store %x to %addr            |                          |
+  //   destroy_value %1            -+                          |
+  //   br bb4                                                 -+
+  //
+  var liverangeOfLoadedValue = InstructionRange(begin: load, ends: collectedUses.ends, context)
+  defer { liverangeOfLoadedValue.deinitialize() }
 
-    guard extendBorrowScope(of: baseBorrow.value, toOverlap: liverange, context) else {
-      return false
-    }
-    load.replaceWithLoadBorrow(collectedUses: collectedUses, enclosingBorrow: baseBorrow.value)
-  } else {
-    // The address is not derived from a borrowed reference.
-    if mayWriteOrEndAccess(toAddressOf: load, within: collectedUses, context) {
-      return false
-    }
-    load.replaceWithLoadBorrow(collectedUses: collectedUses)
+  // All blocks within `liverangeOfLoadedValue` where the loaded memory may have been overwritten
+  // (or its access scope has ended). Those are blocks which contain such a write and all blocks which
+  // are reachable from them (within `liverangeOfLoadedValue`).
+  // The `load_borrow`'s liverange (`loadBorrowLiverange`) ends before entering `memoryOverwrittenBlocks`.
+  // At those exit blocks the original liverange is continued with a `copy_value` of the `load_borrow`.
+  //
+  var memoryOverwrittenBlocks = BasicBlockWorklist(context)
+  defer { memoryOverwrittenBlocks.deinitialize() }
+
+  collectInitialMemoryWriteBlocks(of: load,
+                                  within: liverangeOfLoadedValue,
+                                  into: &memoryOverwrittenBlocks,
+                                  baseBorrow: baseBorrow,
+                                  context)
+
+  memoryOverwrittenBlocks.propagateDown(toEndOf: liverangeOfLoadedValue)
+
+  // The ends of the `load_borrow`'s liverange: the ends of `liverangeOfLoadedValue` which are not in
+  // `memoryOverwrittenBlocks`.
+  // It's not sufficient that an end is outside of `memoryOverwrittenBlocks`: it also has to be an end of
+  // `liverangeOfLoadedValue`. For example, the `destroy_value` of a decomposed aggregate field is not an
+  // end of the liverange if the other fields are destroyed later.
+  let loadBorrowEnds = collectedUses.ends.atEndOf(liverangeOfLoadedValue).outsideOf(memoryOverwrittenBlocks)
+
+  // If there are no such ends - e.g. if the memory is overwritten in the load's own block - there is
+  // nothing left for a `load_borrow`. Note that this check must use exactly the same filters as
+  // `loadBorrowLiverange`. Otherwise we could end up with a liverange without any ends, which would create
+  // a `load_borrow` without `end_borrow`s and `undef` operands in `splitLiverange`.
+  if loadBorrowEnds.isEmpty {
+    return false
   }
 
+  var loadBorrowLiverange = InstructionRange(begin: load, ends: loadBorrowEnds, context)
+  defer { loadBorrowLiverange.deinitialize() }
+
+  guard canSplitLiverange(of: load, collectedUses: collectedUses, atExitsOf: loadBorrowLiverange, context) else {
+    return false
+  }
+
+  if let baseBorrow {
+    guard extendBorrowScope(of: baseBorrow.value, toOverlap: loadBorrowLiverange, context) else {
+      return false
+    }
+  }
+
+  load.replaceWithLoadBorrow(within: loadBorrowLiverange, collectedUses: collectedUses,
+                             enclosingBorrow: baseBorrow?.value)
   return true
 }
 
@@ -144,11 +183,10 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
 
   var liverange = InstructionRange(begin: copy, context)
   defer { liverange.deinitialize() }
-  liverange.insert(contentsOf: collectedUses.destroys)
   // The lifetime of the copy can also end without a `destroy_value`, e.g. in a `destructure_struct` with only
   // trivial results. Such forwarding instructions become uses of the source value, so the source's lifetime
-  // or borrow scope must cover them, too.
-  collectedUses.insertNonDestroyingEnds(into: &liverange)
+  // or borrow scope must cover them, too. Those are included in `ends`.
+  liverange.insert(contentsOf: collectedUses.ends)
 
   if copy.fromValue.ownership == .owned {
     if !liverange.isFullyContainedIn(scopeOf: copy.fromValue, context) {
@@ -194,27 +232,15 @@ private struct Uses {
   private(set) var forwardingUses: Stack<Operand>
 
   // All destroys of the load/copy_value and its forwarded values.
-  private(set) var destroys: Stack<Instruction>
-
-  // Exit blocks of the load/copy_value's liverange which don't have a destroy.
+  // Also, first instructions of exit blocks of the load/copy_value's liverange which don't have a destroy.
   // Those are successor blocks of terminators, like `switch_enum`, which do _not_ forward the value.
   // E.g. the none-case of a switch_enum of an Optional.
-  // Note: we cannot just store the first instruction of a basic block, because that might get deleted
-  //       before we use the results of `nonDestroyingLiverangeExitBlocks`.
-  private(set) var nonDestroyingLiverangeExitBlocks: Stack<BasicBlock>
-
-  // Forwarding instructions which end the lifetime without a destroy, e.g. an `unchecked_enum_data`
-  // which extracts a trivial payload out of a non-trivial enum.
-  // Note: we cannot just store the next instruction after the forwarding instruction (which we eventually
-  //       need) because that might get deleted before we use the results of `nonDestroyingForwardingEnds`.
-  private(set) var nonDestroyingForwardingEnds: Stack<ForwardingInstruction>
+  private(set) var ends: IterableInstructionSet
 
   init(_ context: FunctionPassContext) {
     self.context = context
     self.forwardingUses = Stack(context)
-    self.destroys = Stack(context)
-    self.nonDestroyingLiverangeExitBlocks = Stack(context)
-    self.nonDestroyingForwardingEnds = Stack(context)
+    self.ends = IterableInstructionSet(context)
   }
 
   mutating func collectUses(of initialValue: SingleValueInstruction) -> Bool {
@@ -229,7 +255,8 @@ private struct Uses {
       for use in value.uses.endingLifetime {
         switch use.instruction {
         case let destroy as DestroyValueInst:
-          destroys.append(destroy)
+          ends.insert(destroy)
+          forwardingUses.append(use)
 
         case let forwardingInst as ForwardingInstruction where forwardingInst.canChangeToGuaranteedOwnership:
           forwardingUses.append(use)
@@ -238,7 +265,7 @@ private struct Uses {
 
         case let store as StoreInst:
           assert(use == store.sourceOperand)
-          guard canConvertToStoreBorrow(store: store, destroys: &destroys, context) else {
+          guard canConvertToStoreBorrow(store: store, ends: &ends, context) else {
             return false
           }
           forwardingUses.append(use)
@@ -250,16 +277,62 @@ private struct Uses {
     return true
   }
 
-  func changeOwnedToGuaranteed(outerScope: Value) {
-    for forwardingUse in forwardingUses {
+  /// Returns true if owned values which are forwarded from the load/copy_value inside `liverange` are not
+  /// used beyond the exits of `liverange`.
+  /// This covers the part of the forward-extended lifetime which is _not_ visited by
+  /// `interiorUsesDontOverlapExits`: the lifetimes after consuming forwarding instructions.
+  ///
+  /// All forwarding instructions inside the liverange are converted to guaranteed ownership, i.e. their
+  /// results are only valid within the liverange. Only the load/copy_value itself is re-created at the
+  /// liverange exits (by `splitLiverange`), but not the values forwarded from it:
+  /// ```
+  ///   %1 = load [copy] %addr
+  ///   %2 = unchecked_ref_cast %1 to $Derived   // becomes guaranteed
+  ///   cond_br %c, bb1, bb2
+  /// bb1: // exit block
+  ///   store %x to [assign] %addr
+  ///   use(%2)                                  // -> overlaps the exit
+  ///   destroy_value %2
+  /// ```
+  /// The same applies to a `store` to a stack location, which is converted to a `store_borrow`:
+  /// the stack location must not be used beyond the liverange.
+  func forwardedValuesDontOverlapExits(of liverange: InstructionRange) -> Bool {
+    for forwardingUse in forwardingUses where liverange.contains(forwardingUse.instruction) {
+      switch forwardingUse.instruction {
+      case let forwardingInst as ForwardingInstruction:
+        for result in forwardingInst.forwardedResults where result.ownership == .owned {
+          guard result.users.allSatisfy({liverange.inclusiveRangeContains($0)}) else {
+            return false
+          }
+        }
+      case let store as StoreInst:
+        // The stack location must not be used beyond the liverange, because the `store` is converted
+        // to a `store_borrow` whose scope ends at the liverange's ends.
+        let allocStack = store.destination as! AllocStackInst
+        var walker = StackUsesWithinLiverangeWalker(liverange: liverange)
+        if walker.walkDownUses(ofAddress: allocStack, path: UnusedWalkingPath()) == .abortWalk {
+          return false
+        }
+      case is DestroyValueInst:
+        break
+      default:
+        fatalError("unknown forwarding instruction")
+      }
+    }
+    return true
+  }
+
+  func changeOwnedToGuaranteed(outerScope: Value, within liverange: InstructionRange) {
+    for forwardingUse in forwardingUses where liverange.inclusiveRangeContains(forwardingUse.instruction) {
       switch forwardingUse.instruction {
       case let store as StoreInst:
         changeStoreToStoreBorrow(store: store, outerScope: outerScope)
+      case let destroy as DestroyValueInst:
+        context.erase(instruction: destroy)
       default:
         forwardingUse.changeOwnership(from: .owned, to: .guaranteed, context)
       }
     }
-    context.erase(instructions: destroys)
   }
 
   private func changeStoreToStoreBorrow(store: StoreInst, outerScope: Value) {
@@ -283,6 +356,7 @@ private struct Uses {
         } else {
           Builder(before: destroy, context).createEndBorrow(of: storeBorrow)
         }
+        context.erase(instruction: destroy)
       case let debugValue as DebugValueInst:
         if debugValue.parentBlock != storeBorrow.parentBlock || !storeBorrow.strictlyDominatesInBlock(debugValue) {
           debugValue.move(before: storeBorrow.next!, context)
@@ -301,35 +375,26 @@ private struct Uses {
       // A terminator instruction can implicitly end the lifetime of its operand in a success block,
       // e.g. a `switch_enum` with a non-payload case block. Such success blocks need an `end_borrow`, though.
       for succ in termInst.successors where !succ.arguments.contains(where: {$0.ownership == .owned}) {
-        nonDestroyingLiverangeExitBlocks.append(succ)
+        ends.insert(succ.instructions.first!)
       }
     } else if !forwardingInst.forwardedResults.contains(where: { $0.ownership == .owned }) {
       // The forwarding instruction has no owned result, which means it ends the lifetime of its owned operand.
       // This can happen with an `unchecked_enum_data` which extracts a trivial payload out of a
       // non-trivial enum.
-      nonDestroyingForwardingEnds.append(forwardingInst)
+      ends.insert(forwardingInst.next!)
     }
-  }
-
-  /// Inserts the ends of the liverange which are not destroys: the instructions following forwarding
-  /// instructions which end the lifetime, and the first instructions of non-destroying exit blocks.
-  func insertNonDestroyingEnds(into range: inout InstructionRange) {
-    range.insert(contentsOf: nonDestroyingForwardingEnds.lazy.map { $0.next! })
-    range.insert(contentsOf: nonDestroyingLiverangeExitBlocks.lazy.map { $0.instructions.first! })
   }
 
   mutating func deinitialize() {
     forwardingUses.deinitialize()
-    destroys.deinitialize()
-    nonDestroyingLiverangeExitBlocks.deinitialize()
-    nonDestroyingForwardingEnds.deinitialize()
+    ends.deinitialize()
   }
 }
 
 /// Checks if the `store` stores to an `alloc_stack` and that no other instructions (beside `destroy_addr`)
 /// modify the stack location.
 private func canConvertToStoreBorrow(store: StoreInst,
-                                     destroys: inout Stack<Instruction>,
+                                     ends: inout IterableInstructionSet,
                                      _ context: FunctionPassContext) -> Bool
 {
   guard store.storeOwnership == .initialize,
@@ -348,7 +413,7 @@ private func canConvertToStoreBorrow(store: StoreInst,
     return false
   }
 
-  destroys.append(contentsOf: walker.destroys)
+  ends.insert(contentsOf: walker.destroys)
   return true
 }
 
@@ -427,60 +492,210 @@ private struct AllocStackUsesWalker : AddressDefUseWalker {
   }
 }
 
-/// Returns true if the loaded memory may be written, or its access scope ends, within the lifetime of the load.
-/// Either way, the `load_borrow` couldn't replace it.
-private func mayWriteOrEndAccess(
-  toAddressOf load: LoadInst,
-  within collectedUses: Uses,
-  ignoreEndBorrowsOf borrowToIgnore: BeginBorrowValue? = nil,
-  _ context: FunctionPassContext
-) -> Bool {
-  let aliasAnalysis = context.aliasAnalysis
+/// Aborts if any use of the stack location is outside the (inclusive) `liverange`.
+/// The `dealloc_stack` is ignored, because it comes after the final `destroy_addr`, which is an end of
+/// the liverange.
+///
+/// This walker doesn't need to distinguish between the various kinds of address uses: it only sees uses
+/// which were already accepted by the `AllocStackUsesWalker` in `canConvertToStoreBorrow`.
+///
+/// Note that the lifetime of an on-stack `partial_apply` which captures the stack location doesn't need
+/// to be checked. Only calls of the closure access the captured memory and those must be before the
+/// `destroy_addr`s anyway. Because the `destroy_addr`s are required to be ends of the liverange, such calls
+/// are inside the liverange, too - regardless of whether the closure is copied or moved.
+/// Copies, moves and destroys of the closure don't access the captured memory.
+private struct StackUsesWithinLiverangeWalker : AddressDefUseWalker {
+  let liverange: InstructionRange
+
+  mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    let inst = address.instruction
+    if inst is DeallocStackInst || liverange.inclusiveRangeContains(inst) {
+      return .continueWalk
+    }
+    return .abortWalk
+  }
+}
+
+private func collectInitialMemoryWriteBlocks(of load: LoadInst,
+                                             within liverange: InstructionRange,
+                                             into memoryOverwrittenBlocks: inout BasicBlockWorklist,
+                                             baseBorrow: BeginBorrowValue?,
+                                             _ context: FunctionPassContext
+) {
   var worklist = InstructionWorklist(context)
   defer { worklist.deinitialize() }
 
-  for destroy in collectedUses.destroys {
-    worklist.pushPredecessors(of: destroy, ignoring: load)
-  }
-  // Also scan backward from lifetime ends which are not destroys.
-  for forwardingEnd in collectedUses.nonDestroyingForwardingEnds {
-    worklist.pushPredecessors(of: forwardingEnd.next!, ignoring: load)
-  }
-  for exitBlock in collectedUses.nonDestroyingLiverangeExitBlocks {
-    worklist.pushPredecessors(of: exitBlock.instructions.first!, ignoring: load)
-  }
+  worklist.pushIfNotVisited(load.next!)
 
-  // Visit all instructions starting from the destroys in backward order.
+  let aliasAnalysis = context.aliasAnalysis
+
   while let inst = worklist.pop() {
-    if inst.mayWrite(toAddress: load.address, aliasAnalysis),
-       !inst.isEndBorrow(ofScope: borrowToIgnore)
+    guard liverange.contains(inst) else {
+      continue
+    }
+    if (inst.mayWrite(toAddress: load.address, aliasAnalysis) && !inst.isEndBorrow(ofScope: baseBorrow)) ||
+       // Ending the access scope is like a memory write: the `load_borrow` cannot outlive its access scope.
+       inst.endsAccessScope(of: load)
     {
-      return true
+      memoryOverwrittenBlocks.pushIfNotVisited(inst.parentBlock)
+    } else {
+      worklist.pushSuccessors(of: inst)
     }
-    if inst.endsAccessScope(of: load) {
-      return true
-    }
-    worklist.pushPredecessors(of: inst, ignoring: load)
   }
-  return false
+}
+
+/// Returns true if the liverange of the `load` can be split at the exits of `liverange`
+/// (= the liverange of the new `load_borrow`).
+///
+/// At each exit block `splitLiverange` re-creates the loaded value with a `copy_value` of the
+/// `load_borrow`, and borrow scopes of the loaded value with a `begin_borrow` of that copy:
+/// ```
+///   %1 = load [copy] %addr                   %1 = load_borrow %addr
+///   %2 = begin_borrow %1                     %2 = begin_borrow %1
+///   cond_br %c, bb1, bb2                     cond_br %c, bb1, bb2
+/// bb1: // exit block                ->     bb1:
+///                                            end_borrow %2
+///                                            %3 = copy_value %1
+///                                            %4 = begin_borrow %3
+///                                            end_borrow %1
+///   store %x to [assign] %addr               store %x to [assign] %addr
+///   use(%2)                                  use(%4)
+/// ```
+/// But no other values which are derived from the loaded value inside the liverange can be re-created
+/// at the exits. Therefore they must not be used beyond the liverange. This is checked separately for
+/// the two parts of the load's forward-extended lifetime:
+/// * `interiorUsesDontOverlapExits`: the load's own lifetime, including inner borrow scopes, guaranteed
+///   forwarded values and address uses.
+/// * `forwardedValuesDontOverlapExits`: owned values which are forwarded by consuming instructions, and
+///   stack locations which the loaded value is stored to.
+private func canSplitLiverange(of load: LoadInst,
+                               collectedUses: Uses,
+                               atExitsOf liverange: InstructionRange,
+                               _ context: FunctionPassContext
+) -> Bool {
+  return interiorUsesDontOverlapExits(of: load, liverange: liverange, context) &&
+         collectedUses.forwardedValuesDontOverlapExits(of: liverange)
+}
+
+/// Returns true if no values which are derived from the `load` inside `liverange` - other than the load
+/// itself and its direct borrow scopes - are used beyond the exits of `liverange`.
+///
+/// The `InteriorUseWalker` visits the load's own lifetime, i.e. inner borrow scopes, guaranteed
+/// forwarded values and address uses. It stops at consuming uses of the load, like an owned forwarding
+/// instruction. Those are checked by `forwardedValuesDontOverlapExits`.
+///
+/// Example which cannot be split:
+/// ```
+///   %1 = load [copy] %addr
+///   %2 = begin_borrow %1
+///   %3 = struct_extract %2, #S.k     // derived from %2 inside the liverange
+///   cond_br %c, bb1, bb2
+/// bb1: // exit block
+///   store %x to [assign] %addr
+///   use(%3)                          // -> cannot split
+/// ```
+private func interiorUsesDontOverlapExits(of load: LoadInst,
+                                          liverange: InstructionRange,
+                                          _ context: FunctionPassContext
+) -> Bool {
+  var walker = InteriorUseWalker(definingValue: load, ignoreEscape: false, visitInnerUses: true, context) {
+      (operand: Operand) -> WalkResult in
+    if operand.value == load {
+      // We can always split the top-level "owned" liverange by inserting `copy_value`s at exit blocks.
+      return .continueWalk
+    } else if let beginBorrow = operand.value as? BeginBorrowInst, beginBorrow.borrowedValue == load {
+      // We can split borrow scopes by inserting `begin_borrow`s (of the split "owned" liverange) at exit blocks.
+      return .continueWalk
+    } else {
+      // Any other value which is derived from the load - e.g. a guaranteed value which is forwarded from
+      // an inner borrow scope - cannot be re-created at the liverange exits. Therefore it must not be
+      // used beyond the liverange.
+      // Values which are _defined_ outside the liverange are fine: they are derived from operands which
+      // are re-written to the new `copy_value` in the exit block.
+      if !liverange.inclusiveRangeContains(operand.instruction),
+         operand.value.isDefined(within: liverange)
+      {
+        return .abortWalk
+      }
+      return .continueWalk
+    }
+  }
+  defer { walker.deinitialize() }
+
+  return walker.visitUses() == .continueWalk
+}
+
+private func splitLiverange(of load: LoadInst,
+                            replacedWith loadBorrow: LoadBorrowInst,
+                            atExitsOf liverange: InstructionRange,
+                            _ context: FunctionPassContext
+) {
+  var ssaUpdater = SSAUpdater(type: loadBorrow.type, ownership: .owned, context)
+  defer { ssaUpdater.deinitialize() }
+  for exitBlock in liverange.blockRange.exits {
+    let builder = Builder(atBeginOf: exitBlock, context)
+    let newCopy = builder.createCopyValue(operand: loadBorrow)
+    ssaUpdater.addAvailableValue(newCopy, in: exitBlock)
+    builder.createEndBorrow(of: loadBorrow)
+  }
+  for use in load.uses {
+    if liverange.inclusiveRangeContains(use.instruction) {
+      if let beginBorrow = use.instruction as? BeginBorrowInst {
+        splitBorrowScope(of: beginBorrow, atExitsOf: liverange, ownedSsaUpdater: &ssaUpdater, context)
+      }
+    } else {
+      use.set(to: ssaUpdater.getValue(atEndOf: use.instruction.parentBlock), context)
+    }
+  }
+}
+
+private func splitBorrowScope(of beginBorrow: BeginBorrowInst,
+                              atExitsOf liverange: InstructionRange,
+                              ownedSsaUpdater: inout SSAUpdater<FunctionPassContext>,
+                              _ context: FunctionPassContext
+) {
+  var borrowScope = BasicBlockRange(begin: beginBorrow.parentBlock, context)
+  defer { borrowScope.deinitialize() }
+  borrowScope.insert(contentsOf: beginBorrow.uses.endingLifetime.map { $0.instruction.parentBlock })
+
+  var ssaUpdater = SSAUpdater(type: beginBorrow.type, ownership: .guaranteed, context)
+  defer { ssaUpdater.deinitialize() }
+
+  for exitBlock in liverange.blockRange.exits where borrowScope.inclusiveRangeContains(exitBlock) {
+    let previouslyInsertedNewCopy = ownedSsaUpdater.getValue(atEndOf: exitBlock) as! CopyValueInst
+    let builder = Builder(after: previouslyInsertedNewCopy, context)
+    let newBeginBorrow = builder.createBeginBorrow(of: previouslyInsertedNewCopy)
+    ssaUpdater.addAvailableValue(newBeginBorrow, in: exitBlock)
+  }
+  for borrowUse in beginBorrow.uses {
+    if !liverange.inclusiveRangeContains(borrowUse.instruction) {
+      borrowUse.set(to: ssaUpdater.getValue(atEndOf: borrowUse.instruction.parentBlock), context)
+    }
+  }
+  for exitBlock in liverange.blockRange.exits where borrowScope.inclusiveRangeContains(exitBlock) {
+    Builder(atBeginOf: exitBlock, context).createEndBorrow(of: beginBorrow)
+  }
+  updateBorrowedFrom(for: ssaUpdater.insertedPhis, context)
 }
 
 private extension LoadInst {
-  func replaceWithLoadBorrow(collectedUses: Uses, enclosingBorrow: Value? = nil) {
+  func replaceWithLoadBorrow(within liverange: InstructionRange,
+                             collectedUses: Uses,
+                             enclosingBorrow: Value? = nil
+  ) {
     let context = collectedUses.context
     let builder = Builder(before: self, context)
     let loadBorrow = builder.createLoadBorrow(fromAddress: address)
 
-    var liverange = InstructionRange(begin: self, ends: collectedUses.destroys, context)
-    defer { liverange.deinitialize() }
-
     createEndBorrows(for: loadBorrow, atEndOf: liverange, collectedUses: collectedUses,
                      enclosingBorrow: enclosingBorrow)
+
+    splitLiverange(of: self, replacedWith: loadBorrow, atExitsOf: liverange, context)
 
     uses.replaceAll(with: loadBorrow, context)
     context.erase(instruction: self)
 
-    collectedUses.changeOwnedToGuaranteed(outerScope: loadBorrow)
+    collectedUses.changeOwnedToGuaranteed(outerScope: loadBorrow, within: liverange)
   }
 }
 
@@ -494,10 +709,10 @@ private func remove(copy: CopyValueInst, collectedUses: Uses, liverange: Instruc
     let beginBorrow = builder.createBeginBorrow(of: fromValue)
     copy.replace(with: beginBorrow, context)
     createEndBorrows(for: beginBorrow, atEndOf: liverange, collectedUses: collectedUses)
-    collectedUses.changeOwnedToGuaranteed(outerScope: beginBorrow)
+    collectedUses.changeOwnedToGuaranteed(outerScope: beginBorrow, within: liverange)
   case .guaranteed:
     copy.replace(with: fromValue, context)
-    collectedUses.changeOwnedToGuaranteed(outerScope: fromValue.lookThroughForwardingInstructions)
+    collectedUses.changeOwnedToGuaranteed(outerScope: fromValue.lookThroughForwardingInstructions, within: liverange)
   case .none, .unowned:
     fatalError("unexpected ownership of copy source")
   }
@@ -517,34 +732,18 @@ private func createEndBorrows(for beginBorrow: Value,
   //   destroy_value %2
   //   destroy_value %3  // The final destroy. Here we need to create the `end_borrow`(s)
   //
-
-  var allLifetimeEndingInstructions = InstructionWorklist(context)
-  allLifetimeEndingInstructions.pushIfNotVisited(contentsOf: collectedUses.destroys.lazy.map { $0 })
-  allLifetimeEndingInstructions.pushIfNotVisited(contentsOf: collectedUses.nonDestroyingLiverangeExitBlocks.lazy.map {
-    $0.instructions.first!
-  })
-  allLifetimeEndingInstructions.pushIfNotVisited(contentsOf: collectedUses.nonDestroyingForwardingEnds.lazy.map {
-    $0.next!
-  })
-
-  defer {
-    allLifetimeEndingInstructions.deinitialize()
-  }
-
-  while let endInst = allLifetimeEndingInstructions.pop() {
-    if !liverange.contains(endInst) {
-      var insertionPoint = endInst
-      if let enclosingBorrow {
-        // If we already inserted `end_borrow`s for an enclosing scope - e.g. when the borrow scope of the
-        // load's base was extended - we need to make sure that the `end_borrow`s for this (inner) scope are
-        // inserted before the `end_borrow`s of the enclosing scope.
-        while let prev = insertionPoint.previous as? EndBorrowInst, prev.borrow == enclosingBorrow {
-          insertionPoint = prev
-        }
+  for endInst in collectedUses.ends.atEndOf(liverange) {
+    var insertionPoint = endInst
+    if let enclosingBorrow {
+      // If we already inserted `end_borrow`s for an enclosing scope - e.g. when the borrow scope of the
+      // load's base was extended - we need to make sure that the `end_borrow`s for this (inner) scope are
+      // inserted before the `end_borrow`s of the enclosing scope.
+      while let prev = insertionPoint.previous as? EndBorrowInst, prev.borrow == enclosingBorrow {
+        insertionPoint = prev
       }
-      let builder = Builder(before: insertionPoint, context)
-      builder.createEndBorrow(of: beginBorrow)
     }
+    let builder = Builder(before: insertionPoint, context)
+    builder.createEndBorrow(of: beginBorrow)
   }
 }
 
@@ -577,5 +776,37 @@ private extension ForwardingInstruction {
       return false
     }
     return true
+  }
+}
+
+private extension BasicBlockWorklist {
+  mutating func propagateDown(toEndOf liverange: InstructionRange) {
+    while let block = pop() {
+      pushIfNotVisited(contentsOf: block.successors.lazy.filter { succ in
+        liverange.inclusiveRangeContains(succ.instructions.first!)
+      })
+    }
+  }
+}
+
+private extension Value {
+  /// True if this value is defined inside `range`. Note that for a terminator result - e.g. a `switch_enum`
+  /// payload argument - the defining instruction is the terminator in the predecessor block.
+  func isDefined(within range: InstructionRange) -> Bool {
+    guard let def = definingInstructionOrTerminator else {
+      // A phi argument: be conservative.
+      return true
+    }
+    return range.inclusiveRangeContains(def)
+  }
+}
+
+private extension Sequence where Element == Instruction {
+  func outsideOf(_ blocks: BasicBlockWorklist) -> LazyFilterSequence<Self> {
+    self.lazy.filter { !blocks.hasBeenPushed($0.parentBlock) }
+  }
+
+  func atEndOf(_ liverange: InstructionRange) -> LazyFilterSequence<Self> {
+    self.lazy.filter { liverange.isEnd($0) }
   }
 }
