@@ -77,7 +77,9 @@ class Swift(product.Product):
 
         # Add platform executors flags.
         self.cmake_options.extend(self._enable_platform_executors)
-        self.cmake_options.extend(self._enable_platform_executors_io_uring)
+        self.cmake_options.extend(
+            self._enable_experimental_platform_executors_io)
+        self.cmake_options.extend(self._enable_experimental_platform_executors_io_uring)
 
         # Add runtime module flag.
         self.cmake_options.extend(self._enable_runtime_module)
@@ -266,9 +268,14 @@ updated without updating swift.py?")
                  self.args.enable_platform_executors)]
 
     @property
-    def _enable_platform_executors_io_uring(self):
-        return [('SWIFT_ENABLE_PLATFORM_EXECUTORS_IO_URING:BOOL',
-                 self.args.enable_platform_executors_io_uring)]
+    def _enable_experimental_platform_executors_io(self):
+        return [('SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO:BOOL',
+                 self.args.enable_experimental_platform_executors_io)]
+
+    @property
+    def _enable_experimental_platform_executors_io_uring(self):
+        return [('SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING:BOOL',
+                 self.args.enable_experimental_platform_executors_io_uring)]
 
     @property
     def _enable_runtime_module(self):

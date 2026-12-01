@@ -10,14 +10,14 @@
 #
 #===------------------------------------------------------------------------===#
 
-# The containers of swift-collections that `PlatformExecutors` uses, such as
-# `UniqueArray` and `UniqueDeque`, built as one private module.
+# The containers of swift-collections that `PlatformExecutors` and `AsyncIO`
+# use, such as `UniqueArray` and `UniqueDeque`, built as one private module.
 #
 # The module has its own name, so its symbols can't clash with a copy of
-# swift-collections in the same process, and only `PlatformExecutors` may
-# import it. `PlatformExecutors` imports it with `internal import`, so it
-# doesn't appear in the interface of `PlatformExecutors`. Foundation does the
-# same with `_FoundationCollections`.
+# swift-collections in the same process, and only `PlatformExecutors` and
+# `AsyncIO` may import it. They import it with `internal import`, so it doesn't
+# appear in their interfaces. Foundation does the same with
+# `_FoundationCollections`.
 #
 # The sources are in the swift-collections repository, which provides the
 # `COLLECTIONS_SINGLE_MODULE` condition for building several of its modules as
@@ -74,14 +74,15 @@ set(swift_platform_executors_collections_compile_flags
   -enable-experimental-feature InoutLifetimeDependence
   -enable-experimental-feature SuppressedAssociatedTypesWithDefaults
   -strict-memory-safety
-  -Xfrontend -allowable-client -Xfrontend PlatformExecutors)
+  -Xfrontend -allowable-client -Xfrontend PlatformExecutors
+  -Xfrontend -allowable-client -Xfrontend AsyncIO)
 
 # swift-collections isn't built with library evolution, and its sources don't
 # support it: for example, they use `@_alwaysEmitIntoClient` on stored
 # properties of structs that aren't `@frozen`. The module doesn't need a stable
-# ABI, because only `PlatformExecutors` imports it, with `internal import`, so
-# build it without library evolution (`IS_FRAGILE`), like Foundation builds
-# `_FoundationCollections`.
+# ABI, because only `PlatformExecutors` and `AsyncIO` import it, with
+# `internal import`, so build it without library evolution (`IS_FRAGILE`), like
+# Foundation builds `_FoundationCollections`.
 add_swift_target_library(swift_PlatformExecutorsCollections ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB IS_FRAGILE
   ${PLATFORM_EXECUTORS_COLLECTIONS_SOURCES}
 
@@ -98,7 +99,8 @@ add_swift_target_library(swift_PlatformExecutorsCollections ${SWIFT_STDLIB_LIBRA
     ${swift_platform_executors_collections_compile_flags}
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
 
-  # Only `PlatformExecutors` uses it, which isn't built for Apple platforms.
+  # Only `PlatformExecutors` and `AsyncIO` use it, which aren't built for
+  # Apple platforms.
   TARGET_SDKS ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS
   INSTALL_IN_COMPONENT stdlib
 )

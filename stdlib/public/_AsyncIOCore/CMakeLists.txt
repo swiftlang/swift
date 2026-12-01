@@ -1,4 +1,4 @@
-#===--- CMakeLists.txt - Platform executors core library -------------------===#
+#===--- CMakeLists.txt - Async I/O core library ----------------------------===#
 #
 # This source file is part of the Swift.org open source project
 #
@@ -11,26 +11,28 @@
 #===------------------------------------------------------------------------===#
 
 # The protocols and vocabulary types of the I/O interfaces of the platform
-# executors, such as `FileOperationScheduler`.
+# executors, such as `FileOperationScheduler`. It's only built with the
+# experimental I/O (SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO).
 #
 # This module must not depend on anything above `_Concurrency`.
 # The sources are in the swift-platform-executors repository.
-file(GLOB_RECURSE _PLATFORM_EXECUTORS_CORE_SOURCES CONFIGURE_DEPENDS
-  "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/_PlatformExecutorsCore/*.swift")
-set(PLATFORM_EXECUTORS_CORE_SOURCES)
-foreach(source ${_PLATFORM_EXECUTORS_CORE_SOURCES})
+file(GLOB_RECURSE _ASYNC_IO_CORE_SOURCES CONFIGURE_DEPENDS
+  "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/_AsyncIOCore/*.swift")
+set(ASYNC_IO_CORE_SOURCES)
+foreach(source ${_ASYNC_IO_CORE_SOURCES})
   file(TO_CMAKE_PATH "${source}" source)
-  list(APPEND PLATFORM_EXECUTORS_CORE_SOURCES ${source})
+  list(APPEND ASYNC_IO_CORE_SOURCES ${source})
 endforeach()
-message(STATUS "Using swift-platform-executors for _PlatformExecutorsCore (${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}).")
+message(STATUS "Using swift-platform-executors for _AsyncIOCore (${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}).")
 
 # The Swift settings of the Package.swift of swift-platform-executors, with the
 # `ExperimentalIO` trait enabled. `NonisolatedNonsendingByDefault` changes the
 # ABI of the `async` requirements, so it must match the package build.
 # The sources rely on the implicit import of `_Concurrency` for `async`, which
 # add_swift_target_library disables, so import it explicitly.
-set(swift_platform_executors_core_compile_flags
+set(swift_async_io_core_compile_flags
   -swift-version 6
+  -package-name swift-platform-executors
   -enable-upcoming-feature ExistentialAny
   -enable-upcoming-feature MemberImportVisibility
   -enable-upcoming-feature InternalImportsByDefault
@@ -75,8 +77,8 @@ endforeach()
 list(APPEND SWIFT_STDLIB_AVAILABILITY_DEFINITIONS
   ${platform_executors_availability_definitions})
 
-add_swift_target_library(swift_PlatformExecutorsCore ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
-  ${PLATFORM_EXECUTORS_CORE_SOURCES}
+add_swift_target_library(swift_AsyncIOCore ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
+  ${ASYNC_IO_CORE_SOURCES}
 
   SWIFT_MODULE_DEPENDS _Concurrency
 
@@ -84,7 +86,7 @@ add_swift_target_library(swift_PlatformExecutorsCore ${SWIFT_STDLIB_LIBRARY_BUIL
 
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
-    ${swift_platform_executors_core_compile_flags}
+    ${swift_async_io_core_compile_flags}
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
 
   INSTALL_IN_COMPONENT stdlib

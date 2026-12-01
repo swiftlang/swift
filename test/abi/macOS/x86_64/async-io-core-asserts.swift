@@ -1,11 +1,14 @@
 // RUN: %empty-directory(%t)
-// RUN: %llvm-nm -g --defined-only -f just-symbols %stdlib_dir/arm64/libswift_PlatformExecutorsCore.dylib > %t/symbols
-// RUN: %abi-symbol-checker %s %t/symbols --base %S/platform-executors-core.swift
-// RUN: diff -u %S/../../Inputs/macOS/arm64/platform-executors-core/baseline-asserts %t/symbols
+// RUN: %llvm-nm -g --defined-only -f just-symbols %stdlib_dir/x86_64/libswift_AsyncIOCore.dylib > %t/symbols
+// RUN: %abi-symbol-checker %s %t/symbols --base %S/async-io-core.swift
+// The baseline groups the symbols by type with `//` comments, so drop those
+// and sort it before comparing.
+// RUN: grep -v -e '^//' -e '^$' %S/../../Inputs/macOS/x86_64/async-io-core/baseline-asserts | env LC_ALL=C sort > %t/baseline
+// RUN: diff -u %t/baseline %t/symbols
 
 // REQUIRES: swift_stdlib_asserts
-// REQUIRES: STDLIB_VARIANT=macosx-arm64
-// REQUIRES: platform_executors_core
+// REQUIRES: STDLIB_VARIANT=macosx-x86_64
+// REQUIRES: async_io_core
 
 // *** DO NOT DISABLE OR XFAIL THIS TEST. *** (See comment below.)
 
@@ -36,5 +39,5 @@
 //                                            -- Your friendly stdlib engineers
 
 //===----------------------------------------------------------------------===//
-// _PlatformExecutorsCore Symbols
+// _AsyncIOCore Symbols
 //===----------------------------------------------------------------------===//

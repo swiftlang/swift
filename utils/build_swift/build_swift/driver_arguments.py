@@ -65,6 +65,11 @@ def _apply_default_arguments(args):
     if args.preview_stdlib_docs:
         args.build_stdlib_docs = True
 
+    # The io_uring backend of the platform executors is a backend of their
+    # experimental I/O.
+    if args.enable_experimental_platform_executors_io_uring:
+        args.enable_experimental_platform_executors_io = True
+
     # Set the default CMake generator.
     if args.cmake_generator is None:
         args.cmake_generator = 'Ninja'
@@ -1677,11 +1682,21 @@ def create_argument_parser():
            help='Enable the platform executors modules, if the '
                 'swift-platform-executors checkout is present.')
 
-    option('--enable-platform-executors-io-uring', toggle_true,
+    option('--enable-experimental-platform-executors-io', toggle_true,
            default=False,
-           help='Enable the experimental io_uring backend of the platform '
-                'executors on Linux, if the swift-system checkout has its '
-                'socket support.')
+           help='Enable the experimental I/O of the platform executors: '
+                'the _AsyncIOCore module and the AsyncIO module with the '
+                'I/O implementations. Its declarations are not '
+                'available on any OS yet.')
+
+    option('--enable-experimental-platform-executors-io-uring', toggle_true,
+           default=False,
+           help='Enable the experimental io_uring backend of AsyncIO on '
+                'Linux. Implies '
+                '--enable-experimental-platform-executors-io. It needs the '
+                'socket support of swift-system from '
+                'https://github.com/apple/swift-system/pull/403, which is not '
+                'in the swift-system version that update-checkout pins yet.')
 
     option('--enable-runtime-module', toggle_true,
            default=True,

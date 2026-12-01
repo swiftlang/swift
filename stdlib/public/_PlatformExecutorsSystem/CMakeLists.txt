@@ -11,7 +11,7 @@
 #===------------------------------------------------------------------------===#
 
 # The parts of swift-system that the experimental io_uring backend of
-# `PlatformExecutors` uses, built from the swift-system checkout as private
+# `AsyncIO` uses, built from the swift-system checkout as private
 # modules, like `_PlatformExecutorsCollections`:
 #
 # - `_PlatformExecutorsSystem`, from the `SystemPackage` target.
@@ -21,7 +21,7 @@
 # The sources keep importing `SystemPackage`, `SystemSockets` and `CSystem`,
 # and are compiled with `-module-alias` to the private names, so that the
 # toolchain doesn't ship modules that clash with the swift-system package. Only
-# `PlatformExecutors` may import them, with `internal import`, so they don't
+# `AsyncIO` may import them, with `internal import`, so they don't
 # appear in its interface. swift-system isn't built with library evolution, so
 # they are built without it (`IS_FRAGILE`).
 #
@@ -106,7 +106,7 @@ add_swift_target_library(swift_PlatformExecutorsSystem ${SWIFT_STDLIB_LIBRARY_BU
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
     ${_system_compile_flags}
-    -Xfrontend -allowable-client -Xfrontend PlatformExecutors
+    -Xfrontend -allowable-client -Xfrontend AsyncIO
     -Xfrontend -allowable-client -Xfrontend _PlatformExecutorsSystemSockets
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
 
@@ -128,7 +128,7 @@ add_swift_target_library(swift_PlatformExecutorsSystemSockets ${SWIFT_STDLIB_LIB
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
     ${_system_compile_flags}
     -module-alias SystemPackage=_PlatformExecutorsSystem
-    -Xfrontend -allowable-client -Xfrontend PlatformExecutors
+    -Xfrontend -allowable-client -Xfrontend AsyncIO
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
 
   TARGET_SDKS LINUX

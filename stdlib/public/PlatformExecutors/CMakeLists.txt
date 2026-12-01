@@ -11,8 +11,8 @@
 #===------------------------------------------------------------------------===#
 
 # The executors of the platforms other than the Apple platforms, such as the
-# `pthread` and Win32 executors, and their `OperationScheduler`
-# implementations. It re-exports `_PlatformExecutorsCore`.
+# `pthread` and Win32 executors. The I/O implementations are in `AsyncIO`, with
+# the experimental I/O (SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO).
 #
 # On the Apple platforms, the executors come from the Dispatch overlay instead.
 # The sources are in the swift-platform-executors repository.
@@ -76,8 +76,7 @@ if(SWIFT_BUILD_STATIC_STDLIB)
     COMPONENT stdlib)
 endif()
 
-# The Swift settings of the Package.swift of swift-platform-executors, with the
-# `ExperimentalIO` trait enabled, the same as for `_PlatformExecutorsCore`.
+# The Swift settings of the Package.swift of swift-platform-executors.
 # `BuiltinModule` is for `Builtin.stackAlloc`, and
 # `AllowRuntimeSymbolDeclarations` for the `@_silgen_name` declarations of
 # runtime functions.
@@ -92,7 +91,6 @@ set(swift_platform_executors_compile_flags
   -enable-experimental-feature BuiltinModule
   -enable-experimental-feature AllowRuntimeSymbolDeclarations
   -strict-memory-safety
-  -D ExperimentalIO
   -Xfrontend -import-module -Xfrontend _Concurrency
   -module-alias CPlatformExecutors=_PlatformExecutorsCShims
   # The stdlib build passes `-resource-dir`, which finds the module map, but
@@ -106,35 +104,12 @@ if(SWIFT_BUILD_STATIC_STDLIB)
     -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsCollections)
 endif()
 
-# The experimental io_uring backend on Linux, the `ExperimentalIOUring` trait of
-# the package. It imports `SystemPackage` and `SystemSockets` of swift-system,
-# which are built as the private modules `_PlatformExecutorsSystem` and
-# `_PlatformExecutorsSystemSockets`, with `CSystem` as
-# `_PlatformExecutorsSystemCShims`.
-set(swift_platform_executors_linux_compile_flags)
-set(swift_platform_executors_linux_module_depends)
-if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IO_URING)
-  list(APPEND swift_platform_executors_linux_compile_flags
-    -D ExperimentalIOUring
-    -module-alias SystemPackage=_PlatformExecutorsSystem
-    -module-alias SystemSockets=_PlatformExecutorsSystemSockets
-    -module-alias CSystem=_PlatformExecutorsSystemCShims
-    -Xcc -fmodule-map-file=${SWIFTLIB_DIR}/_PlatformExecutorsSystemCShims/module.modulemap)
-  if(SWIFT_BUILD_STATIC_STDLIB)
-    list(APPEND swift_platform_executors_linux_compile_flags
-      -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystem
-      -Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystemSockets)
-  endif()
-  list(APPEND swift_platform_executors_linux_module_depends
-    _PlatformExecutorsSystem _PlatformExecutorsSystemSockets)
-endif()
-
 add_swift_target_library(swiftPlatformExecutors ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   ${PLATFORM_EXECUTORS_SOURCES}
 
-  SWIFT_MODULE_DEPENDS _PlatformExecutorsCore _PlatformExecutorsCollections _Concurrency Synchronization
+  SWIFT_MODULE_DEPENDS _PlatformExecutorsCollections _Concurrency Synchronization
   SWIFT_MODULE_DEPENDS_ANDROID Android
-  SWIFT_MODULE_DEPENDS_LINUX Glibc ${swift_platform_executors_linux_module_depends}
+  SWIFT_MODULE_DEPENDS_LINUX Glibc
   SWIFT_MODULE_DEPENDS_LINUX_STATIC Musl
   SWIFT_MODULE_DEPENDS_FREEBSD Glibc
   SWIFT_MODULE_DEPENDS_WINDOWS CRT WinSDK
@@ -147,8 +122,6 @@ add_swift_target_library(swiftPlatformExecutors ${SWIFT_STDLIB_LIBRARY_BUILD_TYP
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
     ${swift_platform_executors_compile_flags}
-  SWIFT_COMPILE_FLAGS_LINUX
-    ${swift_platform_executors_linux_compile_flags}
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
 
   TARGET_SDKS ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS

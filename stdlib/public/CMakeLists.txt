@@ -486,15 +486,20 @@ if(SWIFT_BUILD_STDLIB AND NOT SWIFT_STDLIB_BUILD_ONLY_CORE_MODULES)
   endif()
 
   if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
-    add_subdirectory(_PlatformExecutorsCore)
+    if(SWIFT_ENABLE_ASYNC_IO_CORE)
+      add_subdirectory(_AsyncIOCore)
+    endif()
     if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
       add_subdirectory(_PlatformExecutorsCollections)
-      # swift-system is only needed for the `ExperimentalIOUring` trait of the
-      # package.
-      if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IO_URING)
-        add_subdirectory(_PlatformExecutorsSystem)
-      endif()
       add_subdirectory(PlatformExecutors)
+      if(SWIFT_ENABLE_ASYNC_IO)
+        # swift-system is only needed for the `ExperimentalIOUring` trait of
+        # the package.
+        if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
+          add_subdirectory(_PlatformExecutorsSystem)
+        endif()
+        add_subdirectory(AsyncIO)
+      endif()
     endif()
   endif()
 endif()

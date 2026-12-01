@@ -1,6 +1,5 @@
 # The executors of the platforms other than the Apple platforms, such as the
-# `pthread` and Win32 executors, and their `OperationScheduler`
-# implementations. It re-exports `_PlatformExecutorsCore`.
+# `pthread` and Win32 executors. The I/O implementations are in `AsyncIO`.
 #
 # Resync.cmake copies the sources from the `PlatformExecutors` and
 # `CPlatformExecutors` targets of the swift-platform-executors checkout. The
@@ -43,17 +42,6 @@ target_include_directories(swift_PlatformExecutorsCShims PRIVATE
   "${_platform_executors_c_include_dir}")
 
 add_library(swiftPlatformExecutors
-  Exports.swift
-  IO/HighLevel/File.swift
-  IO/HighLevel/FilePermissions.swift
-  IO/HighLevel/TCPConnection.swift
-  IO/HighLevel/TCPListener.swift
-  IO/HighLevel/UDPConnection.swift
-  IO/HighLevel/UDPCore.swift
-  IO/HighLevel/UDPSocket.swift
-  IO/HighLevel/withOperationScheduler.swift
-  Internal/AsyncTemporaryAllocation.swift
-  Internal/AsyncUnsafePointer.swift
   Internal/ExecutorJob+Sequence.swift
   Internal/JobQueue.swift
   Internal/PriorityQueue.swift
@@ -61,30 +49,15 @@ add_library(swiftPlatformExecutors
   Internal/UniqueArray.swift
   Internal/UnownedJob+Compare.swift
   PThread/Internal/AsyncDo.swift
-  PThread/Internal/BlockingWorkQueue.swift
   PThread/Internal/Box.swift
   PThread/Internal/ConditionLock.swift
-  PThread/Internal/IO/ConditionSelectorBackend.swift
-  PThread/Internal/IO/EpollReadinessBackend.swift
+  PThread/Internal/IO/ConditionSelector.swift
+  PThread/Internal/IO/EpollSelector.swift
   PThread/Internal/IO/EventFileDescriptor.swift
-  PThread/Internal/IO/FileSyscall.swift
-  PThread/Internal/IO/IOBackend.swift
-  PThread/Internal/IO/IOError+SyscallError.swift
-  PThread/Internal/IO/IOOperation.swift
-  PThread/Internal/IO/IOUringBackend.swift
   PThread/Internal/IO/IOWaitStrategy.swift
-  PThread/Internal/IO/KQueueReadinessBackend.swift
-  PThread/Internal/IO/PThreadExecutor+FileOperations.swift
-  PThread/Internal/IO/PThreadExecutor+TCPSocketOperations.swift
-  PThread/Internal/IO/PThreadExecutor+UDPSocketOperations.swift
-  PThread/Internal/IO/PThreadTaskExecutor+FileOperations.swift
-  PThread/Internal/IO/PThreadTaskExecutor+TCPSocketOperations.swift
-  PThread/Internal/IO/PThreadTaskExecutor+UDPSocketOperations.swift
-  PThread/Internal/IO/PlatformIOBackend.swift
+  PThread/Internal/IO/KQueueSelector.swift
+  PThread/Internal/IO/PlatformSelector.swift
   PThread/Internal/IO/ReadinessEvent.swift
-  PThread/Internal/IO/ReadinessOperations.swift
-  PThread/Internal/IO/SocketAddress+POSIX.swift
-  PThread/Internal/IO/SocketSyscall.swift
   PThread/Internal/IO/TimerFileDescriptor.swift
   PThread/Internal/IO/_IntegerBitPacking.swift
   PThread/Internal/IO/syscall.swift
@@ -93,14 +66,10 @@ add_library(swiftPlatformExecutors
   PThread/Internal/SystemCoreCount.swift
   PThread/Internal/Thread.swift
   PThread/PThreadExecutor.swift
-  PThread/PThreadFile.swift
-  PThread/PThreadIOBackend.swift
+  PThread/PThreadExecutorDriver.swift
   PThread/PThreadMainExecutor.swift
   PThread/PThreadSerialExecutor.swift
-  PThread/PThreadTCPConnection.swift
-  PThread/PThreadTCPListener.swift
   PThread/PThreadTaskExecutor.swift
-  PThread/PThreadUDPSocket.swift
   PlatformExecutorFactory.swift
   PlatformSerialExecutor.swift
   PlatformTaskExecutor.swift
@@ -108,12 +77,11 @@ add_library(swiftPlatformExecutors
 set_target_properties(swiftPlatformExecutors PROPERTIES
   Swift_MODULE_NAME PlatformExecutors
   Swift_LANGUAGE_VERSION 6)
-# The Swift settings of the Package.swift of swift-platform-executors, with the
-# `ExperimentalIO` trait enabled, the same as for `_PlatformExecutorsCore`.
+# The Swift settings of the Package.swift of swift-platform-executors.
 # `BuiltinModule` is for `Builtin.stackAlloc`, and
 # `AllowRuntimeSymbolDeclarations` for the `@_silgen_name` declarations of
 # runtime functions. The sources rely on the implicit import of `_Concurrency`
-# for `async`, so it's imported explicitly, like for `_PlatformExecutorsCore`.
+# for `async`, so it's imported explicitly, like for `_AsyncIOCore`.
 target_compile_options(swiftPlatformExecutors PRIVATE
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_LIBRARY_EVOLUTION}>,$<COMPILE_LANGUAGE:Swift>>:-enable-library-evolution>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-package-name swift-platform-executors>"
@@ -124,7 +92,6 @@ target_compile_options(swiftPlatformExecutors PRIVATE
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature Lifetimes>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature BuiltinModule>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature AllowRuntimeSymbolDeclarations>"
-  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-D ExperimentalIO>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -import-module -Xfrontend _Concurrency>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CPlatformExecutors=_PlatformExecutorsCShims>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -fmodule-map-file=${_platform_executors_c_module_dir}/module.modulemap>")
@@ -134,31 +101,15 @@ if(NOT BUILD_SHARED_LIBS)
   target_compile_options(swiftPlatformExecutors PRIVATE
     "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsCollections>")
 endif()
-# The experimental io_uring backend, the `ExperimentalIOUring` trait of the
-# package. It imports `SystemPackage` and `SystemSockets` of swift-system, which
-# are built as the private modules `_PlatformExecutorsSystem` and
-# `_PlatformExecutorsSystemSockets`, with `CSystem` as
-# `_PlatformExecutorsSystemCShims`.
-if(SwiftPlatformExecutors_ENABLE_IO_URING)
-  target_compile_options(swiftPlatformExecutors PRIVATE
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-D ExperimentalIOUring>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemPackage=_PlatformExecutorsSystem>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias SystemSockets=_PlatformExecutorsSystemSockets>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CSystem=_PlatformExecutorsSystemCShims>"
-    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -fmodule-map-file=${SwiftPlatformExecutors_SYSTEM_C_MODULE_MAP}>")
-  if(NOT BUILD_SHARED_LIBS)
-    target_compile_options(swiftPlatformExecutors PRIVATE
-      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystem>"
-      "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -public-autolink-library -Xfrontend swift_PlatformExecutorsSystemSockets>")
-  endif()
-  target_link_libraries(swiftPlatformExecutors PRIVATE
-    swift_PlatformExecutorsSystem
-    swift_PlatformExecutorsSystemSockets)
-endif()
+# For the libraries that import the module from another project, such as
+# `AsyncIO`. The interface of the export has the installed binary module,
+# because the public and private interfaces don't have the `package`
+# declarations that `AsyncIO` uses.
+target_include_directories(swiftPlatformExecutors INTERFACE
+  "$<$<COMPILE_LANGUAGE:Swift>:$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${SwiftCore_INSTALL_SWIFTMODULEDIR}>>")
 target_link_libraries(swiftPlatformExecutors PRIVATE
   swift_PlatformExecutorsCShims
   swift_PlatformExecutorsCollections
-  swift_PlatformExecutorsCore
   swiftSynchronization
   swiftCore
   swift_Concurrency
@@ -169,12 +120,33 @@ target_link_libraries(swiftPlatformExecutors PRIVATE
   $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>)
 
 install(TARGETS swiftPlatformExecutors
+  EXPORT SwiftPlatformExecutorsTargets
   COMPONENT ${PROJECT_NAME}_runtime
   ARCHIVE DESTINATION "${${PROJECT_NAME}_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${${PROJECT_NAME}_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 emit_swift_interface(swiftPlatformExecutors)
 install_swift_interface(swiftPlatformExecutors)
+
+# Inter-project install info, for `AsyncIO`, which uses the `package`
+# declarations of the module, and imports `_PlatformExecutorsCollections`.
+export(EXPORT SwiftPlatformExecutorsTargets
+  FILE "cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsTargets.cmake")
+install(EXPORT SwiftPlatformExecutorsTargets
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutors"
+  FILE "SwiftPlatformExecutorsTargets.cmake"
+  COMPONENT SwiftPlatformExecutorsCMake)
+include(CMakePackageConfigHelpers)
+configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/interface/SwiftPlatformExecutorsConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutors")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsConfigVersion.cmake"
+  VERSION "${PROJECT_VERSION}"
+  COMPATIBILITY ExactVersion)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutors/SwiftPlatformExecutorsConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutors")
 
 if(BUILD_SHARED_LIBS)
   set(_platform_executors_c_install_dir "${CMAKE_INSTALL_LIBDIR}/swift/_PlatformExecutorsCShims")

@@ -9,8 +9,8 @@
 // REQUIRES: OS=linux-gnu
 
 // The toolchain has the experimental io_uring backend of the platform executors
-// (`--enable-platform-executors-io-uring`).
-// REQUIRES: platform_executors_io_uring
+// (`--enable-experimental-platform-executors-io-uring`).
+// REQUIRES: async_io_uring
 // The kernel lets this machine create an io_uring. Containers often don't.
 // REQUIRES: io_uring
 
@@ -18,6 +18,7 @@
 // UNSUPPORTED: freestanding
 
 @_spi(ExperimentalScheduling) @_spi(ConcurrencyExecutors) @_spi(ExperimentalCustomExecutors) import PlatformExecutors
+import AsyncIO
 @_spi(ExperimentalCustomExecutors) import _Concurrency
 
 import Glibc

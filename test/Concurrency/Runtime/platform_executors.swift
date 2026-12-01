@@ -2,6 +2,8 @@
 // only emitted with availability checking disabled, because the
 // `CustomGlobalExecutors` feature availability is still `FUTURE`.
 // RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking) | %FileCheck %s
+// The experimental I/O (`--enable-experimental-platform-executors-io`).
+// RUN: %if async_io %{ %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking -D SWIFT_EXPERIMENTAL_PLATFORM_EXECUTORS_IO) | %FileCheck %s --check-prefixes=CHECK,IO %}
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -21,6 +23,22 @@
 @_spi(ExperimentalCustomExecutors) import _Concurrency
 
 import Glibc
+
+#if SWIFT_EXPERIMENTAL_PLATFORM_EXECUTORS_IO
+@_spi(ExperimentalScheduling) @_spi(ConcurrencyExecutors) import PlatformExecutors
+import AsyncIO
+
+/// Reads the file at `path` with POSIX calls, without the platform executors.
+func readFile(_ path: String) -> String {
+  let fd = open(path, O_RDONLY)
+  guard fd >= 0 else { return "<open failed>" }
+  defer { close(fd) }
+  var buffer = [UInt8](repeating: 0, count: 64)
+  let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+  guard count > 0 else { return "<read failed>" }
+  return String(decoding: buffer[..<count], as: UTF8.self)
+}
+#endif
 
 // Install the platform executors as the main and default executors.
 typealias DefaultExecutorFactory = PlatformExecutorFactory
@@ -130,6 +148,29 @@ actor Counter {
       let threads = await counter.threadNames
       print("serial executor count: \(count), threads: \(threads.sorted().joined(separator: ","))")
     }
+
+#if SWIFT_EXPERIMENTAL_PLATFORM_EXECUTORS_IO
+    // A task executor of the platform performs file I/O, with the platform's
+    // default I/O backend.
+    // IO: file contents: hello platform executors
+    let path = "/tmp/platform-executors-io-\(getpid()).txt"
+    defer { unlink(path) }
+    do {
+      try await PThreadTaskExecutor.withExecutor(name: "pe-io", poolSize: 2) { executor in
+        try await withTaskExecutorPreference(executor) {
+          let file = try await File.Writable.open(
+            path: path,
+            options: .newFile(replaceExisting: true)
+          )
+          try await file.write(from: Array("hello platform executors".utf8).span.bytes, at: 0)
+          try await file.close()
+        }
+      }
+      print("file contents: \(readFile(path))")
+    } catch {
+      print("file I/O failed: \(error)")
+    }
+#endif
 
     // CHECK: done
     print("done")

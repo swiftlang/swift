@@ -11,7 +11,7 @@ list(APPEND CMAKE_MODULE_PATH
 
 include(LanguageVersions)
 include(SwiftProjectVersion)
-project(SwiftPlatformExecutorsCore
+project(SwiftAsyncIOCore
   LANGUAGES Swift
   VERSION ${SWIFT_RUNTIME_VERSION})
 
@@ -20,7 +20,7 @@ project(SwiftPlatformExecutorsCore
 enable_language(C)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
-  message(SEND_ERROR "Swift PlatformExecutorsCore must build as a standalone project")
+  message(SEND_ERROR "Swift AsyncIOCore must build as a standalone project")
 endif()
 
 set(${PROJECT_NAME}_SWIFTC_SOURCE_DIR
@@ -86,9 +86,9 @@ add_link_options($<$<PLATFORM_ID:Android,Linux>:LINKER:-z,defs>)
 # The protocols and vocabulary types of the I/O interfaces of the platform
 # executors, such as `FileOperationScheduler`. The Dispatch overlay conforms to
 # them, so this module must not depend on anything above `_Concurrency`.
-# Resync.cmake copies the sources from the `_PlatformExecutorsCore` target of
-# the swift-platform-executors checkout.
-add_library(swift_PlatformExecutorsCore
+# Resync.cmake copies the sources from the `_AsyncIOCore` target of the
+# swift-platform-executors checkout.
+add_library(swift_AsyncIOCore
   IO/LowLevel/FileOperationScheduler.swift
   IO/LowLevel/IOError.swift
   IO/LowLevel/IPv4Address.swift
@@ -100,8 +100,8 @@ add_library(swift_PlatformExecutorsCore
   IO/LowLevel/SocketShutdownDirection.swift
   IO/LowLevel/TCPSocketOperationScheduler.swift
   IO/LowLevel/UDPSocketOperationScheduler.swift)
-set_target_properties(swift_PlatformExecutorsCore PROPERTIES
-  Swift_MODULE_NAME _PlatformExecutorsCore
+set_target_properties(swift_AsyncIOCore PROPERTIES
+  Swift_MODULE_NAME _AsyncIOCore
   Swift_LANGUAGE_VERSION 6)
 # The Swift settings of the Package.swift of swift-platform-executors, with the
 # `ExperimentalIO` trait enabled. `NonisolatedNonsendingByDefault` changes the
@@ -109,7 +109,8 @@ set_target_properties(swift_PlatformExecutorsCore PROPERTIES
 # The sources rely on the implicit import of `_Concurrency` for `async`. It is
 # imported explicitly, and nothing else implicitly, so that the interface only
 # imports `Swift` and `_Concurrency`, like the stdlib/public build.
-target_compile_options(swift_PlatformExecutorsCore PRIVATE
+target_compile_options(swift_AsyncIOCore PRIVATE
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-package-name swift-platform-executors>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-upcoming-feature ExistentialAny>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-upcoming-feature MemberImportVisibility>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-upcoming-feature InternalImportsByDefault>"
@@ -148,49 +149,49 @@ foreach(mapping ${_platform_executors_availability})
   if(NOT definition)
     message(FATAL_ERROR "'${mapping}' in ${_platform_executors_availability_file} refers to a macro that is not in utils/availability-macros.def")
   endif()
-  target_compile_options(swift_PlatformExecutorsCore PRIVATE
+  target_compile_options(swift_AsyncIOCore PRIVATE
     "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -define-availability -Xfrontend \"${definition}\">")
 endforeach()
 # For the libraries that import the module from another project, such as
-# `PlatformExecutors`.
-target_include_directories(swift_PlatformExecutorsCore INTERFACE
+# `AsyncIO`.
+target_include_directories(swift_AsyncIOCore INTERFACE
   "$<$<COMPILE_LANGUAGE:Swift>:$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${SwiftCore_INSTALL_SWIFTMODULEDIR}>>")
-target_link_libraries(swift_PlatformExecutorsCore PRIVATE
+target_link_libraries(swift_AsyncIOCore PRIVATE
   swiftCore
   swift_Concurrency
   $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>)
 
-install(TARGETS swift_PlatformExecutorsCore
-  EXPORT SwiftPlatformExecutorsCoreTargets
+install(TARGETS swift_AsyncIOCore
+  EXPORT SwiftAsyncIOCoreTargets
   COMPONENT ${PROJECT_NAME}_runtime
   ARCHIVE DESTINATION "${${PROJECT_NAME}_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${${PROJECT_NAME}_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-emit_swift_interface(swift_PlatformExecutorsCore)
-install_swift_interface(swift_PlatformExecutorsCore)
+emit_swift_interface(swift_AsyncIOCore)
+install_swift_interface(swift_AsyncIOCore)
 
 # Inter-project install info, for the libraries that conform to the protocols,
 # such as the Dispatch overlay.
-export(EXPORT SwiftPlatformExecutorsCoreTargets
-  FILE "cmake/SwiftPlatformExecutorsCore/SwiftPlatformExecutorsCoreTargets.cmake")
-install(EXPORT SwiftPlatformExecutorsCoreTargets
-  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutorsCore"
-  FILE "SwiftPlatformExecutorsCoreTargets.cmake"
-  COMPONENT SwiftPlatformExecutorsCoreCMake)
+export(EXPORT SwiftAsyncIOCoreTargets
+  FILE "cmake/SwiftAsyncIOCore/SwiftAsyncIOCoreTargets.cmake")
+install(EXPORT SwiftAsyncIOCoreTargets
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftAsyncIOCore"
+  FILE "SwiftAsyncIOCoreTargets.cmake"
+  COMPONENT SwiftAsyncIOCoreCMake)
 include(CMakePackageConfigHelpers)
-configure_package_config_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/interface/SwiftPlatformExecutorsCoreConfig.cmake.in"
-  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutorsCore/SwiftPlatformExecutorsCoreConfig.cmake"
-  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutorsCore")
-write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutorsCore/SwiftPlatformExecutorsCoreConfigVersion.cmake"
+configure_package_config_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/interface/SwiftAsyncIOCoreConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftAsyncIOCore/SwiftAsyncIOCoreConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftAsyncIOCore")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftAsyncIOCore/SwiftAsyncIOCoreConfigVersion.cmake"
   VERSION "${PROJECT_VERSION}"
   COMPATIBILITY ExactVersion)
 install(FILES
-  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutorsCore/SwiftPlatformExecutorsCoreConfig.cmake"
-  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftPlatformExecutorsCore/SwiftPlatformExecutorsCoreConfigVersion.cmake"
-  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftPlatformExecutorsCore")
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftAsyncIOCore/SwiftAsyncIOCoreConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/SwiftAsyncIOCore/SwiftAsyncIOCoreConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SwiftAsyncIOCore")
 
 # Configure plist creation for Darwin platforms.
-generate_plist(swift_PlatformExecutorsCore "${CMAKE_PROJECT_VERSION}" swift_PlatformExecutorsCore)
-embed_manifest(swift_PlatformExecutorsCore)
+generate_plist(swift_AsyncIOCore "${CMAKE_PROJECT_VERSION}" swift_AsyncIOCore)
+embed_manifest(swift_AsyncIOCore)
 
-include("${${PROJECT_NAME}_VENDOR_MODULE_DIR}/swift_PlatformExecutorsCore.cmake" OPTIONAL)
+include("${${PROJECT_NAME}_VENDOR_MODULE_DIR}/swift_AsyncIOCore.cmake" OPTIONAL)
