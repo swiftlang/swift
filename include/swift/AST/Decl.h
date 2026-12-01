@@ -7124,6 +7124,9 @@ public:
     return cast_or_null<VarDecl>(AbstractStorageDecl::getOverriddenDecl());
   }
 
+  /// Whether this variable holds a non-escaping function.
+  bool isNonEscapingFunction() const;
+
   /// Whether this variable was declared using 'let' or some other way that
   /// requires it to be immutable. For a \c ParamDecl, its specifier may make it
   /// immutable in the function body.

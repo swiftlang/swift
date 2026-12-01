@@ -5792,6 +5792,10 @@ ERROR(assignment_lhs_is_apply_expression,none,
       "expression is not assignable: %0", (StringRef))
 ERROR(assignment_lhs_is_immutable_variable,none,
       "cannot assign to value: %0", (StringRef))
+GROUPED_ERROR(nonescaping_function_var, MutableNonEscapingFunction, none,
+              "%0 must be declared with 'let' because it holds a "
+              "non-escaping %select{|'@callable(once)' |'@once' }1function",
+              (const ValueDecl *, unsigned))
 ERROR(assignment_lhs_is_immutable_property,none,
       "cannot assign to property: %0", (StringRef))
 ERROR(assignment_subscript_has_immutable_base,none,

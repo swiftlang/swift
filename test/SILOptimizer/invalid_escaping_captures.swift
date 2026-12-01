@@ -249,7 +249,7 @@ struct S {
 
 // Test that we look through the SILBoxType used for a 'var' binding
 func badNoEscapeCaptureThroughVar(_ fn: () -> ()) {
-  var myFunc = fn // expected-warning {{never mutated}} // expected-note {{captured here}}
+  var myFunc = fn // expected-warning {{'myFunc' must be declared with 'let' because it holds a non-escaping function}} // expected-note {{captured here}}
 
   takesEscaping { // expected-error {{escaping closure captures non-escaping value}}
     myFunc()

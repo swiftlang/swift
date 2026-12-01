@@ -9494,6 +9494,13 @@ bool VarDecl::isMemberwiseInitialized(
   return true;
 }
 
+bool VarDecl::isNonEscapingFunction() const {
+  if (auto *PD = dyn_cast<ParamDecl>(this); PD && PD->isInOut())
+    return false;
+  auto *fnType = getInterfaceType()->getAs<AnyFunctionType>();
+  return fnType && fnType->isNoEscape();
+}
+
 bool VarDecl::isImmutable() const { return isLet(); }
 
 bool VarDecl::isLet() const {
