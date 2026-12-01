@@ -141,13 +141,18 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
     if (!matchesActorIsolation(conformance, function))
       return DynamicCastFeasibility::MaySucceed;
 
-    // The conformance alone doesn't satisfy the Copyable/Escapable
-    // requirements of the existential. A concrete source that lacks them
-    // was rejected above, but an archetype source may or may not have them
-    // at runtime, e.g. a `T: P, ~Copyable` that is cast to `any P`.
-    if ((source->isNoncopyable() && !target->isNoncopyable()) ||
-        (!source->isEscapable() && target->isEscapable()))
-      return DynamicCastFeasibility::MaySucceed;
+    // TargetProtocol comes from the P in "any P" (but not "any P & ~Copyable"),
+    // so there are implied requirements for each of the invertible protocols.
+    //
+    // Conservatively check the source against each of the invertible protocols.
+    // If it doesn't conform to them, we can't guarantee that the cast will
+    // succeed.
+    auto &ctx = TargetProtocol->getASTContext();
+    for (auto ip : InvertibleProtocolSet::allKnown()) {
+      auto *invertibleProto = ctx.getProtocol(getKnownProtocolKind(ip));
+      if (invertibleProto && !checkConformance(source, invertibleProto))
+        return DynamicCastFeasibility::MaySucceed;
+    }
 
     // The compile-time conformance may be provided by a @reparented
     // extension whose availability isn't the same as the availability of
