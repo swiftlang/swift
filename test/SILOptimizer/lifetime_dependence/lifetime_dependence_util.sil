@@ -629,3 +629,87 @@ entry(%0 : $*PairC, %1 : @owned $C):
   %99 = tuple ()
   return %99
 }
+
+sil @borrow_ne_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed NE
+
+// Like a load_borrow, a borrow accessor with a nonescapable address 'self' and a @guaranteed result uses 'self' within
+// the scope of the result.
+// CHECK-LABEL: dependence_borrow_accessor_address_self_use: lifetime_dependence_use with: %0
+// CHECK: LifetimeDependence uses of: %0 = argument of bb0 : $*NEWrap
+// CHECK-NEXT: Leaf use: operand #0 of   end_borrow %{{.*}} : $NE
+// CHECK-NEXT: Leaf use: operand #0 of   destroy_value %{{.*}} : $NE
+// CHECK-NEXT: dependence_borrow_accessor_address_self_use: lifetime_dependence_use with: %0
+sil [ossa] @dependence_borrow_accessor_address_self_use : $@convention(thin) (@in_guaranteed NEWrap) -> () {
+bb0(%0 : $*NEWrap):
+  specify_test "lifetime_dependence_use %0"
+  %1 = function_ref @borrow_ne_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed NE
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed NE
+  %3 = copy_value %2 : $NE
+  end_borrow %2 : $NE
+  destroy_value %3 : $NE
+  %99 = tuple()
+  return %99 : $()
+}
+
+sil @borrow_ne_address_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed_address NE
+
+// The address result of a borrow accessor with a nonescapable address 'self' is within the memory location of 'self'.
+// CHECK-LABEL: dependence_borrow_accessor_address_result_use: lifetime_dependence_use with: %0
+// CHECK: LifetimeDependence uses of: %0 = argument of bb0 : $*NEWrap
+// CHECK-NEXT: Leaf use: operand #0 of   %{{.*}} = load [copy] %{{.*}} : $*NE
+// CHECK-NEXT: Leaf use: operand #0 of   destroy_value %{{.*}} : $NE
+// CHECK-NEXT: dependence_borrow_accessor_address_result_use: lifetime_dependence_use with: %0
+sil [ossa] @dependence_borrow_accessor_address_result_use : $@convention(thin) (@in_guaranteed NEWrap) -> () {
+bb0(%0 : $*NEWrap):
+  specify_test "lifetime_dependence_use %0"
+  %1 = function_ref @borrow_ne_address_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed_address NE
+  %2 = apply %1(%0) : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed_address NE
+  %3 = load [copy] %2 : $*NE
+  destroy_value %3 : $NE
+  %99 = tuple()
+  return %99 : $()
+}
+
+// A borrow accessor of a local variable is a use of the variable, like a direct use of an address 'self'.
+// CHECK-LABEL: dependence_borrow_accessor_address_result_of_local: lifetime_dependence_use with: %0
+// CHECK: LifetimeDependence uses of: %0 = argument of bb0 : $NEWrap
+// CHECK-NEXT: Leaf use: operand #0 of   %{{.*}} = load [copy] %{{.*}} : $*NE
+// CHECK-NEXT: Leaf use: operand #0 of   destroy_value %{{.*}} : $NE
+// CHECK-NEXT: dependence_borrow_accessor_address_result_of_local: lifetime_dependence_use with: %0
+sil [ossa] @dependence_borrow_accessor_address_result_of_local : $@convention(thin) (@owned NEWrap) -> () {
+bb0(%0 : @owned $NEWrap):
+  specify_test "lifetime_dependence_use %0"
+  %1 = alloc_stack $NEWrap
+  store %0 to [init] %1 : $*NEWrap
+  %3 = function_ref @borrow_ne_address_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed_address NE
+  %4 = apply %3(%1) : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed_address NE
+  %5 = load [copy] %4 : $*NE
+  destroy_value %5 : $NE
+  destroy_addr %1 : $*NEWrap
+  dealloc_stack %1 : $*NEWrap
+  %99 = tuple()
+  return %99 : $()
+}
+
+// A borrow accessor of a local variable with a @guaranteed result uses the variable within the scope of the result,
+// like a direct use of an address 'self'.
+// CHECK-LABEL: dependence_borrow_accessor_address_self_use_of_local: lifetime_dependence_use with: %0
+// CHECK: LifetimeDependence uses of: %0 = argument of bb0 : $NEWrap
+// CHECK-NEXT: Leaf use: operand #0 of   end_borrow %{{.*}} : $NE
+// CHECK-NEXT: Leaf use: operand #0 of   destroy_value %{{.*}} : $NE
+// CHECK-NEXT: dependence_borrow_accessor_address_self_use_of_local: lifetime_dependence_use with: %0
+sil [ossa] @dependence_borrow_accessor_address_self_use_of_local : $@convention(thin) (@owned NEWrap) -> () {
+bb0(%0 : @owned $NEWrap):
+  specify_test "lifetime_dependence_use %0"
+  %1 = alloc_stack $NEWrap
+  store %0 to [init] %1 : $*NEWrap
+  %3 = function_ref @borrow_ne_from_address : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed NE
+  %4 = apply %3(%1) : $@convention(method) (@in_guaranteed NEWrap) -> @guaranteed NE
+  %5 = copy_value %4 : $NE
+  end_borrow %4 : $NE
+  destroy_value %5 : $NE
+  destroy_addr %1 : $*NEWrap
+  dealloc_stack %1 : $*NEWrap
+  %99 = tuple()
+  return %99 : $()
+}
