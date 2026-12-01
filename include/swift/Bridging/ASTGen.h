@@ -192,6 +192,9 @@ swift_ASTGen_virtualFiles(void *_Nonnull sourceFile,
                           BridgedVirtualFile *_Nullable *_Nonnull virtualFiles);
 void swift_ASTGen_freeBridgedVirtualFiles(
     BridgedVirtualFile *_Nullable virtualFiles, size_t numFiles);
+void swift_ASTGen_renameVirtualFiles(void *_Nonnull sourceFile,
+                                     const BridgedStringRef *_Nonnull names,
+                                     size_t numNames);
 
 bool swift_ASTGen_parseAvailabilityMacroDefinition(
     BridgedASTContext ctx, BridgedDeclContext dc, BridgedDiagnosticEngine diags,

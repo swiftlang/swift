@@ -7,6 +7,10 @@
 // RUN: %FileCheck %s --check-prefix=DIAG < %t/diags.txt
 // RUN: %FileCheck %s --check-prefix=DIAG-NEG < %t/diags.txt
 
+// RUN: %target-swift-frontend -swift-version 5 -typecheck -diagnostic-style=swift -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser 2> %t/diags-swift.txt
+// RUN: %FileCheck %s --check-prefix=DIAG < %t/diags-swift.txt
+// RUN: %FileCheck %s --check-prefix=DIAG-NEG < %t/diags-swift.txt
+
 // RUN: %if swift_feature_ParserASTGen %{ %target-swift-frontend -swift-version 5 -typecheck -diagnostic-style=llvm -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -enable-experimental-feature ParserASTGen 2> %t/diags-astgen.txt %}
 // RUN: %if swift_feature_ParserASTGen %{ %FileCheck %s --check-prefix=DIAG < %t/diags-astgen.txt %}
 // RUN: %if swift_feature_ParserASTGen %{ %FileCheck %s --check-prefix=DIAG-NEG < %t/diags-astgen.txt %}
