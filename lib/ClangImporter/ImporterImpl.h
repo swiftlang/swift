@@ -1743,6 +1743,16 @@ public:
   /// needed.
   void markUnsafe(ValueDecl *decl, bool always);
 
+  /// Whether \p method looks like a projection out of 'self' that Swift cannot
+  /// check, and is therefore unsafe. This is the '__<name>Unsafe' rename
+  /// heuristic, except that a method returning a non-escapable value is left
+  /// to the lifetime analysis: Swift checks the dependencies of its result.
+  ///
+  /// Returns the heuristic's reason, so a diagnostic can explain it, or nothing
+  /// when the method is not an unchecked projection.
+  std::optional<importer::CxxUnsafetyReason>
+  isUncheckedCxxProjection(const clang::CXXMethodDecl *method);
+
   /// Create a decl with error type and an "unavailable" attribute on it
   /// with the specified message.
   ValueDecl *createUnavailableDecl(Identifier name, DeclContext *dc, Type type,
