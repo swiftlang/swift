@@ -1,5 +1,7 @@
-// RUN: %target-sil-opt -copy-to-borrow-optimization %s | %FileCheck %s
-// RUN: %target-sil-opt -compute-side-effects -copy-to-borrow-optimization %s | %FileCheck %s --check-prefix=EFFECTS
+// RUN: %target-sil-opt -enable-experimental-feature Lifetimes -copy-to-borrow-optimization %s | %FileCheck %s
+// RUN: %target-sil-opt -enable-experimental-feature Lifetimes -compute-side-effects -copy-to-borrow-optimization %s | %FileCheck %s --check-prefix=EFFECTS
+
+// REQUIRES: swift_feature_Lifetimes
 
 sil_stage canonical
 
@@ -111,6 +113,22 @@ sil @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
 // Same as `guaranteed_klass_user`, but it's known to not write to memory.
 sil @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> () {
 [global:]
+}
+// Same as `guaranteed_user`, but it's known to not write to memory.
+sil @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> () {
+[global:]
+}
+sil @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+[global:]
+}
+sil @get_field_address : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer {
+[global:]
+}
+sil @readonly_two_inner_user : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> () {
+[global:]
+}
+sil @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer {
+[global: read]
 }
 sil @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
 sil @guaranteed_pair_user : $@convention(thin) (@guaranteed NativeObjectPair) -> ()
@@ -4307,3 +4325,365 @@ bb3:
   return %9999
 }
 
+
+// Two overlapping `load [copy]`s from potentially aliasing memory. Once the first load is replaced,
+// its `destroy_value` becomes an `end_borrow`, which must not block the second load.
+// When the second load is analyzed, the first `load_borrow` begins _before_ it. So alias analysis must
+// prove that `end_borrow %4` cannot invalidate %3. This is possible because %3 is a class field of
+// a function argument (see `two_overlapping_loads_from_raw_pointers` for the opposite case).
+//
+// CHECK-LABEL: sil [ossa] @two_overlapping_loads :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow
+// CHECK:         end_borrow
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_overlapping_loads'
+sil [ossa] @two_overlapping_loads : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass):
+  %2 = ref_element_addr %0, #Klass.base
+  %3 = ref_element_addr %1, #Klass.base
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Nested lifetimes: the second load ends inside the liverange of the first load. In the first
+// iteration the first load is blocked by `destroy_value %5`. Only after the second load is replaced -
+// and `destroy_value %5` became an `end_borrow` - the first load can be optimized in a second iteration.
+//
+// CHECK-LABEL: sil [ossa] @two_nested_loads :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L2]]
+// CHECK:         end_borrow [[L1]]
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_nested_loads'
+sil [ossa] @two_nested_loads : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass):
+  %2 = ref_element_addr %0, #Klass.base
+  %3 = ref_element_addr %1, #Klass.base
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// In the first iteration the load is blocked by `destroy_value %3`. After the `copy_value` is removed,
+// the load can be optimized in a second iteration.
+//
+// CHECK-LABEL: sil [ossa] @load_after_copy_removal :
+// CHECK:         [[L:%.*]] = load_borrow %{{.*}}
+// CHECK-NOT:     copy_value
+// CHECK:         apply %{{.*}}([[L]], %1)
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_after_copy_removal'
+sil [ossa] @load_after_copy_removal : $@convention(thin) (Builtin.RawPointer, @guaranteed Klass) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @guaranteed $Klass):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %4 = load [copy] %2
+  %3 = copy_value %1
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %3) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %3
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// A `destroy_value` of an unrelated value is a potential write to the loaded memory, because it can
+// release the last reference to an object whose deinit writes the memory.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_with_unrelated_destroy :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_optimize_load_with_unrelated_destroy'
+sil [ossa] @dont_optimize_load_with_unrelated_destroy : $@convention(thin) (Builtin.RawPointer, @owned Klass) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @owned $Klass):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = load [copy] %2
+  destroy_value %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// The loaded address is an interior pointer of the `load_borrow`, which is not visible to
+// `beginBorrowOfAddress`. Therefore the `end_borrow %1` must not be ignored: otherwise the new `load_borrow`
+// would outlive the borrow scope of the object it's loaded from.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_from_opaque_interior_pointer :
+// CHECK:         load [copy]
+// CHECK:       } // end sil function 'dont_optimize_load_from_opaque_interior_pointer'
+sil [ossa] @dont_optimize_load_from_opaque_interior_pointer : $@convention(thin) (@in_guaranteed Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = load_borrow %0
+  %2 = function_ref @get_field_address : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  %4 = pointer_to_address %3 to [strict] $*Klass
+  %5 = load [copy] %4
+  end_borrow %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%5) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Like `two_overlapping_loads`, but %3 is a raw pointer and could therefore be an interior pointer of
+// the value loaded by the first load. When the second load is analyzed, the first `load_borrow` begins
+// _before_ it, so `end_borrow %4` must block the second load.
+//
+// CHECK-LABEL: sil [ossa] @two_overlapping_loads_from_raw_pointers :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load [copy] %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L1]]
+// CHECK:         destroy_value [[L2]]
+// CHECK:       } // end sil function 'two_overlapping_loads_from_raw_pointers'
+sil [ossa] @two_overlapping_loads_from_raw_pointers : $@convention(thin) (Builtin.RawPointer, Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.RawPointer):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = pointer_to_address %1 to [strict] $*Klass
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Like `two_nested_loads`, but with raw pointers. Here both loads can be optimized, because the
+// second `load_borrow` begins _after_ the first load: its address cannot be derived from the second
+// loaded value.
+//
+// CHECK-LABEL: sil [ossa] @two_nested_loads_from_raw_pointers :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L2]]
+// CHECK:         end_borrow [[L1]]
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_nested_loads_from_raw_pointers'
+sil [ossa] @two_nested_loads_from_raw_pointers : $@convention(thin) (Builtin.RawPointer, Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.RawPointer):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = pointer_to_address %1 to [strict] $*Klass
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// Two loads from the same (unidentified) memory region, where the loaded values are destructured
+// and then borrowed - the pattern a sort predicate on a non-trivial element type produces.
+// The `end_borrow`s must not be treated as writes to the loaded memory, otherwise the two loads
+// block each other and neither can be converted.
+//
+// CHECK-LABEL: sil [ossa] @two_loads_with_borrowed_fields :
+// CHECK:         load_borrow
+// CHECK:         load_borrow
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow
+// CHECK:       } // end sil function 'two_loads_with_borrowed_fields'
+sil [ossa] @two_loads_with_borrowed_fields : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %w : $Builtin.Word):
+  %1 = pointer_to_address %0 to [strict] $*Outer
+  %2 = index_addr %1, %w
+  %3 = load [copy] %1
+  %4 = destructure_struct %3
+  %5 = load [copy] %2
+  %6 = destructure_struct %5
+  %7 = begin_borrow %4
+  %8 = begin_borrow %6
+  %f = function_ref @readonly_two_inner_user : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> ()
+  apply %f(%7, %8) : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> ()
+  end_borrow %8
+  end_borrow %7
+  destroy_value %6
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// The `begin_borrow` is the reference which holds the loaded address and it is _before_ the load, so
+// its `end_borrow` must keep blocking the conversion. Otherwise the `load_borrow` scope would reach the
+// `destroy_value`, using the address after `end_borrow %1`.
+//
+// CHECK-LABEL: sil [ossa] @end_borrow_of_address_root_blocks :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'end_borrow_of_address_root_blocks'
+sil [ossa] @end_borrow_of_address_root_blocks : $@convention(thin) (@owned ClassLet) -> () {
+bb0(%0 : @owned $ClassLet):
+  %1 = begin_borrow %0
+  %g = function_ref @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %2 = apply %g(%1) : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %3 = pointer_to_address %2 to [strict] $*Klass
+  %4 = load [copy] %3
+  end_borrow %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Same, but the `end_borrow` of the address root is outside the loaded value's liverange, so it
+// does not block.
+//
+// CHECK-LABEL: sil [ossa] @end_borrow_of_address_root_outside_liverange :
+// CHECK:         load_borrow
+// CHECK:       } // end sil function 'end_borrow_of_address_root_outside_liverange'
+sil [ossa] @end_borrow_of_address_root_outside_liverange : $@convention(thin) (@owned ClassLet) -> () {
+bb0(%0 : @owned $ClassLet):
+  %1 = begin_borrow %0
+  %g = function_ref @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %2 = apply %g(%1) : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %3 = pointer_to_address %2 to [strict] $*Klass
+  %4 = load [copy] %3
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  end_borrow %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Same, but a real write to the memory in between must still block the optimization.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_two_overlapping_loads_with_write :
+// CHECK:         load [copy]
+// CHECK:         load [copy]
+// CHECK:       } // end sil function 'dont_optimize_two_overlapping_loads_with_write'
+sil [ossa] @dont_optimize_two_overlapping_loads_with_write : $@convention(thin) (@guaranteed Klass, @guaranteed Klass, @owned Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass, %2 : @owned $Klass):
+  %3 = ref_element_addr %0, #Klass.base
+  %4 = ref_element_addr %1, #Klass.base
+  %5 = load [copy] %3
+  %6 = load [copy] %4
+  store %2 to [assign] %4
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%5, %6) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %6
+  %r = tuple ()
+  return %r
+}
+
+// A destructured aggregate: the `destroy_value`s of the individual fields are all part of the
+// load's own liverange and therefore must not be treated as writes to the loaded memory.
+//
+// CHECK-LABEL: sil [ossa] @load_and_destructure_aggregate :
+// CHECK:         [[L:%.*]] = load_borrow %{{.*}}
+// CHECK:         ([[A:%.*]], [[B:%.*]]) = destructure_struct [[L]]
+// CHECK:         apply %{{.*}}([[A]])
+// CHECK:         apply %{{.*}}([[B]])
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_and_destructure_aggregate'
+sil [ossa] @load_and_destructure_aggregate : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %1 = pointer_to_address %0 to [strict] $*NativeObjectPair
+  %2 = load [copy] %1
+  (%3, %4) = destructure_struct %2
+  %f = function_ref @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %3
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// The `destroy_value %5` is an end of the loaded value's lifetime, but not an end of its liverange
+// (which continues into bb1). The only real liverange end - `destroy_value %4` - is in a block which
+// overwrites the memory. So there is no possible `load_borrow` liverange and we must bail out.
+// We used to create a `load_borrow` without any `end_borrow` plus an `undef` operand here.
+//
+// CHECK-LABEL: sil [ossa] @no_ends_left_for_load_borrow_liverange :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK-NOT:     undef
+// CHECK:       } // end sil function 'no_ends_left_for_load_borrow_liverange'
+sil [ossa] @no_ends_left_for_load_borrow_liverange : $@convention(thin) (Builtin.RawPointer, @owned NativeObjectPair) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @owned $NativeObjectPair):
+  %2 = pointer_to_address %0 to [strict] $*NativeObjectPair
+  %3 = load [copy] %2
+  (%4, %5) = destructure_struct %3
+  destroy_value %5
+  br bb1
+
+bb1:
+  store %1 to [assign] %2
+  %f = function_ref @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+
+struct PointerNE: ~Escapable {
+  var x: Builtin.RawPointer
+
+  @_lifetime(immortal)
+  init()
+}
+
+sil @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+
+// The borrow accessor result address is only valid within the borrow scope of the accessor's self, even if
+// self is only non-trivial because it is non-Escapable. The `load_borrow` must not extend beyond `end_borrow %1`.
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow :
+// CHECK:         [[A:%.*]] = apply
+// CHECK:         load [copy] [[A]]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'borrow_accessor_result_used_after_nonescapable_self_end_borrow'
+sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow : $@convention(thin) (@in_guaranteed PointerNE) -> Bool {
+bb0(%0 : $*PointerNE):
+  %1 = load_borrow %0
+  %2 = function_ref @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+  %4 = load [copy] %3
+  end_borrow %1
+  %6 = begin_borrow %4
+  switch_enum %6, case #FakeOptional.some!enumelt: bb1, case #FakeOptional.none!enumelt: bb2
+
+bb1(%8 : @guaranteed $C):
+  end_borrow %6
+  %10 = integer_literal $Builtin.Int1, -1
+  br bb3(%10)
+
+bb2:
+  end_borrow %6
+  %13 = integer_literal $Builtin.Int1, 0
+  br bb3(%13)
+
+bb3(%15 : $Builtin.Int1):
+  %16 = struct $Bool (%15)
+  destroy_value %4
+  return %16
+}

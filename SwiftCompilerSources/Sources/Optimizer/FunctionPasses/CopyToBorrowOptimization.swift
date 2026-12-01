@@ -63,30 +63,40 @@ let copyToBorrowOptimization = FunctionPass(name: "copy-to-borrow-optimization")
 
   var changed = false
 
-  for inst in function.instructions {
-    switch inst {
-    case let load as LoadInst:
-      if !context.continueWithNextSubpassRun(for: load) {
-        return
-      }
-      if optimize(load: load, context) {
-        changed = true
-      }
-    case let copy as CopyValueInst:
-      if !context.continueWithNextSubpassRun(for: copy) {
-        return
-      }
-      if optimize(copy: copy, context) {
-        changed = true
+  // Replacing a `load [copy]` with a `load_borrow` turns its `destroy_value`s into `end_borrow`s,
+  // which - unlike a `destroy_value` - don't block the replacement of another `load [copy]` from
+  // the same memory region (see `EndBorrowInst.mayInvalidate`). Therefore iterate until there is
+  // nothing left to do.
+  var changedInIteration: Bool
+  repeat {
+    changedInIteration = false
+
+    for inst in function.instructions {
+      switch inst {
+      case let load as LoadInst:
+        if !context.continueWithNextSubpassRun(for: load) {
+          return
+        }
+        if optimize(load: load, context) {
+          changedInIteration = true
+        }
+      case let copy as CopyValueInst:
+        if !context.continueWithNextSubpassRun(for: copy) {
+          return
+        }
+        if optimize(copy: copy, context) {
+          changedInIteration = true
+          break
+        }
+        if removeDead(copy: copy, context) {
+          changedInIteration = true
+        }
+      default:
         break
       }
-      if removeDead(copy: copy, context) {
-        changed = true
-      }
-    default:
-      break
     }
-  }
+    changed = changed || changedInIteration
+  } while changedInIteration
 
   if changed {
     updateBorrowedFrom(in: function, context)
@@ -136,7 +146,8 @@ private func optimize(load: LoadInst, _ context: FunctionPassContext) -> Bool {
   collectInitialMemoryWriteBlocks(of: load,
                                   within: liverangeOfLoadedValue,
                                   into: &memoryOverwrittenBlocks,
-                                  baseBorrow: baseBorrow,
+                                  ignoreEndBorrowsOf: baseBorrow,
+                                  ignoreDestroysOf: collectedUses.ends,
                                   context)
 
   memoryOverwrittenBlocks.propagateDown(toEndOf: liverangeOfLoadedValue)
@@ -519,7 +530,8 @@ private struct StackUsesWithinLiverangeWalker : AddressDefUseWalker {
 private func collectInitialMemoryWriteBlocks(of load: LoadInst,
                                              within liverange: InstructionRange,
                                              into memoryOverwrittenBlocks: inout BasicBlockWorklist,
-                                             baseBorrow: BeginBorrowValue?,
+                                             ignoreEndBorrowsOf baseBorrow: BeginBorrowValue?,
+                                             ignoreDestroysOf ownEnds: IterableInstructionSet,
                                              _ context: FunctionPassContext
 ) {
   var worklist = InstructionWorklist(context)
@@ -528,15 +540,38 @@ private func collectInitialMemoryWriteBlocks(of load: LoadInst,
   worklist.pushIfNotVisited(load.next!)
 
   let aliasAnalysis = context.aliasAnalysis
+  let address = AddressWithAccessPath(load.address)
+
+  /// Returns true if `inst` may overwrite the loaded memory or otherwise ends the region in which a
+  /// `load_borrow` of it would be valid.
+  func mayInvalidateLoadedMemory(_ inst: Instruction) -> Bool {
+    if inst.endsAccessScope(of: load) {
+      // Ending the access scope is like a memory write: the `load_borrow` cannot outlive its access scope.
+      return true
+    }
+    switch inst {
+    case let endBorrow as EndBorrowInst:
+      return endBorrow.mayInvalidate(loadedAddress: address, loadedValueLiverange: liverange,
+                                     baseBorrow: baseBorrow, aliasAnalysis)
+    case let destroy as DestroyValueInst where ownEnds.contains(destroy):
+      // A `destroy_value` which ends the lifetime of the loaded value itself is replaced by an
+      // `end_borrow` (or erased) by this optimization. Therefore it cannot write to the memory.
+      // This happens when an aggregate is decomposed, e.g.
+      //   %1 = load [copy] %0
+      //   (%2, %3) = destructure_struct %1
+      //   destroy_value %2   // not the final end of the liverange - but still not a write
+      //   destroy_value %3
+      return false
+    default:
+      return inst.mayWrite(toAddress: address, aliasAnalysis)
+    }
+  }
 
   while let inst = worklist.pop() {
     guard liverange.contains(inst) else {
       continue
     }
-    if (inst.mayWrite(toAddress: load.address, aliasAnalysis) && !inst.isEndBorrow(ofScope: baseBorrow)) ||
-       // Ending the access scope is like a memory write: the `load_borrow` cannot outlive its access scope.
-       inst.endsAccessScope(of: load)
-    {
+    if mayInvalidateLoadedMemory(inst) {
       memoryOverwrittenBlocks.pushIfNotVisited(inst.parentBlock)
     } else {
       worklist.pushSuccessors(of: inst)
@@ -747,13 +782,70 @@ private func createEndBorrows(for beginBorrow: Value,
   }
 }
 
-private extension Instruction {
-  /// True if this is an `end_borrow` which ends the borrow scope of `beginBorrow`.
-  func isEndBorrow(ofScope beginBorrow: BeginBorrowValue?) -> Bool {
-    guard let beginBorrow, let endBorrow = self as? EndBorrowInst else {
+private extension EndBorrowInst {
+  /// Returns true if this `end_borrow` may invalidate the loaded address.
+  ///
+  /// Alias analysis conservatively reports a "write" for an `end_borrow` to prevent other optimizations
+  /// from moving stores into the borrow scope. But the `end_borrow` itself neither accesses memory nor
+  /// releases anything. So we can ignore it when looking for memory writes - as long as it cannot end the
+  /// borrow scope of the reference which "holds" the loaded address. Otherwise the new `load_borrow` scope
+  /// would extend beyond that borrow scope:
+  /// ```
+  ///   %1 = load_borrow %0                  // or begin_borrow
+  ///   %2 = apply %getFieldAddress(%1)      // returns an interior pointer of %1
+  ///   %3 = pointer_to_address %2
+  ///   %4 = load [copy] %3                  // cannot become a load_borrow which outlives `end_borrow %1`
+  ///   end_borrow %1
+  /// ```
+  /// (If `beginBorrowOfAddress` can see the dependency, `baseBorrow` handles it instead, and
+  /// `extendBorrowScope` widens the scope.)
+  ///
+  /// The `end_borrow` cannot invalidate the address if
+  /// * it ends the borrow scope of `baseBorrow`. This scope is extended to cover the new `load_borrow`.
+  /// * the borrow scope begins _after_ the load, i.e. inside `loadedValueLiverange`. The address is an
+  ///   operand of the load, so it is defined before the load and therefore cannot be derived from such a
+  ///   borrowed value. This doesn't depend on alias analysis and therefore also works for unidentified
+  ///   addresses, e.g. if the memory is accessed via an unsafe pointer.
+  /// * it ends a `load_borrow` and alias analysis can prove that the `end_borrow` doesn't invalidate the
+  ///   address - apart from the conservative effect on the memory location from where the value was loaded.
+  ///
+  /// This is important to let this optimization cascade: after one `load [copy]` is replaced by a
+  /// `load_borrow`, its `destroy_value`s become `end_borrow`s, which must not block replacing another
+  /// `load [copy]` from the same memory region. The same applies to `begin_borrow`s of the loaded values:
+  /// ```
+  ///   %1 = load [copy] %addr1              // %addr1 and %addr2 are derived from an unsafe pointer
+  ///   %2 = load [copy] %addr2
+  ///   %3 = begin_borrow %1
+  ///   %4 = begin_borrow %2
+  ///   apply %f(%3, %4)
+  ///   end_borrow %4                        // must not block the first load
+  ///   end_borrow %3                        // must not block the second load
+  ///   destroy_value %2
+  ///   destroy_value %1
+  /// ```
+  ///
+  /// For all other `end_borrow`s we rely on alias analysis. For example, an `end_borrow` of a
+  /// `store_borrow` really invalidates the address: it ends the initialization of the destination address.
+  /// Ignoring it lets the new `load_borrow` escape the `store_borrow` scope and creates ill formed SIL
+  /// (see `store_borrow_aliased` in copy-to-borrow-optimization.sil).
+  func mayInvalidate(loadedAddress: AddressWithAccessPath,
+                     loadedValueLiverange: InstructionRange,
+                     baseBorrow: BeginBorrowValue?,
+                     _ aliasAnalysis: AliasAnalysis) -> Bool
+  {
+    if let baseBorrow, borrow == baseBorrow.value {
       return false
     }
-    return endBorrow.borrow == beginBorrow.value
+    switch borrow {
+    case let beginBorrow as BeginBorrowInst where loadedValueLiverange.contains(beginBorrow):
+      return false
+    case let loadBorrow as LoadBorrowInst where loadedValueLiverange.contains(loadBorrow):
+      return false
+    case is LoadBorrowInst:
+      return aliasAnalysis.getMemoryEffectIgnoringLoadedLocation(ofEndBorrow: self, on: loadedAddress).write
+    default:
+      return mayWrite(toAddress: loadedAddress, aliasAnalysis)
+    }
   }
 }
 
