@@ -539,13 +539,8 @@ Type SILGenModule::getConfiguredExecutorFactory() {
       auto *genericDecl = cast<GenericTypeDecl>(decl);
 
       // Skip generic declarations.
-      if (genericDecl->hasGenericParamList())
+      if (genericDecl->isGenericOrUnboundTypeAlias())
         continue;
-
-      // Skip typealiases with an unbound generic type as their underlying type.
-      if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-        if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-          continue;
 
       return genericDecl->getDeclaredInterfaceType();
     }
