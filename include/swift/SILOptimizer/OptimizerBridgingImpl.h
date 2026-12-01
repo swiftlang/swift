@@ -132,6 +132,14 @@ BridgedLoop BridgedLoopTree::getLoop(SwiftInt index) const {
   return {li->begin()[index]};
 }
 
+bool BridgedLoopTree::isInLoop(BridgedBasicBlock block) const {
+  return li->getLoopFor(block.unbridged()) != nullptr;
+}
+
+BridgedLoop BridgedLoopTree::getInnermostLoop(BridgedBasicBlock block) const {
+  return {li->getLoopFor(block.unbridged())};
+}
+
 BridgedBasicBlock BridgedLoopTree::splitEdge(BridgedBasicBlock bb, SwiftInt edgeIndex, BridgedDomTree domTree) const {
   return {swift::splitEdge(bb.unbridged()->getTerminator(), edgeIndex, domTree.di, li)};
 }
@@ -441,11 +449,6 @@ bool BridgedPassContext::enableWMORequiredDiagnostics() const {
 bool BridgedPassContext::noAllocations() const {
   swift::SILModule *mod = invocation->getPassManager()->getModule();
   return mod->getOptions().NoAllocations;
-}
-
-bool BridgedPassContext::enableAddressDependencies() const {
-  swift::SILModule *mod = invocation->getPassManager()->getModule();
-  return mod->getOptions().EnableAddressDependencies;
 }
 
 static_assert((int)BridgedPassContext::AssertConfiguration::Debug == (int)swift::SILOptions::Debug);

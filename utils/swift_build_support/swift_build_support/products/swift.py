@@ -105,6 +105,8 @@ class Swift(product.Product):
 
         self._handle_swift_debuginfo_non_lto_args()
 
+        self.cmake_options.extend(self._enable_wasm_plugins)
+
         self.cmake_options.extend(
             self._enable_new_runtime_build)
 
@@ -340,10 +342,13 @@ updated without updating swift.py?")
                  ";".join(self.args.swift_debuginfo_non_lto_args))])
 
     @property
+    def _enable_wasm_plugins(self):
+        return [('SWIFT_ENABLE_WASM_PLUGINS:BOOL',
+                 self.args.swift_enable_wasm_plugins)]
+
+    @property
     def _caching_flags(self):
         if not self.args.enable_caching:
-            return []
-        if self.args.bootstrapping_mode != 'hosttools':
             return []
         cas_path = self.args.caching_cas_path
         if cas_path is None:
@@ -366,6 +371,10 @@ updated without updating swift.py?")
             result.append(
                 ('SWIFT_CACHING_BUILD_SOURCE_ROOT:PATH',
                  SWIFT_SOURCE_ROOT))
+            developer_dir = getattr(self.args, 'caching_developer_dir', None)
+            if developer_dir:
+                result.append(
+                    ('SWIFT_CACHING_BUILD_DEVELOPER_DIR:PATH', developer_dir))
         if getattr(self.args, 'caching_enable_mccas', False):
             result.append(('SWIFT_CACHING_BUILD_ENABLE_MCCAS:BOOL', True))
         return result

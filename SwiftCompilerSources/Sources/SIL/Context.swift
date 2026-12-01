@@ -25,8 +25,10 @@ public protocol MutatingContext : Context {
 
 /// Common funcationality of all Contexts.
 extension Context {
-  public var silStage: SILStage {
-    switch _bridged.getSILStage() {
+  /// A lower bound on the stage of every function. This is a module-wide
+  /// commitment, not a per-function stage.
+  public var stageFloor: SILStage {
+    switch _bridged.getStageFloor() {
       case .Raw:       return .raw
       case .Canonical: return .canonical
       case .Lowered:   return .lowered
@@ -104,6 +106,20 @@ extension Context {
 
   public func lookupWitnessTable(for conformance: Conformance) -> WitnessTable? {
     return _bridged.lookupWitnessTable(conformance.bridged).witnessTable
+  }
+
+  /// Like `lookupWitnessTable`, but deserializes the witness table if it's not in the module yet.
+  public func loadWitnessTable(for conformance: Conformance) -> WitnessTable? {
+    return _bridged.loadWitnessTable(conformance.bridged).witnessTable
+  }
+
+  /// Replaces opaque result types in `conformance` with their underlying types.
+  ///
+  /// If an associated type is an opaque result type, the associated conformance is abstract.
+  /// This returns the concrete conformance of the opaque type's underlying type - if it is
+  /// known in the current type expansion context.
+  public func substituteOpaqueTypes(in conformance: Conformance) -> Conformance {
+    return _bridged.substOpaqueTypesWithUnderlyingTypes(conformance.bridged).conformance
   }
 
   public func lookupVTable(for classDecl: NominalTypeDecl) -> VTable? {
@@ -216,8 +232,9 @@ extension MutatingContext {
   }
 
   /// Removes and deletes `inst` and all its users.
-  /// `debug_value` users of any deleted instruction will be rewritten.
-  public func erase(instructionIncludingAllUsers inst: Instruction) {
+  /// If `salvageDebugInfo` is true, `debug_value` users of any deleted instruction will be rewritten.
+  /// Otherwise, the deleted instructions must not have any `debug_value` users.
+  public func erase(instructionIncludingAllUsers inst: Instruction, salvageDebugInfo: Bool = true) {
     if inst.isDeleted {
       return
     }
@@ -226,10 +243,10 @@ extension MutatingContext {
       // use-list. Therefore we cannot iterate with a `for use in result.uses`.
       // Debug users must not be deleted before salvageDebugInfo is called later.
       while let use = result.uses.ignoreDebugUses.first {
-        erase(instructionIncludingAllUsers: use.instruction)
+        erase(instructionIncludingAllUsers: use.instruction, salvageDebugInfo: salvageDebugInfo)
       }
     }
-    erase(instruction: inst)
+    erase(instruction: inst, salvageDebugInfo: salvageDebugInfo)
   }
 
   public func erase<S: Sequence>(instructions: S) where S.Element: Instruction {

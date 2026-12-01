@@ -62,14 +62,12 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/Signals.h"
-#include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include <system_error>
 
@@ -890,15 +888,20 @@ DisableImplicitStringProcessingImport("disable-implicit-string-processing-module
                                       llvm::cl::desc("Disable implicit import of _StringProcessing module"),
                                       llvm::cl::init(false));
 
-static llvm::cl::opt<bool> EnableExperimentalNamedOpaqueTypes(
-    "enable-experimental-named-opaque-types",
-    llvm::cl::desc("Enable experimental support for named opaque result types"),
-    llvm::cl::Hidden, llvm::cl::cat(Category), llvm::cl::init(false));
-
 static llvm::cl::opt<bool>
 EnableExperimentalDistributed("enable-experimental-distributed",
                               llvm::cl::desc("Enable experimental distributed actors and functions"),
                               llvm::cl::init(false));
+
+static llvm::cl::opt<bool>
+EnableLibraryEvolution("enable-library-evolution",
+                       llvm::cl::desc("Build the module to allow binary-compatible library evolution"),
+                       llvm::cl::cat(Category), llvm::cl::init(false));
+
+static llvm::cl::opt<bool>
+LazyTypecheck("experimental-lazy-typecheck",
+              llvm::cl::desc("Type-check lazily as needed instead of eagerly; requires -enable-library-evolution"),
+              llvm::cl::cat(Category), llvm::cl::init(false));
 
 static llvm::cl::opt<bool> EnableBareSlashRegexLiterals(
     "enable-bare-slash-regex",
@@ -1438,7 +1441,6 @@ static void printCodeCompletionResultsImpl(
         case CodeCompletionDiagnosticSeverity::None:
           llvm_unreachable("none");
         }
-        SmallString<256> Scratch;
         OS << ":" << DiagSeverityAndMessage.second;
       }
     }
@@ -4693,9 +4695,13 @@ int main(int argc, char *argv[]) {
     InitInvok.getLangOptions().DisableImplicitStringProcessingModuleImport = true;
   }
 
-  if (options::EnableExperimentalNamedOpaqueTypes) {
-    InitInvok.getLangOptions().enableFeature(Feature::NamedOpaqueTypes);
+  if (options::EnableLibraryEvolution) {
+    InitInvok.getLangOptions().enableFeature(Feature::LibraryEvolution);
+    // Mirror the frontend, which ignores this without library evolution.
+    InitInvok.getTypeCheckerOptions().EnableLazyTypecheck =
+        options::LazyTypecheck;
   }
+
   if (options::EnableBareSlashRegexLiterals) {
     InitInvok.getLangOptions().enableFeature(Feature::BareSlashRegexLiterals);
     InitInvok.getLangOptions().EnableExperimentalStringProcessing = true;
@@ -4707,8 +4713,8 @@ int main(int argc, char *argv[]) {
     // Honor the *last* -swift-version specified.
     const auto &LastSwiftVersion =
       options::SwiftVersion[options::SwiftVersion.size()-1];
-    if (auto swiftVersion = VersionParser::parseVersionString(
-            LastSwiftVersion, SourceLoc(), nullptr)) {
+    if (auto swiftVersion =
+            VersionParser::parseLanguageMode(LastSwiftVersion, nullptr)) {
       if (auto actual = swiftVersion.value().getEffectiveLanguageVersion())
         InitInvok.getLangOptions().EffectiveLanguageVersion = actual.value();
     }

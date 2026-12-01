@@ -40,6 +40,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:foreign-reference-type>
 - <doc:heap-allocation>
 - <doc:return-type-implicit-copy>
+- <doc:implicit-force-unwrap>
 - <doc:implicit-strong-capture>
 - <doc:clang-declaration-import>
 - <doc:inconsistent-import-access>
@@ -52,6 +53,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:oslog>
 - <doc:option-obsoleted-by-module-selectors>
 - <doc:unstable-global-actor-shared>
+- <doc:prefix-mapped-file-path>
 - <doc:public-import-of-project-internal-module>
 - <doc:result-builder-methods>
 - <doc:spi-import-ignored>
@@ -97,6 +99,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:getting-non-sendable-values-out-of-actors>
 - <doc:heap-allocation>
 - <doc:return-type-implicit-copy>
+- <doc:implicit-force-unwrap>
 - <doc:implicit-strong-capture>
 - <doc:clang-declaration-import>
 - <doc:inconsistent-import-access>
@@ -117,6 +120,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:exclusivity-violation>
 - <doc:performance-hints>
 - <doc:unstable-global-actor-shared>
+- <doc:prefix-mapped-file-path>
 - <doc:property-wrapper-requirements>
 - <doc:conformance-isolation>
 - <doc:protocol-type-non-conformance>
@@ -133,6 +137,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:temporary-pointers>
 - <doc:non-sendable-superclass>
 - <doc:unavailable-sendable-conformance>
+- <doc:unavailable-override>
 - <doc:opaque-type-inference>
 - <doc:region-isolation-unknown-pattern>
 - <doc:unknown-warning-group>

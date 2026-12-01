@@ -6,9 +6,6 @@
 //
 // REQUIRES: executable_test
 
-// Blocked by rdar://181604244 (opaque values borrow accessors)
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
-
 import StdlibUnittest
 import CxxStdlib
 #if USE_CUSTOM_STRING_API
@@ -580,7 +577,7 @@ StdStringTestSuite.test("std::u32string as Swift.CustomStringConvertible") {
       .compactMap { Unicode.Scalar($0) }
     var cxx4 = std.u32string()
     for scalar: Unicode.Scalar in scalars2 {
-        cxx4.push_back(scalar)
+        cxx4.push_back(scalar.value)
     }
     expectEqual(cxx4.description, "Hello, 世界")
 }

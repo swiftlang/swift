@@ -12,7 +12,6 @@
 
 #include "swift/ABI/Coro.h"
 #include "swift/ABI/MetadataValues.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -629,22 +628,27 @@ struct AllocationKind {
   constexpr AllocationKind(Kind kind) : kind(kind) {}
   constexpr operator Kind() { return kind; }
 
-  StringRef getAllocationFunctionName() {
+  StringRef getAllocationFunctionName(bool isSwiftCoroCC) {
     switch (kind) {
     case Normal:
-      return "_swift_coro_alloc";
+      return isSwiftCoroCC ? "_swift_coro_alloc_corocc" : "_swift_coro_alloc";
     case Frame:
-      return "_swift_coro_alloc_frame";
+      return isSwiftCoroCC ? "_swift_coro_alloc_frame_corocc"
+                           : "_swift_coro_alloc_frame";
     }
+    llvm_unreachable("covered switch");
   }
 
-  StringRef getDeallocationFunctionName() {
+  StringRef getDeallocationFunctionName(bool isSwiftCoroCC) {
     switch (kind) {
     case Normal:
-      return "_swift_coro_dealloc";
+      return isSwiftCoroCC ? "_swift_coro_dealloc_corocc"
+                           : "_swift_coro_dealloc";
     case Frame:
-      return "_swift_coro_dealloc_frame";
+      return isSwiftCoroCC ? "_swift_coro_dealloc_frame_corocc"
+                           : "_swift_coro_dealloc_frame";
     }
+    llvm_unreachable("covered switch");
   }
 };
 
@@ -675,6 +679,7 @@ struct Allocator {
       case Field::AllocateFrame:
         return true;
       }
+      llvm_unreachable("covered switch");
     }
 
     llvm::Type *getType(IRGenModule &IGM) {
@@ -687,6 +692,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return IGM.PtrTy;
       }
+      llvm_unreachable("covered switch");
     }
 
     Alignment getAlignment(IRGenModule &IGM) {
@@ -699,6 +705,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return IGM.getPointerAlignment();
       }
+      llvm_unreachable("covered switch");
     }
 
     StringRef getName() {
@@ -714,6 +721,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return "deallocate_frame_fn";
       }
+      llvm_unreachable("covered switch");
     }
 
     bool isFunctionPointer() {
@@ -726,6 +734,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return true;
       }
+      llvm_unreachable("covered switch");
     }
 
     llvm::FunctionType *getFunctionType(IRGenModule &IGM) {
@@ -739,6 +748,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return IGM.CoroDeallocateFnTy;
       }
+      llvm_unreachable("covered switch");
     }
 
     llvm::AttributeList getFunctionAttributeList(IRGenModule &IGM) {
@@ -753,6 +763,7 @@ struct Allocator {
         IGM.addSwiftCoroAttributes(attrs, 1);
         return attrs;
       }
+      llvm_unreachable("covered switch");
     }
 
     const PointerAuthSchema &getSchema(IRGenModule &IGM) {
@@ -768,6 +779,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return IGM.getOptions().PointerAuth.CoroFrameDeallocationFunction;
       }
+      llvm_unreachable("covered switch");
     }
 
     const PointerAuthEntity getEntity(IRGenModule &IGM) {
@@ -783,6 +795,7 @@ struct Allocator {
       case Field::DeallocateFrame:
         return PointerAuthEntity::Special::CoroFrameDeallocationFunction;
       }
+      llvm_unreachable("covered switch");
     }
   };
 
@@ -840,6 +853,7 @@ struct Allocator {
     case AllocationKind::Frame:
       return getAllocateFrame();
     }
+    llvm_unreachable("covered switch");
   }
 
   FunctionPointer getDeallocate(AllocationKind kind) {
@@ -849,6 +863,7 @@ struct Allocator {
     case AllocationKind::Frame:
       return getDeallocateFrame();
     }
+    llvm_unreachable("covered switch");
   }
 
   void emitOnNullAllocator(StringRef nullBlockName, StringRef nonnullBlockName,
@@ -898,7 +913,9 @@ private:
 
 llvm::Constant *getCoroAllocFn(AllocationKind kind, IRGenModule &IGM) {
   return IGM.getOrCreateHelperFunction(
-      kind.getAllocationFunctionName(), IGM.CoroAllocationTy,
+      kind.getAllocationFunctionName(IGM.SwiftCoroCC ==
+                                     llvm::CallingConv::SwiftCoro),
+      IGM.CoroAllocationTy,
       {IGM.CoroAllocatorPtrTy, IGM.CoroAllocationTy, IGM.SizeTy, IGM.Int64Ty},
       [kind](IRGenFunction &IGF) {
         auto isSwiftCoroCCAvailable =
@@ -944,7 +961,9 @@ llvm::Constant *getCoroAllocFn(AllocationKind kind, IRGenModule &IGM) {
 
 llvm::Constant *getCoroDeallocFn(AllocationKind kind, IRGenModule &IGM) {
   return IGM.getOrCreateHelperFunction(
-      kind.getDeallocationFunctionName(), IGM.VoidTy,
+      kind.getDeallocationFunctionName(IGM.SwiftCoroCC ==
+                                       llvm::CallingConv::SwiftCoro),
+      IGM.VoidTy,
       {IGM.CoroAllocatorPtrTy, IGM.CoroAllocationTy, IGM.CoroAllocationTy},
       [kind](IRGenFunction &IGF) {
         auto isSwiftCoroCCAvailable =
@@ -1094,6 +1113,7 @@ static llvm::Constant *getAddrOfGlobalCoroAllocator(
               case Allocator::Field::DeallocateFrame:
                 return deallocFrameFn;
               }
+              llvm_unreachable("covered switch");
             });
       },
       [&](llvm::GlobalVariable *var) { var->setConstant(true); });

@@ -25,7 +25,6 @@
 #include "swift/AST/DiagnosticList.h"
 #include "swift/AST/DiagnosticSuppression.h"
 #include "swift/AST/DiagnosticsCommon.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/Pattern.h"
@@ -38,7 +37,6 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Bridging/ASTGen.h"
-#include "swift/Config.h"
 #include "swift/Localization/LocalizationFormat.h"
 #include "swift/Parse/Lexer.h" // bad dependency
 #include "clang/AST/ASTContext.h"
@@ -389,8 +387,11 @@ SourceLoc DiagnosticEngine::getBestAddImportFixItLoc(SourceFile *SF) const {
     if (bestLoc.isValid())
       break;
 
-    // For any other item, we want to insert before it.
+    // For any other item, we want to insert before it, including the
+    // attributes of a declaration.
     SourceLoc loc = item.getStartLoc();
+    if (auto *D = item.dyn_cast<Decl *>())
+      loc = D->getSourceRangeIncludingAttrs().Start;
     if (loc.isValid()) {
       bestLoc = Lexer::getLocForStartOfLine(SM, loc);
       break;
@@ -837,8 +838,35 @@ void swift::printClangDeclName(const clang::NamedDecl *ND,
 }
 
 void swift::printClangTypeName(const clang::Type *Ty, llvm::raw_ostream &os) {
-  clang::QualType::print(Ty, clang::Qualifiers(), os,
-                         clang::PrintingPolicy{clang::LangOptions()}, "");
+  // A record is spelled the same in Swift whether or not it is declared with a
+  // tag keyword, so leave the keyword out, even for a canonical type (e.g. a
+  // template argument) that does not record how it was written.
+  clang::PrintingPolicy policy{clang::LangOptions()};
+  policy.SuppressTagKeyword = true;
+  clang::QualType::print(Ty, clang::Qualifiers(), os, policy, "");
+}
+
+/// Print a reference to an attribute or modifier, writing its name via
+/// \p printName.
+///
+/// With the "kind" modifier this produces "attribute 'foo'"/"modifier
+/// 'foo'"; otherwise it produces the bare "'@foo'"/"'foo'".
+static void formatAttributeArgument(StringRef formatModifier,
+                                    bool isDeclModifier,
+                                    llvm::function_ref<void()> printName,
+                                    DiagnosticFormatOptions FormatOpts,
+                                    llvm::raw_ostream &Out) {
+  const bool includeKind = formatModifier == "kind";
+  ASSERT((includeKind || formatModifier.empty()) &&
+         "Improper modifier for attribute argument");
+
+  if (includeKind)
+    Out << (isDeclModifier ? "modifier " : "attribute ");
+  Out << FormatOpts.OpeningQuotationMark;
+  if (!includeKind && !isDeclModifier)
+    Out << '@';
+  printName();
+  Out << FormatOpts.ClosingQuotationMark;
 }
 
 /// Format a single diagnostic argument and write it to the given
@@ -1148,46 +1176,23 @@ static void formatDiagnosticArgument(StringRef Modifier,
 
   case DiagnosticArgumentKind::DeclAttribute: {
     auto *const attr = Arg.getAsDeclAttribute();
-    const auto printAttrName = [&] {
-      if (auto *custom = dyn_cast<CustomAttr>(attr)) {
-        custom->getTypeRepr()->print(Out);
-      } else {
-        Out << attr->getAttrName();
-      }
-    };
-
-    assert(Modifier.empty() &&
-           "Improper modifier for DeclAttribute argument");
-    if (Arg.getAsDeclAttribute()->isDeclModifier()) {
-      Out << FormatOpts.OpeningQuotationMark;
-      printAttrName();
-      Out << FormatOpts.ClosingQuotationMark;
-    } else {
-      Out << '@';
-      printAttrName();
-    }
+    formatAttributeArgument(
+        Modifier, attr->isDeclModifier(),
+        [&] {
+          if (auto *custom = dyn_cast<CustomAttr>(attr))
+            custom->getTypeRepr()->print(Out);
+          else
+            Out << attr->getAttrName();
+        },
+        FormatOpts, Out);
     break;
   }
-  case DiagnosticArgumentKind::TypeAttribute: {
-    bool useAtStyle = true;
-    if (Modifier == "kind") {
-      useAtStyle = false;
-    } else {
-      ASSERT(Modifier.empty() &&
-             "Improper modifier for TypeAttribute argument");
-    }
-
-    if (!useAtStyle) {
-      Out << "attribute ";
-    }
-    Out << FormatOpts.OpeningQuotationMark;
-    if (useAtStyle) {
-      Out << '@';
-    }
-    Out << Arg.getAsTypeAttribute()->getAttrName();
-    Out << FormatOpts.ClosingQuotationMark;
+  case DiagnosticArgumentKind::TypeAttribute:
+    formatAttributeArgument(
+        Modifier, /*isDeclModifier=*/false,
+        [&] { Out << Arg.getAsTypeAttribute()->getAttrName(); }, FormatOpts,
+        Out);
     break;
-  }
   case DiagnosticArgumentKind::AvailabilityDomain:
     assert(Modifier.empty() &&
            "Improper modifier for AvailabilityDomain argument");
@@ -1652,6 +1657,7 @@ getGeneratedSourceInfoMacroName(const GeneratedSourceInfo &info) {
   case GeneratedSourceInfo::SyntheticMacro:
     return DeclName();
   }
+  llvm_unreachable("covered switch");
 }
 
 std::vector<Diagnostic>

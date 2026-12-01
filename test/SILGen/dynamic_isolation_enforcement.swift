@@ -6,8 +6,8 @@
 // RUN:   -module-name Preconcurrency -swift-version 5 -enable-library-evolution \
 // RUN:   -emit-module-path %t/Preconcurrency.swiftmodule
 
-// RUN: %target-swift-emit-silgen-ossa -enable-sil-opaque-values -Xllvm -sil-print-types -swift-version 6 -disable-availability-checking -I %t %t/src/test.swift -o - -verify
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -swift-version 6 -disable-availability-checking -I %t %t/src/test.swift -o - -verify | %FileCheck %s
+// RUN: %target-swift-emit-silgen-ossa -enable-sil-opaque-values -Xllvm -sil-print-types -swift-version 6 -target %target-swift-5.1-abi-triple -I %t %t/src/test.swift -o - -verify
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -swift-version 6 -target %target-swift-5.1-abi-triple -I %t %t/src/test.swift -o - -verify | %FileCheck %s
 
 // REQUIRES: concurrency
 
@@ -35,7 +35,7 @@ func forceIsolation(isolation: isolated MyActor?) {}
 // directly to extract_executor, which is incorrect --- we need to skip
 // the check when the reference is nil.
 
-// CHECK-LABEL: sil private [ossa] @$s4test0A25OptionalIsolation_checked9isolationyAA7MyActorCSgYi_tFSiycfU_ :
+// CHECK-LABEL: sil private [closure] [ossa] @$s4test0A25OptionalIsolation_checked9isolationyAA7MyActorCSgYi_tFSiycfU_ :
 // CHECK:         [[T0:%.*]] = copy_value %0 : $Optional<MyActor>
 // CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[T0]] :
 // CHECK-NEXT:    switch_enum [[BORROW]] : $Optional<MyActor>, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2

@@ -48,8 +48,6 @@ extension ASTGenVisitor {
       return self.generate(metatypeType: node)
     case .missingType(let node):
       return self.generate(missingType: node)
-    case .namedOpaqueReturnType(let node):
-      return self.generate(namedOpaqueReturnType: node).asTypeRepr
     case .optionalType(let node):
       return self.generate(optionalType: node).asTypeRepr
     case .packElementType(let node):
@@ -62,6 +60,9 @@ extension ASTGenVisitor {
       return self.generate(suppressedType: node).asTypeRepr
     case .tupleType(let node):
       return self.generate(tupleType: node).asTypeRepr
+    default:
+      // for staging out '.namedOpaqueReturnType(_)'
+      fatalError("deliberately unhandled node")
     }
   }
 
@@ -263,7 +264,28 @@ extension ASTGenVisitor {
   }
 
   func generate(functionType node: FunctionTypeSyntax) -> BridgedFunctionTypeRepr {
-    .createParsed(
+    var yieldsType : BridgedTypeRepr? = nil
+    if let yields = node.yieldClause?.yields {
+      yieldsType = BridgedTupleTypeRepr.createParsed(
+        self.ctx,
+        elements: yields.lazy.map { element in
+          let type = generate(type: element.type)
+          return BridgedTupleTypeElement(
+            Name: nil,
+            NameLoc: nil,
+            SecondName: nil,
+            SecondNameLoc: nil,
+            UnderscoreLoc: nil,
+            ColonLoc: nil,
+            Type: type,
+            TrailingCommaLoc: self.generateSourceLoc(element.trailingComma)
+          )
+        }.bridgedArray(in: self),
+        leftParenLoc: self.generateSourceLoc(node.yieldClause?.leftParen),
+        rightParenLoc: self.generateSourceLoc(node.yieldClause?.rightParen)
+      ).asTypeRepr
+    }  
+    return BridgedFunctionTypeRepr.createParsed(
       self.ctx,
       // FIXME: Why does `FunctionTypeSyntax` not have a `TupleTypeSyntax` child?
       argsType: BridgedTupleTypeRepr.createParsed(
@@ -275,15 +297,10 @@ extension ASTGenVisitor {
       asyncLoc: self.generateSourceLoc(node.effectSpecifiers?.asyncSpecifier),
       throwsLoc: self.generateSourceLoc(node.effectSpecifiers?.throwsClause?.throwsSpecifier),
       thrownType: self.generate(type: node.effectSpecifiers?.thrownError),
+      yieldsType: yieldsType.asNullable,
       arrowLoc: self.generateSourceLoc(node.returnClause.arrow),
       resultType: generate(type: node.returnClause.type)
     )
-  }
-
-  func generate(namedOpaqueReturnType node: NamedOpaqueReturnTypeSyntax) -> BridgedNamedOpaqueReturnTypeRepr {
-    let genericParams = self.generate(genericParameterClause: node.genericParameterClause)
-    let baseTy = generate(type: node.type)
-    return .createParsed(self.ctx, base: baseTy, genericParamList: genericParams)
   }
 
   func generate(someOrAnyType node: SomeOrAnyTypeSyntax) -> BridgedTypeRepr {

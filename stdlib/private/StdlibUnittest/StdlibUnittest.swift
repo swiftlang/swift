@@ -718,13 +718,22 @@ public func expectThrows<ErrorType: Error & Equatable>(
   file: String = #file, line: UInt = #line) {
   do {
     try test()
+    expectationFailure(
+      "expected error thrown, but succeeded", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   } catch let error as ErrorType {
     if let expectedError = expectedError {
-      expectEqual(expectedError, error)
+      expectEqual(
+        expectedError, error, message(),
+        stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+      )
     }
   } catch {
-    expectationFailure("unexpected error thrown: \"\(error)\"", trace: message(),
-      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line))
+    expectationFailure(
+      "unexpected error thrown: \"\(error)\"", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   }
 }
 
@@ -795,6 +804,23 @@ public func expectCrashLater(withMessage message: String = "") {
   print("\(_stdlibUnittestStreamPrefix);expectCrash;\(message)", to: &stderr)
 
   _seenExpectCrash.store(true)
+}
+
+/// Registers an expected crash, along with a message whose presense should
+/// only be expected in debug mode (debug-asserts configuration).
+///
+/// The configuration of interest is the configuration of the module calling
+/// this function, not the configuration of StdlibUnittest.
+///
+/// - Parameter message: A message expected from the crashing code, when
+///     built in debug mode.
+@export(implementation)
+public func expectCrashLater(withDebugMessage message: String) {
+  if _isDebugAssertConfiguration() {
+    expectCrashLater(withMessage: message)
+  } else {
+    expectCrashLater()
+  }
 }
 
 public func expectCrash(withMessage message: String = "", executing: () -> Void) -> Never {

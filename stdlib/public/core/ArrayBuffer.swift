@@ -181,6 +181,7 @@ extension _ArrayBuffer {
   @export(implementation)
   @inline(never)
   @_semantics("optimize.sil.specialize.owned2guarantee.never")
+  @_semantics("realloc_array_buffer")
   internal __consuming func _consumeAndCreateNew() -> _ArrayBuffer {
     return _consumeAndCreateNew(bufferIsUnique: false,
                                 minimumCapacity: count,
@@ -201,6 +202,7 @@ extension _ArrayBuffer {
   @export(implementation)
   @inline(never)
   @_semantics("optimize.sil.specialize.owned2guarantee.never")
+  @_semantics("realloc_array_buffer")
   internal __consuming func _consumeAndCreateNew(
     bufferIsUnique: Bool, minimumCapacity: Int, growForAppend: Bool
   ) -> _ArrayBuffer {
@@ -656,6 +658,7 @@ extension _ArrayBuffer {
     _ body: (UnsafeBufferPointer<Element>) throws(E) -> R
   ) throws(E) -> R {
     let buffer = getOrAllocateAssociatedObjectBuffer()
+    defer { _fixLifetime(buffer) }
     let (pointer, count) = unsafe (buffer.firstElementAddress, buffer.count)
     return try unsafe body(UnsafeBufferPointer(start: pointer,  count: count))
   }

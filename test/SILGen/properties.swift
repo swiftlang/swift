@@ -204,7 +204,7 @@ func logical_struct_in_reftype_set(_ value: inout Val, z1: Int) {
   // -- getters and setters
   // -- val.ref.val_prop
   // CHECK: [[BORROW:%.*]] = begin_borrow [[VAL_REF]]
-  // CHECK: [[MAT_VAL_PROP_METHOD:%[0-9]+]] = class_method {{.*}} : $Ref, #Ref.val_prop!modify : (Ref) -> ()
+  // CHECK: [[MAT_VAL_PROP_METHOD:%[0-9]+]] = class_method {{.*}} : $Ref, #Ref.val_prop!modify : (Ref) -> @yield_once () yields (inout Val) -> ()
   // CHECK: ([[VAL_REF_VAL_PROP_MAT:%[0-9]+]], [[TOKEN:%.*]]) = begin_apply [[MAT_VAL_PROP_METHOD]]([[BORROW]])
   // -- val.ref.val_prop.z_tuple
   // CHECK: [[V_R_VP_Z_TUPLE_MAT:%[0-9]+]] = alloc_stack $(Int, Int)
@@ -336,7 +336,7 @@ func logical_local_captured_get(_ x: Int) -> Int {
   // CHECK: [[FUNC_REF:%[0-9]+]] = function_ref @$s10properties26logical_local_captured_getyS2iF0E5_propL_SiyF
   // CHECK: apply [[FUNC_REF]](%0)
 }
-// CHECK: sil private [ossa] @$s10properties26logical_local_captured_get{{.*}}vg
+// CHECK: sil private [closure] [ossa] @$s10properties26logical_local_captured_get{{.*}}vg
 // CHECK: bb0(%{{[0-9]+}} : @closureCapture $Int):
 
 func inout_arg(_ x: inout Int) {}

@@ -39,7 +39,7 @@
 /Runtimes/*/cmake/modules/ExperimentalFeatures.cmake @tshortli @etcwilde @compnerd @edymtt @justice-adams-apple
 
 # SwiftCompilerSources
-/SwiftCompilerSources                     @eeckstein
+/SwiftCompilerSources                     @eeckstein @Snowy1803
 
 # apinotes
 # TODO: /apinotes
@@ -79,7 +79,7 @@
 /include/swift/AST/*Requirement*                   @hborla @slavapestov
 /include/swift/AST/*Substitution*                  @slavapestov
 /include/swift/AST/DiagnosticGroup*                @DougGregor
-/include/swift/AST/DiagnosticsClangImporter.def    @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @patrykstefanski
+/include/swift/AST/DiagnosticsClangImporter.def    @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @patrykstefanski @delcypher
 /include/swift/AST/DiagnosticsDriver.def           @artemcm
 /include/swift/AST/DiagnosticsFrontend.def         @artemcm @tshortli
 /include/swift/AST/DiagnosticsIDE.def              @hamishknight @rintaro
@@ -91,7 +91,7 @@
 /include/swift/AST/Evaluator*                      @CodaFi @slavapestov
 /include/swift/Basic/                              @DougGregor
 /include/swift/Basic/Features.def                  @DougGregor @hborla
-/include/swift/ClangImporter                       @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski
+/include/swift/ClangImporter                       @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski @delcypher
 /include/swift/DependencyScan                      @artemcm @cachemeifyoucan
 /include/swift/Driver*/                            @artemcm
 /include/swift/Frontend*/                          @artemcm @tshortli
@@ -107,14 +107,15 @@
 /include/swift/Runtime/                            @rjmccall @compnerd
 /include/swift/SIL/                                @jckarter
 /include/swift/SIL/*Coverage*                      @hamishknight @rintaro
-/include/swift/SIL/*DebugInfo*                     @adrian-prantl
-/include/swift/SIL/SILDebug*                       @adrian-prantl
+/include/swift/SIL/*DebugInfo*                     @adrian-prantl @Snowy1803
+/include/swift/SIL/SILDebug*                       @adrian-prantl @Snowy1803
 /include/swift/SIL/SILProfiler.h                   @hamishknight @rintaro
 /include/swift/SILOptimizer/                       @eeckstein
 /include/swift/SILOptimizer/Utils/Distributed*     @ktoso
 /include/swift/Sema/                               @hborla @slavapestov @xedin @hamishknight @kathygray-pl
 /include/swift/Sema/CS*                            @hborla @xedin @hamishknight @kathygray-pl
 /include/swift/Sema/Constraint*                    @hborla @xedin @hamishknight @kathygray-pl
+/include/swift/Serialization/                      @nkcsgexi
 /include/swift/Serialization/SerializedModuleLoader* @artemcm
 /include/swift/SwiftRemoteMirror/                  @slavapestov
 /include/swift/SymbolGraphGen/                     @QuietMisdreavus @snprajwal
@@ -136,7 +137,7 @@
 /lib/ASTGen/                                        @CodaFi @hamishknight @rintaro
 /lib/Basic/                                         @DougGregor
 /lib/Basic/Windows                                  @compnerd
-/lib/ClangImporter                                  @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski
+/lib/ClangImporter                                  @egorzhdan @beccadax @ian-twilightcoder @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski @delcypher
 /lib/ClangImporter/DWARFImporter*                   @adrian-prantl
 /lib/DependencyScan                                 @artemcm @cachemeifyoucan
 /lib/Driver*/                                       @artemcm
@@ -148,27 +149,30 @@
 /lib/IDE/                                           @hamishknight @rintaro
 /lib/IDETool/                                       @hamishknight @rintaro
 /lib/IRGen/                                         @rjmccall
+/lib/IRGen/IRGenSIL.cpp                             @rjmccall @Snowy1803
 /lib/IRGen/*Coverage*                               @hamishknight @rintaro
-/lib/IRGen/*Debug*                                  @adrian-prantl
+/lib/IRGen/*Debug*                                  @adrian-prantl @Snowy1803
 /lib/IRGen/*Distributed*                            @ktoso
 /lib/Index/                                         @hamishknight @rintaro
-/lib/Macros/Sources/SwiftMacros/Swiftify*           @hnrklssn @Xazax-hun
+/lib/Macros/Package.swift                           @hnrklssn @Xazax-hun @delcypher
+/lib/Macros/Sources/PublicCorePortal/Swiftify*      @hnrklssn @Xazax-hun @delcypher
+/lib/Macros/Sources/SwiftMacros/Swiftify*           @hnrklssn @Xazax-hun @delcypher
 /lib/Markup/                                        @nkcsgexi
 /lib/Migrator/                                      @nkcsgexi
 /lib/Parse/                                         @CodaFi @DougGregor @hamishknight @rintaro
 /lib/PrintAsClang                                   @egorzhdan @Xazax-hun @j-hui @susmonteiro @patrykstefanski
 /lib/Refactoring/                                   @hamishknight @rintaro
 /lib/SIL/                                           @jckarter
-/lib/SIL/**/*DebugInfo*                             @adrian-prantl
+/lib/SIL/**/*DebugInfo*                             @adrian-prantl @Snowy1803
 /lib/SIL/IR/*Coverage*                              @hamishknight @rintaro
-/lib/SIL/IR/SILDebug*                               @adrian-prantl
-/lib/SIL/IR/SILLocation*                            @adrian-prantl
+/lib/SIL/IR/SILDebug*                               @adrian-prantl @Snowy1803
+/lib/SIL/IR/SILLocation*                            @adrian-prantl @Snowy1803
 /lib/SIL/IR/SILProfiler.cpp                         @hamishknight @rintaro
 /lib/SILGen/                                        @jckarter @kavon
 /lib/SILGen/*Availability*                          @tshortli
 /lib/SILGen/*Distributed*                           @ktoso
 /lib/SILOptimizer/                                  @eeckstein
-/lib/SILOptimizer/**/*DebugInfo*                    @adrian-prantl
+/lib/SILOptimizer/**/*DebugInfo*                    @adrian-prantl @Snowy1803
 /lib/SILOptimizer/Mandatory/ConsumeOperator*        @kavon
 /lib/SILOptimizer/Mandatory/FlowIsolation.cpp       @kavon
 /lib/SILOptimizer/Mandatory/MoveOnly*               @kavon
@@ -186,6 +190,7 @@
 /lib/Sema/TypeCheckDistributed*                     @hborla @ktoso @xedin
 /lib/Sema/TypeCheckProtocol*                        @AnthonyLatsis @hborla @slavapestov
 /lib/Sema/TypeCheckType*                            @AnthonyLatsis @hborla @slavapestov @xedin @hamishknight
+/lib/Serialization/                                 @nkcsgexi
 /lib/Serialization/SerializedModuleLoader*          @artemcm
 /lib/SwiftRemoteMirror/                             @slavapestov
 /lib/SymbolGraphGen                                 @QuietMisdreavus @snprajwal
@@ -199,7 +204,7 @@
 /stdlib/private/*Runtime*/                @rjmccall
 /stdlib/private/DifferentiationUnittest/  @asl
 /stdlib/private/SwiftReflectionTest/      @slavapestov
-/stdlib/public/core/Swiftify*             @hnrklssn @Xazax-hun
+/stdlib/public/core/Swiftify*             @hnrklssn @Xazax-hun @delcypher
 /stdlib/public/*Demangl*/                 @rjmccall
 /stdlib/public/Concurrency/               @ktoso
 /stdlib/public/Cxx/                       @egorzhdan @Xazax-hun @j-hui @susmonteiro @patrykstefanski
@@ -221,7 +226,7 @@
 /test/AutoDiff/                                     @asl
 /test/Concurrency/                                  @ktoso
 /test/Constraints/                                  @hborla @xedin @hamishknight @kathygray-pl
-/test/DebugInfo/                                    @adrian-prantl
+/test/DebugInfo/                                    @adrian-prantl @Snowy1803
 /test/Distributed/                                  @ktoso
 /test/Driver/                                       @artemcm
 /test/Driver/static*                                @MaxDesiatov @etcwilde
@@ -231,8 +236,8 @@
 /test/IDE/                                          @hamishknight @rintaro
 /test/IRGen/                                        @rjmccall
 /test/Index/                                        @hamishknight @rintaro
-/test/Interop/                                      @egorzhdan @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski
-/test/Macros/SwiftifyImport                         @hnrklssn @Xazax-hun
+/test/Interop/                                      @egorzhdan @Xazax-hun @j-hui @susmonteiro @hnrklssn @patrykstefanski @delcypher
+/test/Macros/SwiftifyImport                         @hnrklssn @Xazax-hun @delcypher
 /test/Migrator/                                     @nkcsgexi
 /test/Parse/                                        @CodaFi @DougGregor @hamishknight @rintaro
 /test/Profiler                                      @hamishknight @rintaro
@@ -246,6 +251,7 @@
 /test/ScanDependencies/                             @artemcm
 /test/Sema/                                         @hborla @slavapestov @xedin @hamishknight
 /test/Sema/moveonly*                                @kavon
+/test/Serialization/                                @nkcsgexi
 /test/SourceKit/                                    @hamishknight @rintaro
 /test/SymbolGraph/                                  @QuietMisdreavus @snprajwal
 /test/abi/                                          @swiftlang/standard-librarians

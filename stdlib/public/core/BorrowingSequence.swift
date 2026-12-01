@@ -136,7 +136,8 @@ extension Span where Element: ~Copyable {
         _start &+= c
         _count &-= c
       }
-      return _span.extracting(droppingFirst: _start).extracting(first: c)
+      return _span.extracting(droppingFirst: _assumeNonNegative(_start))
+        .extracting(first: c)
     }
     
     @available(SwiftStdlib 6.4, *)

@@ -14,16 +14,14 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ClangModuleLoader.h"
-#include "swift/AST/GenericParamList.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Demangling/Demangler.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
-#include "clang/Index/USRGeneration.h"
+#include "clang/UnifiedSymbolResolution/USRGeneration.h"
 #include "clang/Lex/PreprocessingRecord.h"
 #include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/SmallString.h"
@@ -98,6 +96,10 @@ static bool printObjCUSRContext(const Decl *D, raw_ostream &OS) {
   auto *DC = D->getDeclContext();
   if (auto *Parent = DC->getSelfNominalTypeDecl()) {
     auto *extContextD = dyn_cast<ExtensionDecl>(DC);
+    // Members of an '@implementation' extension implement the members of the
+    // imported class or category, whose USRs are not qualified by a module.
+    if (extContextD && extContextD->isObjCImplementation())
+      extContextD = nullptr;
     auto ObjCName = objc_translation::getObjCNameForSwiftDecl(Parent);
     if (printObjCUSRFragment(Parent, ObjCName.first.str(), extContextD, OS))
       return true;
@@ -185,6 +187,15 @@ swift::ClangUSRGenerationRequest::evaluate(Evaluator &evaluator,
   llvm::raw_svector_ostream OS(Buffer);
 
   auto *importer = D->getASTContext().getClangModuleLoader();
+
+  // A virtual method of a foreign reference type is imported as a synthesized
+  // thunk; it has the USR of the C++ method it forwards to.
+  if (auto *FD = dyn_cast<FuncDecl>(D)) {
+    if (auto *original = importer->getOriginalForVirtualThunk(FD))
+      return evaluateOrDefault(evaluator, ClangUSRGenerationRequest{original},
+                               std::nullopt);
+  }
+
   if (ClangNode ClangN = importer->getEffectiveClangNode(D)) {
     if (auto ClangD = ClangN.getAsDecl()) {
       bool Ignore = clang::index::generateUSRForDecl(ClangD, Buffer);
@@ -205,6 +216,34 @@ swift::ClangUSRGenerationRequest::evaluate(Evaluator &evaluator,
       return std::string(Buffer.str());
     else
       return std::string();
+  }
+
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // An '@implementation' function shares the USR of the C-family function it
+    // implements.
+    if (AFD->isObjCImplementation()) {
+      if (auto *interface =
+              dyn_cast_or_null<ValueDecl>(AFD->getImplementedObjCDecl())) {
+        if (interface->hasClangNode())
+          return evaluateOrDefault(
+              evaluator, ClangUSRGenerationRequest{interface}, std::nullopt);
+      }
+    }
+
+    // A '@c' or '@_cdecl' function is a C function with external linkage. Use
+    // the USR clang gives such a function, so that it matches declarations of
+    // it in C-family headers. 'ObjectiveC' is the kind of a C function whose
+    // signature may use Objective-C types, e.g. a '@_cdecl' function.
+    auto kind = AFD->getCDeclKind();
+    if (kind &&
+        (*kind == ForeignLanguage::C || *kind == ForeignLanguage::ObjectiveC) &&
+        AFD->getDeclContext()->isModuleScopeContext()) {
+      StringRef name = AFD->getCDeclName();
+      if (!name.empty()) {
+        OS << clang::index::getUSRSpacePrefix() << "@F@" << name;
+        return std::string(OS.str());
+      }
+    }
   }
 
   if (shouldUseObjCUSR(D)) {

@@ -10,12 +10,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
-#include "llvm/Support/Debug.h"
 
 using namespace swift;
 
@@ -31,6 +29,6 @@ void SILLoopAnalysis::initialize(SILPassManager *PM) {
   DA = PM->getAnalysis<DominanceAnalysis>();
 }
 
-SILAnalysis *swift::createLoopAnalysis(SILModule *M) {
+SILAnalysis *swift::createSILLoopAnalysis(SILModule *M) {
   return new SILLoopAnalysis(M);
 }

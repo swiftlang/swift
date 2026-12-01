@@ -1,3 +1,15 @@
+# SARIF diagnostic serialization support is optional; the libraries only exist
+# when SWIFT_BUILD_SARIF is enabled.
+set(ASTGEN_SARIF_DEPENDENCIES)
+set(ASTGEN_SARIF_SOURCES)
+if(SWIFT_BUILD_SARIF)
+  list(APPEND ASTGEN_SARIF_SOURCES SARIFDiagnostics.swift)
+  list(APPEND ASTGEN_SARIF_DEPENDENCIES
+    SARIF
+    SARIFRecords
+    ImmutableJSON)
+endif()
+
 add_pure_swift_host_library(swiftASTGen STATIC CXX_INTEROP
   ASTGen.swift
   ASTGen+CompilerBuildConfiguration.swift
@@ -7,6 +19,7 @@ add_pure_swift_host_library(swiftASTGen STATIC CXX_INTEROP
   CompilerBuildConfiguration.swift
   DeclAttrs.swift
   Decls.swift
+  DelayedBodies.swift
   Diagnostics.swift
   DiagnosticsBridge.swift
   EmbeddedSupport.swift
@@ -24,6 +37,7 @@ add_pure_swift_host_library(swiftASTGen STATIC CXX_INTEROP
   TypeAttrs.swift
   Types.swift
   WarningGroupBehaviorConfiguration.swift
+  ${ASTGEN_SARIF_SOURCES}
 
   DEPENDENCIES
     swiftAST
@@ -39,5 +53,6 @@ add_pure_swift_host_library(swiftASTGen STATIC CXX_INTEROP
     _CompilerSwiftParser
     _CompilerSwiftParserDiagnostics
     _CompilerSwiftDiagnostics
+    ${ASTGEN_SARIF_DEPENDENCIES}
     swiftBasicSwift
 )

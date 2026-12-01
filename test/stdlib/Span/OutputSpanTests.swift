@@ -13,7 +13,6 @@
 // RUN: %target-run-stdlib-swift
 
 // REQUIRES: executable_test
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
 import StdlibUnittest
 
@@ -135,6 +134,29 @@ suite.test("initialize buffer with repeated elements")
     for i in $0.indices {
       expectEqual($0[i], c)
     }
+  }
+}
+
+suite.test("append repeating negative count")
+.require(.crashTesting)
+.require(.stdlib_6_2).code {
+
+  var a = Allocation(of: 4, Int.self)
+  a.initialize {
+    expectCrashLater()
+    $0.append(repeating: 0, count: -1)
+  }
+}
+
+suite.test("append repeating overflow")
+.require(.crashTesting)
+.require(.stdlib_6_2).code {
+
+  var a = Allocation(of: 4, Int.self)
+  a.initialize {
+    $0.append(0)
+    expectCrashLater()
+    $0.append(repeating: 1, count: 4)
   }
 }
 

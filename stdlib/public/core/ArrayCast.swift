@@ -52,6 +52,14 @@ public func _arrayForceCast<SourceElement, TargetElement>(
   return source.map { $0 as! TargetElement }
 }
 
+@_alwaysEmitIntoClient
+public func _arrayWitnessCast<SourceElement, TargetElement>(
+  _ source: Array<SourceElement>,
+  _ witness: (SourceElement) -> TargetElement
+) -> Array<TargetElement> {
+  return source.map(witness)
+}
+
 /// Called by the casting machinery.
 @_silgen_name("_swift_arrayDownCastConditionalIndirect")
 internal func _arrayDownCastConditionalIndirect<SourceValue, TargetValue>(
@@ -63,6 +71,23 @@ internal func _arrayDownCastConditionalIndirect<SourceValue, TargetValue>(
     return true
   }
   return false
+}
+
+/// Called by the casting machinery to answer `source is [TargetValue]`.
+///
+/// Unlike `_arrayDownCastConditionalIndirect`, this builds no result array: it
+/// only checks each element in place.
+@_silgen_name("_swift_arrayDownCastTestIndirect")
+internal func _arrayDownCastTestIndirect<SourceValue, TargetValue>(
+  _ source: UnsafePointer<Array<SourceValue>>,
+  _ targetType: TargetValue.Type
+) -> Bool {
+  for element in unsafe source.pointee {
+    if !(element is TargetValue) {
+      return false
+    }
+  }
+  return true
 }
 
 /// Implements `source as? [TargetElement]`: convert each element of

@@ -14,6 +14,18 @@ import AST
 import SIL
 import OptimizerBridging
 
+extension Value {
+  /// Infers a user-facing name for this value, such as `x` or `x.y`, along with the value that introduces the named
+  /// variable. See `VariableNameInferrer` in C++.
+  var inferredNameAndRoot: (name: String, root: Value)? {
+    let inferred = VariableNameInferrer_inferNameAndRoot(bridged)
+    guard let root = inferred.root.value else {
+      return nil
+    }
+    return (StringRef(bridged: inferred.name).string, root)
+  }
+}
+
 // Default to SIL.Type within the Optimizer module.
 typealias Type = SIL.`Type`
 
@@ -290,7 +302,11 @@ extension FullApplySite {
 }
 
 extension ApplySite {
-  func replace(withCallTo callee: Function, arguments newArguments: [Value], _ context: some MutatingContext) {
+  /// Replaces this apply with an apply of `callee`, taking all other properties from the original apply.
+  /// Returns the new apply.
+  @discardableResult
+  func replace(withCallTo callee: Function, arguments newArguments: [Value],
+               _ context: some MutatingContext) -> ApplySite {
     let builder = Builder(before: self, context)
     let calleeRef = builder.createFunctionRef(callee)
 
@@ -305,8 +321,11 @@ extension ApplySite {
                                          applyInst.substitutionMap,
                                          arguments: newArguments,
                                          isNonThrowing: applyInst.isNonThrowing,
+                                         isNonAsync: applyInst.isNonAsync,
+                                         specializationInfo: applyInst.specializationInfo,
                                          argumentLocationsFrom: self)
       applyInst.replace(with: newApply, context)
+      return newApply
 
     case let partialAp as PartialApplyInst:
       let newApply = builder.createPartialApply(function: calleeRef,
@@ -316,24 +335,31 @@ extension ApplySite {
                                                 hasUnknownResultIsolation: partialAp.hasUnknownResultIsolation,
                                                 isOnStack: partialAp.isOnStack,
                                                 isNested:  partialAp.isNested,
-                                                isCalledOnce: partialAp.isCalledOnce,
+                                                executionSemantics: partialAp.executionSemantics,
                                                 argumentLocationsFrom: self)
       partialAp.replace(with: newApply, context)
+      return newApply
 
     case let tryApply as TryApplyInst:
-      builder.createTryApply(function: calleeRef,
-                             tryApply.substitutionMap,
-                             arguments: newArguments,
-                             normalBlock: tryApply.normalBlock, errorBlock: tryApply.errorBlock,
-                             argumentLocationsFrom: self)
+      let newApply = builder.createTryApply(function: calleeRef,
+                                            tryApply.substitutionMap,
+                                            arguments: newArguments,
+                                            normalBlock: tryApply.normalBlock, errorBlock: tryApply.errorBlock,
+                                            isNonAsync: tryApply.isNonAsync,
+                                            specializationInfo: tryApply.specializationInfo,
+                                            argumentLocationsFrom: self)
       context.erase(instruction: tryApply)
+      return newApply
 
     case let beginApply as BeginApplyInst:
       let newApply = builder.createBeginApply(function: calleeRef,
                                               beginApply.substitutionMap,
                                               arguments: newArguments,
+                                              isNonThrowing: beginApply.isNonThrowing,
+                                              isNonAsync: beginApply.isNonAsync,
                                               argumentLocationsFrom: self)
       beginApply.replace(with: newApply, context)
+      return newApply
 
     default:
       fatalError("unknown apply")
@@ -462,6 +488,12 @@ extension Value {
     let builder = Builder(before: insertionPoint, context)
     let copiedValue = builder.createCopyValue(operand: self)
     return copiedValue.makeAvailable(in: destBlock, context)
+  }
+
+  /// Whether a use lets a pointer to this value escape, so that its liveness can't be derived from its uses.
+  /// An escape nested within a borrow scope is bounded by that scope instead.
+  var hasDirectPointerEscape: Bool {
+    uses.contains { $0.ownership == .pointerEscape || $0.ownership == .forwardingUnowned }
   }
 }
 
@@ -633,6 +665,11 @@ extension Instruction {
     guard let nominal = type.nominal else {
       return true
     }
+
+    guard type.mayHaveCustomDeinit(in: parentFunction) else {
+      return false
+    }
+
     if nominal.valueTypeDestructor != nil {
       guard let deinitFunc = context.lookupDeinit(ofNominal: nominal) else {
         return true
@@ -745,6 +782,94 @@ extension StoreInst {
     context.erase(instruction: self)
   }
 
+  /// Splits the store along `projectionPath` and returns the store of the projected element.
+  ///
+  /// If `useConstructureOperands` is true and the stored value is a `struct` or `tuple` instruction,
+  /// its operands are stored directly instead of destructuring the aggregate. In this case the `struct`
+  /// or `tuple` instruction may be deleted.
+  func split(alongPath projectionPath: SmallProjectionPath, useConstructureOperands: Bool = false,
+             _ context: FunctionPassContext
+  ) -> StoreInst {
+    precondition(storeOwnership != .assign)
+
+    let (fieldKind, index, subPath) = projectionPath.pop()
+    var projectedStore: StoreInst? = nil
+    let constructedElements = useConstructureOperands ? self.constructedElements : nil
+
+    switch fieldKind {
+    case .root:
+      return self
+    case .structField:
+      assert(!(source.type.nominal as! StructDecl).hasUnreferenceableStorage)
+      let builder = Builder(before: self, context)
+      let fieldValues: [Value]
+      if let elements = constructedElements {
+        fieldValues = elements
+      } else {
+        let v = if source.ownership != .none,
+                   (source.type.nominal as! StructDecl).valueTypeDestructor != nil
+        {
+          builder.createDropDeinit(of: source)
+        } else {
+          source
+        }
+        fieldValues = Array(builder.createDestructureStruct(struct: v).results)
+      }
+      for (fieldIdx, fieldValue) in fieldValues.enumerated() {
+        let destFieldAddr = builder.createStructElementAddr(structAddress: destination, fieldIndex: fieldIdx)
+        let ownership = splitOwnership(for: fieldValue)
+        let s = builder.createStore(source: fieldValue, destination: destFieldAddr, ownership: ownership)
+        if fieldIdx == index {
+          projectedStore = s
+        }
+      }
+    case .tupleField:
+      let builder = Builder(before: self, context)
+      let elementValues = constructedElements ?? Array(builder.createDestructureTuple(tuple: source).results)
+      for (elementIdx, elementValue) in elementValues.enumerated() {
+        let elementAddr = builder.createTupleElementAddr(tupleAddress: destination, elementIndex: elementIdx)
+        let ownership = splitOwnership(for: elementValue)
+        let s = builder.createStore(source: elementValue, destination: elementAddr, ownership: ownership)
+        if elementIdx == index {
+          projectedStore = s
+        }
+      }
+    default:
+      fatalError("unsupported projection")
+    }
+    let constructure = source as? SingleValueInstruction
+    context.erase(instruction: self)
+    if let constructure, constructedElements != nil, constructure.uses.ignoreDebugUses.isEmpty {
+      context.erase(instruction: constructure)
+    }
+    guard let projectedStore else {
+      fatalError("wrong projection path")
+    }
+    return projectedStore.split(alongPath: subPath, useConstructureOperands: useConstructureOperands, context)
+  }
+
+  /// If the stored value is a `struct` or `tuple` instruction, returns its operands, so that the elements
+  /// can be stored directly instead of destructuring the aggregate. Destructuring a just constructed
+  /// aggregate would hide the original element values from other optimizations, like the reference
+  /// root of a `ref_element_addr`.
+  private var constructedElements: [Value]? {
+    guard let constructure = source as? SingleValueInstruction,
+          constructure is StructInst || constructure is TupleInst
+    else {
+      return nil
+    }
+    if source.ownership == .owned {
+      // The aggregate is consumed by this store. Its operands can only be moved to the new stores if
+      // there are no other uses.
+      guard constructure.uses.ignoreDebugUses.singleUse?.instruction == self,
+            (source.type.nominal as? StructDecl)?.valueTypeDestructor == nil
+      else {
+        return nil
+      }
+    }
+    return Array(constructure.operands.values)
+  }
+
   private func splitOwnership(for fieldValue: Value) -> StoreOwnership {
     switch self.storeOwnership {
     case .trivial, .unqualified:
@@ -785,38 +910,26 @@ extension LoadInst {
     }
   }
   
-  func trySplit(
-    alongPath projectionPath: SmallProjectionPath,
-    _ context: FunctionPassContext
-  ) -> [LoadInst]? {
-    if projectionPath.isEmpty {
-      return nil
-    }
-    
+  func split(alongPath projectionPath: SmallProjectionPath, _ context: FunctionPassContext) -> LoadInst {
     let (fieldKind, index, pathRemainder) = projectionPath.pop()
     
     var elements: [LoadInst]
     
     switch fieldKind {
+    case .root:
+      return self
     case .structField where type.isStruct:
-      guard !(type.nominal as! StructDecl).hasUnreferenceableStorage,
-            let fields = type.getNominalFields(in: parentFunction) else {
-        return nil
-      }
-      
+      assert(!(type.nominal as! StructDecl).hasUnreferenceableStorage)
+      let fields = type.getNominalFields(in: parentFunction)!
+
       elements = splitStruct(fields: fields, context)
     case .tupleField where type.isTuple:
       elements = splitTuple(context)
     default:
-      return nil
+      fatalError("unsupported projection")
     }
     
-    if let recursiveSplitLoad = elements[index].trySplit(alongPath: pathRemainder, context) {
-      elements.remove(at: index)
-      elements += recursiveSplitLoad
-    }
-    
-    return elements
+    return elements[index].split(alongPath: pathRemainder, context)
   }
   
   private func splitStruct(fields: NominalFieldsArray, _ context: FunctionPassContext) -> [LoadInst] {
@@ -881,6 +994,28 @@ extension FunctionPassContext {
         erase(instruction: inst)
       }
     }
+  }
+}
+
+extension MutatingContext {
+  /// Splits the block before `inst` into a diamond that branches on `condition`:
+  /// ```
+  ///   start:      cond_br condition, trueBlock, falseBlock
+  ///   trueBlock:  br cont
+  ///   falseBlock: br cont
+  ///   cont:       <inst> ...
+  /// ```
+  /// Returns the branch ending each side, before which that side's code is inserted.
+  func splitIntoDiamond(before inst: Instruction, on condition: Value) -> (ifTrue: BranchInst, ifFalse: BranchInst) {
+    let start = inst.parentBlock
+    let cont = splitBlock(before: inst)
+    let trueBlock = createBlock(after: start)
+    let falseBlock = createBlock(after: trueBlock)
+    let ifTrue = Builder(atEndOf: trueBlock, location: inst.location, self).createBranch(to: cont)
+    let ifFalse = Builder(atEndOf: falseBlock, location: inst.location, self).createBranch(to: cont)
+    Builder(atEndOf: start, location: inst.location, self)
+      .createCondBranch(condition: condition, trueBlock: trueBlock, falseBlock: falseBlock)
+    return (ifTrue, ifFalse)
   }
 }
 
@@ -1001,6 +1136,12 @@ extension Function {
     }
     return dynamicSelf.uses.contains { $0.isTypeDependent }
   }
+
+  /// The blocks whose terminator exits the function. The CFG must not change while iterating.
+  /// NOTE: This scans the entire function!
+  var exitingBlocks: LazyFilterSequence<BasicBlockList> {
+    return blocks.lazy.filter { $0.terminator.isFunctionExiting }
+  }
 }
 
 extension FullApplySite {
@@ -1090,8 +1231,19 @@ func canDynamicallyCast(from sourceType: CanonicalType, to destType: CanonicalTy
 
 func isCastSupportedInEmbeddedSwift(from sourceType: Type,
                                     to destType: Type ) -> Bool {
-  if !sourceType.isExistential {
+  // The runtime unwraps an Optional source, so an Optional of an existential
+  // works as well as the existential.
+  var source = sourceType.rawType
+  while source.isOptional {
+    source = source.optionalObjectType
+  }
+  if !source.isExistential {
     return false
+  }
+  // Unwrapping Optionals down to exactly the destination existential only
+  // checks for `nil`; the runtime answers it by matching metadata.
+  if destType.isExistential {
+    return source.canonical == destType.rawType.canonical
   }
   if destType.hasArchetype {
     return false
@@ -1116,8 +1268,9 @@ extension CheckedCastAddrBranchInst {
   }
 
   var supportedInEmbeddedSwift: Bool {
+    // Not `destination.type`: a test_only cast has no destination operand.
     return isCastSupportedInEmbeddedSwift(from: source.type,
-                                          to: destination.type)
+                                          to: targetLoweredType)
   }
 }
 
@@ -1201,6 +1354,46 @@ extension CopyAddrInst {
   }
 }
 
+extension DestroyAddrInst {
+  /// Splits the `destroy_addr` of a struct or tuple into `destroy_addr`s of the non-trivial elements.
+  /// This enables to eliminate a `destroy_addr` for which the value is only available in the form of
+  /// stores to the elements, e.g.
+  ///
+  ///     %1 = struct_element_addr %0, #S.x
+  ///     store %2 to [init] %1
+  ///     ...
+  ///     destroy_addr %0
+  ///
+  func trySplit(_ context: FunctionPassContext) -> Bool {
+    let type = destroyedAddress.type
+    let elementTypes: [Type]
+    if type.isStruct {
+      guard let structDecl = type.nominal as? StructDecl,
+            !structDecl.hasUnreferenceableStorage,
+            // Destroying the fields individually would skip the deinit of the struct.
+            structDecl.valueTypeDestructor == nil,
+            let fields = type.getNominalFields(in: parentFunction)
+      else {
+        return false
+      }
+      elementTypes = Array(fields)
+    } else if type.isTuple {
+      elementTypes = Array(type.tupleElements)
+    } else {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    for (index, elementType) in elementTypes.enumerated() where !elementType.isTrivial(in: parentFunction) {
+      let elementAddr = type.isStruct
+        ? builder.createStructElementAddr(structAddress: destroyedAddress, fieldIndex: index)
+        : builder.createTupleElementAddr(tupleAddress: destroyedAddress, elementIndex: index)
+      builder.createDestroyAddr(address: elementAddr)
+    }
+    context.erase(instruction: self)
+    return true
+  }
+}
+
 extension Type {
   /// True if a type can be expanded without a significant increase to code
   /// size.
@@ -1231,7 +1424,8 @@ extension Type {
       return self
     case .structField:
       guard let fields = getNominalFields(in: function),
-            index < fields.count
+            index < fields.count,
+            !(nominal as! StructDecl).hasUnreferenceableStorage
       else {
         return nil
       }
@@ -1247,10 +1441,14 @@ extension Type {
       return nil
     }
   }
+
+  func canProject(path: SmallProjectionPath, in function: Function) -> Bool {
+    return project(path: path, in: function) != nil
+  }
 }
 
-/// Used by TempLValueElimination and TempRValueElimination to make the optimization work by both,
-/// `copy_addr` and `load`-`store`-pairs.
+/// Used by LoopInvariantCodeMotion, TempLValueElimination and TempRValueElimination to make the optimization work
+/// by both, `copy_addr` and `load`-`store`-pairs.
 protocol CopyLikeInstruction: Instruction {
   var sourceAddress: Value { get }
   var destinationAddress: Value { get }
@@ -1275,12 +1473,19 @@ extension StoreInst: CopyLikeInstruction {
   private var load: LoadInst { source as! LoadInst }
 }
 
-func eraseIfDead(functions: [Function], _ context: ModulePassContext) {
+/// Erase the functions that are not referenced.
+///
+/// If `ignoringDebuggerPreservation` is true, a private function is erased even if it is kept for
+/// the debugger at -Onone: it can't be used externally otherwise.
+func eraseIfDead(functions: [Function], _ context: ModulePassContext,
+                 ignoringDebuggerPreservation: Bool = false) {
   var toDelete = functions
   while true {
     var remaining = [Function]()
     for fn in toDelete {
-      if !fn.isPossiblyUsedExternally && !fn.isReferencedInModule {
+      let isUsedExternally = fn.isPossiblyUsedExternally &&
+        !(ignoringDebuggerPreservation && fn.linkage == .private)
+      if !isUsedExternally && !fn.isReferencedInModule {
         context.erase(function: fn)
       } else {
         remaining.append(fn)

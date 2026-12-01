@@ -1,6 +1,6 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name optional_lvalue %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name optional_lvalue -g %s | %FileCheck %s
 
 // CHECK-LABEL: sil hidden [ossa] @$s15optional_lvalue07assign_a1_B0yySiSgz_SitF
 // CHECK:         [[WRITE:%.*]] = begin_access [modify] [unknown] %0 : $*Optional<Int>
@@ -144,4 +144,45 @@ func assign_bound_optional_computed_lvalue(_ co: inout ComputedOptional) {
 // CHECK:  dealloc_stack [[TEMP]]
 func assign_forced_optional_computed_lvalue(_ co: inout ComputedOptional) {
   co.computedOptional! = generate_int()
+}
+
+// Make sure we load the ignored lvalues here to evaluate the side effects.
+// CHECK-LABEL: sil hidden [ossa] @$s15optional_lvalue17testIgnoredLValueyyAA16ComputedOptionalVF : $@convention(thin) (ComputedOptional) -> ()
+func testIgnoredLValue(_ foo: ComputedOptional) {
+  foo.computedOptional
+  // CHECK: function_ref @$s15optional_lvalue16ComputedOptionalV08computedD0SiSgvg {{.*}} loc "{{.*}}":[[@LINE-1]]
+  var foo = foo
+  foo.computedOptional
+  // CHECK: function_ref @$s15optional_lvalue16ComputedOptionalV08computedD0SiSgvg {{.*}} loc "{{.*}}":[[@LINE-1]]
+
+  var x: Int?
+  x!
+  // CHECK: function_ref @$ss30_diagnoseUnexpectedNilOptional{{[_0-9a-zA-Z]*}}F {{.*}} loc "{{.*}}":[[@LINE-1]]
+  // CHECK: unreachable
+
+  // CHECK-LABEL: sil private [closure] [ossa] @$s15optional_lvalue17testIgnoredLValueyyAA16ComputedOptionalVFyycfU_ : $@convention(thin) (@guaranteed { var Optional<Int> }) -> ()
+  let _: () -> Void = {
+    x!
+    // CHECK: function_ref @$ss30_diagnoseUnexpectedNilOptional{{[_0-9a-zA-Z]*}}F {{.*}} loc "{{.*}}":[[@LINE-1]]
+    // CHECK: unreachable
+  }
+  // CHECK-LABEL: sil private [closure] [ossa] @$s15optional_lvalue17testIgnoredLValueyyAA16ComputedOptionalVFyycfU0_ : $@convention(thin) (@guaranteed { var Optional<Int> }) -> ()
+  let _: () -> Void = {
+    x!
+    // CHECK: function_ref @$ss30_diagnoseUnexpectedNilOptional{{[_0-9a-zA-Z]*}}F {{.*}} loc "{{.*}}":[[@LINE-1]]
+    // CHECK: unreachable
+    ()
+  }
+}
+
+class C {}
+
+// We don't need to emit a load here.
+// CHECK-LABEL: sil hidden [ossa] @$s15optional_lvalue16testNoLoadLValueyyF : $@convention(thin) () -> ()
+func testNoLoadLValue() {
+  var x: C?
+  x
+  // CHECK:      [[BOX:%[0-9]+]] = alloc_box ${ var Optional<C> }, var, name "x"
+  // CHECK-NOT:  load
+  // CHECK:      destroy_value [[BOX]]
 }

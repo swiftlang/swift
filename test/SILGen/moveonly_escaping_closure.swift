@@ -35,7 +35,7 @@ func borrowConsumeVal(_ x: borrowing SingleElt, _ y: consuming SingleElt) {}
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure27testGlobalClosureCaptureVaryyF'
 
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure27testGlobalClosureCaptureVaryyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure27testGlobalClosureCaptureVaryyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -75,9 +75,9 @@ func testGlobalClosureCaptureVar() {
     x = SingleElt()
     globalClosureCaptureVar = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1:29 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2:26 {{conflicting access is here}}
     }
@@ -98,7 +98,7 @@ func testGlobalClosureCaptureVar() {
 // CHECK: apply [[BORROW_COPY_BORROW_PAI]]()
 // CHECK: } // end sil function '$s16moveonly_closure29testLocalLetClosureCaptureVaryyF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure29testLocalLetClosureCaptureVaryyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure29testLocalLetClosureCaptureVaryyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -162,7 +162,7 @@ func testLocalLetClosureCaptureVar() {
 // CHECK: [[PAI:%.*]] = partial_apply [callee_guaranteed] {{%.*}}([[BOX_COPY]])
 // CHECK: } // end sil function '$s16moveonly_closure026testLocalVarClosureCaptureE0yyF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure026testLocalVarClosureCaptureE0yyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure026testLocalVarClosureCaptureE0yyFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -201,9 +201,9 @@ func testLocalVarClosureCaptureVar() {
     x = SingleElt()
     var f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -224,7 +224,7 @@ func testLocalVarClosureCaptureVar() {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure026testInOutVarClosureCaptureF0yyyyczF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure026testInOutVarClosureCaptureF0yyyyczFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure026testInOutVarClosureCaptureF0yyyyczFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -263,9 +263,9 @@ func testInOutVarClosureCaptureVar(_ f: inout () -> ()) {
     x = SingleElt()
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -295,7 +295,7 @@ func testInOutVarClosureCaptureVar(_ f: inout () -> ()) {
 // CHECK:   end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure36testConsumingEscapeClosureCaptureVaryyyycnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure36testConsumingEscapeClosureCaptureVaryyyycnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure36testConsumingEscapeClosureCaptureVaryyyycnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -334,9 +334,9 @@ func testConsumingEscapeClosureCaptureVar(_ f: consuming @escaping () -> ()) {
     x = SingleElt()
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -360,7 +360,7 @@ func testConsumingEscapeClosureCaptureVar(_ f: consuming @escaping () -> ()) {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure27testGlobalClosureCaptureLetyyF'
 
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure27testGlobalClosureCaptureLetyyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure27testGlobalClosureCaptureLetyyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -388,9 +388,9 @@ func testGlobalClosureCaptureLet() {
     let x = SingleElt()
     globalClosureCaptureLet = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     globalClosureCaptureLet()
 }
@@ -409,7 +409,7 @@ func testGlobalClosureCaptureLet() {
 // CHECK: apply [[BORROW_COPY_BORROW_PAI]]()
 // CHECK: } // end sil function '$s16moveonly_closure026testLocalLetClosureCaptureE0yyF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure026testLocalLetClosureCaptureE0yyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure026testLocalLetClosureCaptureE0yyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -434,9 +434,9 @@ func testGlobalClosureCaptureLet() {
 // CHECK: } // end sil function '$s16moveonly_closure026testLocalLetClosureCaptureE0yyFyycfU_'
 func testLocalLetClosureCaptureLet() {
     let x = SingleElt()
-    // expected-error @-1 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-    // expected-error @-2 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-    // expected-error @-3 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-1 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-2 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-3 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     let f = {
         borrowVal(x)
         consumeVal(x) // expected-note {{consumed here}}
@@ -455,7 +455,7 @@ func testLocalLetClosureCaptureLet() {
 // CHECK: [[PAI:%.*]] = partial_apply [callee_guaranteed] {{%.*}}([[BOX_COPY]])
 // CHECK: } // end sil function '$s16moveonly_closure29testLocalVarClosureCaptureLetyyF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure29testLocalVarClosureCaptureLetyyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure29testLocalVarClosureCaptureLetyyFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -483,9 +483,9 @@ func testLocalVarClosureCaptureLet() {
     let x = SingleElt()
     var f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f = {}
     f()
@@ -504,7 +504,7 @@ func testLocalVarClosureCaptureLet() {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure29testInOutVarClosureCaptureLetyyyyczF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure29testInOutVarClosureCaptureLetyyyyczFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure29testInOutVarClosureCaptureLetyyyyczFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -532,9 +532,9 @@ func testInOutVarClosureCaptureLet(_ f: inout () -> ()) {
     let x = SingleElt()
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f()
 }
@@ -562,7 +562,7 @@ func testInOutVarClosureCaptureLet(_ f: inout () -> ()) {
 // CHECK:   end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure36testConsumingEscapeClosureCaptureLetyyyycnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure36testConsumingEscapeClosureCaptureLetyyyycnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure36testConsumingEscapeClosureCaptureLetyyyycnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -590,9 +590,9 @@ func testConsumingEscapeClosureCaptureLet(_ f: consuming @escaping () -> ()) {
     let x = SingleElt()
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f()
 }
@@ -618,7 +618,7 @@ func testConsumingEscapeClosureCaptureLet(_ f: consuming @escaping () -> ()) {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure29testGlobalClosureCaptureInOutyyAA9SingleEltVzF'
 
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure29testGlobalClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure29testGlobalClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
 // CHECK: bb0([[ARG:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
 //
@@ -662,7 +662,7 @@ func testGlobalClosureCaptureInOut(_ x: inout SingleElt) {
 // CHECK: [[PAI:%.*]] = partial_apply [callee_guaranteed] [[CLOSURE]]([[MARKED]])
 // CHECK: } // end sil function '$s16moveonly_closure31testLocalLetClosureCaptureInOutyyAA9SingleEltVzF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure31testLocalLetClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure31testLocalLetClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
 // CHECK: bb0([[ARG:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
 //
@@ -710,7 +710,7 @@ func testLocalLetClosureCaptureInOut(_ x: inout SingleElt) {
 // CHECK: store [[PAI]] to [init] [[FUNC_PROJECT]]
 // CHECK: } // end sil function '$s16moveonly_closure31testLocalVarClosureCaptureInOutyyAA9SingleEltVzF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure31testLocalVarClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure31testLocalVarClosureCaptureInOutyyAA9SingleEltVzFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
 // CHECK: bb0([[ARG:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
 //
@@ -759,7 +759,7 @@ func testLocalVarClosureCaptureInOut(_ x: inout SingleElt) {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure026testInOutVarClosureCapturedE0yyyycz_AA9SingleEltVztF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure026testInOutVarClosureCapturedE0yyyycz_AA9SingleEltVztFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure026testInOutVarClosureCapturedE0yyyycz_AA9SingleEltVztFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
 // CHECK: bb0([[ARG:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
 //
@@ -816,7 +816,7 @@ func testInOutVarClosureCaptureInOut(_ f: inout () -> (), _ x: inout SingleElt) 
 // CHECK:   end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure38testConsumingEscapeClosureCaptureInOutyyyycn_AA9SingleEltVztF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure38testConsumingEscapeClosureCaptureInOutyyyycn_AA9SingleEltVztFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure38testConsumingEscapeClosureCaptureInOutyyyycn_AA9SingleEltVztFyycfU_ : $@convention(thin) (@inout_aliasable SingleElt) -> () {
 // CHECK: bb0([[ARG:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
 //
@@ -871,7 +871,7 @@ func testConsumingEscapeClosureCaptureInOut(_ f: consuming @escaping () -> (), _
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure33testGlobalClosureCaptureConsumingyyAA9SingleEltVnF'
 
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure33testGlobalClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure33testGlobalClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -909,9 +909,9 @@ var globalClosureCaptureConsuming: () -> () = {}
 func testGlobalClosureCaptureConsuming(_ x: consuming SingleElt) {
     globalClosureCaptureConsuming = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1:29 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2:26 {{conflicting access is here}}
     }
@@ -932,7 +932,7 @@ func testGlobalClosureCaptureConsuming(_ x: consuming SingleElt) {
 // CHECK: apply [[BORROW_COPY_BORROW_PAI]]()
 // CHECK: } // end sil function '$s16moveonly_closure35testLocalLetClosureCaptureConsumingyyAA9SingleEltVnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure35testLocalLetClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure35testLocalLetClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -987,9 +987,9 @@ func testLocalLetClosureCaptureConsuming(_ x: consuming SingleElt) {
 func testLocalLetClosureCaptureConsuming2(_ x: consuming SingleElt) -> (() -> ()) {
     let f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -1007,7 +1007,7 @@ func testLocalLetClosureCaptureConsuming2(_ x: consuming SingleElt) -> (() -> ()
 // CHECK: [[PAI:%.*]] = partial_apply [callee_guaranteed] {{%.*}}([[BOX_COPY]])
 // CHECK: } // end sil function '$s16moveonly_closure35testLocalVarClosureCaptureConsumingyyAA9SingleEltVnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure35testLocalVarClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure35testLocalVarClosureCaptureConsumingyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1044,9 +1044,9 @@ func testLocalLetClosureCaptureConsuming2(_ x: consuming SingleElt) -> (() -> ()
 func testLocalVarClosureCaptureConsuming(_ x: consuming SingleElt) {
     var f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -1077,7 +1077,7 @@ func testLocalVarClosureCaptureConsuming(_ x: consuming SingleElt) {
 // CHECK:   end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure033testConsumingEscapeClosureCaptureD0yyyycn_AA9SingleEltVntF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure033testConsumingEscapeClosureCaptureD0yyyycn_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure033testConsumingEscapeClosureCaptureD0yyyycn_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { var SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1114,9 +1114,9 @@ func testLocalVarClosureCaptureConsuming(_ x: consuming SingleElt) {
 func testConsumingEscapeClosureCaptureConsuming(_ f: consuming @escaping () -> (), _ x: consuming SingleElt) {
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
         // expected-error @-1 {{overlapping accesses, but deinitialization requires exclusive access}}
         // expected-note @-2 {{conflicting access is here}}
     }
@@ -1139,7 +1139,7 @@ func testConsumingEscapeClosureCaptureConsuming(_ f: consuming @escaping () -> (
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure29testGlobalClosureCaptureOwnedyyAA9SingleEltVnF'
 
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure29testGlobalClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure29testGlobalClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] : @closureCapture
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1166,9 +1166,9 @@ var globalClosureCaptureOwned: () -> () = {}
 func testGlobalClosureCaptureOwned(_ x: __owned SingleElt) {
     globalClosureCaptureOwned = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     globalClosureCaptureOwned()
 }
@@ -1186,7 +1186,7 @@ func testGlobalClosureCaptureOwned(_ x: __owned SingleElt) {
 // CHECK: apply [[BORROW_COPY_BORROW_PAI]]()
 // CHECK: } // end sil function '$s16moveonly_closure31testLocalLetClosureCaptureOwnedyyAA9SingleEltVnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure31testLocalLetClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure31testLocalLetClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1210,9 +1210,9 @@ func testGlobalClosureCaptureOwned(_ x: __owned SingleElt) {
 // CHECK:   apply {{%.*}}([[LOADED_READ]], [[LOADED_TAKE]])
 // CHECK: } // end sil function '$s16moveonly_closure31testLocalLetClosureCaptureOwnedyyAA9SingleEltVnFyycfU_'
 func testLocalLetClosureCaptureOwned(_ x: __owned SingleElt) {
-    // expected-error @-1 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-    // expected-error @-2 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-    // expected-error @-3 {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-1 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-2 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+    // expected-error @-3 {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     let f = {
         borrowVal(x)
         consumeVal(x) // expected-note {{consumed here}}
@@ -1230,7 +1230,7 @@ func testLocalLetClosureCaptureOwned(_ x: __owned SingleElt) {
 // CHECK: [[PAI:%.*]] = partial_apply [callee_guaranteed] {{%.*}}([[BOX_COPY]])
 // CHECK: } // end sil function '$s16moveonly_closure31testLocalVarClosureCaptureOwnedyyAA9SingleEltVnF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure31testLocalVarClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure31testLocalVarClosureCaptureOwnedyyAA9SingleEltVnFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1257,9 +1257,9 @@ func testLocalLetClosureCaptureOwned(_ x: __owned SingleElt) {
 func testLocalVarClosureCaptureOwned(_ x: __owned SingleElt) {
     var f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f = {}
     f()
@@ -1277,7 +1277,7 @@ func testLocalVarClosureCaptureOwned(_ x: __owned SingleElt) {
 // CHECK: end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure31testInOutVarClosureCaptureOwnedyyyycz_AA9SingleEltVntF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure31testInOutVarClosureCaptureOwnedyyyycz_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure31testInOutVarClosureCaptureOwnedyyyycz_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1304,9 +1304,9 @@ func testLocalVarClosureCaptureOwned(_ x: __owned SingleElt) {
 func testInOutVarClosureCaptureOwned(_ f: inout () -> (), _ x: __owned SingleElt) {
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f()
 }
@@ -1333,7 +1333,7 @@ func testInOutVarClosureCaptureOwned(_ f: inout () -> (), _ x: __owned SingleElt
 // CHECK:   end_access [[ACCESS]]
 // CHECK: } // end sil function '$s16moveonly_closure38testConsumingEscapeClosureCaptureOwnedyyyycn_AA9SingleEltVntF'
 //
-// CHECK-LABEL: sil private [ossa] @$s16moveonly_closure38testConsumingEscapeClosureCaptureOwnedyyyycn_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s16moveonly_closure38testConsumingEscapeClosureCaptureOwnedyyyycn_AA9SingleEltVntFyycfU_ : $@convention(thin) (@guaranteed { let SingleElt }) -> () {
 // CHECK: bb0([[BOX:%.*]] :
 // CHECK:   [[PROJECT:%.*]] = project_box [[BOX]]
 //
@@ -1361,9 +1361,9 @@ func testConsumingEscapeClosureCaptureOwned(_ f: consuming @escaping () -> (),
                                             _ x: __owned SingleElt) {
     f = {
         borrowVal(x)
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        consumeVal(x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
-        borrowConsumeVal(x, x) // expected-error {{noncopyable 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        consumeVal(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
+        borrowConsumeVal(x, x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
     }
     f()
 }
@@ -1402,7 +1402,7 @@ func closureCoroutineAssignmentLetConsumingArgument(_ e: __owned Empty) {
 
 func closureCoroutineAssignmentVarConsumingArgument(_ e: consuming Empty) {
     let f: () -> () = {
-        _ = e // expected-error {{noncopyable 'e' cannot be consumed when captured by an escaping closure}}
+        _ = e // expected-error {{non-'Copyable' 'e' cannot be consumed when captured by an escaping closure}}
     }
     var c = ClosureHolder()
     c.fCoroutine = f
@@ -1421,7 +1421,7 @@ func closureCoroutineAssignmentVarBinding() {
     var e = Empty()
     e = Empty()
     let f: () -> () = {
-        _ = e // expected-error {{noncopyable 'e' cannot be consumed when captured by an escaping closure}}
+        _ = e // expected-error {{non-'Copyable' 'e' cannot be consumed when captured by an escaping closure}}
     }
     var c = ClosureHolder()
     c.fCoroutine = f

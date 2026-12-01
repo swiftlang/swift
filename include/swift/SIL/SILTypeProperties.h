@@ -13,7 +13,14 @@
 #ifndef SWIFT_SIL_SILTYPEPROPERTIES_H
 #define SWIFT_SIL_SILTYPEPROPERTIES_H
 
+#include <cstdint>
+
 namespace swift {
+
+enum IsLexical_t : bool {
+  IsNotLexical = false,
+  IsLexical = true,
+};
 
 /// Is a lowered SIL type trivial?  That is, are copies ultimately just
 /// bit-copies, and it takes no work to destroy a value?
@@ -131,6 +138,11 @@ enum MayHaveCustomDeinit_t : bool {
   MayHaveCustomDeinit = true,
 };
 
+enum MayHaveCustomAssign_t : bool {
+  HasOnlyDefaultAssign = false,
+  MayHaveCustomAssign = true,
+};
+
 /// Is this a very large type whose expansion into SSA values is likely
 /// detrimential i.e should be kept indirect.
 enum IsVeryLargeType_t : bool {
@@ -158,13 +170,14 @@ class SILTypeProperties {
     IsVeryLargeTypeFlag                      = 1 << 12,
     DefinitelyAddressableForDependenciesFlag = 1 << 13,
     DefinitelyHasRawLayoutFlag               = 1 << 14,
-    NonEscapableFlag                         = 1 << 15
+    NonEscapableFlag                         = 1 << 15,
+    CustomAssignFlag                         = 1 << 16
   };
   // clang-format on
 
-  uint16_t Flags;
-
 public:
+  uint32_t Flags;
+
   /// Construct a default SILTypeProperties, which corresponds to
   /// a trivial, loadable, fixed-layout type.
   constexpr SILTypeProperties() : Flags(0) {}
@@ -292,6 +305,9 @@ public:
   MayHaveCustomDeinit_t mayHaveCustomDeinit() const {
     return MayHaveCustomDeinit_t((Flags & CustomDeinitFlag) != 0);
   }
+  MayHaveCustomAssign_t mayHaveCustomAssign() const {
+    return MayHaveCustomAssign_t((Flags & CustomAssignFlag) != 0);
+  }
   IsVeryLargeType_t isVeryLargeType() const {
     return IsVeryLargeType_t((Flags & IsVeryLargeTypeFlag) != 0);
   }
@@ -338,6 +354,7 @@ public:
     Flags = (Flags & ~CustomDeinitFlag)
       | (hasCustomDeinit ? CustomDeinitFlag : 0);
   }
+  void setCustomAssign() { Flags |= CustomAssignFlag; }
   void setVeryLargeType() { Flags |= IsVeryLargeTypeFlag; }
   void setDefinitelyAddressableForDependencies() {
     Flags |= AddressableForDependenciesFlag;

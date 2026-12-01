@@ -15,14 +15,9 @@
 #include "ModuleFileSharedCore.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticEngine.h"
-#include "swift/AST/DiagnosticSuppression.h"
-#include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/PrettyStackTrace.h"
@@ -31,7 +26,6 @@
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
-#include "llvm/ADT/SetOperations.h"
 #include "llvm/Support/PrefixMapper.h"
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/VirtualFileSystem.h"
@@ -205,20 +199,22 @@ SwiftModuleScanner::scanInterfaceFile(Identifier moduleID,
         std::vector<StringRef> compiledCandidatesRefs(
             compiledCandidates.begin(), compiledCandidates.end());
 
-        // If this interface specified '-autolink-force-load', add it to the
-        // set of linked libraries for this module.
-        std::vector<LinkLibrary> linkLibraries;
-        if (llvm::find(ArgsRefs, "-autolink-force-load") != ArgsRefs.end()) {
-          std::string linkName = realModuleName.str().str();
-          auto linkNameArgIt = llvm::find(ArgsRefs, "-module-link-name");
-          if (linkNameArgIt != ArgsRefs.end())
-            linkName = *(linkNameArgIt + 1);
-          linkLibraries.push_back(
-              {linkName,
-               isFramework ? LibraryKind::Framework : LibraryKind::Library,
-               /*static=*/false, /*force_load=*/true});
-        }
+        // Report the link libraries that the binary module built from this
+        // interface would serialize, so a dependency reports the same link
+        // libraries whether it is resolved as an interface or a binary module.
         bool isStatic = llvm::find(ArgsRefs, "-static") != ArgsRefs.end();
+        std::vector<LinkLibrary> linkLibraries;
+        auto linkNameArgIt = llvm::find(ArgsRefs, "-module-link-name");
+        if (linkNameArgIt != ArgsRefs.end() &&
+            std::next(linkNameArgIt) != ArgsRefs.end()) {
+          bool forceLoad =
+              llvm::find(ArgsRefs, "-autolink-force-load") != ArgsRefs.end();
+          linkLibraries.emplace_back(*std::next(linkNameArgIt),
+                                     LibraryKind::Library, isStatic, forceLoad);
+        }
+        if (isFramework)
+          linkLibraries.emplace_back(realModuleName.str(),
+                                     LibraryKind::Framework, isStatic);
         bool isStrictMemorySafety =
             llvm::find(ArgsRefs, "-strict-memory-safety") != ArgsRefs.end();
 

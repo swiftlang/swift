@@ -16,16 +16,14 @@
 
 #include "swift/AST/DistributedDecl.h"
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/AccessRequests.h"
 #include "swift/AST/AccessScope.h"
+#include "swift/AST/ActorIsolation.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/ForeignAsyncConvention.h"
-#include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Initializer.h"
@@ -33,30 +31,16 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
-#include "swift/AST/ParseRequests.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/ResilienceExpansion.h"
-#include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/Parse/Lexer.h" // FIXME: Bad dependency
-#include "clang/Lex/MacroInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/Statistic.h"
-#include "llvm/Support/Compiler.h"
-#include "llvm/Support/raw_ostream.h"
 
-#include "clang/Basic/CharInfo.h"
-#include "clang/Basic/Module.h"
-#include "clang/AST/Attr.h"
-#include "clang/AST/DeclObjC.h"
 
 #include <algorithm>
 
@@ -213,6 +197,22 @@ Type swift::getDistributedActorSystemType(NominalTypeDecl *actor) {
 Type swift::getDistributedActorIDType(NominalTypeDecl *actor) {
   auto &C = actor->getASTContext();
   return getAssociatedTypeOfDistributedSystemOfActor(actor, C.Id_ActorID);
+}
+
+bool swift::isDistributedActorStubMember(const ValueDecl *member) {
+  if (!member)
+    return false;
+
+  auto *ext = dyn_cast<ExtensionDecl>(member->getDeclContext());
+  if (!ext || !isa_and_nonnull<ProtocolDecl>(ext->getExtendedNominal()))
+    return false;
+
+  auto *stubProto = member->getASTContext().get_DistributedActorStubDecl();
+  if (!stubProto)
+    return false;
+
+  auto sig = ext->getGenericSignature();
+  return sig && sig->requiresProtocol(ext->getSelfInterfaceType(), stubProto);
 }
 
 Identifier swift::getDistributedResolvableProtocolStubName(ProtocolDecl *proto) {
@@ -539,6 +539,8 @@ swift::getDistributedSerializationRequirements(
 
   auto layout = serialReqType->getExistentialLayout();
   for (auto p : layout.getProtocols()) {
+    if (p->getInvertibleProtocolKind())
+      continue;
     requirementProtos.insert(p);
   }
 
@@ -570,6 +572,44 @@ bool swift::checkDistributedSerializationRequirementIsExactlyCodable(
 /********************* Ad-hoc protocol requirement checks *********************/
 /******************************************************************************/
 
+/// Add a conformance requirement of `type` to every `SerializationRequirement`
+/// protocol to `requirements`
+static void addDistributedSerializationRequirements(
+    Type type, const llvm::SmallPtrSetImpl<ProtocolDecl *> &requirementProtos,
+    SmallVectorImpl<Requirement> &requirements) {
+  for (auto *requirementProto : requirementProtos) {
+    requirements.push_back({RequirementKind::Conformance, type,
+                            requirementProto->getDeclaredInterfaceType()});
+  }
+}
+
+/// Check that the generic signature of the ad-hoc requirement witness `func`
+/// is exactly the generic signature of its context, extended by its own generic
+/// parameters and the `expectedRequirements` on them.
+static bool checkDistributedAdHocRequirementGenericSignature(
+    const AbstractFunctionDecl *func,
+    SmallVector<Requirement, 2> expectedRequirements) {
+  auto witnessSig = func->getGenericSignature();
+  auto *genericParams = func->getGenericParams();
+  if (!witnessSig || !genericParams)
+    return false;
+
+  SmallVector<GenericTypeParamType *, 2> addedParams;
+  for (auto *param : genericParams->getParams()) {
+    addedParams.push_back(
+        param->getDeclaredInterfaceType()->castTo<GenericTypeParamType>());
+  }
+
+  auto expectedSig = buildGenericSignature(
+      func->getASTContext(),
+      func->getDeclContext()->getGenericSignatureOfContext(),
+      std::move(addedParams), std::move(expectedRequirements),
+      ExpandDefaults);
+
+  return witnessSig.getCanonicalSignature() ==
+         expectedSig.getCanonicalSignature();
+}
+
 bool AbstractFunctionDecl::isDistributedActorSystemRemoteCall(bool isVoidReturn) const {
   auto &C = getASTContext();
   auto *DC = getDeclContext();
@@ -590,6 +630,8 @@ bool AbstractFunctionDecl::isDistributedActorSystemRemoteCall(bool isVoidReturn)
   }
 
   auto systemNominal = DC->getSelfNominalTypeDecl();
+  if (!systemNominal)
+    return false;
   auto distSystemConformance = lookupConformance(
       systemNominal->getDeclaredInterfaceType(), systemProto);
 
@@ -602,200 +644,90 @@ bool AbstractFunctionDecl::isDistributedActorSystemRemoteCall(bool isVoidReturn)
     return false;
   }
 
-  // === Structural Checks
-  // -- Must be throwing
-  if (!hasThrows()) {
+  // === Structural checks: must be throwing, async, and non-mutating
+  //     (use a class to implement a system instead of a mutating struct)
+  if (!hasThrows() || !hasAsync() || func->isMutating())
     return false;
-  }
 
-  // -- Must be async
-  if (!hasAsync()) {
-    return false;
-  }
-
-  // -- Must not be mutating, use classes to implement a system instead
-  if (func->isMutating()) {
-    return false;
-  }
-
-  // === Check generics
-  if (!hasGenericParamList()) {
-    return false;
-  }
-
-  // --- Check number of generic parameters
+  // === Check generic parameters: <Act, Err[, Res]>
+  //     `Res` is present only for non-void calls.
   auto genericParams = getGenericParams();
-  unsigned int expectedGenericParamNum = isVoidReturn ? 2 : 3;
-
-  if (genericParams->size() != expectedGenericParamNum) {
+  unsigned expectedGenericParamNum =
+      1 /*Act*/ + 1 /*Err*/ + (isVoidReturn ? 0 : 1 /*Res*/);
+  if (genericParams->size() != expectedGenericParamNum)
     return false;
-  }
 
-  // === Get the SerializationRequirement
-  SmallPtrSet<ProtocolDecl*, 2> requirementProtos;
-  if (!getDistributedSerializationRequirements(
-          systemNominal, systemProto, requirementProtos)) {
+  // === The protocols the result type must serialize through (none for void)
+  SmallPtrSet<ProtocolDecl *, 2> requirementProtos;
+  if (!getDistributedSerializationRequirements(systemNominal, systemProto,
+                                               requirementProtos))
     return false;
-  }
 
-  // -- Check number of generic requirements
-  size_t expectedRequirementsNum = 3;
-  size_t serializationRequirementsNum = 0;
-  if (!isVoidReturn) {
-    serializationRequirementsNum = requirementProtos.size();
-    expectedRequirementsNum += serializationRequirementsNum;
-  }
-
-  // === Check all parameters
+  // === Check all parameters: (on:target:invocation:throwing:[returning:])
   auto params = getParameters();
-
-  // --- Count of parameters depends on if we're void returning or not
-  unsigned int expectedParamNum = isVoidReturn ? 4 : 5;
-  if (!params || params->size() != expectedParamNum) {
+  unsigned expectedParamNum =
+      3 + (isVoidReturn ? 1 /*throwing:*/ : 2 /*throwing: + returning:*/);
+  if (!params || params->size() != expectedParamNum)
     return false;
-  }
 
-  // --- Check parameter: on: Actor
-  auto actorParam = params->get(0);
-  if (actorParam->getArgumentName() != C.Id_on) {
+  // --- on: Actor, target: RemoteCallTarget, invocation: inout InvocationEncoder
+  if (params->get(0)->getArgumentName() != C.Id_on)
     return false;
-  }
-
-  // --- Check parameter: target RemoteCallTarget
-  auto targetParam = params->get(1);
-  if (targetParam->getArgumentName() != C.Id_target) {
+  if (params->get(1)->getArgumentName() != C.Id_target)
     return false;
-  }
-
-  // --- Check parameter: invocation: inout InvocationEncoder
   auto invocationParam = params->get(2);
-  if (invocationParam->getArgumentName() != C.Id_invocation) {
+  if (invocationParam->getArgumentName() != C.Id_invocation ||
+      !invocationParam->isInOut())
     return false;
-  }
-  if (!invocationParam->isInOut()) {
-    return false;
-  }
 
-  // --- Check parameter: throwing: Err.Type
-  auto thrownTypeParam = params->get(3);
-  if (thrownTypeParam->getArgumentName() != C.Id_throwing) {
+  // --- throwing: Err.Type [, returning: Res.Type]
+  if (params->get(3)->getArgumentName() != C.Id_throwing)
     return false;
-  }
-
-  // --- Check parameter: returning: Res.Type
-  if (!isVoidReturn) {
-    auto returnedTypeParam = params->get(4);
-    if (returnedTypeParam->getArgumentName() != C.Id_returning) {
-      return false;
-    }
-  }
+  if (!isVoidReturn && params->get(4)->getArgumentName() != C.Id_returning)
+    return false;
 
   // === Check generic parameters in detail
-  // --- Check: Act: DistributedActor,
-  //            Act.ID == Self.ActorID
   GenericTypeParamDecl *ActParam = genericParams->getParams()[0];
-  auto ActConformance = lookupConformance(
-      mapTypeIntoEnvironment(ActParam->getDeclaredInterfaceType()),
-      C.getProtocol(KnownProtocolKind::DistributedActor));
-  if (ActConformance.isInvalid()) {
-    return false;
-  }
-
-  // --- Check: Err: Error
   GenericTypeParamDecl *ErrParam = genericParams->getParams()[1];
-  auto ErrConformance = lookupConformance(
-      mapTypeIntoEnvironment(ErrParam->getDeclaredInterfaceType()),
-      C.getProtocol(KnownProtocolKind::Error));
-  if (ErrConformance.isInvalid()) {
-    return false;
-  }
+  // `Res` is always the last generic parameter for non-void calls
+  GenericTypeParamDecl *ResParam =
+      isVoidReturn ? nullptr : genericParams->getParams().back();
 
-  // --- Check: Res: SerializationRequirement
-  // We could have the `SerializationRequirement = Any` in which case there are
-  // no requirements to check on `Res`
-  GenericTypeParamDecl *ResParam = nullptr;
-  if (!isVoidReturn) {
-    ResParam = genericParams->getParams().back();
-  }
-
-  auto sig = getGenericSignature();
-
-  SmallVector<Requirement, 2> reqs;
-  SmallVector<InverseRequirement, 2> inverseReqs;
-  sig->getRequirementsWithInverses(reqs, inverseReqs);
-  assert(inverseReqs.empty() && "Non-copyable generics not supported here!");
-
-  if (reqs.size() != expectedRequirementsNum) {
-    return false;
-  }
-
-  // --- Check the expected requirements
-  // conforms_to: Act DistributedActor
-  // conforms_to: Err Error
-  // --- all the Res requirements ---
-  // conforms_to: Res Decodable
-  // conforms_to: Res Encodable
-  // ...
-  // --------------------------------
-  // same_type: Act.ID FakeActorSystem.ActorID // LAST one
-
-  // --- Check requirement: conforms_to: Act DistributedActor
-  auto actorReq = reqs[0];
-  if (actorReq.getKind() != RequirementKind::Conformance) {
-    return false;
-  }
-  if (!actorReq.getProtocolDecl()->isSpecificProtocol(KnownProtocolKind::DistributedActor)) {
-    return false;
-  }
-
-  // --- Check requirement: conforms_to: Err Error
-  auto errorReq = reqs[1];
-  if (errorReq.getKind() != RequirementKind::Conformance) {
-    return false;
-  }
-  if (!errorReq.getProtocolDecl()->isSpecificProtocol(KnownProtocolKind::Error)) {
-    return false;
-  }
-
-  // --- Check requirement: Res either Void or all SerializationRequirements
+  // --- The result is either Void, or the `Res` generic parameter
   if (isVoidReturn) {
-    if (auto func = dyn_cast<FuncDecl>(this)) {
-      if (!func->getResultInterfaceType()->isVoid()) {
-        return false;
-      }
-    }
-  } else if (ResParam) {
-    assert(ResParam && "Non void function, yet no Res generic parameter found");
-    if (auto func = dyn_cast<FuncDecl>(this)) {
-      auto resultType = func->mapTypeIntoEnvironment(func->getResultInterfaceType())
-                            ->getMetatypeInstanceType();
-      auto resultParamType = func->mapTypeIntoEnvironment(
-          ResParam->getDeclaredInterfaceType());
-      // The result of the function must be the `Res` generic argument.
-      if (!resultType->isEqual(resultParamType)) {
-        return false;
-      }
-
-      for (auto requirementProto : requirementProtos) {
-        auto conformance = lookupConformance(resultType, requirementProto);
-        if (conformance.isInvalid()) {
-          return false;
-        }
-      }
-    } else {
+    if (!func->getResultInterfaceType()->isVoid())
       return false;
-    }
+  } else {
+    auto resultType = func->getResultInterfaceType()->getMetatypeInstanceType();
+    if (!resultType->isEqual(ResParam->getDeclaredInterfaceType()))
+      return false;
   }
 
-  // -- Check requirement: same_type Actor.ID Self.ActorID
-  auto actorIdReq = reqs.back();
-  if (actorIdReq.getKind() != RequirementKind::SameType) {
-    return false;
+  // --- The generic signature must be exactly:
+  //       <Act, Err[, Res]>
+  //         where Act: DistributedActor,
+  //               Err: Error,
+  //             [ Res: SerializationRequirement, ]   (non-void)
+  //               Act.ID == Self.ActorID
+  auto actTy = ActParam->getDeclaredInterfaceType();
+  SmallVector<Requirement, 2> expectedReqs;
+  expectedReqs.push_back(
+      {RequirementKind::Conformance, actTy,
+       C.getProtocol(KnownProtocolKind::DistributedActor)
+           ->getDeclaredInterfaceType()});
+  expectedReqs.push_back(
+      {RequirementKind::Conformance, ErrParam->getDeclaredInterfaceType(),
+       C.getErrorDecl()->getDeclaredInterfaceType()});
+  if (ResParam) {
+    addDistributedSerializationRequirements(
+        ResParam->getDeclaredInterfaceType(), requirementProtos, expectedReqs);
   }
-  auto expectedActorIdTy = getDistributedActorSystemActorIDType(systemNominal);
-  if (!actorIdReq.getSecondType()->isEqual(expectedActorIdTy)) {
+  expectedReqs.push_back(
+      {RequirementKind::SameType, DependentMemberType::get(actTy, C.Id_ID),
+       getDistributedActorSystemActorIDType(systemNominal)});
+
+  if (!checkDistributedAdHocRequirementGenericSignature(this, expectedReqs))
     return false;
-  }
 
   return true;
 }
@@ -977,10 +909,6 @@ AbstractFunctionDecl::isDistributedTargetInvocationEncoderRecordArgument() const
       return false;
     }
 
-    // -- Check number of generic requirements
-    size_t serializationRequirementsNum = requirementProtos.size();
-    size_t expectedRequirementsNum = serializationRequirementsNum;
-
     // === Check all parameters
     auto params = getParameters();
     if (params->size() != 1) {
@@ -997,45 +925,32 @@ AbstractFunctionDecl::isDistributedTargetInvocationEncoderRecordArgument() const
 
     auto argumentTy = argumentParam->getInterfaceType();
     auto argumentInContextTy = mapTypeIntoEnvironment(argumentTy);
-    if (argumentInContextTy->getAnyNominal() == C.getRemoteCallArgumentDecl()) {
-      auto argGenericParams = argumentInContextTy->getStructOrBoundGenericStruct()
-          ->getGenericParams()->getParams();
-      if (argGenericParams.size() != 1) {
-        return false;
-      }
-
-      // the <Value> of the RemoteCallArgument<Value>
-      auto remoteCallArgValueGenericTy =
-          mapTypeIntoEnvironment(argGenericParams[0]->getDeclaredInterfaceType());
-      // expected (the <Value> from the recordArgument<Value>)
-      auto expectedGenericParamTy = mapTypeIntoEnvironment(
-          ArgumentParam->getDeclaredInterfaceType());
-
-      if (!remoteCallArgValueGenericTy->isEqual(expectedGenericParamTy)) {
-            return false;
-          }
-    } else {
+    auto *argumentBoundTy = argumentInContextTy->getAs<NominalType>();
+    if (!argumentBoundTy ||
+        argumentBoundTy->getDecl() != C.getRemoteCallArgumentDecl()) {
       return false;
     }
 
-
-    auto sig = getGenericSignature();
-
-    SmallVector<Requirement, 2> reqs;
-    SmallVector<InverseRequirement, 2> inverseReqs;
-    sig->getRequirementsWithInverses(reqs, inverseReqs);
-    assert(inverseReqs.empty() && "Non-copyable generics not supported here!");
-
-    if (reqs.size() != expectedRequirementsNum) {
+    // --- Check: the parameter is RemoteCallArgument<Value>, where Value is
+    //     the generic parameter of this method (not some other type)
+    auto argGenericArgs = argumentBoundTy->getGenericArgs();
+    if (argGenericArgs.size() != 1) {
+      return false;
+    }
+    auto expectedGenericParamTy = mapTypeIntoEnvironment(
+        ArgumentParam->getDeclaredInterfaceType());
+    if (!argGenericArgs[0]->isEqual(expectedGenericParamTy)) {
       return false;
     }
 
-    // --- Check the expected requirements
-    // --- all the Argument requirements ---
-    // e.g.
-    // conforms_to: Argument Decodable
-    // conforms_to: Argument Encodable
-    // ...
+    // --- Check: <Value: SerializationRequirement>, and nothing else
+    SmallVector<Requirement, 2> expectedReqs;
+    addDistributedSerializationRequirements(
+        ArgumentParam->getDeclaredInterfaceType(), requirementProtos,
+        expectedReqs);
+    if (!checkDistributedAdHocRequirementGenericSignature(this, expectedReqs)) {
+      return false;
+    }
 
     // === Check result type: Void
     if (!func->getResultInterfaceType()->isVoid()) {
@@ -1111,10 +1026,6 @@ AbstractFunctionDecl::isDistributedTargetInvocationEncoderRecordReturnType() con
     return false;
   }
 
-  // -- Check number of generic requirements
-  size_t serializationRequirementsNum = requirementProtos.size();
-  size_t expectedRequirementsNum = serializationRequirementsNum;
-
   // === Check all parameters
   auto params = getParameters();
   if (params->size() != 1) {
@@ -1128,42 +1039,26 @@ AbstractFunctionDecl::isDistributedTargetInvocationEncoderRecordReturnType() con
   }
 
   // === Check generic parameters in detail
-  // --- Check: Argument: SerializationRequirement
   GenericTypeParamDecl *ArgumentParam = genericParams->getParams()[0];
 
-  auto sig = getGenericSignature();
-
-  SmallVector<Requirement, 2> reqs;
-  SmallVector<InverseRequirement, 2> inverseReqs;
-  sig->getRequirementsWithInverses(reqs, inverseReqs);
-  assert(inverseReqs.empty() && "Non-copyable generics not supported here!");
-
-  if (reqs.size() != expectedRequirementsNum) {
-    return false;
-  }
-
-  // --- Check the expected requirements
-  // --- all the Argument requirements ---
-  // conforms_to: Argument Decodable
-  // conforms_to: Argument Encodable
-  // ...
-
+  // --- Check: the parameter is `Res.Type`, the metatype of the generic param
   auto resultType = func->mapTypeIntoEnvironment(argumentParam->getInterfaceType())
                         ->getMetatypeInstanceType();
 
   auto resultParamType = func->mapTypeIntoEnvironment(
       ArgumentParam->getDeclaredInterfaceType());
 
-  // The result of the function must be the `Res` generic argument.
   if (!resultType->isEqual(resultParamType)) {
     return false;
   }
 
-  for (auto requirementProto : requirementProtos) {
-    auto conformance = lookupConformance(resultType, requirementProto);
-    if (conformance.isInvalid()) {
-        return false;
-    }
+  // --- Check: <Res: SerializationRequirement>, and nothing else
+  SmallVector<Requirement, 2> expectedReqs;
+  addDistributedSerializationRequirements(
+      ArgumentParam->getDeclaredInterfaceType(), requirementProtos,
+      expectedReqs);
+  if (!checkDistributedAdHocRequirementGenericSignature(this, expectedReqs)) {
+    return false;
   }
 
   // === Check result type: Void
@@ -1363,17 +1258,18 @@ AbstractFunctionDecl::isDistributedTargetInvocationDecoderDecodeNextArgument() c
                           ->getMetatypeInstanceType();
     auto resultParamType = func->mapTypeIntoEnvironment(
         ArgumentParam->getDeclaredInterfaceType());
-    // The result of the function must be the `Res` generic argument.
+    // The result of the function must be the `Argument` generic argument
     if (!resultType->isEqual(resultParamType)) {
       return false;
     }
 
-    for (auto requirementProto : requirementProtos) {
-      auto conformance =
-          lookupConformance(resultType, requirementProto);
-      if (conformance.isInvalid()) {
-          return false;
-      }
+    // --- Check: <Argument: SerializationRequirement>, and nothing else
+    SmallVector<Requirement, 2> expectedReqs;
+    addDistributedSerializationRequirements(
+        ArgumentParam->getDeclaredInterfaceType(), requirementProtos,
+        expectedReqs);
+    if (!checkDistributedAdHocRequirementGenericSignature(this, expectedReqs)) {
+      return false;
     }
 
     return true;
@@ -1463,17 +1359,18 @@ AbstractFunctionDecl::isDistributedTargetInvocationResultHandlerOnReturn() const
         valueParam->getInterfaceType()->getMetatypeInstanceType());
     auto resultParamType = func->mapTypeIntoEnvironment(
         ArgumentParam->getDeclaredInterfaceType());
-    // The result of the function must be the `Res` generic argument.
+    // The parameter must be `value: Success`, the generic parameter
     if (!argumentType->isEqual(resultParamType)) {
       return false;
     }
 
-    for (auto requirementProto : requirementProtos) {
-      auto conformance =
-          lookupConformance(argumentType, requirementProto);
-      if (conformance.isInvalid()) {
-        return false;
-      }
+    // --- Check: <Success: SerializationRequirement>, and nothing else
+    SmallVector<Requirement, 2> expectedReqs;
+    addDistributedSerializationRequirements(
+        ArgumentParam->getDeclaredInterfaceType(), requirementProtos,
+        expectedReqs);
+    if (!checkDistributedAdHocRequirementGenericSignature(this, expectedReqs)) {
+      return false;
     }
 
     if (!func->getResultInterfaceType()->isVoid()) {
@@ -1560,7 +1457,7 @@ swift::getRemoteCallOnDistributedActorSystem(NominalTypeDecl *actorOrSystem,
   if (actorOrSystem->isDistributedActor()) {
     if (auto systemTy =
             getConcreteReplacementForProtocolActorSystemType(actorOrSystem)) {
-      system = systemTy->getNominalOrBoundGenericNominal();
+      system = systemTy->getNominalDecl();
     }
   }
 
@@ -1575,6 +1472,17 @@ swift::getRemoteCallOnDistributedActorSystem(NominalTypeDecl *actorOrSystem,
                            GetDistributedActorSystemRemoteCallFunctionRequest{
                                mutableSystem, /*isVoidReturn=*/isVoidReturn},
                            nullptr);
+}
+
+bool swift::isDistributedActorSystemRemoteCallWitnessNonisolatedNonsending(
+    NominalTypeDecl *actorOrSystem, bool isVoidReturn) {
+  if (!actorOrSystem)
+    return false;
+  auto *witness =
+      getRemoteCallOnDistributedActorSystem(actorOrSystem, isVoidReturn);
+  if (!witness)
+    return false;
+  return getActorIsolation(witness).isNonisolatedNonsending();
 }
 
 /******************************************************************************/
@@ -1615,6 +1523,25 @@ AbstractFunctionDecl::getDistributedThunk() const {
       getASTContext().evaluator,
       GetDistributedThunkRequest{mutableThis},
       nullptr);
+}
+
+AbstractFunctionDecl *swift::getDistributedThunkOriginalDecl(FuncDecl *thunk) {
+  assert(thunk->isDistributedThunk());
+
+  // Thunks are neither members of their context nor registered accessors of
+  // their storage, so recover the original from its context.
+  if (auto *accessor = dyn_cast<AccessorDecl>(thunk))
+    return accessor->getStorage()->getAccessor(AccessorKind::Get);
+
+  if (auto *nominal = thunk->getDeclContext()->getSelfNominalTypeDecl()) {
+    for (auto *member : nominal->lookupDirect(thunk->getName())) {
+      auto *afd = dyn_cast<AbstractFunctionDecl>(member);
+      if (afd && afd->isDistributed() && !afd->isDistributedThunk() &&
+          afd->getDistributedThunk() == thunk)
+        return afd;
+    }
+  }
+  return nullptr;
 }
 
 FuncDecl *
@@ -1677,7 +1604,7 @@ FuncDecl *swift::getMakeInvocationEncoderOnDistributedActorSystem(
   auto systemTy = getConcreteReplacementForProtocolActorSystemType(thunk);
   assert(systemTy && "No specific ActorSystem type found!");
 
-  auto systemNominal = systemTy->getNominalOrBoundGenericNominal();
+  auto systemNominal = systemTy->getNominalDecl();
   assert(systemNominal && "No system nominal type found!");
 
   for (auto result :

@@ -93,23 +93,23 @@ static bool isViableElement(ASTNode element,
   return true;
 }
 
-using ElementInfo = std::tuple<ASTNode, ContextualTypeInfo,
-                               /*isDiscarded=*/bool, ConstraintLocator *>;
+using ElementInfo =
+    std::tuple<ASTNode, ContextualTypeInfo, ConstraintLocator *>;
 
 static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
                               ArrayRef<ElementInfo> elements,
                               ConstraintLocator *locator, bool isIsolated,
                               ArrayRef<TypeVariableType *> extraTypeVars) {
   SmallVector<Constraint *, 4> constraints;
-  SmallVector<TypeVariableType *, 2> referencedVars;
-  referencedVars.append(extraTypeVars.begin(), extraTypeVars.end());
+  SmallPtrSetVector<TypeVariableType *, 4> referencedVars;
+  referencedVars.insert(extraTypeVars.begin(), extraTypeVars.end());
 
   if (locator->directlyAt<ClosureExpr>()) {
     auto *closure = castToExpr<ClosureExpr>(locator->getAnchor());
     // Conjunction associated with the body of the closure has to
     // reference a type variable representing closure type,
     // otherwise it would get disconnected from its contextual type.
-    referencedVars.push_back(cs.getType(closure)->castTo<TypeVariableType>());
+    referencedVars.insert(cs.getType(closure)->castTo<TypeVariableType>());
 
     // Result builder could be generic but attribute allows its use
     // in "unbound" form (i.e. `@Builder` where `Builder` is defined
@@ -121,11 +121,8 @@ static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
     // Conjunction needs to reference all the type variables associated
     // with result builder just like parameters and result type of
     // the closure in order to stay connected to its context.
-    if (auto builder = cs.getAppliedResultBuilderTransform(closure)) {
-      SmallPtrSet<TypeVariableType *, 4> builderVars;
-      builder->builderType->getTypeVariables(builderVars);
-      referencedVars.append(builderVars.begin(), builderVars.end());
-    }
+    if (auto builder = cs.getAppliedResultBuilderTransform(closure))
+      builder->builderType->getTypeVariables(referencedVars);
 
     // Body of the closure is always isolated from its context, only
     // its individual elements are allowed access to type information
@@ -135,7 +132,7 @@ static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
 
   if (locator->isForSingleValueStmtConjunction()) {
     auto *SVE = castToExpr<SingleValueStmtExpr>(locator->getAnchor());
-    referencedVars.push_back(cs.getType(SVE)->castTo<TypeVariableType>());
+    referencedVars.insert(cs.getType(SVE)->castTo<TypeVariableType>());
 
     // Single value statement conjunctions are always isolated, as we want to
     // solve the branches independently of the rest of the system.
@@ -160,8 +157,7 @@ static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
   for (const auto &entry : elements) {
     ASTNode element = std::get<0>(entry);
     ContextualTypeInfo context = std::get<1>(entry);
-    bool isDiscarded = std::get<2>(entry);
-    ConstraintLocator *elementLoc = std::get<3>(entry);
+    ConstraintLocator *elementLoc = std::get<2>(entry);
 
     if (!isViableElement(element, isForSingleValueStmtCompletion, cs))
       continue;
@@ -172,8 +168,8 @@ static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
     if (isIsolated)
       element.walk(paramCollector);
 
-    constraints.push_back(Constraint::createSyntacticElement(
-        cs, element, context, elementLoc, isDiscarded));
+    constraints.push_back(
+        Constraint::createSyntacticElement(cs, element, context, elementLoc));
   }
 
   // It's possible that there are no viable elements in the body,
@@ -183,17 +179,16 @@ static void createConjunction(ConstraintSystem &cs, DeclContext *dc,
   if (constraints.empty())
     return;
 
-  for (auto *externalVar : paramCollector.getTypeVars())
-    referencedVars.push_back(externalVar);
+  referencedVars.insert(paramCollector.getTypeVars().begin(),
+                        paramCollector.getTypeVars().end());
 
   cs.addUnsolvedConstraint(Constraint::createConjunction(
-      cs, constraints, isIsolated, locator, referencedVars));
+      cs, constraints, isIsolated, locator, referencedVars.getArrayRef()));
 }
 
 ElementInfo makeElement(ASTNode node, ConstraintLocator *locator,
-                        ContextualTypeInfo context = ContextualTypeInfo(),
-                        bool isDiscarded = false) {
-  return std::make_tuple(node, context, isDiscarded, locator);
+                        ContextualTypeInfo context = ContextualTypeInfo()) {
+  return std::make_tuple(node, context, locator);
 }
 
 ElementInfo makeJoinElement(ConstraintSystem &cs, TypeJoinExpr *join,
@@ -466,8 +461,8 @@ public:
 
     // Generate constraints for `where` clause (if any).
     if (guardExpr) {
-      SyntacticElementTarget guardTarget(
-          guardExpr, DC, CTP_Condition, ctx.getBoolType(), /*discarded*/ false);
+      SyntacticElementTarget guardTarget(guardExpr, DC, CTP_Condition,
+                                         ctx.getBoolType());
 
       if (cs.generateConstraints(guardTarget)) {
         hadError = true;
@@ -849,8 +844,7 @@ private:
       }
 
       ContextualTypeInfo context(boolType, CTP_Condition);
-      elements.push_back(
-          makeElement(where, stmtLoc, context, /*isDiscarded=*/false));
+      elements.push_back(makeElement(where, stmtLoc, context));
     }
 
     // Body of the `for-in` loop.
@@ -867,8 +861,7 @@ private:
         elements.push_back(makeElement(subjectExpr, locator));
 
         SyntacticElementTarget target(subjectExpr, context.getAsDeclContext(),
-                                      CTP_Unused, Type(),
-                                      /*isDiscarded=*/false);
+                                      CTP_Unused, Type());
 
         cs.setTargetFor(switchStmt, target);
       }
@@ -1063,19 +1056,12 @@ private:
         }
       }
 
-      bool isDiscarded = false;
-      auto contextInfo = cs.getContextualTypeInfo(element);
+      auto contextInfo =
+          cs.getContextualTypeInfo(element).value_or(ContextualTypeInfo());
 
-      if (isa<Expr *>(element) && !ctx.LangOpts.Playground &&
-          !ctx.LangOpts.DebuggerSupport) {
-        isDiscarded = !contextInfo || contextInfo->purpose == CTP_Unused;
-      }
-
-      elements.push_back(makeElement(
-          element,
-          cs.getConstraintLocator(locator,
-                                  LocatorPathElt::SyntacticElement(element)),
-          contextInfo.value_or(ContextualTypeInfo()), isDiscarded));
+      auto *loc = cs.getConstraintLocator(
+          locator, LocatorPathElt::SyntacticElement(element));
+      elements.push_back(makeElement(element, loc, contextInfo));
     }
 
     createConjunction(elements, locator);
@@ -1105,7 +1091,7 @@ private:
     auto contextualResultInfo = getContextualResultInfoFor(returnStmt);
 
     SyntacticElementTarget target(resultExpr, context.getAsDeclContext(),
-                                  contextualResultInfo, /*isDiscarded=*/false);
+                                  contextualResultInfo);
 
     if (cs.generateConstraints(target)) {
       hadError = true;
@@ -1149,8 +1135,7 @@ private:
     // gets taken out of the active type vars (assuming we dropped it) before we
     // produce a solution.
     auto resultElt = makeElement(resultExpr, locator,
-                                 contextInfo.value_or(ContextualTypeInfo()),
-                                 /*isDiscarded=*/false);
+                                 contextInfo.value_or(ContextualTypeInfo()));
     createConjunction({resultElt}, locator);
   }
 
@@ -1522,8 +1507,8 @@ getSyntacticElementContext(ASTNode element, ConstraintLocatorBuilder locator) {
 
 ConstraintSystem::SolutionKind
 ConstraintSystem::simplifySyntacticElementConstraint(
-    ASTNode element, ContextualTypeInfo contextInfo, bool isDiscarded,
-    TypeMatchOptions flags, ConstraintLocatorBuilder locator) {
+    ASTNode element, ContextualTypeInfo contextInfo, TypeMatchOptions flags,
+    ConstraintLocatorBuilder locator) {
 
   auto context = getSyntacticElementContext(element, locator);
   if (!context)
@@ -1534,7 +1519,7 @@ ConstraintSystem::simplifySyntacticElementConstraint(
 
   if (auto *expr = element.dyn_cast<Expr *>()) {
     SyntacticElementTarget target(expr, context->getAsDeclContext(),
-                                  contextInfo, isDiscarded);
+                                  contextInfo);
 
     if (generateConstraints(target))
       return SolutionKind::Error;
@@ -1900,9 +1885,7 @@ private:
       auto target = *cs.getTargetFor(expr);
       if (auto rewrittenTarget = rewriter.rewriteTarget(target)) {
         node = rewrittenTarget->getAsExpr();
-
-        if (target.isDiscardedExpr())
-          TypeChecker::checkIgnoredExpr(castToExpr(node));
+        TypeChecker::checkIgnoredExpr(castToExpr(node));
       } else {
         hadError = true;
       }
@@ -1975,8 +1958,7 @@ private:
     // number of times.
     {
       SyntacticElementTarget target(resultExpr, context.getAsDeclContext(),
-                                    CTP_ReturnStmt, contextualResultTy,
-                                    /*isDiscarded=*/false);
+                                    CTP_ReturnStmt, contextualResultTy);
       cs.setTargetFor(returnStmt, target);
 
       visitReturnStmt(returnStmt);
@@ -2295,7 +2277,7 @@ private:
 
       CS.setTargetFor({assignment},
                       {assignment, context.getAsDeclContext(), CTP_Unused,
-                       /*contextualType=*/Type(), /*isDiscarded=*/false});
+                       /*contextualType=*/Type()});
     }
 
     return assignment;

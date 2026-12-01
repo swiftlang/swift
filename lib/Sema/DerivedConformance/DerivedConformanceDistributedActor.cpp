@@ -159,8 +159,7 @@ deriveBodyDistributed_doInvokeOnReturn(AbstractFunctionDecl *afd, void *arg) {
                          new (C) DeclRefExpr(ConcreteDeclRef(returnTypeParam),
                                              dloc, implicit))}));
 
-    if (C.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true))
-      resultLoadCall = new (C) UnsafeExpr(sloc, resultLoadCall, Type(), true);
+    resultLoadCall = new (C) UnsafeExpr(sloc, resultLoadCall, Type(), true);
 
     auto resultPattern = NamedPattern::createImplicit(C, resultVar);
     auto resultPB = PatternBindingDecl::createImplicit(
@@ -289,6 +288,10 @@ deriveBodyDistributed_invokeHandlerOnReturn(AbstractFunctionDecl *afd,
   // mock locations, we're a thunk and don't really need detailed locations
   const SourceLoc sloc = SourceLoc();
   const DeclNameLoc dloc = DeclNameLoc();
+
+  // `invokeHandlerOnReturn` requirement is not present in Embedded Swift.
+  ASSERT(!C.LangOpts.hasFeature(Feature::Embedded) &&
+         "invokeHandlerOnReturn is unavailable in Embedded Swift; ");
 
   NominalTypeDecl *nominal = dyn_cast<NominalTypeDecl>(DC);
   assert(nominal);
@@ -605,11 +608,12 @@ deriveBodyDistributedActor_unownedExecutor(AbstractFunctionDecl *getter, void *)
   //   return buildDefaultDistributedRemoteActorExecutor(self)
   // }
   auto isLocalActorDecl = ctx.getIsLocalDistributedActor();
-  DeclRefExpr *isLocalActorExpr =
-      new (ctx) DeclRefExpr(ConcreteDeclRef(isLocalActorDecl), DeclNameLoc(), /*implicit=*/true,
-                            AccessSemantics::Ordinary,
-                            FunctionType::get({AnyFunctionType::Param(ctx.getAnyObjectType())},
-                                              ctx.getBoolType()));
+  DeclRefExpr *isLocalActorExpr = new (ctx) DeclRefExpr(
+      ConcreteDeclRef(isLocalActorDecl), DeclNameLoc(), /*implicit=*/true,
+      AccessSemantics::Ordinary,
+      FunctionType::get(
+          {AnyFunctionType::Param::bodyAccess(ctx.getAnyObjectType())},
+          /* yields */ {}, ctx.getBoolType()));
   Expr *selfForIsLocalArg = DerivedConformance::createSelfDeclRef(getter);
   selfForIsLocalArg->setType(selfType);
 
@@ -745,6 +749,26 @@ static ValueDecl *deriveDistributedActor_unownedExecutor(DerivedConformance &der
 }
 
 /******************************************************************************/
+/*********** EXECUTE-DISTRIBUTED-TARGET FUNCTION (EMBEDDED ONLY) **************/
+/******************************************************************************/
+
+/// Derive the witness for the Embedded-only
+/// `_executeDistributedTarget(target:invocationDecoder:resultHandler:)`
+/// requirement.
+static FuncDecl *
+deriveDistributedActor_executeDistributedTarget(DerivedConformance &derived) {
+  auto *classDecl = dyn_cast<ClassDecl>(derived.Nominal);
+  assert(classDecl && classDecl->isDistributedActor());
+
+  auto *fn = createEmbeddedDistributedReceiveDispatch(classDecl);
+  if (!fn)
+    return nullptr;
+
+  derived.addMembersToConformanceContext({fn});
+  return fn;
+}
+
+/******************************************************************************/
 /**************************** ENTRY POINTS ************************************/
 /******************************************************************************/
 
@@ -762,10 +786,12 @@ ValueDecl *DerivedConformance::deriveDistributedActor(ValueDecl *requirement) {
   }
 
   if (auto func = dyn_cast<FuncDecl>(requirement)) {
-    // just a simple name check is enough here,
-    // if we are invoked here we know for sure it is for the "right" function
     if (func->getName().getBaseName() == Context.Id_resolve) {
       return deriveDistributedActor_resolve(*this);
+    }
+
+    if (func->getName().getBaseName() == Context.Id_executeDistributedTarget) {
+      return deriveDistributedActor_executeDistributedTarget(*this);
     }
   }
 

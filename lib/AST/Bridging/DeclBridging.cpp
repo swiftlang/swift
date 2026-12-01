@@ -24,7 +24,7 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/Statistic.h"
 
 using namespace swift;
 
@@ -122,6 +122,17 @@ static StaticSpellingKind unbridged(BridgedStaticSpelling kind) {
 void BridgedDecl_attachParsedAttrs(BridgedDecl decl,
                                    BridgedDeclAttributes attrs) {
   decl.unbridged()->attachParsedAttrs(attrs.unbridged());
+}
+
+void BridgedASTContext_recordFunctionBodyParsed(BridgedASTContext cContext) {
+  if (auto *stats = cContext.unbridged().Stats)
+    ++stats->getFrontendCounters().NumFunctionsParsed;
+}
+
+void BridgedASTContext_recordIterableDeclContextParsed(
+    BridgedASTContext cContext) {
+  if (auto *stats = cContext.unbridged().Stats)
+    ++stats->getFrontendCounters().NumIterableDeclContextParsed;
 }
 
 void BridgedDecl_forEachDeclToHoist(BridgedDecl cDecl,
@@ -223,6 +234,47 @@ void BridgedFuncDecl_setParsedBody(BridgedFuncDecl decl,
   decl.unbridged()->setBody(body.unbridged(), FuncDecl::BodyKind::Parsed);
 }
 
+void BridgedDecl_setBodyDelayed(BridgedDecl decl, SourceRange range,
+                                bool hasNestedTypeDeclarations) {
+  auto *afd = cast<AbstractFunctionDecl>(decl.unbridged());
+  afd->setBodyDelayed(range);
+  afd->setHasNestedTypeDeclarations(hasNestedTypeDeclarations);
+}
+
+void BridgedDecl_setMembersDelayed(BridgedDecl decl,
+                                   bool hasOperatorDeclarations,
+                                   bool hasNestedClassDeclarations,
+                                   bool hasDerivativeDeclarations) {
+  IterableDeclContext *idc;
+  if (auto *nominal = dyn_cast<NominalTypeDecl>(decl.unbridged()))
+    idc = nominal;
+  else
+    idc = cast<ExtensionDecl>(decl.unbridged());
+  if (hasOperatorDeclarations)
+    idc->setMaybeHasOperatorDeclarations();
+  if (hasNestedClassDeclarations)
+    idc->setMaybeHasNestedClassDeclarations();
+  if (hasDerivativeDeclarations)
+    idc->setMaybeHasDerivativeDeclarations();
+}
+
+void BridgedDecl_setHasNestedTypeDeclarations(BridgedDecl decl, bool value) {
+  cast<AbstractFunctionDecl>(decl.unbridged())
+      ->setHasNestedTypeDeclarations(value);
+}
+
+void BridgedDecl_setBodyFingerprint(BridgedDecl decl,
+                                    BridgedFingerprint fingerprint) {
+  cast<AbstractFunctionDecl>(decl.unbridged())
+      ->setBodyFingerprint(fingerprint.unbridged());
+}
+
+void BridgedDecl_setDelayedBodyParsed(BridgedDecl decl, BridgedBraceStmt body,
+                                      BridgedFingerprint fingerprint) {
+  cast<AbstractFunctionDecl>(decl.unbridged())
+      ->setBodyParsed(body.unbridged(), fingerprint.unbridged());
+}
+
 void BridgedDestructorDecl_setParsedBody(BridgedDestructorDecl decl,
                                          BridgedBraceStmt body) {
   decl.unbridged()->setBody(body.unbridged(), FuncDecl::BodyKind::Parsed);
@@ -234,7 +286,8 @@ BridgedFuncDecl BridgedFuncDecl_createParsed(
     SourceLoc funcKeywordLoc, swift::Identifier name, SourceLoc nameLoc,
     BridgedNullableGenericParamList genericParamList,
     BridgedParameterList parameterList, SourceLoc asyncLoc, SourceLoc throwsLoc,
-    BridgedNullableTypeRepr thrownType, BridgedNullableTypeRepr returnType,
+    BridgedNullableTypeRepr thrownType, BridgedNullableYieldList yieldList,
+    BridgedNullableTypeRepr returnType,
     BridgedNullableTrailingWhereClause genericWhereClause) {
   ASTContext &context = cContext.unbridged();
 
@@ -246,7 +299,7 @@ BridgedFuncDecl BridgedFuncDecl_createParsed(
       context, staticLoc, unbridged(cStaticSpelling), funcKeywordLoc, declName,
       nameLoc, asyncLoc.isValid(), asyncLoc, throwsLoc.isValid(), throwsLoc,
       thrownType.unbridged(), genericParamList.unbridged(), paramList,
-      returnType.unbridged(), cDeclContext.unbridged());
+      yieldList.unbridged(), returnType.unbridged(), cDeclContext.unbridged());
   decl->setTrailingWhereClause(genericWhereClause.unbridged());
 
   return decl;
@@ -336,6 +389,7 @@ static void setParsedMembers(IterableDeclContext *IDC, BridgedArrayRef cMembers,
 
   IDC->setMaybeHasOperatorDeclarations();
   IDC->setMaybeHasNestedClassDeclarations();
+  IDC->setMaybeHasDerivativeDeclarations();
   // FIXME: Split requests. e.g. DeclMembersFingerprintRequest.
   ctx.evaluator.cacheOutput(ParseMembersRequest{IDC},
                             FingerprintAndMembers{fp, members});
@@ -605,13 +659,13 @@ BridgedImportDecl BridgedImportDecl_createParsed(
                             std::move(builder).get());
 }
 
-BridgedUsingDecl BridgedUsingDecl_createParsed(
+BridgedFileDefaultDecl BridgedFileDefaultDecl_createParsed(
     BridgedASTContext cContext, BridgedDeclContext cDeclContext,
-    SourceLoc usingKeywordLoc, BridgedDeclAttributes cSpecifiedAttributes) {
+    SourceLoc defaultKeywordLoc, BridgedDeclAttributes cSpecifiedAttributes) {
   ASTContext &ctx = cContext.unbridged();
-  return UsingDecl::create(ctx, usingKeywordLoc,
-                           cSpecifiedAttributes.unbridged(),
-                           cDeclContext.unbridged());
+  return FileDefaultDecl::create(ctx, defaultKeywordLoc,
+                                 cSpecifiedAttributes.unbridged(),
+                                 cDeclContext.unbridged());
 }
 
 BridgedSubscriptDecl BridgedSubscriptDecl_createParsed(
@@ -701,4 +755,17 @@ size_t BridgedParameterList_size(BridgedParameterList cParameterList) {
 BridgedParamDecl BridgedParameterList_get(BridgedParameterList cParameterList,
                                           size_t i) {
   return cParameterList.unbridged()->get(i);
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: BridgedYieldList
+//===----------------------------------------------------------------------===//
+
+BridgedYieldList BridgedYieldList_createParsed(BridgedASTContext cContext,
+                                               SourceLoc leftParenLoc,
+                                               BridgedArrayRef cYieldTypes,
+                                               SourceLoc rightParenLoc) {
+  ASTContext &context = cContext.unbridged();
+  return YieldList::create(context, leftParenLoc,
+                           cYieldTypes.unbridged<TypeRepr *>(), rightParenLoc);
 }

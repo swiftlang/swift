@@ -12,10 +12,10 @@
 
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/AST/ConformanceLookup.h"
+#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/TypeLowering.h"
@@ -89,6 +89,24 @@ static CanType unwrapExistential(CanType e) {
   return e;
 }
 
+static bool sourceCanInhabitExistential(CanType source, CanType target) {
+  assert(target.isExistentialType() && "target should be an existential type");
+
+  // Non-concrete types cannot be judged here.
+  if (source.isAnyExistentialType() || source->hasArchetype() ||
+      source->hasTypeParameter() || source->hasOpaqueArchetype())
+    return true;
+
+  // Copyable/Escapable targets require Copyable/Escapable source
+  if (source->isNoncopyable() && !target->isNoncopyable())
+    return false;
+  if (!source->isEscapable() && target->isEscapable())
+    return false;
+
+  // Otherwise, we cannot judge.
+  return true;
+}
+
 /// Try to classify a conversion from non-existential type
 /// into an existential type by performing a static check
 /// of protocol conformances if it is possible.
@@ -100,6 +118,10 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
 
   if (source == target)
     return DynamicCastFeasibility::WillSucceed;
+
+  // Reject putting a concrete ~C/~E into a regular (C&E) existential
+  if (!sourceCanInhabitExistential(source, target))
+    return DynamicCastFeasibility::WillFail;
 
   auto *TargetProtocol = cast_or_null<ProtocolDecl>(target.getAnyNominal());
   if (!TargetProtocol)
@@ -144,7 +166,7 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
 
   // If it is a class and it can be proven that this class and its
   // superclasses cannot have unknown subclasses, then it is safe to proceed.
-  if (auto *CD = source.getClassOrBoundGenericClass()) {
+  if (auto *CD = source.getClassDecl()) {
     if (canClassOrSuperclassesHaveUnknownSubclasses(CD, isWholeModuleOpts))
       return DynamicCastFeasibility::MaySucceed;
     // Derived types may conform to the protocol.
@@ -214,11 +236,11 @@ classifyDynamicCastFromProtocol(ModuleDecl *M, CanType source, CanType target,
   // Casts from class existential into a non-class can never succeed.
   if (source->isClassExistentialType() &&
       !target.isAnyExistentialType() &&
-      !target.getClassOrBoundGenericClass() &&
+      !target.getClassDecl() &&
       !isa<ArchetypeType>(target) &&
       !mayBridgeToObjectiveC(M, target)) {
-    assert((target.getEnumOrBoundGenericEnum() ||
-            target.getStructOrBoundGenericStruct() ||
+    assert((target.getEnumDecl() ||
+            target.getStructDecl() ||
             isa<TupleType>(target) ||
             isa<SILFunctionType>(target) ||
             isa<FunctionType>(target) ||
@@ -352,6 +374,15 @@ bool swift::doesCastPreserveOwnershipForTypes(SILModule &module,
   if (!canIRGenUseScalarCheckedCastInstructions(module, sourceType, targetType))
     return false;
 
+  // COM casts can recover a different interface or native object with its own
+  // reference count. Even class-bound interfaces cannot forward guaranteed
+  // ownership through the cast.
+  auto sourceObjectType = sourceType->lookThroughAllOptionalTypes();
+  auto targetObjectType = targetType->lookThroughAllOptionalTypes();
+  if (sourceObjectType->isCOMExistentialType() ||
+      targetObjectType->isCOMExistentialType())
+    return false;
+
   // (B2) unwrapping
   if (isPotentiallyAnyObject(sourceType))
     return false;
@@ -451,7 +482,7 @@ classifyClassHierarchyCast(CanType source, CanType target) {
 }
 
 CanType swift::getNSBridgedClassOfCFClass(CanType type) {
-  if (auto classDecl = type->getClassOrBoundGenericClass()) {
+  if (auto classDecl = type->getClassDecl()) {
     if (classDecl->getForeignClassKind() == ClassDecl::ForeignKind::CFType) {
       if (auto bridgedAttr =
             classDecl->getAttrs().getAttribute<ObjCBridgedAttr>()) {
@@ -586,20 +617,25 @@ swift::classifyDynamicCast(SILFunction *function,
             sourceMetatype.isAnyExistentialType())
       return DynamicCastFeasibility::WillSucceed;
 
-    // If the source and target are the same existential type, but the source is
-    // P.Protocol and the dest is P.Type, then we need to consider whether the
-    // protocol is self-conforming.
-    // The only cases where a protocol self-conforms are objc protocols, but
-    // we're going to expect P.Type to hold a class object. And this case
-    // doesn't matter since for a self-conforming protocol type there can't be
-    // any type-level methods.
-    // Thus we consider this kind of cast to always fail. The only exception
-    // from this rule is when the target is Any.Type, because *.Protocol
-    // can always be casted to Any.Type.
+    // Casting P.Protocol to Q.Type asks whether the existential type `any P`
+    // itself conforms to Q.  In general it does not, so we consider this kind
+    // of cast to fail, with two exceptions:
+    //  - *.Protocol can always be cast to Any.Type.
+    //  - The runtime recognizes self-conformances that are backed by a
+    //    self-conformance witness table (currently only `any Error`), so
+    //    `(any Error).self is any Error.Type` succeeds at runtime.  Leave
+    //    such casts to the runtime.
+    // Note that @objc protocols are not treated as self-conforming by the
+    // runtime cast machinery, so they are correctly folded to failure here.
     if (source->isAnyExistentialType() && isa<MetatypeType>(sourceMetatype) &&
         isa<ExistentialMetatypeType>(targetMetatype)) {
-      return target->isAny() ? DynamicCastFeasibility::WillSucceed
-                             : DynamicCastFeasibility::WillFail;
+      if (target->isAny())
+        return DynamicCastFeasibility::WillSucceed;
+      if (auto existential = dyn_cast<ExistentialType>(source))
+        if (auto proto = dyn_cast<ProtocolType>(existential.getConstraintType()))
+          if (proto->getDecl()->requiresSelfConformanceWitnessTable())
+            return DynamicCastFeasibility::MaySucceed;
+      return DynamicCastFeasibility::WillFail;
     }
 
     if (targetMetatype.isAnyExistentialType() && target->isExistentialType()) {
@@ -626,7 +662,7 @@ swift::classifyDynamicCast(SILFunction *function,
     // can never succeed.
     if (source->isClassExistentialType() &&
         !target.isAnyExistentialType() &&
-        !target.getClassOrBoundGenericClass())
+        !target.getClassDecl())
       return DynamicCastFeasibility::WillFail;
 
     // TODO: prove that some conversions to existential metatype will
@@ -643,19 +679,19 @@ swift::classifyDynamicCast(SILFunction *function,
 
     // If both metatypes are class metatypes, check if classes can be
     // cast.
-    if (source.getClassOrBoundGenericClass() &&
-        target.getClassOrBoundGenericClass())
+    if (source.getClassDecl() &&
+        target.getClassDecl())
       return classifyClassHierarchyCast(source, target);
 
     // Different structs cannot be cast to each other.
-    if (source.getStructOrBoundGenericStruct() &&
-        target.getStructOrBoundGenericStruct() &&
+    if (source.getStructDecl() &&
+        target.getStructDecl() &&
         source != target)
       return DynamicCastFeasibility::WillFail;
 
     // Different enums cannot be cast to each other.
-    if (source.getEnumOrBoundGenericEnum() &&
-        target.getEnumOrBoundGenericEnum() &&
+    if (source.getEnumDecl() &&
+        target.getEnumDecl() &&
         source != target)
       return DynamicCastFeasibility::WillFail;
 
@@ -666,6 +702,9 @@ swift::classifyDynamicCast(SILFunction *function,
   // Function casts.
   if (auto sourceFunction = dyn_cast<FunctionType>(source)) {
     if (auto targetFunction = dyn_cast<FunctionType>(target)) {
+      // Note that this logic must be aligned with with tryCastToFunction() in
+      // stdlib/public/runtime/DynamicCast.cpp
+
       // A function cast can succeed if the function types can be identical,
       // or if the target type is throwier than the original.
 
@@ -684,10 +723,10 @@ swift::classifyDynamicCast(SILFunction *function,
             != sourceFunction->getRepresentation())
         return DynamicCastFeasibility::WillFail;
 
-      if (AnyFunctionType::equalParams(sourceFunction.getParams(),
-                                       targetFunction.getParams()) &&
+      if (!AnyFunctionType::equalParams(sourceFunction.getParams(),
+                                        targetFunction.getParams()) &&
           sourceFunction.getResult() == targetFunction.getResult())
-        return DynamicCastFeasibility::WillSucceed;
+        return DynamicCastFeasibility::WillFail;
 
       // Be conservative about function type relationships we may add in
       // the future.
@@ -730,8 +769,8 @@ swift::classifyDynamicCast(SILFunction *function,
   }
 
   // Class casts.
-  auto sourceClass = source.getClassOrBoundGenericClass();
-  auto targetClass = target.getClassOrBoundGenericClass();
+  auto sourceClass = source.getClassDecl();
+  auto targetClass = target.getClassDecl();
   if (sourceClass) {
     if (targetClass) {
       // Imported Objective-C generics don't check the generic parameters, which
@@ -769,6 +808,17 @@ swift::classifyDynamicCast(SILFunction *function,
       if (sourceClass->hasClangNode())
         return DynamicCastFeasibility::MaySucceed;
 
+      // The runtime bridges any Error-conforming value to NSError, so a cast to
+      // NSError succeeds if the source (or a subclass of it) conforms to Error.
+      //
+      // TODO: Cast to NSError succeeds always.
+      auto &ctx = M->getASTContext();
+      if (targetClass == ctx.getNSErrorDecl() &&
+          classifyDynamicCastToProtocol(
+              function, source, ctx.getErrorExistentialType(),
+              isWholeModuleOpts) != DynamicCastFeasibility::WillFail)
+        return DynamicCastFeasibility::MaySucceed;
+
       // As a backup, consider whether either type is a CF class type
       // with an NS bridged equivalent.
       CanType bridgedSource = getNSBridgedClassOfCFClass(source);
@@ -789,11 +839,11 @@ swift::classifyDynamicCast(SILFunction *function,
     // be bridged to a SwiftValueBox. You would need an AnyObject source for
     // that.
     if (!target.isAnyExistentialType() &&
-        !target.getClassOrBoundGenericClass() &&
+        !target.getClassDecl() &&
         !isa<ArchetypeType>(target) &&
         mustBridgeToSwiftValueBox(M, target)) {
-      assert((target.getEnumOrBoundGenericEnum() ||
-              target.getStructOrBoundGenericStruct() ||
+      assert((target.getEnumDecl() ||
+              target.getStructDecl() ||
               isa<TupleType>(target) ||
               isa<SILFunctionType>(target) ||
               isa<FunctionType>(target) ||
@@ -829,11 +879,11 @@ swift::classifyDynamicCast(SILFunction *function,
   // We know that a cast from Int -> class foobar will fail.
   if (targetClass &&
       !source.isAnyExistentialType() &&
-      !source.getClassOrBoundGenericClass() &&
+      !source.getClassDecl() &&
       !isa<ArchetypeType>(source) &&
       mustBridgeToSwiftValueBox(M, source)) {
-      assert((source.getEnumOrBoundGenericEnum() ||
-              source.getStructOrBoundGenericStruct() ||
+      assert((source.getEnumDecl() ||
+              source.getStructDecl() ||
               isa<TupleType>(source) ||
               isa<SILFunctionType>(source) ||
               isa<FunctionType>(source) ||
@@ -872,8 +922,8 @@ swift::classifyDynamicCast(SILFunction *function,
   }
 
   // Check for a viable collection cast.
-  if (auto sourceStruct = dyn_cast<BoundGenericStructType>(source)) {
-    if (auto targetStruct = dyn_cast<BoundGenericStructType>(target)) {
+  if (auto sourceStruct = dyn_cast<StructType>(source)) {
+    if (auto targetStruct = dyn_cast<StructType>(target)) {
       // Both types have to be the same kind of collection.
       if (sourceStruct->getDecl() == targetStruct->getDecl()) {
         auto sourceArgs = sourceStruct.getGenericArgs();
@@ -1305,6 +1355,18 @@ bool swift::emitSuccessfulIndirectUnconditionalCast(
   assert(src->getType().isAddress());
   assert(dest->getType().isAddress());
 
+  if (auto *cast =
+          dyn_cast_or_null<UnconditionalCheckedCastAddrInst>(existingCast)) {
+    if (cast->isCopy()) {
+      // CastEmitter consumes address sources while changing representation.
+      // Only the same-representation copy can be emitted without taking Src.
+      if (src->getType() != dest->getType())
+        return false;
+      B.createCopyAddr(loc, src, dest, IsNotTake, IsInitialization);
+      return true;
+    }
+  }
+
   // Casts between the same types can be always handled here.
   // Casts from non-existentials into existentials and
   // vice-versa cannot be improved yet.
@@ -1314,8 +1376,8 @@ bool swift::emitSuccessfulIndirectUnconditionalCast(
   if (src->getType() != dest->getType())
   if (src->getType().isAnyExistentialType() !=
       dest->getType().isAnyExistentialType() ||
-      !(src->getType().getClassOrBoundGenericClass() &&
-       dest->getType().getClassOrBoundGenericClass())) {
+      !(src->getType().getClassDecl() &&
+       dest->getType().getClassDecl())) {
 
     // If there is an existing cast with the same arguments,
     // indicate we cannot improve it.
@@ -1376,6 +1438,12 @@ bool swift::canOptimizeToScalarCheckedCastInstructions(
     return false;
   }
 
+  // A test_only (`is`) cast reads its source in place and produces nothing.
+  // This can be optimized to use an efficient scalar/class cast by ignoring
+  // the result.
+  if (consumption == CastConsumptionKind::TestOnly)
+    return true;
+
   if (consumption == CastConsumptionKind::CopyOnSuccess) {
     // If it's a copy-on-success cast, check whether the cast preserves
     // ownership in ossa. This is needed because the optimization creates a
@@ -1391,14 +1459,41 @@ bool swift::canOptimizeToScalarCheckedCastInstructions(
 
 /// Can the given cast be performed by the scalar checked-cast
 /// instructions?
+/// Returns true if \p type is a parameterized existential or a (possibly
+/// nested) metatype or optional of a parameterized existential.
+///
+/// Parameterized existentials which only appear in generic arguments of the
+/// type, e.g. `C<any P<Int>>` or `any C<any P<Int>> & Q`, are not relevant for
+/// the cast and are ignored.
+static bool isParameterizedExistentialOrMetatype(CanType type) {
+  for (;;) {
+    if (auto objectType = type.getOptionalObjectType()) {
+      type = objectType;
+    } else if (auto metatype = dyn_cast<AnyMetatypeType>(type)) {
+      type = metatype.getInstanceType();
+    } else {
+      break;
+    }
+  }
+  if (!type->isExistentialType())
+    return false;
+  auto layout = type->getExistentialLayout();
+  return !layout.getParameterizedProtocols().empty();
+}
+
 bool swift::canIRGenUseScalarCheckedCastInstructions(SILModule &M,
                                                      CanType sourceFormalType,
                                                      CanType targetFormalType) {
   // If the cast involves any kind of generalized existential we
   // need to use the indirect-cast path to handle checking the extra
   // constraints there as the scalar path does not (yet) know how to do it.
-  if (sourceFormalType->hasParameterizedExistential() ||
-      targetFormalType->hasParameterizedExistential()) {
+  //
+  // Note that it's important to not look into generic arguments of the source
+  // or target type. Otherwise the result could change when specializing a
+  // generic cast, e.g. a class-to-class cast which forwards guaranteed
+  // ownership would become non-ownership-preserving.
+  if (isParameterizedExistentialOrMetatype(sourceFormalType) ||
+      isParameterizedExistentialOrMetatype(targetFormalType)) {
     return false;
   }
 
@@ -1495,10 +1590,29 @@ void swift::emitIndirectConditionalCastWithScalar(
   // 3. If the original cast was take_on_success, then on success we place the
   // casted value into dest and on failure, store the original value back into
   // src.
-  SILType targetLoweredType = destAddr->getType().getObjectType();
+  //
+  // 4. If the original cast was test_only, there is no destination: borrow the
+  // source, end the borrow on either path, and discard the cast result.
+  SILType targetLoweredType =
+      destAddr
+          ? destAddr->getType().getObjectType()
+          : B.getModule().Types.getLoweredType(AbstractionPattern::getOpaque(),
+                                                targetFormalType,
+                                                B.getTypeExpansionContext());
+  // A test borrows its source when the cast can forward a borrow. When it
+  // cannot (for example from AnyObject), test a copy and destroy it on both
+  // paths; a retain and release is still far cheaper than a runtime call.
+  bool testByCopy = consumption == CastConsumptionKind::TestOnly &&
+                    B.hasOwnership() &&
+                    !doesCastPreserveOwnershipForTypes(
+                        B.getModule(), sourceFormalType, targetFormalType);
   // Inline constructor
   auto srcValue = ([&]() -> SILValue {
-    if (consumption == CastConsumptionKind::CopyOnSuccess)
+    if (testByCopy)
+      return B.emitLoadValueOperation(loc, srcAddr,
+                                      LoadOwnershipQualifier::Copy);
+    if (consumption == CastConsumptionKind::CopyOnSuccess ||
+        consumption == CastConsumptionKind::TestOnly)
       return B.emitLoadBorrowOperation(loc, srcAddr);
     return B.emitLoadValueOperation(loc, srcAddr, LoadOwnershipQualifier::Take);
   })();
@@ -1513,24 +1627,36 @@ void swift::emitIndirectConditionalCastWithScalar(
     SILValue succValue = scalarSuccBB->createPhiArgument(
         targetLoweredType, ccb->getForwardingOwnershipKind());
 
-    switch (consumption) {
-    // On success, we take with both take_always and take_on_success.
-    case CastConsumptionKind::TakeAlways:
-    case CastConsumptionKind::TakeOnSuccess:
-      break;
-    case CastConsumptionKind::CopyOnSuccess: {
-      succValue = B.emitCopyValueOperation(loc, succValue);
-      B.emitEndBorrowOperation(loc, srcValue);
-      break;
-    }
-    case CastConsumptionKind::BorrowAlways:
-      llvm_unreachable("should never see a borrow_always here");
-    }
+    // A test produces nothing: the answer is the branch itself, so there is no
+    // result to store and the borrow of the source simply ends.
+    if (consumption == CastConsumptionKind::TestOnly) {
+      if (testByCopy)
+        B.emitDestroyValueOperation(loc, succValue);
+      else
+        B.emitEndBorrowOperation(loc, srcValue);
+      B.createBranch(loc, indirectSuccBB);
+    } else {
+      switch (consumption) {
+      // On success, we take with both take_always and take_on_success.
+      case CastConsumptionKind::TakeAlways:
+      case CastConsumptionKind::TakeOnSuccess:
+        break;
+      case CastConsumptionKind::CopyOnSuccess: {
+        succValue = B.emitCopyValueOperation(loc, succValue);
+        B.emitEndBorrowOperation(loc, srcValue);
+        break;
+      }
+      case CastConsumptionKind::BorrowAlways:
+        llvm_unreachable("should never see a borrow_always here");
+      case CastConsumptionKind::TestOnly:
+        llvm_unreachable("handled above");
+      }
 
-    // And then store the succValue into dest.
-    B.emitStoreValueOperation(loc, succValue, destAddr,
-                              StoreOwnershipQualifier::Init);
-    B.createBranch(loc, indirectSuccBB);
+      // And then store the succValue into dest.
+      B.emitStoreValueOperation(loc, succValue, destAddr,
+                                StoreOwnershipQualifier::Init);
+      B.createBranch(loc, indirectSuccBB);
+    }
   }
 
   // Emit the failure block.
@@ -1559,6 +1685,12 @@ void swift::emitIndirectConditionalCastWithScalar(
       break;
     case CastConsumptionKind::CopyOnSuccess:
       B.emitEndBorrowOperation(loc, srcValue);
+      break;
+    case CastConsumptionKind::TestOnly:
+      if (testByCopy)
+        B.emitDestroyValueOperation(loc, failValue);
+      else
+        B.emitEndBorrowOperation(loc, srcValue);
       break;
     case CastConsumptionKind::BorrowAlways:
       llvm_unreachable("borrow_on_success should never appear here");

@@ -31,7 +31,6 @@
 #include "swift/AST/TypeDeclFinder.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Feature.h"
-#include "swift/Basic/SourceManager.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/Strings.h"
@@ -90,7 +89,31 @@ class ReferencedTypeFinder : public TypeDeclFinder {
     : Callback(callback) {}
 
   Action visitNominalType(NominalType *nominal) override {
-    Callback(*this, nominal->getDecl());
+    auto *decl = nominal->getDecl();
+
+    if (nominal->hasGenericArgs()) {
+      NeedsDefinition = true;
+      Callback(*this, decl);
+      NeedsDefinition = false;
+    } else {
+      Callback(*this, decl);  
+    }
+
+    if (nominal->hasGenericArgs()) {
+      bool isObjCGeneric = decl->hasClangNode();
+      auto sig = decl->getGenericSignature();
+
+      for_each(nominal->getGenericArgs(),
+               sig.getInnermostGenericParams(),
+               [&](Type argTy, GenericTypeParamType *paramTy) {
+        // FIXME: I think there's a bug here with recursive generic types.
+        if (isObjCGeneric && isConstrained(sig, paramTy))
+          NeedsDefinition = true;
+        argTy.walk(*this);
+        NeedsDefinition = false;
+      });
+    }
+    
     return Action::SkipNode;
   }
 
@@ -110,28 +133,6 @@ class ReferencedTypeFinder : public TypeDeclFinder {
                             GenericTypeParamType *paramTy) {
     auto existentialTy = sig->getExistentialType(paramTy);
     return !(existentialTy->isAny() || existentialTy->isAnyObject());
-  }
-
-  Action visitBoundGenericType(BoundGenericType *boundGeneric) override {
-    auto *decl = boundGeneric->getDecl();
-
-    NeedsDefinition = true;
-    Callback(*this, decl);
-    NeedsDefinition = false;
-
-    bool isObjCGeneric = decl->hasClangNode();
-    auto sig = decl->getGenericSignature();
-
-    for_each(boundGeneric->getGenericArgs(),
-             sig.getInnermostGenericParams(),
-             [&](Type argTy, GenericTypeParamType *paramTy) {
-      // FIXME: I think there's a bug here with recursive generic types.
-      if (isObjCGeneric && isConstrained(sig, paramTy))
-        NeedsDefinition = true;
-      argTy.walk(*this);
-      NeedsDefinition = false;
-    });
-    return Action::SkipNode;
   }
 
 public:
@@ -508,8 +509,7 @@ public:
       seenTypes[D] = { EmissionState::Defined, true };
       return true;
     }
-    auto &state = seenTypes[D];
-    return state.first == EmissionState::Defined;
+    return seenTypes.lookup(D).first == EmissionState::Defined;
   }
 
   bool require(const TypeDecl *D) { return requireTypes(D, declsToWrite); }
@@ -734,6 +734,15 @@ public:
           // We can delay individual members of classes; do so if necessary.
           if (isa<ClassDecl>(container)) {
             if (!tryRequire(TD)) {
+              // In C++ the class body only declares its members, and a
+              // forward declaration of the class template is enough for that.
+              // The member definitions are printed out of line after all
+              // types.
+              if (outputLangMode == OutputLanguageMode::Cxx) {
+                forwardDeclareType(TD);
+                needsToBeIndividuallyDelayed = true;
+                return;
+              }
               needsToBeIndividuallyDelayed = true;
               hadAnyDelayedMembers = true;
             }
@@ -791,7 +800,7 @@ public:
     if (addImport(CD))
       return true;
 
-    if (seenTypes[CD].first == EmissionState::Defined)
+    if (seenTypes.lookup(CD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -870,7 +879,7 @@ public:
     if (addImport(PD))
       return true;
 
-    if (seenTypes[PD].first == EmissionState::Defined)
+    if (seenTypes.lookup(PD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -935,7 +944,7 @@ public:
       forwardDeclareCxxValueTypeIfNeeded(ED);
     }
 
-    if (seenTypes[ED].first == EmissionState::Defined)
+    if (seenTypes.lookup(ED).first == EmissionState::Defined)
       return true;
 
     addImportsForReferencedAvailabilityDomains(ED);
@@ -978,6 +987,10 @@ public:
       if (auto ED = dyn_cast<ExtensionDecl>(D)) {
         // Immediately filter out invalid extensions.
         if (ED->isInvalid())
+          return true;
+        // With lazy type checking, an extension of an unresolvable type
+        // might not have been diagnosed and marked invalid yet.
+        if (!ED->getExtendedNominal())
           return true;
         if (outputLangMode == OutputLanguageMode::Cxx)
           return false;
@@ -1100,18 +1113,21 @@ public:
     // ambiguities because of the arithmetic types that conflict with types we
     // already have in `swift::` namespace. Also skip `Error` protocol from
     // stdlib, we have experimental support for it. Also skip explicitly exluded
-    // declarations.
+    // declarations. Also skip special names: a top-level `init` or `subscript`
+    // only exists in invalid code, and has no C++ name.
     removedVDList.erase(
         llvm::remove_if(
             removedVDList,
             [&](const ValueDecl *vd) {
               return !printer.isVisible(vd) || vd->isObjC() ||
-                     (vd->isStdlibDecl() && !vd->getName().isSpecial() &&
+                     vd->getName().isSpecial() ||
+                     (vd->isStdlibDecl() &&
                       vd->getBaseIdentifier().hasUnderscoredNaming()) ||
                      (vd->isStdlibDecl() && isa<StructDecl>(vd)) ||
                      (vd->isStdlibDecl() &&
                       vd->getASTContext().getErrorDecl() == vd) ||
-                     swift::hasExposeNotCxxAttr(vd);
+                     cxx_translation::getCxxExposure(vd) ==
+                         cxx_translation::CxxExposure::NotExposed;
             }),
         removedVDList.end());
     // Sort the unavaiable decls by their name and kind.
@@ -1154,9 +1170,7 @@ public:
           continue;
         }
         auto representation = cxx_translation::getDeclRepresentation(
-            vd, [this](const NominalTypeDecl *decl) {
-              return printer.isZeroSized(decl);
-            });
+            vd, /*layoutQueries=*/&printer);
         if (nmtd->hasGenericParamList()) {
           auto genericSignature =
               nmtd->getGenericSignature().getCanonicalSignature();
@@ -1194,9 +1208,7 @@ public:
         emitStubComment(reasonIt->second);
       } else {
         auto representation = cxx_translation::getDeclRepresentation(
-            vd, [this](const NominalTypeDecl *decl) {
-              return printer.isZeroSized(decl);
-            });
+            vd, /*layoutQueries=*/&printer);
         std::string reasonStr;
         if (representation.isUnsupported() &&
             representation.error.has_value()) {

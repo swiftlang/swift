@@ -12,6 +12,7 @@
 
 #include "SemaFixture.h"
 #include "swift/AST/GenericParamList.h"
+#include "swift/AST/YieldList.h"
 #include "swift/Sema/ConstraintSystem.h"
 
 using namespace swift;
@@ -40,9 +41,10 @@ TEST_F(SemaTest, TestKeypathFunctionConversionPrefersNarrowConversion) {
   auto declName = DeclName(Context, Context.getIdentifier("f"), {Identifier()});
 
   // func f<T, U>(_: (T) -> U))
-  auto innerGenericFnParam = AnyFunctionType::Param(genericType1);
-  auto genericFnParamTy = FunctionType::get({innerGenericFnParam}, genericType2)
-                              ->withExtInfo(AnyFunctionType::ExtInfo());
+  auto innerGenericFnParam = AnyFunctionType::Param::bodyAccess(genericType1);
+  auto genericFnParamTy =
+      FunctionType::get({innerGenericFnParam}, {}, genericType2)
+          ->withExtInfo(AnyFunctionType::ExtInfo());
   auto *genericFnParamDecl = ParamDecl::createImplicit(
       Context, Identifier(), Identifier(), genericFnParamTy, DC);
   genericFnParamDecl->setSpecifier(ParamSpecifier::Default);
@@ -55,21 +57,21 @@ TEST_F(SemaTest, TestKeypathFunctionConversionPrefersNarrowConversion) {
   auto genericFnDecl = FuncDecl::create(
       Context, SourceLoc(), StaticSpellingKind::None, SourceLoc(), declName,
       SourceLoc(), /*async=*/false, SourceLoc(), /*throws=*/false, SourceLoc(),
-      nullptr, genericParamList, genericFnParamList, nullptr, DC);
-  auto genericFnParam = AnyFunctionType::Param(genericFnParamTy);
+      nullptr, genericParamList, genericFnParamList, nullptr, nullptr, DC);
+  auto genericFnParam = AnyFunctionType::Param::bodyAccess(genericFnParamTy);
   llvm::SmallVector<GenericTypeParamType *, 2> genericTypeParams = {
       genericType1, genericType2};
   auto genericSig = GenericSignature::get(genericTypeParams, {});
   genericFnDecl->setGenericSignature(genericSig);
-  auto genericFnTy = GenericFunctionType::get(genericSig, {genericFnParam},
+  auto genericFnTy = GenericFunctionType::get(genericSig, {genericFnParam}, {},
                                               Context.TheEmptyTupleType)
                          ->withExtInfo(AnyFunctionType::ExtInfo());
   genericFnDecl->setInterfaceType(genericFnTy);
 
   // func f(_: (String) -> Bool?)
-  auto innerConcreteFnParam = AnyFunctionType::Param(stringType);
+  auto innerConcreteFnParam = AnyFunctionType::Param::bodyAccess(stringType);
   auto concreteFnParamTy =
-      FunctionType::get({innerConcreteFnParam}, boolOptType)
+      FunctionType::get({innerConcreteFnParam}, {}, boolOptType)
           ->withExtInfo(AnyFunctionType::ExtInfo());
   auto *concreteFnParamDecl = ParamDecl::createImplicit(
       Context, Identifier(), Identifier(), concreteFnParamTy, DC);
@@ -79,10 +81,10 @@ TEST_F(SemaTest, TestKeypathFunctionConversionPrefersNarrowConversion) {
   auto concreteFnDecl = FuncDecl::create(
       Context, SourceLoc(), StaticSpellingKind::None, SourceLoc(), declName,
       SourceLoc(), /*async=*/false, SourceLoc(), /*throws=*/false, SourceLoc(),
-      nullptr, nullptr, concreteFnParamList, nullptr, DC);
-  auto concreteFnParam = AnyFunctionType::Param(concreteFnParamTy);
+      nullptr, nullptr, concreteFnParamList, nullptr, nullptr, DC);
+  auto concreteFnParam = AnyFunctionType::Param::bodyAccess(concreteFnParamTy);
   auto concreteFnTy =
-      FunctionType::get({concreteFnParam}, Context.TheEmptyTupleType)
+      FunctionType::get({concreteFnParam}, {}, Context.TheEmptyTupleType)
           ->withExtInfo(AnyFunctionType::ExtInfo());
   concreteFnDecl->setInterfaceType(concreteFnTy);
 
@@ -106,8 +108,7 @@ TEST_F(SemaTest, TestKeypathFunctionConversionPrefersNarrowConversion) {
   auto *callExpr = CallExpr::create(Context, fDRE, argList, false);
 
   ConstraintSystem cs(DC, ConstraintSystemOptions());
-  auto target = SyntacticElementTarget(callExpr, DC, CTP_Unused, Type(),
-                                       /*isDiscarded*/ true);
+  auto target = SyntacticElementTarget(callExpr, DC, CTP_Unused, Type());
   ASSERT_FALSE(cs.preCheckTarget(target));
   ASSERT_FALSE(cs.generateConstraints(target));
 

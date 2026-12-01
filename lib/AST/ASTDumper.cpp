@@ -22,6 +22,7 @@
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/AvailabilitySpec.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/ForeignAsyncConvention.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -33,14 +34,13 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/QuotedString.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/StringExtras.h"
 #include "clang/AST/Type.h"
+#include "clang/Basic/Module.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
@@ -48,7 +48,6 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Process.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 
@@ -307,6 +306,8 @@ static StringRef getDumpString(SILFunctionType::Representation value) {
   case SILFunctionType::Representation::Thick: return "thick";
   case SILFunctionType::Representation::Block: return "block";
   case SILFunctionType::Representation::CFunctionPointer: return "c";
+  case SILFunctionType::Representation::COMMethod:
+    return "com_method";
   case SILFunctionType::Representation::CXXMethod:
     return "cxx_method";
   case SILFunctionType::Representation::Thin: return "thin";
@@ -494,6 +495,9 @@ static StringRef getDumpString(Associativity value) {
 
   llvm_unreachable("Unhandled Associativity in switch.");
 }
+static StringRef getDumpString(CArrayProjection projection) {
+  return getCArrayProjectionSpelling(projection);
+}
 static StringRef getDumpString(CheckedCastKind kind) {
   return getCheckedCastKindName(kind);
 }
@@ -652,6 +656,7 @@ static StringRef getDumpString(OptimizationMode mode) {
   case OptimizationMode::ForSize:
     return "ForSize";
   }
+  llvm_unreachable("covered switch");
 }
 static StringRef getDumpString(NonSendableKind kind) {
   switch (kind) {
@@ -660,6 +665,7 @@ static StringRef getDumpString(NonSendableKind kind) {
   case NonSendableKind::Specific:
     return "Specific";
   }
+  llvm_unreachable("covered switch");
 }
 static StringRef getDumpString(FunctionRefInfo::ApplyLevel applyLevel) {
   switch (applyLevel) {
@@ -670,6 +676,7 @@ static StringRef getDumpString(FunctionRefInfo::ApplyLevel applyLevel) {
   case FunctionRefInfo::ApplyLevel::DoubleApply:
     return "double_apply";
   }
+  llvm_unreachable("covered switch");
 }
 static StringRef getDumpString(ExplicitSafety safety) {
   switch (safety) {
@@ -680,12 +687,16 @@ static StringRef getDumpString(ExplicitSafety safety) {
   case ExplicitSafety::Unsafe:
     return "unsafe";
   }
+  llvm_unreachable("covered switch");
 }
 static StringRef getDumpString(ExecutionSemantics semantics) {
   switch (semantics) {
+  case ExecutionSemantics::AtMostOnce:
+    return "at_most_once";
   case ExecutionSemantics::Once:
-    return "once";
+    return "exactly_once";
   }
+  llvm_unreachable("covered switch");
 }
 static StringRef getDumpString(ConformanceEntryKind kind) {
   switch (kind) {
@@ -1307,6 +1318,34 @@ namespace {
       printList(*params, [&](auto P, Label label) {
         printRec(const_cast<ParamDecl *>(P), label);
       }, Label::optional("params"));
+
+      printFoot();
+    }
+
+    /// Print a yield list as a child node.
+    void printRec(const YieldList *yields, const FuncDecl *parent, Label label,
+                  const ASTContext *ctx = nullptr) {
+      if (!yields) {
+        printHead("<<NULL yields>>", ParameterColor, label);
+      } else {
+        printRecArbitrary(
+            [&](Label label) { visitYieldList(yields, parent, label, ctx); }, label);
+      }
+    }
+
+    /// Print a yield list node.
+    void visitYieldList(const YieldList *yields, const FuncDecl *parent, Label label,
+                        const ASTContext *ctx = nullptr) {
+      printHead("yield_list", ParameterColor, label);
+
+      printSourceRange(yields->getSourceRange(), ctx);
+
+      printList(
+          *yields,
+          [&](auto &Y, Label label) {
+            printTypeOrTypeRepr(Y.getCachedInterfaceType(parent), Y.getTypeRepr(), label);
+          },
+          Label::optional("yields"));
 
       printFoot();
     }
@@ -2221,13 +2260,13 @@ namespace {
       printFoot();
     }
 
-    void visitUsingDecl(UsingDecl *UD, Label label) {
-      printCommon(UD, "using_decl", label);
+    void visitFileDefaultDecl(FileDefaultDecl *FDD, Label label) {
+      printCommon(FDD, "file_default_decl", label);
 
-      ASTContext *Ctx = &UD->getASTContext();
-      DeclContext *DC = UD->getDeclContext();
+      ASTContext *Ctx = &FDD->getASTContext();
+      DeclContext *DC = FDD->getDeclContext();
       printList(
-          UD->getSpecifiedAttributes(),
+          FDD->getSpecifiedAttributes(),
           [&](auto *attr, Label label) { printRec(attr, Ctx, DC, label); },
           Label::optional("specified_attrs"));
       printFoot();
@@ -2886,6 +2925,11 @@ namespace {
             opaque && *opaque != nullptr) {
           printRec(*opaque, Label::always("opaque_result_decl"));
         }
+
+        if (FD->isCoroutine()) {
+          printRec(D->getYields(), FD, Label::optional("yields"),
+                   &D->getASTContext());
+        }
       }
 
       printTypeOrTypeRepr(D->getCachedThrownInterfaceType(),
@@ -2928,16 +2972,20 @@ namespace {
         }, Label::optional("foreign_error_convention"));
       }
 
-      auto canParse =
-          (MemberLoading != ASTDumpMemberLoading::None) && !D->isBodySkipped();
-      if (auto Body = D->getBody(canParse)) {
-        printRec(Body, &D->getASTContext(), Label::optional("body"));
+      if (!D->isBodySkipped()) {
+        auto Body = isTypeChecked()
+                        ? D->getTypecheckedBody()
+                        : D->getBody(MemberLoading != ASTDumpMemberLoading::None);
+        if (Body) {
+          printRec(Body, &D->getASTContext(), Label::optional("body"));
+        }
       }
     }
 
     void printCommonFD(FuncDecl *FD, const char *type, Label label) {
       printCommonAFD(FD, type, label);
       printFlag(FD->isStatic(), "static", DeclModifierColor);
+      printFlag(FD->isCoroutine(), "@yield_once", DeclModifierColor);
     }
 
     void visitFuncDecl(FuncDecl *FD, Label label) {
@@ -3229,6 +3277,10 @@ void ValueDecl::dumpRef(raw_ostream &os) const {
     cast<ModuleDecl>(this)->getReverseFullModuleName().printForward(os);
   }
 
+  if (auto attr = getAttrs().getAttribute<CArrayProjectionAttr>())
+    os << " c-array-projection("
+       << getCArrayProjectionSpelling(attr->getProjection()) << ")";
+
   if (getAttrs().hasAttribute<KnownToBeLocalAttr>()) {
     os << " known-to-be-local";
   }
@@ -3254,7 +3306,7 @@ void SourceFile::dump(llvm::raw_ostream &OS,
                       ASTDumpMemberLoading memberLoading) const {
   DefaultWriter writer(OS, /*indent*/ 0);
   PrintDecl(writer, memberLoading).visitSourceFile(*this);
-  llvm::errs() << '\n';
+  OS << '\n';
 }
 
 void SourceFile::dumpJSON(llvm::raw_ostream &OS,
@@ -3438,17 +3490,15 @@ public:
         
         if (auto *CasePattern = LabelItem.getPattern()) {
           switch (CasePattern->getOwnership()) {
-          case ValueOwnership::Default:
-            break;
-          case ValueOwnership::Shared:
+          case LoweredOwnership::Shared:
             printFieldRaw([](llvm::raw_ostream &os) { os << "borrowing"; },
                           Label::always("ownership"));
             break;
-          case ValueOwnership::InOut:
+          case LoweredOwnership::InOut:
             printFieldRaw([](llvm::raw_ostream &os) { os << "mutating"; },
                           Label::always("ownership"));
             break;
-          case ValueOwnership::Owned:
+          case LoweredOwnership::Owned:
             printFieldRaw([](llvm::raw_ostream &os) { os << "consuming"; },
                           Label::always("ownership"));
             break;
@@ -3946,6 +3996,8 @@ public:
   }
   void visitFunctionConversionExpr(FunctionConversionExpr *E, Label label) {
     printCommon(E, "function_conversion_expr", label);
+    if (E->isWithoutActuallyDeiniting())
+      printFlag(true, "without_actually_deiniting", ExprModifierColor);
     printRec(E->getSubExpr(), Label::optional("sub_expr"));
     printFoot();
   }
@@ -4242,7 +4294,8 @@ public:
       if (auto fType = Ty->getAs<AnyFunctionType>()) {
         printFlag(!fType->getExtInfo().isNoEscape(), "escaping",
                   ClosureModifierColor);
-        if (auto sendableTy = fType->getSendableDependentType()) {
+        if (auto sendableTy =
+                fType->getTypeDependencyFor(TypeDependenceKind::Sendable)) {
           printFieldQuoted(sendableTy.getString(),
                            Label::always("sendable_dep"),
                            ClosureModifierColor);
@@ -4948,13 +5001,6 @@ public:
     printFoot();
   }
 
-  void visitNamedOpaqueReturnTypeRepr(NamedOpaqueReturnTypeRepr *T,
-                                      Label label) {
-    printCommon("type_named_opaque_return", label);
-    printRec(T->getBase(), Label::optional("base"));
-    printFoot();
-  }
-
   void visitExistentialTypeRepr(ExistentialTypeRepr *T, Label label) {
     printCommon("type_existential", label);
     printRec(T->getConstraint(), Label::optional("constraint"));
@@ -5042,6 +5088,15 @@ public:
 // Dumping for DeclAttributes
 //===----------------------------------------------------------------------===//
 
+StringRef swift::getCArrayProjectionSpelling(CArrayProjection value) {
+  switch (value) {
+  case CArrayProjection::Modern: return "modern";
+  case CArrayProjection::Legacy: return "legacy";
+  case CArrayProjection::HiddenStorage: return "hiddenStorage";
+  }
+  llvm_unreachable("unknown CArrayProjection");
+}
+
 namespace {
 class PrintAttribute : public AttributeVisitor<PrintAttribute, void, Label>,
                        public PrintBase {
@@ -5093,12 +5148,14 @@ public:
   TRIVIAL_ATTR_PRINTER(AtRethrows, at_rethrows)
   TRIVIAL_ATTR_PRINTER(Borrowed, borrowed)
   TRIVIAL_ATTR_PRINTER(Borrowing, borrowing)
+  TRIVIAL_ATTR_PRINTER(Callable, callable)
   TRIVIAL_ATTR_PRINTER(CompileTimeLiteral, compile_time_literal)
   TRIVIAL_ATTR_PRINTER(ConstVal, compile_time_value)
   TRIVIAL_ATTR_PRINTER(ConstInitialized, const_initialized)
   TRIVIAL_ATTR_PRINTER(CompilerInitialized, compiler_initialized)
   TRIVIAL_ATTR_PRINTER(Consuming, consuming)
   TRIVIAL_ATTR_PRINTER(Convenience, convenience)
+  TRIVIAL_ATTR_PRINTER(Coroutine, coroutine)
   TRIVIAL_ATTR_PRINTER(DiscardableResult, discardable_result)
   TRIVIAL_ATTR_PRINTER(DisfavoredOverload, disfavored_overload)
   TRIVIAL_ATTR_PRINTER(DistributedActor, distributed_actor)
@@ -5116,8 +5173,6 @@ public:
   TRIVIAL_ATTR_PRINTER(Frozen, frozen)
   TRIVIAL_ATTR_PRINTER(GKInspectable, gk_inspectable)
   TRIVIAL_ATTR_PRINTER(GlobalActor, global_actor)
-  TRIVIAL_ATTR_PRINTER(HasHiddenStoredProperties,
-                       has_hidden_stored_properties)
   TRIVIAL_ATTR_PRINTER(HasInitialValue, has_initial_value)
   TRIVIAL_ATTR_PRINTER(HasMissingDesignatedInitializers,
                        has_missing_designated_initializers)
@@ -5164,6 +5219,7 @@ public:
   TRIVIAL_ATTR_PRINTER(NonObjC, non_objc)
   TRIVIAL_ATTR_PRINTER(NonOverride, non_override)
   TRIVIAL_ATTR_PRINTER(ObjCMembers, objc_members)
+  TRIVIAL_ATTR_PRINTER(Once, once)
   TRIVIAL_ATTR_PRINTER(ObjCNonLazyRealization, objc_non_lazy_realization)
   TRIVIAL_ATTR_PRINTER(Optional, optional)
   TRIVIAL_ATTR_PRINTER(Override, override)
@@ -5469,6 +5525,11 @@ public:
     printFlag(Attr->isNonSending(), "nonsending");
     printFoot();
   }
+  void visitCArrayProjectionAttr(CArrayProjectionAttr *Attr, Label label) {
+    printCommon(Attr, "c_array_projection", label);
+    printField(Attr->getProjection(), Label::optional("projection"));
+    printFoot();
+  }
   void visitInheritActorContextAttr(InheritActorContextAttr *Attr,
                                     Label label) {
     printCommon(Attr, "inherit_actor_context_attr", label);
@@ -5603,6 +5664,13 @@ public:
     printFieldQuoted(Attr->Value, Label::always("value"));
     printFoot();
   }
+  void visitTailAllocatedAttr(TailAllocatedAttr *Attr, Label label) {
+    printCommon(Attr, "tail_allocated_attr", label);
+    printFieldQuoted(Attr->getCountsName().str(), Label::always("counts"));
+    for (auto *tyR : Attr->getTypeReprs())
+      printRec(tyR, Label::optional("type_repr"));
+    printFoot();
+  }
   void visitTargetAttr(TargetAttr *Attr, Label label) {
     printCommon(Attr, "target_attr", label);
     printFieldQuoted(Attr->Value, Label::always("value"));
@@ -5666,6 +5734,7 @@ public:
                                     Label label) {
     printCommon(Attr, "synthesized_protocol_attr", label);
     printFlag(Attr->isUnchecked(), "unchecked");
+    printFlag(Attr->isFromConformsTo(), "from_conforms_to");
     if (Writer.isParsable() && isTypeChecked()) {
       printFieldQuoted(declUSR(Attr->getProtocol()),
                        Label::optional("protocol"));
@@ -5749,9 +5818,12 @@ public:
     printFoot();
   }
 
-  void visitCalledAttr(CalledAttr *Attr, Label label) {
-    printCommon(Attr, "called_attr", label);
-    printField(Attr->getSemantics(), Label::always("semantics"));
+  void visitScopeParamsAttr(ScopeParamsAttr *Attr, Label label) {
+    printCommon(Attr, "scope_params_attr", label);
+    printStringListField(
+        Attr->getParamList()->getParams(),
+        [&](auto param) { return param.Item.getIdentifier().str(); },
+        Label::always("params"));
     printFoot();
   }
 };
@@ -5916,11 +5988,12 @@ public:
                                 VisitedConformances &visited, Label label) {
     // A recursive conformance shouldn't have its contents printed, or there's
     // infinite recursion. (This also avoids printing things that occur multiple
-    // times in a conformance hierarchy.) We also don't print the details in the
-    // parsable (JSON) output because it is far too much information when it is
-    // rendered as part of every declref that contains such a conformance.
-    auto shouldPrintDetails =
-        visited.insert(conformance).second && !Writer.isParsable();
+    // times in a conformance hierarchy.) For normal conformances, we also don't
+    // print witness details in the parsable (JSON) output because it is far too
+    // much information when rendered as part of every declref that contains
+    // such a conformance.
+    auto isFirstVisit = visited.insert(conformance).second;
+    auto shouldPrintDetails = isFirstVisit && !Writer.isParsable();
 
     auto printCommon = [&](StringRef kind) {
       printHead(kind, ASTNodeColor, label);
@@ -5947,8 +6020,8 @@ public:
                      Label::always("module"));
           printFoot();
         }, Label::always("context"));
-      } else {
-        printFlag(!shouldPrintDetails, "<details printed above>");
+      } else if (!Writer.isParsable()) {
+        printFlag(!isFirstVisit, "<details printed above>");
       }
     };
 
@@ -6045,7 +6118,7 @@ public:
       case ProtocolConformanceKind::Inherited: {
         auto conf = cast<InheritedProtocolConformance>(conformance);
         printCommon("inherited_conformance");
-        if (!shouldPrintDetails)
+        if (!isFirstVisit)
           break;
 
         printRec(conf->getInheritedConformance(), visited,
@@ -6056,22 +6129,24 @@ public:
       case ProtocolConformanceKind::Specialized: {
         auto conf = cast<SpecializedProtocolConformance>(conformance);
         printCommon("specialized_conformance");
-        if (!shouldPrintDetails)
+        if (!isFirstVisit)
           break;
 
         printRec(conf->getSubstitutionMap(),
                  SubstitutionMap::DumpStyle::Full, visited,
                  Label::optional("substitutions"));
-        if (auto condReqs = conf->getConditionalRequirementsIfAvailableOrCached(/*computeIfPossible=*/false)) {
-          printList(*condReqs, [&](auto subReq, Label label) {
-            printRec(subReq, label);
-          }, Label::optional("conditional_reqs"));
-        } else {
-          printRecArbitrary([&](Label label) {
-            printHead("<conditional requirements unable to be computed>",
-                      ASTNodeColor, label);
-            printFoot();
-          }, Label::optional("conditional_reqs"));
+        if (!Writer.isParsable()) {
+          if (auto condReqs = conf->getConditionalRequirementsIfAvailableOrCached(/*computeIfPossible=*/false)) {
+            printList(*condReqs, [&](auto subReq, Label label) {
+              printRec(subReq, label);
+            }, Label::optional("conditional_reqs"));
+          } else {
+            printRecArbitrary([&](Label label) {
+              printHead("<conditional requirements unable to be computed>",
+                        ASTNodeColor, label);
+              printFoot();
+            }, Label::optional("conditional_reqs"));
+          }
         }
         printRec(conf->getGenericConformance(), visited,
                  Label::optional("generic_conformance"));
@@ -6304,25 +6379,12 @@ namespace {
 
     void visitPlaceholderType(PlaceholderType *T, Label label) {
       printCommon("placeholder_type", label);
-      auto originator = T->getOriginator();
-      if (auto *typeVar = originator.dyn_cast<TypeVariableType *>()) {
-        printRec(typeVar, Label::always("type_variable"));
-      } else if (auto *VD = originator.dyn_cast<VarDecl *>()) {
-        printFieldQuotedRaw([&](raw_ostream &OS) { VD->dumpRef(OS); },
-                            Label::optional("originating_var"), DeclColor);
-      } else if (isa<ErrorExpr *>(originator)) {
-        printFlag("error_expr");
-      } else if (auto *errTy = originator.dyn_cast<ErrorType *>()) {
-        printRec(errTy, Label::always("error_type"));
-      } else if (auto *DMT = originator.dyn_cast<DependentMemberType *>()) {
-        printRec(DMT, Label::always("dependent_member_type"));
-      } else if (isa<TypeRepr *>(originator)) {
-        printFlag("type_repr");
-      } else if (isa<Pattern *>(originator)) {
-        printFlag("pattern");
-      } else {
-        assert(false && "unknown originator");
-      }
+      printFoot();
+    }
+
+    void visitHoleType(HoleType *T, Label label) {
+      printCommon("hole_type", label);
+      printRec(T->getOriginator(), Label::always("originator"));
       printFoot();
     }
 
@@ -6495,31 +6557,24 @@ namespace {
                                                            \
       if (T->getParent())                                  \
         printRec(T->getParent(), Label::always("parent")); \
+      printList(T->getGenericArgs(), [&](auto arg, Label label) {  \
+        printRec(arg, label);                              \
+      }, Label::optional("generic_args"));                 \
+      printStringListField(T->getScopeArgs(), [&](ScopeRef scope) { \
+        std::string value;                                 \
+        llvm::raw_string_ostream os(value);                \
+        scope.print(os);                                   \
+        return value;                                      \
+      }, Label::always("scope_args"), /*delimiter=*/", "); \
                                                            \
       printFoot();                                         \
     }
 
-#define VISIT_BINDABLE_NOMINAL_TYPE(TypeClass, Name)       \
-    VISIT_NOMINAL_TYPE(TypeClass, Name)                    \
-    void visitBoundGeneric##TypeClass(                     \
-        BoundGeneric##TypeClass *T, Label label) {         \
-      printCommon("bound_generic_" #Name, label);          \
-      printFieldQuoted(T->getDecl()->printRef(), Label::always("decl"));  \
-      printFlag(T->getDecl()->hasClangNode(), "foreign");  \
-      if (T->getParent())                                  \
-        printRec(T->getParent(), Label::always("parent")); \
-      printList(T->getGenericArgs(), [&](auto arg, Label label) {  \
-        printRec(arg, label);                              \
-      }, Label::optional("generic_args"));                 \
-      printFoot();                                         \
-    }
-
-    VISIT_BINDABLE_NOMINAL_TYPE(EnumType, enum_type)
-    VISIT_BINDABLE_NOMINAL_TYPE(StructType, struct_type)
-    VISIT_BINDABLE_NOMINAL_TYPE(ClassType, class_type)
+    VISIT_NOMINAL_TYPE(EnumType, enum_type)
+    VISIT_NOMINAL_TYPE(StructType, struct_type)
+    VISIT_NOMINAL_TYPE(ClassType, class_type)
     VISIT_NOMINAL_TYPE(ProtocolType, protocol_type)
 
-#undef VISIT_BINDABLE_NOMINAL_TYPE
 #undef VISIT_NOMINAL_TYPE
 
     void visitBuiltinTupleType(BuiltinTupleType *T, Label label) {
@@ -6691,6 +6746,10 @@ namespace {
               printFieldQuoted(param.getInternalLabel().str(),
                                Label::always("internal_name"));
             dumpParameterFlags(param.getParameterFlags());
+            if (!param.hasBodyAccess())
+              printFieldRaw(
+                  [&](raw_ostream &OS) { param.getAccessScope().print(OS); },
+                  Label::always("access_scope"));
 
             printRec(param.getPlainType(), Label::optional("plain_type"));
 
@@ -6699,6 +6758,32 @@ namespace {
         }, Label::optional("params"));
         printFoot();
       }, label);
+    }
+
+    void printAnyFunctionYieldsRec(ArrayRef<AnyFunctionType::Yield> yields,
+                                   Label label) {
+      printRecArbitrary(
+          [&](Label label) {
+            printHead("coroutine_yields", FieldLabelColor, label);
+            printField(yields.size(), Label::always("num_yields"));
+            printList(
+                yields,
+                [&](const auto &yield, Label label) {
+                  printRecArbitrary(
+                      [&](Label label) {
+                        printHead("yield", FieldLabelColor, label);
+
+                        printFlag(yield.isInOut(), "inout");
+                        printRec(yield.getType(),
+                                 Label::optional("yield_type"));
+                        printFoot();
+                      },
+                      label);
+                },
+                Label::optional("yields"));
+            printFoot();
+          },
+          label);
     }
 
     void printClangTypeRec(const ClangTypeInfo &info, const ASTContext &ctx,
@@ -6728,12 +6813,16 @@ namespace {
           printField(representation, Label::always("representation"));
         }
         printFlag(!T->isNoEscape(), "escaping");
-        if (!T->getSendableDependentType())
+        if (!T->hasTypeDependencyFor(TypeDependenceKind::Sendable))
           printFlag(T->isSendable(), "Sendable");
         printFlag(T->isAsync(), "async");
         printFlag(T->isThrowing(), "throws");
         printFlag(T->hasSendingResult(), "sending_result");
-        printFlag(T->isCalledOnce(), "called_once");
+        if (!T->hasTypeDependencyFor(TypeDependenceKind::ExecutionSemantics)) {
+          if (auto semantics = T->getExecutionSemantics())
+            printField(*semantics, Label::always("execution_semantics"));
+        }
+        printFlag(T->isCoroutine(), "@yield_once");
         if (T->isDifferentiable()) {
           switch (T->getDifferentiabilityKind()) {
           default:
@@ -6773,8 +6862,17 @@ namespace {
         printFieldQuoted(globalActor.getString(), Label::always("global_actor"));
       }
 
-      if (auto sendableTy = T->getSendableDependentType())
-        printRec(sendableTy, Label::always("sendable_dep"));
+      for (auto dependentType : T->getTypeDependencies()) {
+        switch (dependentType.getInt()) {
+        case TypeDependenceKind::Sendable:
+          printRec(dependentType.getPointer(), Label::always("sendable_dep"));
+          break;
+        case TypeDependenceKind::ExecutionSemantics:
+          printRec(dependentType.getPointer(),
+                   Label::always("execution_semantics_dep"));
+          break;
+        }
+      }
 
       if (T->hasLifetimeDependencies()) {
         for (auto &dep : T->getLifetimeDependencies()) {
@@ -6787,9 +6885,14 @@ namespace {
         }
       }
 
+      if (auto numScopeParams = T->getScopeSignature().getNumParams())
+        printField(numScopeParams, Label::always("num_scope_params"));
+
       printClangTypeRec(T->getClangTypeInfo(), T->getASTContext(),
                         Label::optional("clang_type_info"));
       printAnyFunctionParamsRec(T->getParams(), Label::always("input"));
+      if (T->isCoroutine())
+        printAnyFunctionYieldsRec(T->getYields(), Label::always("yields"));
       printRec(T->getResult(), Label::always("output"));
       if (Type thrownError = T->getThrownError()) {
         printRec(thrownError, Label::always("thrown_error"));
@@ -6905,6 +7008,9 @@ namespace {
           break;
         case InvertibleProtocolKind::Escapable:
           printFlag("inverse_escapable");
+          break;
+        case InvertibleProtocolKind::Deinitable:
+          printFlag("inverse_deinitable");
           break;
         }
       }

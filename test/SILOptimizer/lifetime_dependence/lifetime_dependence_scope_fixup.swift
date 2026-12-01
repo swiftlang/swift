@@ -1,6 +1,6 @@
 // RUN: %target-swift-frontend %s -Xllvm -sil-print-types -Xllvm -sil-disable-pass=onone-simplification -emit-sil \
 // RUN: -enable-experimental-feature Lifetimes \
-// RUN: -disable-availability-checking \
+// RUN: -target %target-swift-6.2-abi-triple \
 // RUN: | %FileCheck %s
 
 // REQUIRES: swift_feature_Lifetimes
@@ -119,7 +119,7 @@ func test1(_ a: Array<Int>) {
   }
 }
 
-// CHECK-LABEL: sil private @$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEfU_ : $@convention(thin) @substituted <τ_0_0> (UnsafeRawBufferPointer, @guaranteed Array<Int>) -> (@out τ_0_0, @error any Error) for <()> {
+// CHECK-LABEL: sil private [closure] @$s31lifetime_dependence_scope_fixup5test2yySaySiGFySWXEfU_ : $@convention(thin) @substituted <τ_0_0> (UnsafeRawBufferPointer, @guaranteed Array<Int>) -> (@out τ_0_0, @error any Error) for <()> {
 // CHECK:   [[CONT:%.*]] = alloc_stack [lexical] [var_decl] $NCContainer, var, name "x"
 // CHECK:   [[BA:%.*]] = begin_access [read] [static] [[CONT]] : $*NCContainer
 // CHECK:   [[LD:%.*]] = load [[BA]] : $*NCContainer
@@ -266,7 +266,7 @@ public func test10() {
 
 // CHECK-LABEL: sil hidden @$s31lifetime_dependence_scope_fixup37testPointeeDependenceOnMutablePointer1pySPys5Int64VG_tF : $@convention(thin) (UnsafePointer<Int64>) -> () {
 // CHECK: bb0(%0 : $UnsafePointer<Int64>):
-// CHECK:   [[ALLOC:%.*]] = alloc_stack [var_decl] $UnsafePointer<Int64>, var, name "ptr", type $UnsafePointer<Int64>
+// CHECK:   [[ALLOC:%.*]] = alloc_stack [var_decl] $UnsafePointer<Int64>, var, name "ptr"
 // CHECK:   mark_dependence [nonescaping] %{{.*}} on %0
 // CHECK-LABEL: } // end sil function '$s31lifetime_dependence_scope_fixup37testPointeeDependenceOnMutablePointer1pySPys5Int64VG_tF'
 func testPointeeDependenceOnMutablePointer(p: UnsafePointer<Int64>) {
@@ -277,17 +277,17 @@ func testPointeeDependenceOnMutablePointer(p: UnsafePointer<Int64>) {
 
 // CHECK-LABEL: sil hidden @$s31lifetime_dependence_scope_fixup16testReassignment1bySw_tF : $@convention(thin) (UnsafeMutableRawBufferPointer) -> () {
 // CHECK: bb0(%0 : $UnsafeMutableRawBufferPointer):
-// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $MutableView, var, name "span", type $MutableView
+// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $MutableView, var, name "span"
 // CHECK:   apply %{{.*}}(%0, %{{.*}}) : $@convention(method) (UnsafeMutableRawBufferPointer, @thin MutableView.Type) -> @lifetime(borrow 0) @owned MutableView
 // CHECK:   [[ACCESS1:%.*]] = begin_access [modify] [static] [[VAR]] : $*MutableView
-// CHECK:   apply %{{.*}}(%{{.*}}) : $@convention(method) (@lifetime(copy 0) @inout MutableView) -> @lifetime(borrow 0) @owned MutableView
-// CHECK:   [[LD1:%.*]] = load %{{.*}} : $*MutableView
-// CHECK:   apply %{{.*}}([[LD1]]) : $@convention(thin) (@guaranteed MutableView) -> ()
+// CHECK:   [[SUB:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(method) (@lifetime(copy 0) @inout MutableView) -> @lifetime(borrow 0) @owned MutableView
+// CHECK:   [[MD:%.*]] = mark_dependence [nonescaping] [[SUB]] : $MutableView on [[ACCESS1]]
+// CHECK:   apply %{{.*}}([[MD]]) : $@convention(thin) (@guaranteed MutableView) -> ()
 // CHECK:   end_access [[ACCESS1]] : $*MutableView
 // CHECK:   [[ACCESS2:%.*]] = begin_access [modify] [static] [[VAR]] : $*MutableView
-// CHECK:   apply %{{.*}}(%{{.*}}) : $@convention(method) (@lifetime(copy 0) @inout MutableView) -> @lifetime(borrow 0) @owned MutableView
-// CHECK:   [[LD2:%.*]] = load %{{.*}} : $*MutableView
-// CHECK:   apply %{{.*}}([[LD2]]) : $@convention(thin) (@guaranteed MutableView) -> ()
+// CHECK:   [[SUB2:%.*]] = apply %{{.*}}(%{{.*}}) : $@convention(method) (@lifetime(copy 0) @inout MutableView) -> @lifetime(borrow 0) @owned MutableView
+// CHECK:   [[MD2:%.*]] = mark_dependence [nonescaping] [[SUB2]] : $MutableView on [[ACCESS2]]
+// CHECK:   apply %{{.*}}([[MD2]]) : $@convention(thin) (@guaranteed MutableView) -> ()
 // CHECK:   end_access [[ACCESS2]] : $*MutableView
 // CHECK:   destroy_addr [[VAR]] : $*MutableView
 // CHECK-LABEL: } // end sil function '$s31lifetime_dependence_scope_fixup16testReassignment1bySw_tF'

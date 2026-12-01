@@ -30,7 +30,6 @@
 #include "swift/AST/Types.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace swift;
@@ -107,114 +106,87 @@ OpaqueResultTypeRequest::evaluate(Evaluator &evaluator,
   // Determine the context of the opaque type declaration we'll be creating.
   auto parentDC = originatingDecl->getDeclContext();
   auto originatingGenericContext = originatingDecl->getAsGenericContext();
-  GenericParamList *genericParams;
-  GenericSignature interfaceSignature;
-  CollectedOpaqueReprs opaqueReprs;
-  if (auto namedOpaque = dyn_cast<NamedOpaqueReturnTypeRepr>(repr)) {
-    // Produce the generic signature for the opaque type.
-    genericParams = namedOpaque->getGenericParams();
-    genericParams->setDepth(opaqueSignatureDepth);
+  CollectedOpaqueReprs opaqueReprs = collectOpaqueTypeReprs(repr, ctx, dc);
 
-    InferredGenericSignatureRequest request{
-        outerGenericSignature.getPointer(),
-        genericParams,
-        WhereClauseOwner(),
-        /*addedRequirements=*/{},
-        /*inferenceSources=*/{},
-        repr->getLoc(),
-        /*forExtension=*/nullptr,
-        ExpandDefaults};
+  if (opaqueReprs.empty()) {
+    return nullptr;
+  }
 
-    interfaceSignature = evaluateOrDefault(
-        ctx.evaluator, request, GenericSignatureWithError())
-          .getPointer();
-    if (!interfaceSignature) {
-      // Already produced an error.
-      return nullptr;
-    }
-  } else {
-    opaqueReprs = collectOpaqueTypeReprs(repr, ctx, dc);
+  SmallVector<GenericTypeParamType *, 2> genericParamTypes;
+  SmallVector<Requirement, 2> requirements;
+  for (unsigned i = 0; i < opaqueReprs.size(); ++i) {
+    auto *currentRepr = opaqueReprs[i];
 
-    if (opaqueReprs.empty()) {
-      return nullptr;
-    }
+    if (auto opaqueReturn = dyn_cast<OpaqueReturnTypeRepr>(currentRepr)) {
+      // Usually, we resolve the opaque constraint and bail if it isn't a class
+      // or existential type (see below). However, in this case we know we will
+      // fail, so we can bail early and provide a better diagnostic.
+      if (auto *optionalRepr =
+              dyn_cast<OptionalTypeRepr>(opaqueReturn->getConstraint())) {
+        std::string buf;
+        llvm::raw_string_ostream stream(buf);
+        stream << "(some " << optionalRepr->getBase() << ")?";
 
-    SmallVector<GenericTypeParamType *, 2> genericParamTypes;
-    SmallVector<Requirement, 2> requirements;
-    for (unsigned i = 0; i < opaqueReprs.size(); ++i) {
-      auto *currentRepr = opaqueReprs[i];
-
-      if (auto opaqueReturn = dyn_cast<OpaqueReturnTypeRepr>(currentRepr)) {
-        // Usually, we resolve the opaque constraint and bail if it isn't a class
-        // or existential type (see below). However, in this case we know we will
-        // fail, so we can bail early and provide a better diagnostic.
-        if (auto *optionalRepr =
-                dyn_cast<OptionalTypeRepr>(opaqueReturn->getConstraint())) {
-          std::string buf;
-          llvm::raw_string_ostream stream(buf);
-          stream << "(some " << optionalRepr->getBase() << ")?";
-
-          ctx.Diags.diagnose(currentRepr->getLoc(),
-                             diag::opaque_type_invalid_constraint);
-          ctx.Diags
-             .diagnose(currentRepr->getLoc(), diag::opaque_of_optional_rewrite)
-             .fixItReplaceChars(currentRepr->getStartLoc(),
-                                currentRepr->getEndLoc(), stream.str());
-          repr->setInvalid();
-          return nullptr;
-        }
-      }
-
-      auto *paramType = GenericTypeParamType::getOpaqueResultType(
-          opaqueSignatureDepth, i, ctx);
-      genericParamTypes.push_back(paramType);
-    
-      TypeRepr *constraint = currentRepr;
-      
-      if (auto opaqueReturn = dyn_cast<OpaqueReturnTypeRepr>(currentRepr)) {
-        constraint = opaqueReturn->getConstraint();
-      }
-      // Try to resolve the constraint repr in the parent decl context. It
-      // should be some kind of existential type. Pass along the error type if
-      // resolving the repr failed.
-      auto constraintType = TypeResolution::forInterface(
-                                dc, TypeResolverContext::GenericRequirement,
-                                // Unbound generics and placeholders are
-                                // meaningless in opaque types.
-                                /*unboundTyOpener*/ nullptr,
-                                /*placeholderHandler*/ nullptr,
-                                /*packElementOpener*/ nullptr)
-                                .resolveType(constraint);
-
-      if (constraintType->hasError()) {
-        currentRepr->setInvalid();
-        return nullptr;
-      }
-
-      RequirementKind kind;
-      if (constraintType->isConstraintType())
-        kind = RequirementKind::Conformance;
-      else if (constraintType->getClassOrBoundGenericClass())
-        kind = RequirementKind::Superclass;
-      else {
-        // Error out if the constraint type isn't a class or existential type.
         ctx.Diags.diagnose(currentRepr->getLoc(),
                            diag::opaque_type_invalid_constraint);
-        currentRepr->setInvalid();
+        ctx.Diags
+           .diagnose(currentRepr->getLoc(), diag::opaque_of_optional_rewrite)
+           .fixItReplaceChars(currentRepr->getStartLoc(),
+                              currentRepr->getEndLoc(), stream.str());
+        repr->setInvalid();
         return nullptr;
       }
-
-      assert(!constraintType->hasArchetype());
-      requirements.emplace_back(kind, paramType, constraintType);
     }
 
-    interfaceSignature = buildGenericSignature(
-        ctx, outerGenericSignature, genericParamTypes, std::move(requirements),
-        {ExpandDefaults, InferOutOfScopeImpliedInverses});
-    genericParams = originatingGenericContext
-        ? originatingGenericContext->getGenericParams()
-        : nullptr;
+    auto *paramType = GenericTypeParamType::getOpaqueResultType(
+        opaqueSignatureDepth, i, ctx);
+    genericParamTypes.push_back(paramType);
+
+    TypeRepr *constraint = currentRepr;
+
+    if (auto opaqueReturn = dyn_cast<OpaqueReturnTypeRepr>(currentRepr)) {
+      constraint = opaqueReturn->getConstraint();
+    }
+    // Try to resolve the constraint repr in the parent decl context. It
+    // should be some kind of existential type. Pass along the error type if
+    // resolving the repr failed.
+    auto constraintType = TypeResolution::forInterface(
+                              dc, TypeResolverContext::GenericRequirement,
+                              // Unbound generics and placeholders are
+                              // meaningless in opaque types.
+                              /*unboundTyOpener*/ nullptr,
+                              /*placeholderHandler*/ nullptr,
+                              /*packElementOpener*/ nullptr)
+                              .resolveType(constraint);
+
+    if (constraintType->hasError()) {
+      currentRepr->setInvalid();
+      return nullptr;
+    }
+
+    RequirementKind kind;
+    if (constraintType->isConstraintType())
+      kind = RequirementKind::Conformance;
+    else if (constraintType->getClassDecl())
+      kind = RequirementKind::Superclass;
+    else {
+      // Error out if the constraint type isn't a class or existential type.
+      ctx.Diags.diagnose(currentRepr->getLoc(),
+                         diag::opaque_type_invalid_constraint);
+      currentRepr->setInvalid();
+      return nullptr;
+    }
+
+    assert(!constraintType->hasArchetype());
+    requirements.emplace_back(kind, paramType, constraintType);
   }
+
+  GenericSignature interfaceSignature = buildGenericSignature(
+      ctx, outerGenericSignature, genericParamTypes, std::move(requirements),
+      {ExpandDefaults, InferOutOfScopeImpliedInverses});
+  GenericParamList *genericParams = originatingGenericContext
+      ? originatingGenericContext->getGenericParams()
+      : nullptr;
 
   // Create the OpaqueTypeDecl for the result type.
   auto opaqueDecl = OpaqueTypeDecl::create(
@@ -784,14 +756,16 @@ static void collectAdditionalExtensionRequirements(
   auto typealias = dyn_cast<TypeAliasDecl>(genericDecl);
   if (!nominal) {
     type = typealias->getUnderlyingType();
-    nominal = type->getNominalOrBoundGenericNominal();
+    nominal = type->getNominalDecl();
     if (!nominal && type->is<TupleType>())
       nominal = type->getASTContext().getBuiltinTupleDecl();
   }
 
   // If we have a bound generic type, add same-type requirements for each of
-  // its generic arguments.
-  if (auto currentBoundType = type->getAs<BoundGenericType>()) {
+  // its generic arguments. Note that we do need to check for generic args
+  // here so that we don't get tripped up by protocol types.
+  if (auto currentBoundType = type->getAs<NominalType>();
+      currentBoundType && currentBoundType->hasGenericArgs()) {
     auto *genericParams = currentBoundType->getDecl()->getGenericParams();
     for (unsigned gpIndex : indices(genericParams->getParams())) {
       auto *gp = genericParams->getParams()[gpIndex];
@@ -948,8 +922,12 @@ GenericSignatureRequest::evaluate(Evaluator &evaluator,
         }
       }();
       if (resultTypeRepr && !resultTypeRepr->hasOpaque()) {
+        bool isCoroutine = func ? func->isCoroutine() : false;
+        TypeResolutionOptions resultOptions(TypeResolverContext::FunctionResult);
+        if (isCoroutine)
+          resultOptions |= TypeResolutionFlags::Coroutine;
         const auto resultType =
-            resolution.withOptions(TypeResolverContext::FunctionResult)
+            resolution.withOptions(resultOptions)
                 .resolveType(resultTypeRepr);
 
         inferenceSources.push_back(resultType.getPointer());
@@ -1284,7 +1262,7 @@ RequirementRequest::evaluate(Evaluator &evaluator,
   case RequirementReprKind::TypeConstraint: {
     Type subject = resolution->resolveType(reqRepr.getSubjectRepr());
     Type constraint = resolution->resolveType(reqRepr.getConstraintRepr());
-    return Requirement(constraint->getClassOrBoundGenericClass()
+    return Requirement(constraint->getClassDecl()
                          ? RequirementKind::Superclass
                          : RequirementKind::Conformance,
                        subject, constraint);
@@ -1301,42 +1279,4 @@ RequirementRequest::evaluate(Evaluator &evaluator,
                        reqRepr.getLayoutConstraint());
   }
   llvm_unreachable("unhandled kind");
-}
-
-Type StructuralTypeRequest::evaluate(Evaluator &evaluator,
-                                     TypeAliasDecl *typeAlias) const {  
-  TypeResolutionOptions options((typeAlias->getGenericParams()
-                                     ? TypeResolverContext::GenericTypeAliasDecl
-                                     : TypeResolverContext::TypeAliasDecl));
-
-  auto parentDC = typeAlias->getDeclContext();
-  auto &ctx = parentDC->getASTContext();
-
-  auto underlyingTypeRepr = typeAlias->getUnderlyingTypeRepr();
-
-  // This can happen when code completion is attempted inside
-  // of typealias underlying type e.g. `typealias F = () -> Int#^TOK^#`
-  if (!underlyingTypeRepr) {
-    typeAlias->setInvalid();
-    return ErrorType::get(ctx);
-  }
-
-  auto result = TypeResolution::forStructural(typeAlias, options,
-                                              /*unboundTyOpener*/ nullptr,
-                                              /*placeholderHandler*/ nullptr,
-                                              /*packElementOpener*/ nullptr)
-          .resolveType(underlyingTypeRepr);
-
-  Type parent;
-  if (parentDC->isTypeContext())
-    parent = parentDC->getSelfInterfaceType();
-
-  SmallVector<Type, 2> genericArgs;
-  if (auto *params = typeAlias->getGenericParams()) {
-    for (auto *param : *params) {
-      genericArgs.push_back(param->getDeclaredInterfaceType());
-    }
-  }
-
-  return TypeAliasType::get(typeAlias, parent, genericArgs, result);
 }

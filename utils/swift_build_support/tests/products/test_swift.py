@@ -62,6 +62,7 @@ class SwiftTestCase(unittest.TestCase):
             enable_experimental_observation=False,
             enable_experimental_parser_validation=False,
             swift_enable_backtracing=False,
+            swift_enable_wasm_plugins=False,
             enable_synchronization=False,
             enable_volatile=False,
             enable_runtime_module=False,
@@ -129,6 +130,7 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING=FALSE',
             '-DSWIFT_TOOLS_LD64_LTO_CODEGEN_ONLY_FOR_SUPPORTING_TARGETS:BOOL=FALSE',
             '-USWIFT_DEBUGINFO_NON_LTO_ARGS',
+            '-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE',
             '-DSWIFT_STDLIB_BUILD_SYMBOL_GRAPHS:BOOL=FALSE',
             '-DSWIFT_ENABLE_NEW_RUNTIME_BUILD:BOOL=FALSE',
             '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_OSX:STRING=10.9',
@@ -171,6 +173,7 @@ class SwiftTestCase(unittest.TestCase):
             '-DSWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING=FALSE',
             '-DSWIFT_TOOLS_LD64_LTO_CODEGEN_ONLY_FOR_SUPPORTING_TARGETS:BOOL=FALSE',
             '-USWIFT_DEBUGINFO_NON_LTO_ARGS',
+            '-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE',
             '-DSWIFT_STDLIB_BUILD_SYMBOL_GRAPHS:BOOL=FALSE',
             '-DSWIFT_ENABLE_NEW_RUNTIME_BUILD:BOOL=FALSE',
             '-DSWIFT_DARWIN_TEST_DEPLOYMENT_VERSION_OSX:STRING=10.9',
@@ -581,6 +584,29 @@ class SwiftTestCase(unittest.TestCase):
             [x for x in swift.cmake_options
                 if 'SWIFT_DEBUGINFO_NON_LTO_ARGS' in x])
 
+    def test_wasm_plugins_flags(self):
+        self.args.swift_enable_wasm_plugins = True
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertEqual(
+            ['-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=TRUE'],
+            [x for x in swift.cmake_options
+                if 'SWIFT_ENABLE_WASM_PLUGINS' in x])
+
+        self.args.swift_enable_wasm_plugins = False
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertEqual(
+            ['-DSWIFT_ENABLE_WASM_PLUGINS:BOOL=FALSE'],
+            [x for x in swift.cmake_options
+                if 'SWIFT_ENABLE_WASM_PLUGINS' in x])
+
     def test_stdlib_docs_flags(self):
         self.args.build_stdlib_docs = True
         swift = Swift(
@@ -613,4 +639,53 @@ class SwiftTestCase(unittest.TestCase):
             build_dir='/path/to/build')
         self.assertIn(
             '-DSWIFT_PEDANTIC_DIAGNOSTICS:BOOL=FALSE',
+            swift.cmake_options)
+
+    def test_caching_flags(self):
+        self.args.enable_caching = True
+        self.args.caching_cas_path = '/path/to/cas'
+        self.args.caching_plugin_path = None
+        self.args.caching_plugin_option = None
+        self.args.caching_prefix_map = False
+        # The default bootstrapping mode (None) as well as explicit modes
+        # should enable caching; CMake decides which targets use it.
+        for mode in [None, 'hosttools', 'bootstrapping']:
+            self.args.bootstrapping_mode = mode
+            swift = Swift(
+                args=self.args,
+                toolchain=self.toolchain,
+                source_dir='/path/to/src',
+                build_dir='/path/to/build')
+            self.assertIn('-DSWIFT_CACHING_BUILD:BOOL=TRUE',
+                          swift.cmake_options)
+            self.assertIn('-DSWIFT_CACHING_BUILD_CAS_PATH:PATH=/path/to/cas',
+                          swift.cmake_options)
+
+    def test_caching_prefix_map_developer_dir(self):
+        self.args.enable_caching = True
+        self.args.caching_cas_path = '/path/to/cas'
+        self.args.caching_plugin_path = None
+        self.args.caching_plugin_option = None
+        self.args.caching_prefix_map = True
+
+        # No developer dir (e.g. non-Darwin hosts): nothing to map.
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn('-DSWIFT_CACHING_BUILD_PREFIX_MAP:BOOL=TRUE',
+                      swift.cmake_options)
+        self.assertEqual(
+            [], [x for x in swift.cmake_options
+                 if 'SWIFT_CACHING_BUILD_DEVELOPER_DIR' in x])
+
+        self.args.caching_developer_dir = '/path/to/developer'
+        swift = Swift(
+            args=self.args,
+            toolchain=self.toolchain,
+            source_dir='/path/to/src',
+            build_dir='/path/to/build')
+        self.assertIn(
+            '-DSWIFT_CACHING_BUILD_DEVELOPER_DIR:PATH=/path/to/developer',
             swift.cmake_options)

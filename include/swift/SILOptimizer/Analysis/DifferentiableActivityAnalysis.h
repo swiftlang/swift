@@ -50,7 +50,6 @@
 
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/SIL/SILFunction.h"
-#include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILValue.h"
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "llvm/ADT/DenseMap.h"
@@ -75,12 +74,7 @@ private:
   PostDominanceAnalysis *postDominanceAnalysis = nullptr;
 
 public:
-  explicit DifferentiableActivityAnalysis()
-      : FunctionAnalysisBase(SILAnalysisKind::DifferentiableActivity) {}
-
-  static bool classof(const SILAnalysis *s) {
-    return s->getKind() == SILAnalysisKind::DifferentiableActivity;
-  }
+  explicit DifferentiableActivityAnalysis() {}
 
   virtual bool shouldInvalidate(SILAnalysis::InvalidationKind k) override {
     return k & InvalidationKind::FunctionBody;

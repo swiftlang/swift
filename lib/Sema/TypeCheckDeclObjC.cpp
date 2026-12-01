@@ -35,6 +35,7 @@
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Parse/Lexer.h"
 
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 
 using namespace swift;
@@ -195,7 +196,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
   }
 
   // Special diagnostic for classes.
-  if (auto *CD = T->getClassOrBoundGenericClass()) {
+  if (auto *CD = T->getClassDecl()) {
     if (language == ForeignLanguage::C) {
       diags.diagnose(TypeRange.Start, diag::cdecl_incompatible_with_classes)
           .highlight(TypeRange)
@@ -211,7 +212,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
   }
 
   // Special diagnostic for structs.
-  if (auto *SD = T->getStructOrBoundGenericStruct()) {
+  if (auto *SD = T->getStructDecl()) {
     if (isa_and_nonnull<clang::CXXRecordDecl>(SD->getClangDecl())) {
       // This can be a non-trivial C++ record.
       diags.diagnose(TypeRange.Start, diag::not_objc_non_trivial_cxx_class,
@@ -227,8 +228,9 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
     return;
   }
 
-  // Special diagnostic for enums.
-  if (T->is<EnumType>()) {
+  // Special diagnostic for non-generic enums.
+  if (auto enumTy = T->getAs<EnumType>();
+      enumTy && !enumTy->hasGenericArgs()) {
     // New dialog mentioning @c.
     diags.diagnose(TypeRange.Start, diag::not_cdecl_or_objc_swift_enum,
                    language)
@@ -259,7 +261,7 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
 
     // See if the superclass is not @objc.
     if (auto superclass = layout.explicitSuperclass) {
-      if (!superclass->getClassOrBoundGenericClass()->isObjC()) {
+      if (!superclass->getClassDecl()->isObjC()) {
         diags.diagnose(TypeRange.Start, diag::not_objc_class_constraint,
                        superclass)
             .limitBehavior(behavior);
@@ -385,8 +387,9 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
       return false;
     }
 
-    // Swift inout parameters are not representable in Objective-C.
-    if (param->isInOut()) {
+    // Swift inout parameters are not representable in Objective-C or C. In
+    // C++, an inout parameter is representable as a mutable reference.
+    if (param->isInOut() && language != ForeignLanguage::Cxx) {
       softenIfAccessNote(AFD, Reason.getAttr(),
         diags.diagnose(param->getStartLoc(), diag::objc_invalid_on_func_inout,
                        AFD, getObjCDiagnosticAttrKind(Reason),
@@ -409,13 +412,21 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
     } else if (param->getTypeInContext()->isRepresentableIn(
           language,
           const_cast<AbstractFunctionDecl *>(AFD))) {
+      // Warn about Unicode.Scalar parameters in C/Objective-C-bound decl,
+      // which is exposed as 'char32_t' and can hold invalid Unicode values.
+      if (param->getTypeInContext()->getCanonicalType()->isUnicodeScalar()) {
+        param->diagnose(diag::c_unicode_scalar_param_unsound, param->getName());
+        auto note = param->diagnose(diag::c_unicode_scalar_param_unsound_fixit);
+        if (auto *typeRepr = param->getTypeRepr())
+          note.fixItReplace(typeRepr->getSourceRange(), "UInt32");
+      }
       continue;
     }
 
     // Permit '()' when this method overrides a method with a
     // foreign error convention that replaces NSErrorPointer with ()
     // and this is the replaced parameter.
-    AbstractFunctionDecl *overridden;
+    AbstractFunctionDecl *overridden = nullptr;
     if (param->getTypeInContext()->isVoid() && AFD->hasThrows() &&
         (overridden = AFD->getOverriddenDecl())) {
       auto foreignError = overridden->getForeignErrorConvention();
@@ -474,7 +485,7 @@ static bool checkObjCInForeignClassContext(const ValueDecl *VD,
   if (!type)
     return false;
 
-  auto clazz = type->getClassOrBoundGenericClass();
+  auto clazz = type->getClassDecl();
   if (!clazz)
     return false;
 
@@ -552,6 +563,7 @@ static bool checkObjCActorIsolation(const ValueDecl *VD, ObjCReason Reason) {
   case ActorIsolation::Unspecified:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 static AvailabilityRange getObjCClassStubAvailability(ASTContext &ctx) {
@@ -671,10 +683,8 @@ static bool isValidObjectiveCErrorResultType(DeclContext *dc, Type type) {
   case ForeignRepresentableKind::None:
     // Special case: If the type is Unmanaged<T>, then return true, because
     // Unmanaged<T> can be represented in Objective-C (if T can be).
-    if (auto BGT = type->getAs<BoundGenericType>()) {
-      if (BGT->isUnmanaged()) {
-        return true;
-      }
+    if (type->isUnmanaged()) {
+      return true;
     }
     return false;
 
@@ -717,7 +727,8 @@ bool swift::isRepresentableInLanguage(
     return false;
 
   auto behavior = behaviorLimitForObjCReason(Reason, ctx);
-  if (AFD->isOperator()) {
+  // A `@cxx` implementation of a C++ operator may be a Swift operator.
+  if (AFD->isOperator() && language != ForeignLanguage::Cxx) {
     AFD->diagnose((isa<ProtocolDecl>(AFD->getDeclContext())
                     ? diag::objc_operator_proto
                     : diag::objc_operator))
@@ -806,6 +817,25 @@ bool swift::isRepresentableInLanguage(
       return false;
     }
     llvm_unreachable("bad kind");
+  }
+
+  // A C++ method receives `this` from its caller, so a `@cxx` implementation
+  // takes `self` with default ownership: `mutating` for a non-const method
+  // and nothing for a const one.
+  if (language == ForeignLanguage::Cxx) {
+    if (auto *FD = dyn_cast<FuncDecl>(AFD); FD && FD->isInstanceMember()) {
+      auto selfAccess = FD->getSelfAccessKind();
+      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
+                         selfAccess == SelfAccessKind::LegacyConsuming;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+        softenIfAccessNote(AFD, Reason.getAttr(),
+                           AFD->diagnose(diag::cxx_self_ownership_unsupported,
+                                         AFD, isConsuming)
+                               .limitBehavior(behavior));
+        Reason.describe(AFD);
+        return false;
+      }
+    }
   }
 
   // As a special case, an initializer with a single, named parameter of type
@@ -907,7 +937,8 @@ bool swift::isRepresentableInLanguage(
         type = OptionalType::get(type);
       }
 
-      completionHandlerParams.push_back(AnyFunctionType::Param(type));
+      completionHandlerParams.push_back(
+          AnyFunctionType::Param::bodyAccess(type));
 
       // Make sure that the parameter type is representable in Objective-C.
       if (!type->isRepresentableIn(language, const_cast<FuncDecl *>(FD))) {
@@ -951,9 +982,9 @@ bool swift::isRepresentableInLanguage(
     }
 
     Type completionHandlerType = FunctionType::get(
-        completionHandlerParams, TupleType::getEmpty(ctx),
+        completionHandlerParams, {}, TupleType::getEmpty(ctx),
         ASTExtInfoBuilder(FunctionTypeRepresentation::Block, false, Type())
-          .build());
+            .build());
 
     // @objcImpl member implementations need to allow a nil completion handler.
     if (AFD->isObjCMemberImplementation())
@@ -1047,16 +1078,15 @@ bool swift::isRepresentableInLanguage(
     if (nsErrorTy) {
       errorParameterType = OptionalType::get(nsErrorTy);
       errorParameterType
-        = BoundGenericType::get(
+        = NominalType::get(
             ctx.getAutoreleasingUnsafeMutablePointerDecl(),
             nullptr,
-            errorParameterType);
+            errorParameterType, ctx);
       errorParameterType = OptionalType::get(errorParameterType);
     }
 
     // Determine the parameter index at which the error will go.
-    unsigned errorParameterIndex;
-    bool foundErrorParameterIndex = false;
+    std::optional<unsigned> errorParameterIndex;
 
     // If there is an explicit @objc attribute with a name, look for
     // the "error" selector piece.
@@ -1068,15 +1098,13 @@ bool swift::isRepresentableInLanguage(
           // the error parameter.
           auto piece = selectorPieces[i-1];
           if (piece == ctx.Id_error) {
-            errorParameterIndex = i-1;
-            foundErrorParameterIndex = true;
+            errorParameterIndex = i - 1;
             break;
           }
 
           // If the first selector piece ends with "Error", it's here.
           if (i == 1 && camel_case::getLastWord(piece.str()) == "Error") {
-            errorParameterIndex = i-1;
-            foundErrorParameterIndex = true;
+            errorParameterIndex = i - 1;
             break;
           }
         }
@@ -1085,7 +1113,7 @@ bool swift::isRepresentableInLanguage(
 
     // If the selector did not provide an index for the error, find
     // the last parameter that is not a trailing closure.
-    if (!foundErrorParameterIndex) {
+    if (!errorParameterIndex) {
       auto *paramList = AFD->getParameters();
       errorParameterIndex = paramList->size();
 
@@ -1097,11 +1125,12 @@ bool swift::isRepresentableInLanguage(
       // 'initFoo'.
       if (auto *CD = dyn_cast<ConstructorDecl>(AFD))
         if (CD->isObjCZeroParameterWithLongSelector())
-          --errorParameterIndex;
+          --errorParameterIndex.value();
 
       while (errorParameterIndex > 0) {
         // Skip over trailing closures.
-        auto type = paramList->get(errorParameterIndex - 1)->getTypeInContext();
+        auto type =
+            paramList->get(errorParameterIndex.value() - 1)->getTypeInContext();
 
         // It can't be a trailing closure unless it has a specific form.
         // Only consider the rvalue type.
@@ -1113,7 +1142,7 @@ bool swift::isRepresentableInLanguage(
 
         // Is it a function type?
         if (!type->is<AnyFunctionType>()) break;
-        --errorParameterIndex;
+        --errorParameterIndex.value();
       }
     }
 
@@ -1124,7 +1153,7 @@ bool swift::isRepresentableInLanguage(
     switch (kind) {
     case ForeignErrorConvention::ZeroResult:
       errorConvention = ForeignErrorConvention::getZeroResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType,
@@ -1133,7 +1162,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NonZeroResult:
       errorConvention = ForeignErrorConvention::getNonZeroResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType,
@@ -1142,7 +1171,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::ZeroPreservedResult:
       errorConvention = ForeignErrorConvention::getZeroPreservedResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1150,7 +1179,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NilResult:
       errorConvention = ForeignErrorConvention::getNilResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1158,7 +1187,7 @@ bool swift::isRepresentableInLanguage(
 
     case ForeignErrorConvention::NonNilError:
       errorConvention = ForeignErrorConvention::getNilResult(
-                          errorParameterIndex,
+                          errorParameterIndex.value(),
                           ForeignErrorConvention::IsNotOwned,
                           ForeignErrorConvention::IsNotReplaced,
                           canErrorParameterType);
@@ -1315,8 +1344,20 @@ bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
     return false;
 
   auto IndexParam = SubscriptType->getParams()[0];
-  if (IndexParam.isInOut())
+
+  // Swift inout parameters are not representable in Objective-C.
+  if (IndexParam.isInOut()) {
+    auto *indexDecl = SD->getIndices()->get(0);
+    softenIfAccessNote(
+        SD, Reason.getAttr(),
+        SD->diagnose(diag::objc_invalid_on_func_inout, SD,
+                     getObjCDiagnosticAttrKind(Reason),
+                     ForeignLanguage::ObjectiveC)
+            .highlight(indexDecl->getSourceRange())
+            .limitBehavior(behavior));
+    Reason.describe(SD);
     return false;
+  }
 
   Type IndexType = SubscriptType->getParams()[0].getParameterType();
   if (IndexType->hasError())
@@ -1951,6 +1992,10 @@ bool IsObjCRequest::evaluate(Evaluator &evaluator, ValueDecl *VD) const {
     isObjC = shouldMarkAsObjC(VD, isa<ConstructorDecl>(VD));
   } else {
     // Cannot be @objc.
+    //
+    // Note: a top-level @objc function (SE-0495) is intentionally not marked
+    // @objc here; like @c/@_cdecl it is a plain C entry point validated by
+    // TypeCheckForeignFunctionRequest and identified via getCDeclKind().
   }
 
   // If this declaration should not be exposed to Objective-C, we're done.
@@ -3397,6 +3442,12 @@ public:
     assert(!D->hasClangNode() && "passed interface, not impl, to checker");
 
     if (isa<AbstractFunctionDecl>(D)) {
+      // An `@implementation` function whose foreign name resolves to several
+      // overloads with the same Swift signature has nothing definite to match
+      // against; the attribute checker diagnoses the ambiguity.
+      if (D->getAllImplementedObjCDecls().size() > 1)
+        return;
+
       addCandidate(D);
 
       // Unlike the members of an imported interface, which are discovered by
@@ -3612,23 +3663,17 @@ private:
     if (!restriction)
       return;
 
-    auto domainAndRange = restriction->getDomainAndRange(ctx);
-    auto domain = domainAndRange.getDomain();
+    auto domain = restriction->getDomainAndRange(ctx).getDomain();
 
-    auto emit = [&]() -> InFlightDiagnostic {
-      if (restriction->isUnavailable())
-        return diagnose(
-            ext, diag::objc_implementation_extension_unavailable, nominal,
-            restriction->shouldHideDomainNameInDiagnostics(), domain);
-
-      return diagnose(
-          ext, diag::objc_implementation_extension_only_available_in, nominal,
-          domain, domain.isVersioned(), domainAndRange.getRange());
-    };
-
-    emit().warnUntilLanguageModeIf(shouldDowngradeAvailabilityMismatchDiag(
-                                       domain, /*implIsLessAvailable=*/true),
-                                   LanguageMode::future);
+    // The extension implements the class rather than using it, so the
+    // `message:` from the `@available` attribute does not apply here.
+    llvm::SmallString<64> scratch;
+    diagnose(ext, diag::objc_implementation_extension_restricted, nominal,
+             restriction->getDiagnosticDescription(scratch, ctx,
+                                                   /*includeMessage=*/false))
+        .warnUntilLanguageModeIf(shouldDowngradeAvailabilityMismatchDiag(
+                                     domain, /*implIsLessAvailable=*/true),
+                                 LanguageMode::future);
 
     restriction->emitNoteForDecl(ext);
   }
@@ -3737,6 +3782,13 @@ private:
   }
 
   static ObjCSelector getObjCName(ValueDecl *VD) {
+    // A virtual method of a foreign reference type is imported as a
+    // synthesized `__synthesizedVirtualCall_` dynamic-dispatch thunk; it is
+    // known by the name of the virtual method it forwards to.
+    if (auto *thunk = dyn_cast<FuncDecl>(VD))
+      if (auto *original = VD->getASTContext().getClangModuleLoader()
+                               ->getOriginalForVirtualThunk(thunk))
+        VD = original;
     if (!VD->getCDeclName().empty()) {
       auto ident = VD->getASTContext().getIdentifier(VD->getCDeclName());
       return ObjCSelector(VD->getASTContext(), 0, { ident });
@@ -3995,6 +4047,34 @@ private:
     return MatchOutcome::WrongType;
   }
 
+  /// The result of an '@c @implementation' function can be written as
+  /// 'Unmanaged<T>' (or 'Unmanaged<T>?') when the header's result type imports
+  /// as 'T' (or 'T?'). This lets the implementer take over the ownership
+  /// transfer for the result, and is the only way to implement an unretained
+  /// return for CF types.
+  static bool matchesUnmanagedCResult(Type reqTy, Type implTy,
+                                      ValueDecl *implDecl) {
+    if (!implDecl || !implDecl->getAttrs().hasAttribute<CDeclAttr>())
+      return false;
+
+    if (auto reqObjectTy = reqTy->getOptionalObjectType()) {
+      auto implObjectTy = implTy->getOptionalObjectType();
+      if (!implObjectTy)
+        return false;
+      reqTy = reqObjectTy;
+      implTy = implObjectTy;
+    }
+
+    if (!implTy->isUnmanaged() || !reqTy->isAnyClassReferenceType())
+      return false;
+
+    auto boundGenericType = implTy->getAs<NominalType>();
+    if (!boundGenericType || boundGenericType->getGenericArgs().size() != 1)
+      return false;
+
+    return reqTy->matches(boundGenericType->getGenericArgs()[0], {});
+  }
+
   static MatchOutcome matchTypes(Type reqTy, Type implTy, ValueDecl *implDecl) {
     TypeMatchOptions matchOpts = {};
 
@@ -4040,6 +4120,10 @@ private:
                   return false;
               }
 
+              if (matchesUnmanagedCResult(funcReqTy->getResult(),
+                                          funcImplTy->getResult(), implDecl))
+                return true;
+
               return matchTypes(funcReqTy->getResult(), funcImplTy->getResult(),
                                 implDecl) == MatchOutcome::Match;
             });
@@ -4056,12 +4140,48 @@ private:
     return MatchOutcome::WrongType;
   }
 
+  /// The importer drops the `T &` result of e.g. `operator+=`, but the
+  /// implementation must still return it, as a pointer. Returns \p type, the
+  /// imported type of \p decl, with that result restored.
+  static Type restoreCxxOperatorResult(const ValueDecl *decl, Type type) {
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(decl->getClangDecl());
+    if (!clangFD || !clangFD->isOverloadedOperator() ||
+        !clangFD->getReturnType()->isLValueReferenceType())
+      return type;
+    const auto *fnTy = type->getAs<AnyFunctionType>();
+    if (!fnTy || !fnTy->getResult()->isVoid())
+      return type;
+    const auto *record = clangFD->getReturnType()->getPointeeCXXRecordDecl();
+    if (!record)
+      return type;
+    const auto *referent = dyn_cast_or_null<NominalTypeDecl>(
+        decl->getASTContext().getClangModuleLoader()->importDeclDirectly(
+            record));
+    if (!referent)
+      return type;
+    // A reference to a foreign reference type is the type itself.
+    Type result = referent->getDeclaredInterfaceType();
+    if (!result->isForeignReferenceType()) {
+      auto kind = clangFD->getReturnType()->getPointeeType().isConstQualified()
+                      ? PTK_UnsafePointer
+                      : PTK_UnsafeMutablePointer;
+      result = result->wrapInPointer(kind);
+      if (!result)
+        return type;
+    }
+    return FunctionType::get(fnTy->getParams(), {}, result, fnTy->getExtInfo());
+  }
+
   static Type getMemberType(ValueDecl *decl) {
+    Type type;
     if (auto fn = dyn_cast<AbstractFunctionDecl>(decl))
       if (fn->hasImplicitSelfDecl())
         // Strip off the uncurried `self` parameter.
-        return fn->getMethodInterfaceType();
-    return decl->getInterfaceType();
+        type = fn->getMethodInterfaceType();
+    if (!type)
+      type = decl->getInterfaceType();
+    return restoreCxxOperatorResult(decl, type);
   }
 
   /// Describes an availability mismatch between a requirement and a candidate
@@ -4084,6 +4204,21 @@ private:
     auto &ctx = cand->getASTContext();
     if (ctx.LangOpts.DisableAvailabilityChecking)
       return std::nullopt;
+
+    if (const auto *clangFD =
+            dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl())) {
+      // Member operators are imported unavailable in favor of synthesized Swift
+      // operators; that doesn't apply to the C++ operator.
+      if (clangFD->isOverloadedOperator() && req->isUnavailable())
+        return std::nullopt;
+
+      // A pure virtual method of a value type is imported unavailable, as it
+      // has no implementation to call. Implementing it is diagnosed as such
+      // once it matches.
+      if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD))
+        if (method->isPureVirtual() && req->isUnavailable())
+          return std::nullopt;
+    }
 
     std::optional<AvailabilityContext> baseRequirementAvailability;
 
@@ -4129,12 +4264,10 @@ private:
       return MatchOutcome::WrongExplicitObjCName;
 
     if (!hasSwiftNameMatch) {
-      // A `@cxx(...)` implementation may be named differently from the C++
-      // function it implements. The explicit C++ name is the authoritative
-      // match key, so a Swift-name difference is expected and fine.
-      bool cxxExplicitNameMatch =
-          explicitObjCName && cand->getAttrs().hasAttribute<CxxDeclAttr>();
-      if (!cxxExplicitNameMatch)
+      // A `@cxx` implementation is matched by its C++ name (given explicitly,
+      // or its Swift base name), so its Swift name may differ from that of the
+      // imported declaration, which the importer may have renamed.
+      if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
         return MatchOutcome::WrongSwiftName;
     }
 
@@ -4213,16 +4346,32 @@ private:
     return matchesImpl(req, cand, explicitObjCName);
   }
 
+  /// A virtual method of a foreign reference type imports as a synthesized
+  /// `__synthesizedVirtualCall_` thunk. Returns the underlying virtual method
+  /// for such a thunk, and \p decl otherwise.
+  static const ValueDecl *getCxxInterface(const ValueDecl *decl) {
+    if (const auto *thunk = dyn_cast<FuncDecl>(decl))
+      if (const auto *original = decl->getASTContext()
+                                     .getClangModuleLoader()
+                                     ->getOriginalForVirtualThunk(thunk))
+        return original;
+    return decl;
+  }
+
   /// Extra validity checks for a successfully matched `@cxx @implementation`
   /// pair. Returns true if an error was diagnosed (the match is invalid).
   bool diagnoseInvalidCxxMatch(ValueDecl *req, ValueDecl *cand) {
     if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
       return false;
 
+    // Every check below is about the underlying virtual method the
+    // implementation will provide the body of.
+    const Decl *interface = getCxxInterface(req);
     const auto *clangFD =
-        dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl());
+        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
     if (!clangFD)
       return false;
+    StringRef cxxName = cast<ValueDecl>(interface)->getCDeclName();
 
     // A @cxx implementation must be the C++ function's one and only
     // definition. Reject a match to a function that is already defined in the
@@ -4238,18 +4387,126 @@ private:
       unsigned reason = clangFD->isDefined()     ? 0
                         : clangFD->isConstexpr() ? 2
                                                  : 1;
-      diagnose(cand, diag::cxx_func_defined, cand, clangFD->getName(), reason);
+      diagnose(cand, diag::cxx_func_defined, cand, cxxName, reason);
       return true;
     }
 
-    // TODO: Not supported yet, ban C++ references for now.
-    bool usesReferences = clangFD->getReturnType()->isReferenceType();
-    for (const auto *param : clangFD->parameters())
-      usesReferences |= param->getType()->isReferenceType();
-    if (usesReferences) {
-      diagnose(cand, diag::cxx_references_unsupported, cand,
-               clangFD->getName());
+    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD)) {
+      // A pure virtual method's vtable slot never names its definition.
+      if (method->isPureVirtual()) {
+        diagnose(cand, diag::cxx_pure_virtual_unsupported, cand, method);
+        auto *loader = req->getASTContext().getClangModuleLoader();
+        diagnose(interface, diag::cxx_pure_virtual_declared_here, method)
+            .highlight({loader->importSourceLocation(method->getBeginLoc()),
+                        loader->importSourceLocation(method->getEndLoc())});
+        return true;
+      }
+
+      // The importer maps a const method to a non-mutating Swift method and a
+      // non-const one to a `mutating` method (of a value type; the methods of
+      // a foreign reference type, a class, are never `mutating`). The
+      // implementation must agree with the imported declaration on this as on
+      // the rest of the signature.
+      auto *reqFD = dyn_cast<FuncDecl>(req);
+      auto *candFD = dyn_cast<FuncDecl>(cand);
+      if (method->isInstance() && reqFD && candFD &&
+          reqFD->isMutating() != candFD->isMutating()) {
+        unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
+        diagnose(cand, diag::cxx_mutating_mismatch, cand, which, req);
+        return true;
+      }
+    }
+
+    // RValue references are not supported: a `T &&` parameter imports as
+    // `consuming`, but the C++ caller destroys the referent after the call
+    // anyway, so a Swift body consuming the value would double-destroy it.
+    bool usesRValueReferences =
+        clangFD->getReturnType()->isRValueReferenceType() ||
+        llvm::any_of(clangFD->parameters(), [](const auto *param) {
+          return param->getType()->isRValueReferenceType();
+        });
+    if (usesRValueReferences) {
+      diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
       return true;
+    }
+
+    auto *params = cast<AbstractFunctionDecl>(cand)->getParameters();
+
+    // Check value ownership.
+    for (unsigned i = 0, n = params->size(); i != n; ++i) {
+      auto *param = params->get(i);
+      auto ownership = param->getValueOwnership();
+      clang::QualType clangType = clangFD->getParamDecl(i)->getType();
+
+      // A `const T &` parameter is borrowed for the call, so the implementation
+      // must spell it `borrowing`.
+      if (clangType->isLValueReferenceType() &&
+          clangType->getPointeeType().isConstQualified()) {
+        if (ownership == ValueOwnership::Shared)
+          continue;
+        auto diag = diagnose(param->getStartLoc(),
+                             diag::cxx_const_ref_param_requires_borrowing, cand,
+                             cxxName, param);
+        diag.highlight(param->getSourceRange());
+        if (const auto *repr = param->getTypeRepr()) {
+          if (const auto *ownershipRepr = dyn_cast<OwnershipTypeRepr>(repr))
+            diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "borrowing");
+          else
+            diag.fixItInsert(repr->getStartLoc(), "borrowing ");
+        }
+        return true;
+      }
+
+      // The C++ ABI decides whether the callee owns a non-trivial class passed
+      // by value (it does not under Itanium, it does under Microsoft), so
+      // `borrowing` and `consuming` each contradict one ABI.
+      if ((ownership == ValueOwnership::Shared ||
+           ownership == ValueOwnership::Owned) &&
+          importer::isNonTrivialCxxRecord(param->getTypeInContext())) {
+        diagnose(param->getStartLoc(), diag::cxx_param_ownership_unsupported,
+                 cand, cxxName, param, ownership == ValueOwnership::Owned)
+            .highlight(param->getSourceRange());
+        return true;
+      }
+    }
+
+    // An lvalue reference parameter is implemented by an `inout` or a
+    // `borrowing` parameter. C++ callers may pass aliasing references, which
+    // such parameters let the optimizer assume away, so the implementation
+    // must be marked `@unsafe`. A reference to a foreign reference type is
+    // exempt: the parameter carries the object, not the reference.
+    if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
+      auto *loader = cand->getASTContext().getClangModuleLoader();
+      bool diagnosed = false;
+      for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
+        const auto *clangParam = clangFD->getParamDecl(i);
+        const auto *refType =
+            clangParam->getType()->getAs<clang::LValueReferenceType>();
+        if (!refType)
+          continue;
+        auto *param = params->get(i);
+        if (refType->getPointeeType()->isRecordType() &&
+            param->getInterfaceType()->isForeignReferenceType())
+          continue;
+
+        if (!diagnosed) {
+          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+              .fixItInsert(
+                  cand->getAttributeInsertionLoc(/*forModifier=*/false),
+                  "@unsafe ");
+          diagnosed = true;
+        }
+        diagnose(param, diag::cxx_reference_param_aliasing, param,
+                 param->isInOut());
+        diagnose(loader->importSourceLocation(clangParam->getLocation()),
+                 diag::cxx_reference_param_declared_here,
+                 clangParam->getIdentifier() != nullptr, clangParam)
+            .highlight(SourceRange(
+                loader->importSourceLocation(clangParam->getBeginLoc()),
+                loader->importSourceLocation(clangParam->getEndLoc())));
+      }
+      if (diagnosed)
+        return true;
     }
 
     // The symbol this implementation will be emitted under must not be one the
@@ -4268,6 +4525,74 @@ private:
       diagnose(cand, diag::reserved_runtime_symbol_name, symbol);
 
     return false;
+  }
+
+  /// A matched `@cxx @implementation` is marked `override` exactly when the
+  /// C++ method it implements overrides a method of a Swift superclass.
+  void diagnoseCxxOverrideKeyword(ValueDecl *req, ValueDecl *cand) {
+    if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+      return;
+
+    auto *loader = cand->getASTContext().getClangModuleLoader();
+    auto *overridden = loader->getOverriddenSuperclassMember(req);
+    auto *overrideAttr = cand->getAttrs().getAttribute<OverrideAttr>();
+
+    if (overridden && !overrideAttr) {
+      diagnose(cand, diag::missing_override)
+          .fixItInsert(cand->getStartLoc(), "override ");
+      diagnose(getCxxInterface(overridden), diag::overridden_here);
+      return;
+    }
+
+    if (!overridden && overrideAttr) {
+      const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(
+          getCxxInterface(req)->getClangDecl());
+      if (method && method->size_overridden_methods() > 0)
+        diagnose(cand, diag::cxx_override_attr_not_superclass, cand,
+                 (*method->begin_overridden_methods())->getParent(),
+                 cand->getDeclContext()->getSelfNominalTypeDecl())
+            .fixItRemove(overrideAttr->getRange());
+      else
+        diagnose(cand, diag::cxx_override_attr_not_override, cand)
+            .fixItRemove(overrideAttr->getRange());
+      overrideAttr->setInvalid();
+    }
+  }
+
+  /// Reject a matched `@c` or `@cxx @implementation` pair whose C or C++
+  /// declaration returns a reference-counted foreign reference type at +0.
+  /// Returns true if an error was diagnosed (the match is invalid).
+  bool diagnoseUnretainedForeignResult(ValueDecl *req, ValueDecl *cand) {
+    // The check is about the underlying virtual method.
+    const Decl *interface = getCxxInterface(req);
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+    const auto *candFD = dyn_cast<FuncDecl>(cand);
+    if (!clangFD || !candFD)
+      return false;
+
+    // The implementation is lowered with the result convention of the C or
+    // C++ declaration (see getSILFunctionTypeForClangDecl), but its Swift
+    // body always produces an owned (+1) value, which would leak against an
+    // unretained (+0) result, or no annotation.
+    // An immortal foreign reference type is never retained or released, so
+    // its result convention does not matter.
+    // TODO: Support returning a foreign reference type unretained.
+    const auto *resultClass = candFD->getResultInterfaceType()
+                                  ->lookThroughAllOptionalTypes()
+                                  ->getClassDecl();
+    if (!resultClass || !resultClass->hasRefCountingAnnotations())
+      return false;
+    if (importer::getOwnershipOfReturnedFRT(clangFD, cand->getASTContext()) ==
+        ResultConvention::Owned)
+      return false;
+
+    bool isCxx = cand->getAttrs().hasAttribute<CxxDeclAttr>();
+    unsigned reason =
+        importer::ReturnOwnershipInfo(clangFD).hasReturnsUnretained ? 1 : 0;
+    diagnose(cand, diag::cdecl_unretained_result_unsupported, cand, isCxx,
+             cast<ValueDecl>(interface)->getCDeclName(), reason);
+    return true;
   }
 
   void diagnoseOutcome(MatchOutcome outcome, ValueDecl *req, ValueDecl *cand,
@@ -4289,8 +4614,10 @@ private:
     case MatchOutcome::Match:
     case MatchOutcome::MatchWithExplicitObjCName:
       // Successful outcomes!
-      if (diagnoseInvalidCxxMatch(req, cand))
+      if (diagnoseInvalidCxxMatch(req, cand) ||
+          diagnoseUnretainedForeignResult(req, cand))
         return;
+      diagnoseCxxOverrideKeyword(req, cand);
       // If this member will require a vtable entry, diagnose that now.
       diagnoseVTableUse(cand);
       // The storage matched, but its accessors may not have.
@@ -4683,6 +5010,56 @@ evaluate(Evaluator &evaluator, Decl *D) const {
   return evaluator::SideEffect();
 }
 
+/// Diagnose a '@c' or '@cxx' function that would define the retain or release
+/// operation of a foreign reference type it also takes as a parameter or as
+/// the receiver.
+///
+/// The C entry point retains and releases its foreign reference type
+/// parameters and receiver, so such a function would call itself.
+static void diagnoseForeignRefCountingOperation(FuncDecl *FD,
+                                                DeclAttribute *attr) {
+  auto cName = FD->getCDeclName();
+  if (cName.empty())
+    return;
+
+  auto *loader = FD->getASTContext().getClangModuleLoader();
+  if (!loader)
+    return;
+
+  SmallVector<std::pair<Type, bool>, 4> operands;
+  if (FD->isInstanceMember())
+    operands.emplace_back(FD->getDeclContext()->getSelfInterfaceType(),
+                          /*isReceiver=*/true);
+  for (auto *param : *FD->getParameters())
+    operands.emplace_back(
+        param->getInterfaceType()->lookThroughAllOptionalTypes(),
+        /*isReceiver=*/false);
+
+  for (auto [paramTy, isReceiver] : operands) {
+    auto *classDecl = paramTy->getClassDecl();
+
+    // Immortal foreign reference types have no retain/release to implement.
+    if (!classDecl || !classDecl->hasRefCountingAnnotations())
+      continue;
+
+    auto *record =
+        dyn_cast_or_null<clang::RecordDecl>(classDecl->getClangDecl());
+    if (!record)
+      continue;
+
+    auto ops = loader->getForeignReferenceTypeOperations(record);
+    for (auto [op, isRelease] : {std::make_pair(ops.first, false),
+                                 std::make_pair(ops.second, true)}) {
+      if (!op || !op->getIdentifier() || op->getName() != cName)
+        continue;
+
+      FD->diagnose(diag::cdecl_ref_counting_operation, attr, isRelease,
+                   paramTy, isReceiver);
+      return;
+    }
+  }
+}
+
 evaluator::SideEffect
 TypeCheckForeignFunctionRequest::evaluate(Evaluator &evaluator,
                                         FuncDecl *FD,
@@ -4690,15 +5067,20 @@ TypeCheckForeignFunctionRequest::evaluate(Evaluator &evaluator,
   auto &ctx = FD->getASTContext();
 
   auto lang = FD->getCDeclKind();
-  assert(lang && "missing @c/@cxx?");
-  ObjCReason::Kind kind;
-  if (*lang == ForeignLanguage::ObjectiveC)
-    kind = ObjCReason::ExplicitlyUnderscoreCDecl;
-  else if (*lang == ForeignLanguage::Cxx)
-    kind = ObjCReason::ExplicitlyCxxDecl;
-  else
-    kind = ObjCReason::ExplicitlyCDecl;
-  ObjCReason reason(kind, attr);
+  assert(lang && "missing @c/@cxx/@objc?");
+  // Diagnose with the spelling that requested the export. @objc on a
+  // top-level function (SE-0495) checks Objective-C representability like
+  // @_cdecl.
+  ObjCReason reason = [&] {
+    if (auto objcAttr = dyn_cast<ObjCAttr>(attr))
+      return objCReasonForObjCAttr(objcAttr);
+    if (*lang == ForeignLanguage::Cxx)
+      return ObjCReason(ObjCReason::ExplicitlyCxxDecl, attr);
+    auto kind = lang == ForeignLanguage::ObjectiveC
+                        ? ObjCReason::ExplicitlyUnderscoreCDecl
+                        : ObjCReason::ExplicitlyCDecl;
+    return ObjCReason(kind, attr);
+  }();
 
   std::optional<ForeignAsyncConvention> asyncConvention;
   std::optional<ForeignErrorConvention> errorConvention;
@@ -4715,10 +5097,44 @@ TypeCheckForeignFunctionRequest::evaluate(Evaluator &evaluator,
 
     // For @cxx, async/throws are hard errors that also invalidate the
     // attribute so downstream matching diagnostics do not pile on.
-    if (*lang == ForeignLanguage::Cxx && (FD->hasAsync() || FD->hasThrows()))
+    if (*lang == ForeignLanguage::Cxx && (FD->hasAsync() || FD->hasThrows())) {
       reason.setAttrInvalid();
+    } else {
+      // Check whether this is an infinitely-recursive foreign reference
+      // counting operation.
+      diagnoseForeignRefCountingOperation(FD, attr);
+    }
   } else {
     reason.setAttrInvalid();
+
+    // Suggest @objc when a top-level @c function uses types valid under
+    // @objc. Only with ObjC interop enabled, and never for @implementation
+    // functions, where @c must match the imported declaration.
+    if (auto *cdeclAttr = dyn_cast<CDeclAttr>(attr);
+        cdeclAttr && !cdeclAttr->Underscored &&
+        FD->getDeclContext()->isModuleScopeContext() &&
+        ctx.LangOpts.EnableObjCInterop &&
+        !FD->getAttrs().hasAttribute<ObjCImplementationAttr>()) {
+      // Probe ObjC representability without emitting diagnostics.
+      DiagnosticTransaction transaction(ctx.Diags);
+      auto objcReason = ObjCReason(ObjCReason::ExplicitlyUnderscoreCDecl, attr);
+      std::optional<ForeignAsyncConvention> asyncConv;
+      std::optional<ForeignErrorConvention> errorConv;
+      bool validInObjC =
+          isRepresentableInLanguage(FD, objcReason, asyncConv, errorConv);
+      transaction.abort();
+
+      if (validInObjC) {
+        // Build the replacement text: @objc or @objc(name).
+        std::string replacement;
+        if (cdeclAttr->Name.empty())
+          replacement = "@objc";
+        else
+          replacement = ("@objc(" + cdeclAttr->Name + ")").str();
+        ctx.Diags.diagnose(attr->getLocation(), diag::cdecl_suggest_objc)
+            .fixItReplace(attr->getRangeWithAt(), replacement);
+      }
+    }
   }
   return {};
 }

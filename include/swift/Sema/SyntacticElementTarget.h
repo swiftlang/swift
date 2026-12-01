@@ -23,7 +23,6 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeLoc.h"
-#include "swift/Basic/TaggedUnion.h"
 #include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ContextualTypeInfo.h"
 
@@ -81,9 +80,6 @@ private:
         /// via \c = .
         bool hasInitialWrappedValue;
       } propertyWrapper;
-
-      /// Whether the expression result will be discarded at the end.
-      bool isDiscarded;
 
       /// Whether to bind the variables encountered within the pattern to
       /// fresh type variables via one-way constraints.
@@ -149,13 +145,12 @@ private:
 public:
   SyntacticElementTarget(Expr *expr, DeclContext *dc,
                          ContextualTypePurpose contextualPurpose,
-                         Type convertType, bool isDiscarded)
+                         Type convertType)
       : SyntacticElementTarget(
-            expr, dc, ContextualTypeInfo(convertType, contextualPurpose),
-            isDiscarded) {}
+            expr, dc, ContextualTypeInfo(convertType, contextualPurpose)) {}
 
   SyntacticElementTarget(Expr *expr, DeclContext *dc,
-                         ContextualTypeInfo contextualInfo, bool isDiscarded);
+                         ContextualTypeInfo contextualInfo);
 
   SyntacticElementTarget(ClosureExpr *closure, Type convertType) {
     kind = Kind::closure;
@@ -295,6 +290,7 @@ public:
     case Kind::uninitializedVar:
       return getAsUninitializedVar();
     }
+    llvm_unreachable("covered switch");
   }
 
   Expr *getAsExpr() const {
@@ -360,18 +356,12 @@ public:
 
   /// Get the contextual type for an expression target.
   Type getExprContextualType() const {
-    return getExprContextualTypeLoc().getType();
-  }
-
-  /// Get the contextual type for an expression target.
-  TypeLoc getExprContextualTypeLoc() const {
     // For an @autoclosure parameter, the conversion type is
     // the result of the function type.
-    auto typeLoc = getExprContextualTypeInfo().typeLoc;
     if (FunctionType *autoclosureParamType = getAsAutoclosureParamType())
-      return TypeLoc(typeLoc.getTypeRepr(), autoclosureParamType->getResult());
+      return autoclosureParamType->getResult();
 
-    return typeLoc;
+    return getExprContextualTypeInfo().getType();
   }
 
   /// Retrieve the type to which an expression should be converted, or
@@ -524,11 +514,6 @@ public:
 
   /// Whether the contextual type is only a hint, rather than a type
   bool contextualTypeIsOnlyAHint() const;
-
-  bool isDiscardedExpr() const {
-    assert(kind == Kind::expression);
-    return expression.isDiscarded;
-  }
 
   void setExpr(Expr *expr) {
     assert(kind == Kind::expression);

@@ -610,6 +610,25 @@ std::string ASTMangler::mangleReabstractionThunkHelper(
   return finalize();
 }
 
+std::string ASTMangler::mangleConversionThunk(CanSILFunctionType ThunkType,
+                                              Type FromType, Type ToType,
+                                              ModuleDecl *Module) {
+  Mod = Module;
+  assert(ThunkType->getPatternSubstitutions().empty() && "not implemented");
+  GenericSignature GenSig = ThunkType->getInvocationGenericSignature();
+
+  beginMangling();
+  appendType(FromType, GenSig);
+  appendType(ToType, GenSig);
+
+  if (GenSig)
+    appendGenericSignature(GenSig);
+
+  appendOperator("TTv");
+
+  return finalize();
+}
+
 std::string ASTMangler::mangleObjCAsyncCompletionHandlerImpl(
     CanSILFunctionType BlockType, CanType ResultType, CanGenericSignature Sig,
     std::optional<bool> ErrorOnZero, bool checked) {
@@ -1409,6 +1428,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
     case TypeKind::Join:
     case TypeKind::Meet:
     case TypeKind::ErrorUnion:
+    case TypeKind::Hole:
     case TypeKind::Module:
     case TypeKind::BuiltinUnboundGeneric:
     case TypeKind::PrimaryArchetype:
@@ -1741,9 +1761,6 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
     case TypeKind::Class:
     case TypeKind::Enum:
     case TypeKind::Struct:
-    case TypeKind::BoundGenericClass:
-    case TypeKind::BoundGenericEnum:
-    case TypeKind::BoundGenericStruct:
     case TypeKind::BuiltinTuple: {
       GenericTypeDecl *Decl;
       if (auto typeAlias = dyn_cast<TypeAliasType>(type.getPointer()))
@@ -1759,7 +1776,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
           return;
 
         if (Decl->isStdlibDecl() && Decl->getName().str() == "Optional") {
-          auto GenArgs = type->castTo<BoundGenericType>()->getGenericArgs();
+          auto GenArgs = type->castTo<NominalType>()->getGenericArgs();
           assert(GenArgs.size() == 1);
           appendType(GenArgs[0], sig, forDecl);
           appendOperator("Sg");
@@ -2066,14 +2083,9 @@ void ASTMangler::appendBoundGenericArgs(Type type, GenericSignature sig,
       appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
                              forDecl);
   } else if (auto *nominalType = dyn_cast<NominalType>(typePtr)) {
-    if (Type parent = nominalType->getParent())
-      appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
-                             forDecl);
-  } else {
-    auto boundType = cast<BoundGenericType>(typePtr);
-    genericArgs = boundType->getGenericArgs();
-    if (Type parent = boundType->getParent()) {
-      GenericTypeDecl *decl = boundType->getAnyGeneric();
+    genericArgs = nominalType->getGenericArgs();
+    if (Type parent = nominalType->getParent()) {
+      GenericTypeDecl *decl = nominalType->getAnyGeneric();
       if (!getSpecialManglingContext(decl, UseObjCRuntimeNames))
         appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
                                forDecl);
@@ -2173,7 +2185,7 @@ static bool forEachConditionalConformance(const ProtocolConformance *conformance
 
 /// Determine whether the given protocol conformance contains a retroactive
 /// protocol conformance anywhere in it.
-static bool containsRetroactiveConformance(
+bool ASTMangler::containsRetroactiveConformance(
                                       ProtocolConformanceRef conformanceRef) {
   if (!conformanceRef.isPack() && !conformanceRef.isConcrete())
     return false;
@@ -2351,8 +2363,11 @@ void ASTMangler::appendImplFunctionType(SILFunctionType *fn,
     break;
   }
 
-  if (fn->isCalledOnce())
+  if (auto semantics = fn->getExecutionSemantics()) {
     OpArgs.push_back('O');
+    if (*semantics == ExecutionSemantics::AtMostOnce)
+      OpArgs.push_back('o');
+  }
 
   // Differentiability kind.
   auto diffKind = fn->getExtInfo().getDifferentiabilityKind();
@@ -2409,6 +2424,9 @@ void ASTMangler::appendImplFunctionType(SILFunctionType *fn,
       break;
     case SILFunctionTypeRepresentation::WitnessMethod:
       OpArgs.push_back('W');
+      break;
+    case SILFunctionTypeRepresentation::COMMethod:
+      OpArgs.push_back('V');
       break;
     case SILFunctionTypeRepresentation::KeyPathAccessorGetter:
     case SILFunctionTypeRepresentation::KeyPathAccessorSetter:
@@ -3386,7 +3404,9 @@ void ASTMangler::appendFunctionType(AnyFunctionType *fn, GenericSignature sig,
         return appendOperator("XA");
     } else if (fn->isNoEscape()) {
       return appendOperator("XE");
-    } else if (fn->isCalledOnce()) {
+    } else if (auto semantics = fn->getExecutionSemantics()) {
+      if (*semantics == ExecutionSemantics::AtMostOnce)
+        return appendOperator("XOo");
       return appendOperator("XO");
     }
     return appendOperator("c");
@@ -3426,7 +3446,12 @@ void ASTMangler::appendFunctionSignature(AnyFunctionType *fn,
                            forDecl ? fn->getLifetimeDependenceForResult(forDecl)
                                    : std::nullopt,
                            forDecl);
+  if (fn->isCoroutine()) {
+    appendFunctionYieldTypes(fn, fn->getYields(), sig, forDecl, isRecursedInto);
+    appendOperator("Xy");
+  }
   appendFunctionInputType(fn, fn->getParams(), sig, forDecl, isRecursedInto);
+
   if (fn->isAsync())
     appendOperator("Ya");
   if (fn->isSendable())
@@ -3483,32 +3508,6 @@ void ASTMangler::appendFunctionSignature(AnyFunctionType *fn,
   }
 }
 
-ParamSpecifier swift::getDefaultParamSpecifier(const ValueDecl *forDecl) {
-  // `consuming` is the default ownership for initializers and setters.
-  // Everything else defaults to borrowing.
-  if (!forDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  auto forFuncDecl = dyn_cast<AbstractFunctionDecl>(forDecl);
-  if (!forFuncDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  
-  if (isa<ConstructorDecl>(forFuncDecl)) {
-    return ParamSpecifier::Consuming;
-  } else if (auto accessor = dyn_cast<AccessorDecl>(forFuncDecl)) {
-    switch (accessor->getAccessorKind()) {
-    case AccessorKind::Modify:
-    case AccessorKind::Set:
-      return ParamSpecifier::Consuming;
-    default:
-      return ParamSpecifier::Borrowing;
-    }
-  }
-  
-  return ParamSpecifier::Borrowing;
-}
-
 static ParameterTypeFlags
 getParameterFlagsForMangling(ParameterTypeFlags flags,
                              ParamSpecifier defaultSpecifier,
@@ -3549,6 +3548,7 @@ getParameterFlagsForMangling(ParameterTypeFlags flags,
       return flags.withOwnershipSpecifier(ParamSpecifier::Default);
     return flags;
   }
+  llvm_unreachable("covered switch");
 }
 
 void ASTMangler::appendFunctionInputType(
@@ -3604,6 +3604,48 @@ void ASTMangler::appendFunctionInputType(
           sig, nullptr);
       appendListSeparator(isFirstParam);
       paramIndex++;
+    }
+    appendOperator("t");
+    break;
+  }
+}
+
+void ASTMangler::appendFunctionYieldTypes(
+    AnyFunctionType *fnType, ArrayRef<AnyFunctionType::Yield> yields,
+    GenericSignature sig, const ValueDecl *forDecl, bool isRecursedInto) {
+  auto defaultSpecifier = getDefaultParamSpecifier(forDecl);
+
+  switch (yields.size()) {
+  case 0:
+    appendOperator("y");
+    break;
+
+  case 1: {
+    const auto &yield = yields.front();
+    auto type = yield.getType();
+
+    // TODO: decide on lifetime dependencies for yields
+    if (!type->is<TupleType>()) {
+      appendParameterTypeListElement(
+          Identifier(), type,
+          getParameterFlagsForMangling(yield.getFlags().asParamFlags(),
+                                       defaultSpecifier, isRecursedInto),
+          std::nullopt, sig, nullptr);
+      break;
+    }
+
+    LLVM_FALLTHROUGH;
+  }
+
+  default:
+    bool isFirstYield = true;
+    for (auto [index, yield] : llvm::enumerate(yields)) {
+      appendParameterTypeListElement(
+          Identifier(), yield.getType(),
+          getParameterFlagsForMangling(yield.getFlags().asParamFlags(),
+                                       defaultSpecifier, isRecursedInto),
+          std::nullopt, sig, nullptr);
+      appendListSeparator(isFirstYield);
     }
     appendOperator("t");
     break;
@@ -4264,8 +4306,9 @@ CanType ASTMangler::getDeclTypeForMangling(
         isa<SubscriptDecl>(decl)) {
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       CanFunctionType::ExtInfo info;
-      return CanFunctionType::get({AnyFunctionType::Param(C.TheErrorType)},
-                                  C.TheErrorType, info);
+      return CanFunctionType::get(
+          {AnyFunctionType::Param::bodyAccess(C.TheErrorType)},
+          /* yields */ {}, C.TheErrorType, info);
     }
     return C.TheErrorType;
   }
@@ -4276,7 +4319,7 @@ CanType ASTMangler::getDeclTypeForMangling(
   //
   // `dropIsolation` is set here as a workaround because `dropGlobalActor`
   // used to call `withoutIsolation` unconditionally before.
-  if (decl->preconcurrency()) {
+  if (decl->preconcurrencyIncludingInferred()) {
     ty = ty->stripConcurrency(/*recurse=*/true, /*dropGlobalActor=*/true,
                               /*dropIsolation=*/true);
   }
@@ -4289,8 +4332,8 @@ CanType ASTMangler::getDeclTypeForMangling(
   if (auto gft = dyn_cast<GenericFunctionType>(canTy)) {
     genericSig = gft.getGenericSignature();
 
-    canTy = CanFunctionType::get(gft.getParams(), gft.getResult(),
-                                 gft->getExtInfo());
+    canTy = CanFunctionType::get(gft.getParams(), gft.getYields(),
+                                 gft.getResult(), gft->getExtInfo());
   }
 
   if (!canTy->hasError()) {
@@ -4981,6 +5024,7 @@ void ASTMangler::appendMacroExpansionContext(
   }
 
   SourceManager &sourceMgr = Context.SourceMgr;
+  auto bufferID = sourceMgr.findBufferContainingLoc(loc);
 
   auto appendMacroExpansionLoc = [&]() {
     appendIdentifier(origDC->getParentModule()->getName().str());
@@ -4988,11 +5032,10 @@ void ASTMangler::appendMacroExpansionContext(
     auto *SF = origDC->getParentSourceFile();
     appendIdentifier(llvm::sys::path::filename(SF->getFilename()), /*allowRawIdentifiers=*/false);
 
-    auto lineColumn = sourceMgr.getLineAndColumnInBuffer(loc);
+    auto lineColumn = sourceMgr.getLineAndColumnInBuffer(loc, bufferID);
     appendOperator("fMX", Index(lineColumn.first), Index(lineColumn.second));
   };
 
-  auto bufferID = sourceMgr.findBufferContainingLoc(loc);
   auto generatedSourceInfo = sourceMgr.getGeneratedSourceInfo(bufferID);
   if (!generatedSourceInfo) {
     return appendMacroExpansionLoc();
@@ -5149,6 +5192,7 @@ static StringRef getPrivateDiscriminatorIfNecessary(
     return getPrivateDiscriminatorIfNecessary(
         cast<Decl>(cast<MacroExpansionDecl>(expansion)));
   }
+  llvm_unreachable("covered switch");
 }
 
 void
@@ -5550,7 +5594,7 @@ ASTMangler::BaseEntitySignature::BaseEntitySignature(const Decl *decl)
     case DeclKind::PrefixOperator:
     case DeclKind::PostfixOperator:
     case DeclKind::MacroExpansion:
-    case DeclKind::Using:
+    case DeclKind::FileDefault:
     case DeclKind::HiddenTypeLayoutInfo:
       break;
     };

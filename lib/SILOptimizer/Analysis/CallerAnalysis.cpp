@@ -13,8 +13,6 @@
 #define DEBUG_TYPE "sil-caller-analysis"
 
 #include "swift/SILOptimizer/Analysis/CallerAnalysis.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
@@ -257,7 +255,7 @@ CallerAnalysis::unsafeGetFunctionInfo(SILFunction *f) const {
 }
 
 CallerAnalysis::CallerAnalysis(SILModule *m)
-    : SILAnalysis(SILAnalysisKind::Caller), mod(*m) {
+    : mod(*m) {
   // When we start we create a function info for each f and add all f to the
   // recompute function list.
   for (auto &f : mod) {

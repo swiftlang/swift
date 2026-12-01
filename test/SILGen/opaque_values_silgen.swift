@@ -199,7 +199,7 @@ protocol FooP {
 // CHECK: [[COPYIDX:%.*]] = copy_value [[ARG0]] : $Elements.Index
 // CHECK: [[BORROWELT:%.*]] = begin_borrow [[COPYELT]] : $Elements
 // CHECK: [[BORROWIDX:%.*]] = begin_borrow [[COPYIDX]] : $Elements.Index
-// CHECK: [[WT:%.*]] = witness_method $Elements, #Collection.subscript!read : <Self where Self : Collection> (Self) -> (Self.Index) -> () : $@yield_once @convention(witness_method: Collection) <τ_0_0 where τ_0_0 : Collection> (@in_guaranteed τ_0_0.Index, @in_guaranteed τ_0_0) -> @yields @in_guaranteed τ_0_0.Element
+// CHECK: [[WT:%.*]] = witness_method $Elements, #Collection.subscript!read : <Self where Self : Collection> (Self) -> @yield_once (Self.Index) yields (Self.Element) -> () : $@yield_once @convention(witness_method: Collection) <τ_0_0 where τ_0_0 : Collection> (@in_guaranteed τ_0_0.Index, @in_guaranteed τ_0_0) -> @yields @in_guaranteed τ_0_0.Element
 // CHECK: ([[YIELD:%.*]], [[TOKEN:%.*]]) = begin_apply [[WT]]<Elements>([[BORROWIDX]], [[BORROWELT]]) : $@yield_once @convention(witness_method: Collection) <τ_0_0 where τ_0_0 : Collection> (@in_guaranteed τ_0_0.Index, @in_guaranteed τ_0_0) -> @yields @in_guaranteed τ_0_0.Element
 // CHECK: [[RESULT:%.*]] = copy_value [[YIELD]] : $Elements.Element
 // CHECK: end_apply [[TOKEN]]
@@ -400,7 +400,7 @@ extension Collection {
 }
 
 extension Array where Element == Int {
-  // CHECK-LABEL: sil private [ossa] [opaque] @$sSa20opaque_values_silgenSiRszlE20incrementEachElementSaySiGyFS2iXEfU_ : {{.*}} {
+  // CHECK-LABEL: sil private [closure] [ossa] [opaque] @$sSa20opaque_values_silgenSiRszlE20incrementEachElementSaySiGyFS2iXEfU_ : {{.*}} {
   // CHECK:       {{bb[0-9]+}}({{%[^,]+}} : $Int):
   // CHECK-LABEL: } // end sil function '$sSa20opaque_values_silgenSiRszlE20incrementEachElementSaySiGyFS2iXEfU_'
   func incrementEachElement() -> [Int] {
@@ -410,7 +410,7 @@ extension Array where Element == Int {
   }
 }
 
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen22anon_read_only_captureyS2iFSiyXEfU_ : $@convention(thin) (@inout_aliasable Int) -> Int {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen22anon_read_only_captureyS2iFSiyXEfU_ : $@convention(thin) (@inout_aliasable Int) -> Int {
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen22anon_read_only_captureyS2iFSiyXEfU_'
 func anon_read_only_capture(_ x: Int) -> Int {
   var x = x
@@ -418,7 +418,7 @@ func anon_read_only_capture(_ x: Int) -> Int {
 }
 
 
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen22testEmptyReturnClosureyyFyycyKXEfu_yycfU_ : $@convention(thin) @substituted <τ_0_0> () -> @out τ_0_0 for <()> {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen22testEmptyReturnClosureyyFyycyKXEfu_yycfU_ : $@convention(thin) @substituted <τ_0_0> () -> @out τ_0_0 for <()> {
 // CHECK-NOT: bb1 
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen22testEmptyReturnClosureyyFyycyKXEfu_yycfU_'
 func testEmptyReturnClosure() {
@@ -551,10 +551,105 @@ public enum EnumWithTwoSameAddressOnlyPayloads<T> {
   }
 }
 
+// A switch over a noncopyable address-only enum matches on a borrow of the
+// subject, not on a copy of it.
+struct NoncopyableIdle<T>: ~Copyable { var value: T? }
+enum NoncopyableState<T>: ~Copyable { case idle(NoncopyableIdle<T>), other }
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen26noncopyableBorrowingSwitchyxSgAA16NoncopyableStateOyxGlF :
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow [fixed] {{%[^,]+}} : $NoncopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $NoncopyableState<T>, case #NoncopyableState.idle!enumelt: [[IDLE:bb[0-9]+]],
+// CHECK:       [[IDLE]]({{%[^,]+}} : @guaranteed $NoncopyableIdle<T>):
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen26noncopyableBorrowingSwitchyxSgAA16NoncopyableStateOyxGlF'
+func noncopyableBorrowingSwitch<T>(_ s: borrowing NoncopyableState<T>) -> T? {
+  switch s {
+  case .idle(let idle): return idle.value
+  case .other: return nil
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen35noncopyableBorrowingSwitchNoBindingySbAA16NoncopyableStateOyxGlF :
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow [fixed] {{%[^,]+}} : $NoncopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $NoncopyableState<T>,
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen35noncopyableBorrowingSwitchNoBindingySbAA16NoncopyableStateOyxGlF'
+func noncopyableBorrowingSwitchNoBinding<T>(_ s: borrowing NoncopyableState<T>) -> Bool {
+  switch s {
+  case .idle: return true
+  case .other: return false
+  }
+}
+
+// The cases are matched on a borrow, and the chosen payload is then taken from
+// the owned subject.
+//
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen26noncopyableConsumingSwitchyxSgAA16NoncopyableStateOyxGnlF :
+// CHECK:         [[SUBJECT:%[^,]+]] = load [take] {{%[^,]+}} : $*NoncopyableState<T>
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow [fixed] [[SUBJECT]] : $NoncopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $NoncopyableState<T>, case #NoncopyableState.idle!enumelt: [[IDLE:bb[0-9]+]],
+// CHECK:       [[IDLE]]({{%[^,]+}} : @guaranteed $NoncopyableIdle<T>):
+// CHECK:         end_borrow [[BORROW]] : $NoncopyableState<T>
+// CHECK:         unchecked_enum_data [[SUBJECT]] : $NoncopyableState<T>, #NoncopyableState.idle!enumelt
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen26noncopyableConsumingSwitchyxSgAA16NoncopyableStateOyxGnlF'
+func noncopyableConsumingSwitch<T>(_ s: consuming NoncopyableState<T>) -> T? {
+  switch consume s {
+  case .idle(let idle): return idle.value
+  case .other: return nil
+  }
+}
+
+// When a later case can still match, a switch over a copyable address-only
+// enum matches on a borrow of the subject's copy.
+struct CopyableIdle<T> { var value: T? }
+enum CopyableState<T> { case idle(CopyableIdle<T>), count(Int), other }
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen30copyableBorrowingSwitchDefaultyxSgAA13CopyableStateOyxGlF :
+// CHECK:         [[COPY:%[^,]+]] = copy_value %0 : $CopyableState<T>
+// CHECK-NEXT:    [[BORROW:%[^,]+]] = begin_borrow [[COPY]] : $CopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $CopyableState<T>, case #CopyableState.idle!enumelt: [[IDLE:bb[0-9]+]], default [[DEFAULT:bb[0-9]+]]
+// CHECK:       [[IDLE]]({{%[^,]+}} : @guaranteed $CopyableIdle<T>):
+// CHECK:       [[DEFAULT]]({{%[^,]+}} : @guaranteed $CopyableState<T>):
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen30copyableBorrowingSwitchDefaultyxSgAA13CopyableStateOyxGlF'
+func copyableBorrowingSwitchDefault<T>(_ s: CopyableState<T>) -> T? {
+  switch s {
+  case .idle(let idle): return idle.value
+  default: return nil
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen28copyableBorrowingSwitchGuardySiAA13CopyableStateOyxGlF :
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow {{%[^,]+}} : $CopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $CopyableState<T>, case #CopyableState.count!enumelt: {{bb[0-9]+}}, case #CopyableState.idle!enumelt: [[IDLE:bb[0-9]+]],
+// CHECK:       [[IDLE]]({{%[^,]+}} : @guaranteed $CopyableIdle<T>):
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen28copyableBorrowingSwitchGuardySiAA13CopyableStateOyxGlF'
+func copyableBorrowingSwitchGuard<T>(_ s: CopyableState<T>) -> Int {
+  switch s {
+  case .count(let n) where n > 0: return n
+  case .idle: return -1
+  default: return 0
+  }
+}
+
+enum CopyableOuter<T> { case state(CopyableState<T>), none }
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen29copyableBorrowingSwitchNestedyxSgAA13CopyableOuterOyxGlF :
+// CHECK:         switch_enum {{%[^,]+}} : $CopyableOuter<T>, case #CopyableOuter.state!enumelt: [[STATE:bb[0-9]+]],
+// CHECK:       [[STATE]]([[PAYLOAD:%[^,]+]] : @owned $CopyableState<T>):
+// CHECK-NEXT:    [[BORROW:%[^,]+]] = begin_borrow [[PAYLOAD]] : $CopyableState<T>
+// CHECK-NEXT:    switch_enum [[BORROW]] : $CopyableState<T>, case #CopyableState.idle!enumelt: [[IDLE:bb[0-9]+]],
+// CHECK:       [[IDLE]]({{%[^,]+}} : @guaranteed $CopyableIdle<T>):
+// CHECK-LABEL: } // end sil function '$s20opaque_values_silgen29copyableBorrowingSwitchNestedyxSgAA13CopyableOuterOyxGlF'
+func copyableBorrowingSwitchNested<T>(_ o: CopyableOuter<T>) -> T? {
+  switch o {
+  case .state(.idle(let idle)): return idle.value
+  case .state: return nil
+  case .none: return nil
+  }
+}
+
 
 // Verify exit block arguments are ordered correctly.
 // 
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int49condition5valueSi_S2ix_xttSb_xtlFSi_S2ix_xttyXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int49condition5valueSi_S2ix_xttSb_xtlFSi_S2ix_xttyXEfU_ : {{.*}} {
 // CHECK:         br [[EPILOG:bb[0-9]+]]({{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : $Value, {{%[^,]+}} : $Value)
 // CHECK:         br [[EPILOG]]({{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : $Value, {{%[^,]+}} : $Value)
 // CHECK:       [[EPILOG]]({{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : $Int, {{%[^,]+}} : @owned $Value, {{%[^,]+}} : @owned $Value):
@@ -574,7 +669,7 @@ func duplicate_with_int4<Value>(condition: Bool, value: Value) -> (Int, Int, Int
 }
 
 // Verify tuple rebuilding.
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen10duplicate15valuex_xtx_tlFx_xtyXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen10duplicate15valuex_xtx_tlFx_xtyXEfU_ : {{.*}} {
 // CHECK:         [[RETVAL:%[^,]+]] = tuple ({{%[^,]+}} : $Value, {{%[^,]+}} : $Value)
 // CHECK:         return [[RETVAL]] : $(Value, Value)
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen10duplicate15valuex_xtx_tlFx_xtyXEfU_'
@@ -584,7 +679,7 @@ func duplicate1<Value>(value: Value) -> (Value, Value) {
       (value, value)
   }
 }
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen10duplicate25valuex3one_x3twotx_tlFxAD_xAEtyXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen10duplicate25valuex3one_x3twotx_tlFxAD_xAEtyXEfU_ : {{.*}} {
 // CHECK:         [[RETVAL:%[^,]+]] = tuple $(one: Value, two: Value) ({{%[^,]+}}, {{%[^,]+}})   
 // CHECK:         return [[RETVAL]] : $(one: Value, two: Value)           
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen10duplicate25valuex3one_x3twotx_tlFxAD_xAEtyXEfU_'
@@ -594,7 +689,7 @@ func duplicate2<Value>(value: Value) -> (one: Value, two: Value) {
       (one: value, two: value)
   }
 }
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int15valuex_xSitx_tlFx_xSityXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int15valuex_xSitx_tlFx_xSityXEfU_ : {{.*}} {
 // CHECK:         [[RETVAL:%[^,]+]] = tuple ({{%[^,]+}} : $Value, {{%[^,]+}} : $Value, {{%[^,]+}} : $Int)
 // CHECK:         return [[RETVAL]]
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen19duplicate_with_int15valuex_xSitx_tlFx_xSityXEfU_'
@@ -605,7 +700,7 @@ func duplicate_with_int1<Value>(value: Value) -> (Value, Value, Int) {
   }
 }
 
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int25valuex_xt_Sitx_tlFx_xt_SityXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int25valuex_xt_Sitx_tlFx_xt_SityXEfU_ : {{.*}} {
 // CHECK:         [[INNER:%[^,]+]] = tuple ({{%[^,]+}} : $Value, {{%[^,]+}} : $Value)           
 // CHECK:         [[RETVAL:%[^,]+]] = tuple ([[INNER]] : $(Value, Value), {{%[^,]+}} : $Int)    
 // CHECK:         return [[RETVAL]]
@@ -616,7 +711,7 @@ func duplicate_with_int2<Value>(value: Value) -> ((Value, Value), Int) {
     ((value, value), 42)
   }
 }
-// CHECK-LABEL: sil private [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int35valueSi_x_x_x_SitxttSitx_tlFSi_x_x_x_SitxttSityXEfU_ : {{.*}} {
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s20opaque_values_silgen19duplicate_with_int35valueSi_x_x_x_SitxttSitx_tlFSi_x_x_x_SitxttSityXEfU_ : {{.*}} {
 // CHECK:         [[INNERMOST:%[^,]+]] = tuple ({{%[^,]+}} : $Value, {{%[^,]+}} : $Int)           
 // CHECK:         [[INNERMIDDLE:%[^,]+]] = tuple ({{%[^,]+}} : $Value, [[INNERMOST]] : $(Value, Int), {{%[^,]+}} : $Value) 
 // CHECK:         [[INNERLEAST:%[^,]+]] = tuple ({{%[^,]+}} : $Value, [[INNERMIDDLE]] : $(Value, (Value, Int), Value)) 

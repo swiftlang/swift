@@ -53,6 +53,7 @@ include(InstallSwiftInterface)
 include(PlatformInfo)
 include(gyb)
 include(ResourceEmbedding)
+include(FramePointers)
 include(CatalystSupport)
 
 option(${PROJECT_NAME}_INSTALL_NESTED_SUBDIR "Install libraries under a platform and architecture subdirectory" ON)
@@ -75,7 +76,6 @@ add_compile_options(
   $<$<COMPILE_LANGUAGE:Swift>:-nostdlibimport>
   $<$<COMPILE_LANGUAGE:Swift>:-parse-stdlib>
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-swift-version 5>"
-  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Werror StrictMemorySafety>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enforce-exclusivity=unchecked>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -target-min-inlining-version -Xfrontend min>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -disable-implicit-concurrency-module-import>"
@@ -92,12 +92,11 @@ add_compile_options(
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_PRESPECIALIZATION}>,$<COMPILE_LANGUAGE:Swift>>:SHELL:-Xfrontend -prespecialize-generic-metadata>")
 
 # Generate BacktracingDT 6.2
-set(backgtracingdt62_version)
-if(NOT SwiftCore_ENABLE_STRICT_AVAILABILITY AND CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "26.0")
-  set(backtracingdt62_version "macOS ${CMAKE_OSX_DEPLOYMENT_TARGET}")
-else()
-  set(backtracingdt62_version "macOS 26.0")
+set(backtracingdt62_macos_version "26.0")
+if(NOT SwiftCore_ENABLE_STRICT_AVAILABILITY AND APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "26.0")
+  set(backtracingdt62_macos_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
+set(backtracingdt62_version "macOS ${backtracingdt62_macos_version}, macCatalyst ${backtracingdt62_macos_version}, iOS 9999, tvOS 9999, watchOS 9999, visionOS 9999")
 
 add_compile_options(
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -define-availability>"
@@ -129,6 +128,7 @@ if(${PROJECT_NAME}_ENABLE_BACKTRACING)
   target_sources(swiftRuntime PRIVATE
     Address.swift
     AggregatingSymbolSource.swift
+    ApkFile.swift
     Backtrace.swift
     Backtrace+Codable.swift
     BacktraceFormatter.swift
@@ -183,6 +183,8 @@ if(${PROJECT_NAME}_ENABLE_BACKTRACING)
     SymbolLocator.swift
     Utils.swift
     Win32Unwinder.swift
+
+    SafeReadMemory.cpp
   )
 
   # Add the correct assembly language files

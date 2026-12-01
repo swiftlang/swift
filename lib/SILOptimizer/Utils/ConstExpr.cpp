@@ -14,25 +14,19 @@
 
 #include "swift/SILOptimizer/Utils/ConstExpr.h"
 #include "swift/AST/Builtins.h"
-#include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/NullablePtr.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/FormalLinkage.h"
 #include "swift/SIL/InstructionUtils.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILConstants.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SILOptimizer/Utils/Devirtualize.h"
 #include "swift/Serialization/SerializedSILLoader.h"
-#include "llvm/ADT/PointerEmbeddedInt.h"
-#include "llvm/Support/TrailingObjects.h"
 
 using namespace swift;
 
@@ -103,6 +97,7 @@ static bool isReadOnlyFunction(WellKnownFunction function) {
   case WellKnownFunction::DebugPrint:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Helper function for creating UnknownReason without a payload.
@@ -751,7 +746,7 @@ extractStringOrStaticStringValue(SymbolicValue stringValue) {
 /// If the specified type is a Swift.Array of some element type, then return the
 /// element type.  Otherwise, return a null Type.
 static Type getArrayElementType(Type ty) {
-  if (auto bgst = ty->getAs<BoundGenericStructType>())
+  if (auto bgst = ty->getAs<StructType>())
     if (bgst->isArray())
       return bgst->getGenericArgs()[0];
   return Type();
@@ -1176,7 +1171,7 @@ ConstExprFunctionState::computeCallResult(ApplyInst *apply) {
                  ->getSelfInstanceType(
                      callee->getModule(),
                      apply->getFunction()->getTypeExpansionContext())
-                 ->getClassOrBoundGenericClass() &&
+                 ->getClassDecl() &&
              "class methods are not supported");
   if (calleeFnType->getInvocationGenericSignature()) {
     // Get the substitution map of the call.  This maps from the callee's space
@@ -1697,7 +1692,7 @@ ConstExprFunctionState::evaluateFlowSensitive(SILInstruction *inst) {
     // If a struct with no stored properties is created, no initialization is
     // needed. Hence, create a empty aggregate as the initial value.
     CanType structType = asi->getElementType().getASTType();
-    StructDecl *structDecl = structType.getStructOrBoundGenericStruct();
+    StructDecl *structDecl = structType.getStructDecl();
 
     if (structDecl && structDecl->getStoredProperties().empty()) {
       createMemoryObject(asi, SymbolicValue::getAggregate(

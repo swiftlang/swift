@@ -20,7 +20,6 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTNode.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/NameLookup.h"
@@ -51,7 +50,6 @@
 #include "llvm/Support/Timer.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstddef>
-#include <functional>
 
 namespace swift {
 
@@ -620,6 +618,9 @@ enum class ConstraintSystemFlags {
 
   /// Disable macro expansions.
   DisableMacroExpansions = 0x40,
+
+  /// When set, ignore execution semantics mismatches between function types.
+  IgnoreExecutionSemanticsMismatch = 0x80,
 };
 
 /// Options that affect the constraint system as a whole.
@@ -1023,6 +1024,12 @@ private:
   /// The constraint graph.
   ConstraintGraph CG;
 
+  /// The current bindings generation number. This is incremented every
+  /// time a binding set changes, so that we take the maximum generation
+  /// number of a collection of binding sets and compare it against a
+  /// saved value to check if any of those binding sets changed.
+  uint64_t BindingGenerationNumber = 0;
+
   /// Information about the remaining disjunctions we have yet to attempt
   /// in this path.
   llvm::DenseMap<Constraint *, SolverDisjunction> RemainingDisjunctions;
@@ -1114,6 +1121,10 @@ public:
   /// This is not trail-protected state; it's just a cache for some
   /// information about Decls.
   ConformanceCache CC;
+
+  uint64_t getNextBindingGenerationNumber() {
+    return ++BindingGenerationNumber;
+  }
 
 private:
   /// Describes the current solver state.
@@ -1318,6 +1329,9 @@ private:
 
   void incrementScopeCounter();
   void incrementLeafScopes();
+
+  /// All type variables seen with conflicting types while solving
+  AmbiguousBindings ambiguousBindings;
 
 public:
   /// Introduces a new solver scope, which any changes to the
@@ -2073,12 +2087,14 @@ public:
   bool recordFix(ConstraintFix *fix, FixImpact impact = FixImpact::Mismatch,
                  PreparedOverloadBuilder *preparedOverload = nullptr);
 
+  void recordConflictedType(TypeVariableType *root, Type conflict,
+                            ConstraintLocator *loc, ConflictReason reason);
+
   void recordPotentialHole(TypeVariableType *typeVar);
   void recordAnyTypeVarAsPotentialHole(Type type);
 
-  /// Record all unbound type variables that occur in the given type
-  /// as being bound to "hole" type represented by \c PlaceholderType
-  /// in this constraint system.
+  /// Record all unbound type variables that occur in the given type as being
+  /// bound to "hole" type represented by \c HoleType in this constraint system.
   ///
   /// \param type The type on which to holeify.
   void recordTypeVariablesAsHoles(Type type);
@@ -2131,17 +2147,6 @@ public:
   /// Try to salvage the constraint system by applying (speculative)
   /// fixes.
   SolutionResult salvage();
-  
-  /// Mine the active and inactive constraints in the constraint
-  /// system to generate a plausible diagnosis of why the system could not be
-  /// solved.
-  ///
-  /// \param target The solution target whose constraints we're investigating
-  /// for a better diagnostic.
-  ///
-  /// Assuming that this constraint system is actually erroneous, this *always*
-  /// emits an error message.
-  void diagnoseFailureFor(SyntacticElementTarget target);
 
   bool diagnoseAmbiguity(ArrayRef<Solution> solutions);
   bool diagnoseAmbiguityWithFixes(SmallVectorImpl<Solution> &solutions);
@@ -3156,6 +3161,13 @@ public:
                                         TypeMatchOptions flags,
                                         ConstraintLocatorBuilder locator);
 
+  /// Match the execution semantics (exactly-once, at-most-once, or
+  /// unconstrained) between two functions.
+  SolutionKind
+  matchFunctionExecutionSemantics(FunctionType *func1, FunctionType *func2,
+                                  ConstraintKind kind, TypeMatchOptions flags,
+                                  ConstraintLocatorBuilder locator);
+
   /// Subroutine of \c matchTypes(), which matches up two function
   /// types.
   SolutionKind matchFunctionTypes(FunctionType *func1, FunctionType *func2,
@@ -3549,6 +3561,12 @@ private:
                                          TypeMatchOptions flags,
                                          ConstraintLocatorBuilder locator);
 
+  /// Attempt to simplify the given DeinitableFunctionOf constraint.
+  SolutionKind
+  simplifyDeinitableFunctionOfConstraint(Type type1, Type type2,
+                                         TypeMatchOptions flags,
+                                         ConstraintLocatorBuilder locator);
+
   /// Attempt to simplify the given OpenedExistentialOf constraint.
   SolutionKind simplifyOpenedExistentialOfConstraint(
                                          Type type1, Type type2,
@@ -3622,8 +3640,8 @@ private:
   /// Simplify a syntactic element constraint by generating required
   /// constraints to represent the given element in constraint system.
   SolutionKind simplifySyntacticElementConstraint(
-      ASTNode element, ContextualTypeInfo context, bool isDiscarded,
-      TypeMatchOptions flags, ConstraintLocatorBuilder locator);
+      ASTNode element, ContextualTypeInfo context, TypeMatchOptions flags,
+      ConstraintLocatorBuilder locator);
 
   /// Simplify a shape constraint by binding the left-hand side to the
   /// reduced shape of the right-hand side.
@@ -4077,6 +4095,10 @@ public:
   /// imported from C/ObjectiveC.
   bool isArgumentOfImportedDecl(ConstraintLocatorBuilder locator);
 
+  /// Determine whether the given locator represents an argument to a
+  /// subscript.
+  bool isArgumentOfSubscript(ConstraintLocatorBuilder locator);
+
   /// Visit each subexpression that will be part of the constraint system
   /// of the given expression, including those in closure bodies that will be
   /// part of the constraint system.
@@ -4388,6 +4410,15 @@ ValueDecl *getOverloadChoiceDecl(Constraint *choice);
 /// This function requires the type to be fully resolved.
 bool isSendableCapture(Type type);
 
+/// Determine the execution semantics of an unapplied reference to a consuming
+/// method on the given base type. Such a reference owns its base, so it can't
+/// be copied if the base is non-Copyable, and has to be called if the base is
+/// also non-Deinitable.
+///
+/// This function requires the type to be fully resolved.
+std::optional<ExecutionSemantics>
+getUnappliedConsumingMethodExecutionSemantics(Type baseType);
+
 /// Find any references to external type variables used in the body of a
 /// conjunction element (e.g closures, taps, if/switch expressions).
 ///
@@ -4405,7 +4436,7 @@ class TypeVarRefCollector : public ASTWalker {
   DeclContext *DC;
   ConstraintLocator *Locator;
 
-  llvm::SmallSetVector<TypeVariableType *, 4> TypeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> TypeVars;
   unsigned DCDepth = 0;
 
 public:
@@ -4477,8 +4508,6 @@ Type isPlaceholderVar(PatternBindingDecl *PB);
 
 /// Dump an anchor node for a constraint locator or contextual type.
 void dumpAnchor(ASTNode anchor, SourceManager *SM, raw_ostream &out);
-
-bool isPackExpansionType(Type type);
 
 /// Check whether the type is a tuple consisting of a single unlabeled element
 /// of \c PackExpansionType or a type variable that represents a pack expansion

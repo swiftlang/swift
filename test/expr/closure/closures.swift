@@ -120,7 +120,7 @@ assert(f0(1) == 1)
 
 // TODO(diagnostics): Bad diagnostic - should be `circular reference`
 var selfRef = { selfRef() }
-// expected-error@-1 {{unable to infer closure type without a type annotation}}
+// expected-error@-1 {{failed to produce diagnostic for expression}}
 
 // TODO: should be an error `circular reference` but it's diagnosed via overlapped requests
 var nestedSelfRef = {
@@ -439,9 +439,9 @@ func rdar19179412() -> (Int) -> Int {
 func takesVoidFunc(_ f: () -> ()) {}
 var i: Int = 1
 
-// expected-warning @+1 {{expression of type 'Int' is unused}}
+// expected-warning @+1 {{variable is unused}}
 takesVoidFunc({i})
-// expected-warning @+1 {{expression of type 'Int' is unused}}
+// expected-warning @+1 {{variable is unused}}
 var f1: () -> () = {i}
 var x = {return $0}(1)
 

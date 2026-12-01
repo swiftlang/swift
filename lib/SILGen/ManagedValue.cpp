@@ -19,7 +19,6 @@
 
 #include "ManagedValue.h"
 #include "SILGenFunction.h"
-#include "swift/Basic/Assertions.h"
 using namespace swift;
 using namespace Lowering;
 
@@ -50,12 +49,13 @@ ManagedValue ManagedValue::forForwardedRValue(SILGenFunction &SGF,
   case OwnershipKind::Unowned:
     return ManagedValue::forUnmanaged(value);
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Emit a copy of this value with independent ownership.
 ManagedValue ManagedValue::copy(SILGenFunction &SGF, SILLocation loc) const {
   auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return *this;
 
   if (getType().isObject()) {
@@ -256,9 +256,12 @@ ManagedValue ManagedValue::formallyMaterialize(SILGenFunction &SGF,
     return ManagedValue::forOwnedAddressRValue(
         temporary, SGF.enterDestroyCleanup(temporary));
   }
-  auto object = SGF.emitFormalEvaluationManagedBeginBorrow(loc, getValue());
-  return SGF.emitFormalEvaluationManagedStoreBorrow(loc, object.getValue(),
-                                                    temporary);
+  // As in materialize(), a value without ownership is stored trivially rather
+  // than borrowed.
+  SILValue object = getValue();
+  if (object->getOwnershipKind() != OwnershipKind::None)
+    object = SGF.emitFormalEvaluationManagedBeginBorrow(loc, object).getValue();
+  return SGF.emitFormalEvaluationManagedStoreBorrow(loc, object, temporary);
 }
 
 void ManagedValue::print(raw_ostream &os) const {

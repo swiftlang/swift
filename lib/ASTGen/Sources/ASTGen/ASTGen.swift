@@ -41,6 +41,11 @@ struct ASTGenVisitor {
 
   let configuredRegions: ConfiguredRegions
 
+  /// Where to record the function bodies and member lists that are built on
+  /// demand rather than as part of generating the declaration, or `nil` if
+  /// everything is built right away; see `DelayedBodies.swift`.
+  let delayedRegions: DelayedRegions?
+
   fileprivate let allocator: SwiftSyntax.BumpPtrAllocator = .init(initialSlabSize: 256)
 
   init(
@@ -48,13 +53,15 @@ struct ASTGenVisitor {
     sourceBuffer: UnsafeBufferPointer<UInt8>,
     declContext: BridgedDeclContext,
     astContext: BridgedASTContext,
-    configuredRegions: ConfiguredRegions
+    configuredRegions: ConfiguredRegions,
+    delayedRegions: DelayedRegions? = nil
   ) {
     self.diagnosticEngine = diagnosticEngine
     self.base = sourceBuffer
     self.declContext = declContext
     self.ctx = astContext
     self.configuredRegions = configuredRegions
+    self.delayedRegions = delayedRegions
   }
 
   func generate(sourceFile node: SourceFileSyntax) -> [BridgedASTNode] {
@@ -554,6 +561,7 @@ public func buildTopLevelASTNodes(
   dc: BridgedDeclContext,
   attachedDecl: BridgedNullableDecl,
   ctx: BridgedASTContext,
+  delayFunctionBodies: CInt,
   outputContext: UnsafeMutableRawPointer,
   callback: @convention(c) (BridgedASTNode, UnsafeMutableRawPointer) -> Void
 ) {
@@ -563,7 +571,8 @@ public func buildTopLevelASTNodes(
     sourceBuffer: sourceFile.pointee.buffer,
     declContext: dc,
     astContext: ctx,
-    configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx)
+    configuredRegions: sourceFile.pointee.configuredRegions(astContext: ctx),
+    delayedRegions: delayFunctionBodies != 0 ? sourceFile.pointee.delayedRegions : nil
   )
 
   switch sourceFile.pointee.syntax.as(SyntaxEnum.self) {
@@ -597,6 +606,11 @@ public func buildTopLevelASTNodes(
     fatalError("invalid syntax for a source file")
   }
 
-  // Diagnose any errors from evaluating #ifs.
-  visitor.diagnoseAll(visitor.configuredRegions.diagnostics)
+  // Diagnose any errors from evaluating #ifs. Those inside a body that is built
+  // on demand are held back until the body is.
+  var configDiagnostics = visitor.configuredRegions.diagnostics
+  if delayFunctionBodies != 0 {
+    sourceFile.pointee.holdBackDelayedDiagnostics(&configDiagnostics)
+  }
+  visitor.diagnoseAll(configDiagnostics)
 }

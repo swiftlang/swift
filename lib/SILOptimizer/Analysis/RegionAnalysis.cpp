@@ -605,6 +605,86 @@ static bool isAsyncLetBeginPartialApply(PartialApplyInst *pai) {
   return *kind == BuiltinValueKind::StartAsyncLetWithLocalBuffer;
 }
 
+// The different kinds of instructions that use a closure value without
+// changing which closure it represents, e.g. as part of converting an
+// escaping closure to a non-escaping one, or adjusting its abstraction
+// level.
+enum class ClosureUseKind {
+  /// Not a closure use instruction that we look through.
+  Unsupported,
+  /// A thunk partial_apply that just forwards its single captured
+  /// argument.
+  Thunk,
+  /// A `convert_function`.
+  FunctionConversion,
+  /// A `convert_escape_to_noescape`.
+  EscapeToNoEscape,
+};
+
+static ClosureUseKind classifyClosureWrapper(SILInstruction *inst) {
+  if (!inst)
+    return ClosureUseKind::Unsupported;
+
+  if (auto *pai = dyn_cast<PartialApplyInst>(inst)) {
+    auto *calleeFn = pai->getCalleeFunction();
+    if (calleeFn && calleeFn->isThunk())
+      return ClosureUseKind::Thunk;
+    return ClosureUseKind::Unsupported;
+  }
+
+  if (isa<ConvertFunctionInst>(inst))
+    return ClosureUseKind::FunctionConversion;
+
+  if (isa<ConvertEscapeToNoEscapeInst>(inst))
+    return ClosureUseKind::EscapeToNoEscape;
+
+  return ClosureUseKind::Unsupported;
+}
+
+// Determine whether this partial application is only used as a non-escaping
+// value i.e. a closure that is passed to a non-escaping parameter.
+static bool isNoEscapePartialApply(PartialApplyInst *pai) {
+  SILValue value = pai;
+  while (auto *use = value->getSingleUse()) {
+    auto *user = use->getUser();
+    switch (classifyClosureWrapper(user)) {
+    case ClosureUseKind::Thunk:
+    case ClosureUseKind::FunctionConversion:
+      value = cast<SingleValueInstruction>(user);
+      continue;
+    case ClosureUseKind::EscapeToNoEscape:
+      return true;
+    case ClosureUseKind::Unsupported:
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/// Given a value that could be a closure, attempt to walk up through its
+/// uses and get a `partial_apply` that forms it.
+static PartialApplyInst *getUnderlyingPartialApply(SILValue closure) {
+  auto tryLookthroughClosureUse = [](SILValue value) {
+    auto *inst = value->getDefiningInstruction();
+    switch (classifyClosureWrapper(inst)) {
+    case ClosureUseKind::Thunk:
+      return cast<PartialApplyInst>(inst)->getArgument(0);
+    case ClosureUseKind::FunctionConversion:
+    case ClosureUseKind::EscapeToNoEscape:
+      return cast<SingleValueInstruction>(inst)->getOperand(0);
+    case ClosureUseKind::Unsupported:
+      return SILValue();
+    }
+    llvm_unreachable("covered switch");
+  };
+
+  while (SILValue unwrapped = tryLookthroughClosureUse(closure))
+    closure = unwrapped;
+
+  return dyn_cast<PartialApplyInst>(closure);
+}
+
 /// Returns true if this is a function argument that is able to be sent in the
 /// body of our function.
 ///
@@ -616,12 +696,17 @@ static bool canFunctionArgumentBeSent(SILFunctionArgument *arg) {
 
   // If we have a closure capture...
   if (arg->isClosureCapture()) {
-    // And that closure capture is from an async let, treat it as sending. This
-    // is because we allow for disconnected values to be sent into async let
-    // closures.
-    if (auto declRef = arg->getFunction()->getDeclRef();
-        declRef && declRef.isAsyncLetClosure) {
-      return true;
+    if (auto declRef = arg->getFunction()->getDeclRef()) {
+      // And that closure capture is from an async let, treat it as sending.
+      // This is because we allow for disconnected values to be sent into async
+      // let closures.
+      if (declRef.isAsyncLetClosure)
+        return true;
+
+      // The captures of non-escaping at-most-once closures that are inferred
+      // to be `sending` can be sent.
+      if (SILIsolationInfo::isInferredSendingClosureCapture(arg))
+        return true;
     }
   }
 
@@ -2270,6 +2355,50 @@ class PartitionOpTranslator {
     partialApplyReachabilityDataflow.propagateReachability();
   }
 
+  /// The argument is a non-escaping at-most-once value,
+  /// if it's a closure, attempt to undo send of it's implicitly
+  /// sending captures if the values weren't actually sent in the
+  /// body of the closure.
+  void tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(
+      Operand *calledAtMostOnceSemanticsArgument) {
+    // Dig up partial_apply that represents the closure.
+    auto *pai =
+        getUnderlyingPartialApply(calledAtMostOnceSemanticsArgument->get());
+    if (!pai || !pai->hasCalledAtMostOnceSemantics())
+      return;
+
+    auto *calleeFn = pai->getCalleeFunction();
+    if (!calleeFn)
+      return;
+
+    PostOrderFunctionInfo calleePOFI(calleeFn);
+    RegionAnalysisFunctionInfo calleeInfo(calleeFn, &calleePOFI);
+
+    if (!calleeInfo.isSupportedFunction())
+      return;
+
+    ApplySite callSite(pai);
+    for (auto &op : pai->getArgumentOperands()) {
+      auto trackedValue = tryToTrackValue(op.get());
+      if (!trackedValue)
+        continue;
+
+      unsigned argIndex = callSite.getSubstCalleeArgIndex(op);
+      assert(argIndex < calleeFn->getArguments().size());
+      auto *calleeArg =
+          cast<SILFunctionArgument>(calleeFn->getArgument(argIndex));
+
+      // Skip explicitly `sending` captures, and the captures that were merged
+      // instead of sent.
+      if (!SILIsolationInfo::isInferredSendingClosureCapture(calleeArg))
+        continue;
+
+      if (!calleeInfo.wasValueEverSent(calleeArg))
+        builder.addUndoSend(trackedValue->value,
+                            calledAtMostOnceSemanticsArgument->getUser());
+    }
+  }
+
 public:
   PartitionOpTranslator(SILFunction *function, PostOrderFunctionInfo *pofi,
                         RegionAnalysisValueMap &valueMap,
@@ -2688,10 +2817,52 @@ public:
       builder.addAssignFresh(lookupResult->value);
   }
 
-  void translateSILCalledOncePartialApply(PartialApplyInst *pai) {
+  void translateSILNoEscapeCalledAtMostOncePartialApply(PartialApplyInst *pai) {
+    ApplySite applySite(pai);
+    REGIONBASEDISOLATION_LOG(
+        llvm::dbgs()
+        << "Translating non-escaping at-most-once Partial Apply!\n");
+
+    auto *calleeFn = pai->getCalleeFunction();
+    if (calleeFn && !calleeFn->isDefinition())
+      calleeFn = nullptr;
+
+    SmallVector<Operand *> operandsToMerge;
+    for (auto &op : applySite.getArgumentOperands()) {
+      auto lookupResult = tryToTrackValue(op.get());
+      if (!lookupResult)
+        continue;
+
+      // A capture that the closure lists without `sending` is merged just
+      // like in a regular closure.
+      if (calleeFn) {
+        auto *calleeArg = cast<SILFunctionArgument>(
+            calleeFn->getArgument(applySite.getSubstCalleeArgIndex(op)));
+        if (!calleeArg->isSending() &&
+            !SILIsolationInfo::isInferredSendingClosureCapture(calleeArg)) {
+          operandsToMerge.push_back(&op);
+          continue;
+        }
+      }
+
+      // All of the other non-Sendable captures are sent. This would be undone
+      // after the call if the value is not actually sent in the body.
+      builder.addRequire(*lookupResult);
+      builder.addSend(lookupResult->value, &op);
+    }
+
+    SmallVector<SILValue, 8> directResults;
+    getApplyResults(pai, directResults);
+    translateSILMultiAssign(
+        directResults,
+        ArrayRef<Operand *>(), // No indirect results for a partial_apply.
+        operandsToMerge, RegionMergeReason::NonisolatedClosure);
+  }
+
+  void translateSILCalledAtMostOncePartialApply(PartialApplyInst *pai) {
     ApplySite applySite(pai);
     REGIONBASEDISOLATION_LOG(llvm::dbgs()
-                             << "Translating `@called(once)` Partial Apply!\n");
+                             << "Translating at-most-once Partial Apply!\n");
 
     SmallVector<Operand *> operandsToMerge;
     for (auto &op : applySite.getArgumentOperands()) {
@@ -2792,10 +2963,17 @@ public:
       return translateIsolatedPartialApply(pai, isolationRegionInfo);
     }
 
-    // `@called(once)` closures are allowed to have `sending` captures which
-    // need special handling.
-    if (pai->isCalledOnce()) {
-      return translateSILCalledOncePartialApply(pai);
+    // at-most-once closures are allowed to have `sending` captures
+    // which need special handling.
+    if (pai->hasCalledAtMostOnceSemantics()) {
+      // no-escaping closures treat non-Sendable captures that are inferred to
+      // be `sending` as individually sent and undo if the values were never
+      // actually sent in the body.
+      if (isNoEscapePartialApply(pai)) {
+        return translateSILNoEscapeCalledAtMostOncePartialApply(pai);
+      }
+
+      return translateSILCalledAtMostOncePartialApply(pai);
     }
 
     SmallVector<SILValue, 8> directResults;
@@ -2841,6 +3019,9 @@ public:
     // For non-self parameters, gather all of the sending parameters and
     // gather our non-sending parameters.
     SmallVector<Operand *, 8> nonSendingParameters;
+    // Non-escaping at-most-once closures require a post-call undo
+    // of their un-sent captures.
+    SmallVector<Operand *, 2> nonescapingCalledAtMostOnceArguments;
     SmallVector<Operand *, 8> sendingIndirectResults;
 
     // NOTE: We want to process indirect parameters as if they are
@@ -2860,6 +3041,16 @@ public:
       // If our parameter is not sending, just add it to the non-sending
       // parameters array and continue.
       if (!fas.isSending(op)) {
+        auto argumentType = op.get()->getType();
+
+        // Non-escaping at-most-once closures require special
+        // handling to undo send of non-Sendable captures that
+        // weren't sent in the body.
+        if (argumentType.hasCalledAtMostOnceSemantics() &&
+            argumentType.containsNoEscapeFunction()) {
+          nonescapingCalledAtMostOnceArguments.push_back(&op);
+        }
+
         nonSendingParameters.push_back(&op);
         continue;
       }
@@ -2886,6 +3077,12 @@ public:
         if (auto lookupResult = tryToTrackValue(op.get())) {
           builder.addUndoSend(lookupResult->value, op.getUser());
         }
+      }
+
+      // Attempt to undo send of captures that weren't sent in the body of
+      // a non-escaping at-most-once closure.
+      for (Operand *op : nonescapingCalledAtMostOnceArguments) {
+        tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(op);
       }
     };
 
@@ -2927,6 +3124,14 @@ public:
     // Handles normal builtins and async let start.
     if (auto *bi = dyn_cast<BuiltinInst>(inst)) {
       return translateSILBuiltin(bi);
+    }
+
+    if (auto *eai = dyn_cast<EndApplyInst>(inst)) {
+      // FIXME: This might not be not entirely correct.
+      auto *bai = eai->getBeginApply();
+      return translateSILMultiAssign(
+          eai->getResults(), ArrayRef<Operand *>(),
+          makeOperandRefRange(bai->getAllOperands()), {});
     }
 
     auto fas = FullApplySite::isa(inst);
@@ -3532,6 +3737,7 @@ public:
     return visit##ID(cast<ID>(inst));
 #include "swift/SIL/SILNodes.def"
       }
+      llvm_unreachable("covered switch");
     };
 
     auto kind = computeOpKind();
@@ -3798,6 +4004,7 @@ CONSTANT_TRANSLATION(LoadWeakInst, AssignDirect)
 CONSTANT_TRANSLATION(StrongCopyUnownedValueInst, AssignDirect)
 CONSTANT_TRANSLATION(ClassMethodInst, AssignDirect)
 CONSTANT_TRANSLATION(ObjCMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(COMMethodInst, AssignDirect)
 CONSTANT_TRANSLATION(SuperMethodInst, AssignDirect)
 CONSTANT_TRANSLATION(ObjCSuperMethodInst, AssignDirect)
 CONSTANT_TRANSLATION(LoadUnownedInst, AssignDirect)
@@ -3815,6 +4022,7 @@ CONSTANT_TRANSLATION(IndexAddrInst, AssignDirect)
 CONSTANT_TRANSLATION(InitBlockStorageHeaderInst, AssignDirect)
 CONSTANT_TRANSLATION(OpenExistentialBoxInst, AssignDirect)
 CONSTANT_TRANSLATION(OpenExistentialRefInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenCOMExistentialInst, AssignDirect)
 CONSTANT_TRANSLATION(TailAddrInst, AssignDirect)
 CONSTANT_TRANSLATION(ThickToObjCMetatypeInst, AssignDirect)
 CONSTANT_TRANSLATION(ThinToThickFunctionInst, AssignDirect)
@@ -3903,6 +4111,13 @@ CONSTANT_TRANSLATION(DereferenceBorrowAddrInst, LookThrough)
 // the src value and tgt addr
 CONSTANT_TRANSLATION(CopyAddrInst, Store)
 CONSTANT_TRANSLATION(ExplicitCopyAddrInst, Store)
+// `assign` is ordinarily lowered away by DI before this pass but
+// non-escaping at-most-once and `async let` bodies require analysis
+// as part of the use (calls for at-most-once and `await` for
+// `async let`) to determine whether sends of captures have to be undone
+// and that can happen before DI run on the closure and so `assign` has
+// to be treated as a `store`.
+CONSTANT_TRANSLATION(AssignInst, Store)
 CONSTANT_TRANSLATION(StoreInst, Store)
 CONSTANT_TRANSLATION(StoreWeakInst, Store)
 CONSTANT_TRANSLATION(MarkUnresolvedMoveAddrInst, Store)
@@ -3934,11 +4149,11 @@ CONSTANT_TRANSLATION(EndAccessInst, Ignored)
 CONSTANT_TRANSLATION(EndBorrowInst, Ignored)
 CONSTANT_TRANSLATION(EndLifetimeInst, Ignored)
 CONSTANT_TRANSLATION(ExtendLifetimeInst, Ignored)
+CONSTANT_TRANSLATION(DiagnoseInst, Ignored)
 CONSTANT_TRANSLATION(EndUnpairedAccessInst, Ignored)
 CONSTANT_TRANSLATION(HopToExecutorInst, Ignored)
 CONSTANT_TRANSLATION(InjectEnumAddrInst, Ignored)
 CONSTANT_TRANSLATION(DestroyNotEscapedClosureInst, Ignored)
-CONSTANT_TRANSLATION(EndApplyInst, Ignored)
 CONSTANT_TRANSLATION(AbortApplyInst, Ignored)
 CONSTANT_TRANSLATION(DebugStepInst, Ignored)
 CONSTANT_TRANSLATION(IncrementProfilerCounterInst, Ignored)
@@ -4060,6 +4275,7 @@ CONSTANT_TRANSLATION(ApplyInst, Apply)
 CONSTANT_TRANSLATION(BeginApplyInst, Apply)
 CONSTANT_TRANSLATION(BuiltinInst, Apply)
 CONSTANT_TRANSLATION(TryApplyInst, Apply)
+CONSTANT_TRANSLATION(EndApplyInst, Apply)
 
 //===---
 // Asserting
@@ -4082,10 +4298,14 @@ CONSTANT_TRANSLATION(UnownedRetainInst, Asserting)
 CONSTANT_TRANSLATION(AllocPackMetadataInst, Asserting)
 CONSTANT_TRANSLATION(DeallocPackMetadataInst, Asserting)
 
-// All of these instructions should be removed by DI which runs before us in the
-// pass pipeline.
-CONSTANT_TRANSLATION(AssignInst, Asserting)
+// This should be removed by DI which runs before us in the pass pipeline.
 CONSTANT_TRANSLATION(AssignOrInitInst, Asserting)
+
+// This should be removed by AddressLowering which runs before us in the pass
+// pipeline.
+// TODO: replace this entry with real semantics when moving AddressLowering
+// later.
+CONSTANT_TRANSLATION(ValueToAddressInst, Asserting)
 
 // We should never hit this since it can only appear as a final instruction in a
 // global variable static initializer list.
@@ -4213,10 +4433,29 @@ PartitionOpTranslator::visitProjection(SingleValueInstruction *proj) {
 EMIT_PROJECTION(StructElementAddrInst)
 EMIT_PROJECTION(TupleElementAddrInst)
 EMIT_PROJECTION(UncheckedTakeEnumDataAddrInst)
-EMIT_PROJECTION(UncheckedBorrowEnumDataAddrInst)
 EMIT_PROJECTION(UncheckedInPlaceEnumDataAddrInst)
 
 #undef EMIT_PROJECTION
+
+TranslationSemantics
+PartitionOpTranslator::visitUncheckedBorrowEnumDataAddrInst(
+    UncheckedBorrowEnumDataAddrInst *proj) {
+  // The scratch operand is reachable only through the result.
+  // That's why we only check the enum operand.
+  SILValue enumAddr = proj->getEnum();
+
+  // If the payload is Sendable but the enum is not, require the enum.
+  if (SILIsolationInfo::isNonSendable(enumAddr) &&
+      !SILIsolationInfo::isNonSendable(proj)) {
+    translateSILRequire(proj);
+    return TranslationSemantics::Special;
+  }
+
+  // Otherwise, look through to the enum. If the enum is Sendable, the payload
+  // gets a fresh region.
+  translateSILLookThrough(SILValue(proj), enumAddr);
+  return TranslationSemantics::Special;
+}
 
 //===---
 // Custom Handling
@@ -4340,8 +4579,8 @@ TranslationSemantics PartitionOpTranslator::visitLoadInst(LoadInst *li) {
 /// require the base.
 TranslationSemantics
 PartitionOpTranslator::visitLoadBorrowInst(LoadBorrowInst *lbi) {
-  if (SILIsolationInfo::isSendable(lbi->getOperand())) {
-    translateSILRequire(lbi->getOperand());
+  if (SILIsolationInfo::isSendable(lbi->getAddress())) {
+    translateSILRequire(lbi->getAddress());
   }
 
   return TranslationSemantics::Special;
@@ -4645,6 +4884,13 @@ TranslationSemantics PartitionOpTranslator::visitCheckedCastAddrBranchInst(
     CheckedCastAddrBranchInst *ccabi) {
   assert(ccabi->getSuccessBB()->getNumArguments() <= 1);
 
+  // A test_only cast has no destination operand.
+  // Only the source takes part, exactly as for checked_cast_br below.
+  if (!ccabi->hasDest()) {
+    translateSILRequire(ccabi->getSrc());
+    return TranslationSemantics::Special;
+  }
+
   // checked_cast_addr_br does not have any arguments in its resulting
   // block. We should just use a multi-assign on its operands.
   //
@@ -4854,6 +5100,98 @@ bool RegionAnalysisFunctionInfo::isClosureCaptured(SILValue value,
                                                    Operand *op) {
   assert(supportedFunction && "Unsupported Function?!");
   return translator->isClosureCaptured(value, op->getUser());
+}
+
+namespace {
+
+/// A minimal evaluator used only to answer whole-function summary queries
+/// like RegionAnalysisFunctionInfo::wasValueEverSent. It mirrors the real
+/// isolation/closure-capture callbacks used by SendNonSendable's
+/// DiagnosticEvaluator (so "sent" here matches what diagnostics would
+/// report, including elision), but never emits errors.
+struct SendQueryEvaluator final
+    : PartitionOpEvaluatorBaseImpl<SendQueryEvaluator> {
+  RegionAnalysisFunctionInfo *info;
+
+  SendQueryEvaluator(Partition &workingPartition,
+                     RegionAnalysisFunctionInfo *info,
+                     SendingOperandToStateMap &operandToStateMap)
+      : PartitionOpEvaluatorBaseImpl(
+            workingPartition, info->getOperandSetFactory(), operandToStateMap),
+        info(info) {}
+
+  void handleError(PartitionOpError &&error) const {}
+
+  bool isActorDerived(Element element) const {
+    return info->getValueMap().getIsolationRegion(element).isActorIsolated();
+  }
+
+  bool isTaskIsolatedDerived(Element element) const {
+    return info->getValueMap().getIsolationRegion(element).isTaskIsolated();
+  }
+
+  SILIsolationInfo getIsolationRegionInfo(Element element) const {
+    return info->getValueMap().getIsolationRegion(element);
+  }
+
+  std::optional<Element> getElement(SILValue value) const {
+    auto trackableValue = info->getValueMap().getTrackableValue(value);
+    if (trackableValue.value.isSendable())
+      return {};
+    return trackableValue.value.getID();
+  }
+
+  SILValue getRepresentative(SILValue value) const {
+    return info->getValueMap()
+        .getTrackableValue(value)
+        .value.getRepresentative()
+        .maybeGetValue();
+  }
+
+  RepresentativeValue getRepresentativeValue(Element element) const {
+    return info->getValueMap().getRepresentativeValue(element);
+  }
+
+  bool isClosureCaptured(Element element, Operand *op) const {
+    auto value = info->getValueMap().maybeGetRepresentative(element);
+    if (!value)
+      return false;
+    return info->isClosureCaptured(value, op);
+  }
+};
+
+} // end anonymous namespace
+
+bool RegionAnalysisFunctionInfo::wasValueEverSent(SILValue value) {
+  assert(supportedFunction && "Unsupported Function?!");
+
+  // First, check if the answer is already known for this value.
+  if (auto iter = sentValuesCache.find(value); iter != sentValuesCache.end())
+    return iter->second;
+
+  auto trackableValue = getValueMap().getTrackableValue(value);
+  if (trackableValue.value.isSendable())
+    return false;
+
+  Element elt = trackableValue.value.getID();
+
+  for (const auto &[block, blockState] : getRange()) {
+    if (!blockState.getLiveness())
+      continue;
+
+    Partition workingPartition = blockState.getEntryPartition();
+    SendQueryEvaluator eval(workingPartition, this,
+                            getSendingOperandToStateMap());
+
+    for (auto &partitionOp : blockState.getPartitionOps()) {
+      eval.apply(partitionOp);
+      if (workingPartition.isSent(elt)) {
+        return sentValuesCache[value] = true;
+      }
+    }
+  }
+
+  return sentValuesCache[value] = false;
 }
 
 void RegionAnalysisFunctionInfo::runDataflow() {

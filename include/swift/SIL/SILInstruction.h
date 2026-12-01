@@ -41,6 +41,7 @@
 #include "swift/SIL/SILFunctionConventions.h"
 #include "swift/SIL/SILLocation.h"
 #include "swift/SIL/SILSuccessor.h"
+#include "swift/SIL/SILTypeProperties.h"
 #include "swift/SIL/SILValue.h"
 #include "swift/SIL/ValueUtils.h"
 #include "swift/Strings.h"
@@ -447,8 +448,11 @@ class SILInstruction : public llvm::ilist_node<SILInstruction> {
   bool hasIdenticalState(const SILInstruction *RHS) const;
 
   /// Update this instruction's SILDebugScope. This function should
-  /// never be called directly. Use SILBuilder, SILBuilderWithScope or
+  /// **never** be called directly. Use SILBuilder, SILBuilderWithScope or
   /// SILClonerWithScope instead.
+  /// This private function may only be called by SILBasicBlock when an
+  /// instruction is moved to a new function, using the ScopeCloner, and
+  /// updating the variable scope with the same cloner.
   void setDebugScope(const SILDebugScope *DS);
 
   /// Total number of created and deleted SILInstructions.
@@ -487,6 +491,15 @@ protected:
 
   ~SILInstruction() {
     NumDeletedInstructions++;
+  }
+
+  /// Private function to initialize the debug location.
+  /// Called from the constructors and `setDebugLocation`.
+  void setDebugLocationUnchecked(SILDebugLocation debugLoc) {
+    debugScope = debugLoc.getScope();
+    SILLocation loc = debugLoc.getLocation();
+    asSILNode()->locationKindAndFlags = loc.kindAndFlags.packedKindAndFlags;
+    locationStorage = loc.storage;
   }
 
 public:
@@ -533,14 +546,17 @@ public:
     return SILDebugLocation(getLoc(), debugScope);
   }
 
+  bool canSetDebugLocation() const;
+
   /// Sets the debug location.
   /// Note: Usually it should not be needed to use this function as the location
   /// is already set in when creating an instruction.
+  /// Calling this function on a variable-carrying instruction will assert,
+  /// as changing the scope of a variable is not allowed.
   void setDebugLocation(SILDebugLocation debugLoc) {
-    debugScope = debugLoc.getScope();
-    SILLocation loc = debugLoc.getLocation();
-    asSILNode()->locationKindAndFlags = loc.kindAndFlags.packedKindAndFlags;
-    locationStorage = loc.storage;
+    ASSERT(canSetDebugLocation() &&
+           "Cannot change scope of variable-carrying instruction");
+    setDebugLocationUnchecked(debugLoc);
   }
 
   /// Return the previous instruction, or nullptr if this is the first
@@ -1006,7 +1022,7 @@ class NonSingleValueInstruction : public SILInstruction, public SILNode {
 public:
   NonSingleValueInstruction(SILInstructionKind kind, SILDebugLocation loc)
       : SILInstruction(), SILNode((SILNodeKind)kind) {
-    setDebugLocation(loc);
+    setDebugLocationUnchecked(loc);
   }
 
   using SILInstruction::operator new;
@@ -1222,7 +1238,7 @@ public:
   SingleValueInstruction(SILInstructionKind kind, SILDebugLocation loc,
                          SILType type)
         : SILInstruction(), ValueBase(ValueKind(kind), type) {
-    setDebugLocation(loc);
+    setDebugLocationUnchecked(loc);
   }
 
   using SILInstruction::operator new;
@@ -1388,9 +1404,10 @@ protected:
   OwnershipForwardingSingleValueInstruction(SILInstructionKind kind,
                                             SILDebugLocation debugLoc,
                                             SILType ty,
-                                            ValueOwnershipKind ownershipKind)
+                                            ValueOwnershipKind ownershipKind,
+                                            bool preservesOwnership = true)
       : SingleValueInstruction(kind, debugLoc, ty),
-        ForwardingInstruction(kind, ownershipKind) {
+        ForwardingInstruction(kind, ownershipKind, preservesOwnership) {
     assert(classof(kind) && "classof missing new subclass?!");
   }
 
@@ -1807,20 +1824,6 @@ public:
     return sharedUInt32().InstructionBaseWithTrailingOperands.numOperands;
   }
 
-protected:
-  /// Removes the last operand, shrinking the tail allocated operand list.
-  /// The other, previous, operands, remain fully valid.
-  /// If there are any OtherTrailingTypes, they need to be moved separately by
-  /// the callee.
-  void eraseLastOperandInPlace() {
-    auto operands = getAllOperands();
-    ASSERT(!operands.empty() && "no operand to erase");
-
-    operands.back().~Operand();
-    sharedUInt32().InstructionBaseWithTrailingOperands.numOperands =
-        operands.size() - 1;
-  }
-
 public:
   ArrayRef<Operand> getAllOperands() const {
     return this->template getTrailingObjectsNonStrict<Operand>(
@@ -1965,6 +1968,9 @@ public:
   TailAllocatedDebugVariable(int_type RawValue) { Bits.RawValue = RawValue; }
   int_type getRawValue() const { return Bits.RawValue; }
 
+  /// Drop the debug variable. The tail-allocated storage stays in place.
+  void invalidate() { Bits.Data.HasValue = false; }
+
   unsigned getArgNo() const { return Bits.Data.ArgNo; }
   void setArgNo(unsigned N) { Bits.Data.ArgNo = N; }
   /// Returns the name of the source variable, if it is stored in the
@@ -2066,11 +2072,6 @@ enum HasDynamicLifetime_t : bool {
   HasDynamicLifetime = true,
 };
 
-enum IsLexical_t : bool {
-  IsNotLexical = false,
-  IsLexical = true,
-};
-
 enum HasPointerEscape_t : bool {
   DoesNotHavePointerEscape = false,
   HasPointerEscape = true,
@@ -2088,7 +2089,7 @@ class AllocStackInst final
     : public InstructionBase<SILInstructionKind::AllocStackInst,
                              AllocationInst>,
       private SILDebugVariableSupplement,
-      private llvm::TrailingObjects<AllocStackInst, SILType, SILLocation,
+      private llvm::TrailingObjects<AllocStackInst, SILLocation,
                                     const SILDebugScope *, Operand, char> {
   friend TrailingObjects;
   friend SILBuilder;
@@ -2211,22 +2212,14 @@ public:
   /// \param complete If true, always retrieve the complete variable with
   /// location, scope, and element type. If false, only return the
   /// values if they are stored (if they are different from the instruction's
-  /// location, scope, and type). This should only be set to false in
+  /// location and scope). This should only be set to false in
   /// SILPrinter. Incomplete var info is unpredictable, as it will sometimes
   /// have location and scope and sometimes not.
   std::optional<SILDebugVariable> getVarInfo(bool complete = true) const {
-    // If we used to have debug info attached but our debug info is now
-    // invalidated, just bail.
-    if (sharedUInt8().AllocStackInst.hasInvalidatedVarInfo) {
-      return std::nullopt;
-    }
-
     std::optional<SILType> AuxVarType;
     std::optional<SILLocation> VarDeclLoc;
     const SILDebugScope *VarDeclScope = nullptr;
-    if (HasAuxDebugVariableType)
-      AuxVarType = *getTrailingObjects<SILType>();
-    else if (complete)
+    if (complete)
       AuxVarType = getElementType();
 
     if (hasAuxDebugLocation())
@@ -2251,30 +2244,11 @@ public:
                        VarDeclLoc, VarDeclScope, VarDIExpr);
   }
 
-  /// True if this AllocStack has var info that a pass purposely invalidated.
-  ///
-  /// NOTE:
-  ///
-  /// 1. We don't print this state. It is just a way to invalidate the debug
-  /// info. When we parse back in whatever we printed, we will parse it without
-  /// debug var info since none will be printed.
-  ///
-  /// 2. Since we do not serialize debug info today, we do not need to serialize
-  /// this state.
-  ///
-  /// TODO: If we begin serializing debug info, we will need to begin
-  /// serializing this!
-  bool isVarInfoInvalidated() const {
-    return sharedUInt8().AllocStackInst.hasInvalidatedVarInfo;
-  }
-
   /// Invalidate the debug info in an alloc_stack. This is useful in cases where
   /// we one is merging alloc_stack and wants to split the debug info on an
   /// alloc_stack into a separate debug_value instruction from the merged
   /// alloc_stack.
-  void invalidateVarInfo() {
-    sharedUInt8().AllocStackInst.hasInvalidatedVarInfo = true;
-  }
+  void invalidateVarInfo() { VarInfo.invalidate(); }
 
   bool isLet() const {
     if (auto varInfo = getVarInfo())
@@ -2661,6 +2635,9 @@ public:
     return VarInfo.get(getDecl(), getTrailingObjects<char>(), {}, {}, nullptr);
   };
 
+  /// Drop the debug variable from this alloc_box.
+  void invalidateVarInfo() { VarInfo.invalidate(); }
+
   void setUsesMoveableValueDebugInfo() {
     sharedUInt8().AllocBoxInst.usesMoveableValueDebugInfo =
         (bool)UsesMoveableValueDebugInfo;
@@ -2736,6 +2713,13 @@ public:
   const SILFunction *getParent() const { return Parent; }
   SubstitutionMap getSubstitutions() const { return Subs; }
 };
+
+/// Checks if \p Subs2 is an expanded version of \p Subs1, i.e. if at least one
+/// replacement type in \p Subs2 (partially) contains the corresponding
+/// replacement type of \p Subs1. Both substitution maps must have the same
+/// generic signature.
+/// This is used to detect infinitely growing specialization loops.
+bool growingSubstitutions(SubstitutionMap Subs1, SubstitutionMap Subs2);
 
 class PartialApplyInst;
 
@@ -3031,7 +3015,7 @@ public:
 
   /// True if this application has generic substitutions.
   bool hasSubstitutions() const {
-    return Substitutions.hasAnySubstitutableParams();
+    return Substitutions.isEffectivelyGeneric();
   }
 
   /// The substitutions used to bind the generic arguments of this function.
@@ -3404,8 +3388,74 @@ public:
     return getSubstCalleeConv().hasGuaranteedAddressResult();
   }
 
+  /// If the non-trivial @guaranteed result borrows a @guaranteed self value,
+  /// like a begin_borrow, return the self operand. Otherwise return nullptr.
+  Operand *getSelfObjectOfGuaranteedBorrowAccessorResult() {
+    if (!hasGuaranteedResult() || !hasSelfArgument() ||
+        getType().isTrivial(*getFunction())) {
+      return nullptr;
+    }
+    Operand &selfOperand = getSelfArgumentOperand();
+    if (selfOperand.get()->getType().isAddress()) {
+      return nullptr;
+    }
+    return &selfOperand;
+  }
+
+  /// If the result borrows an @in_guaranteed self memory location, return the
+  /// self operand, whose address must not be modified over the scope of the
+  /// result. Returns nullptr if self is @guaranteed, there is no self, or the
+  /// result is trivial.
+  Operand *getSelfAddressOfGuaranteedBorrowAccessorResult() {
+    if (!hasGuaranteedResult() || !hasSelfArgument() ||
+        getType().isTrivial(*getFunction())) {
+      return nullptr;
+    }
+    Operand &selfOperand = getSelfArgumentOperand();
+    if (!selfOperand.get()->getType().isAddress()) {
+      return nullptr;
+    }
+    return &selfOperand;
+  }
+
   bool hasAddressResult() const {
     return getSubstCalleeConv().hasAddressResult();
+  }
+
+  /// If this is a borrow or mutate accessor with an address result and an
+  /// address-typed self, return the self operand. Otherwise return nullptr.
+  Operand *getSelfAddressOfAddressBorrowMutateAccessorResult() {
+    if (!hasAddressResult() || !hasSelfArgument()) {
+      return nullptr;
+    }
+    Operand &selfOperand = getSelfArgumentOperand();
+    if (!selfOperand.get()->getType().isAddress()) {
+      return nullptr;
+    }
+    return &selfOperand;
+  }
+
+  /// If this is a borrow or mutate accessor with an address result and an
+  /// object-typed self, return the self operand.
+  Operand *getSelfObjectOfAddressBorrowMutateAccessorResult() {
+    if (!hasAddressResult() || !hasSelfArgument()) {
+      return nullptr;
+    }
+    Operand &selfOperand = getSelfArgumentOperand();
+    if (!selfOperand.get()->getType().isObject()) {
+      return nullptr;
+    }
+    return &selfOperand;
+  }
+
+  /// If the result of a borrow or mutate accessor depends on an object-typed
+  /// self, return the self operand: a non-trivial @guaranteed result borrows
+  /// self, and an address result is an interior pointer of self.
+  Operand *getSelfObjectOfBorrowMutateAccessorResult() {
+    if (auto *selfOperand = getSelfObjectOfGuaranteedBorrowAccessorResult()) {
+      return selfOperand;
+    }
+    return getSelfObjectOfAddressBorrowMutateAccessorResult();
   }
 
   bool hasInoutResult() const { return getSubstCalleeConv().hasInoutResult(); }
@@ -3442,7 +3492,7 @@ private:
          SILFunctionTypeIsolation ResultIsolation, SILFunction &F,
          const GenericSpecializationInformation *SpecializationInfo,
          OnStackKind onStack, StackAllocationIsNested_t isNested,
-         bool isCalledOnce,
+         std::optional<ExecutionSemantics> executionSemantics,
          std::optional<ArrayRef<SILLocation>> ArgLocs = std::nullopt);
 
 public:
@@ -3460,10 +3510,34 @@ public:
     return getFunctionType()->getIsolation();
   }
 
-  bool isCalledOnce() const {
-    return getFunctionType()->isCalledOnce();
+  std::optional<ExecutionSemantics> getExecutionSemantics() const {
+    return getFunctionType()->getExecutionSemantics();
   }
-  
+
+  /// Returns true if the resulting closure can be called at most once. See
+  /// `SILFunctionType::hasCalledAtMostOnceSemantics()`.
+  bool hasCalledAtMostOnceSemantics() const {
+    return getFunctionType()->hasCalledAtMostOnceSemantics();
+  }
+
+  /// Returns true if the resulting closure can't be copied. See
+  /// `SILFunctionType::isNoncopyable()`.
+  bool isNoncopyable() const { return getFunctionType()->isNoncopyable(); }
+
+  /// Returns true if this closure's on-stack context borrows the value
+  /// argument \p argOp instead of owning it.
+  ///
+  /// An on-stack context borrows each value argument, except that the context
+  /// of a noncopyable closure owns the values that the closure consumes.
+  /// Always false for an escaping closure, whose context owns its value
+  /// arguments, and for an address argument, whose ownership follows from its
+  /// convention.
+  bool contextBorrowsArgument(const Operand &argOp) const;
+
+  /// Returns true if calling the resulting closure consumes it. See
+  /// `SILFunctionType::isCallConsuming()`.
+  bool isCallConsuming() const { return getFunctionType()->isCallConsuming(); }
+
   OnStackKind isOnStack() const {
     return getFunctionType()->isNoEscape() ? OnStack : NotOnStack;
   }
@@ -3501,6 +3575,8 @@ class BeginApplyInst final
           // These must be earlier trailing objects because their
           // count fields are initialized by an earlier base class.
           InitialTrailingObjects<Operand, SILLocation>> {
+  bool IsUnresolved;
+
   friend SILBuilder;
 
   template <class, class...>
@@ -3519,7 +3595,8 @@ class BeginApplyInst final
                  std::optional<ArrayRef<SILLocation>> argLocs,
                  ApplyOptions options,
                  const GenericSpecializationInformation *specializationInfo,
-                 std::optional<ApplyIsolationCrossing> isolationCrossing);
+                 std::optional<ApplyIsolationCrossing> isolationCrossing,
+                 bool isUnresolved);
 
   static BeginApplyInst *
   create(SILDebugLocation debugLoc, SILValue callee,
@@ -3529,7 +3606,8 @@ class BeginApplyInst final
          SILFunction &parentFunction,
          const GenericSpecializationInformation *specializationInfo,
          std::optional<ApplyIsolationCrossing> isolationCrossing,
-         std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt);
+         std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt,
+         bool isUnresolved = false);
 
 public:
   using MultipleValueInstructionTrailingObjects::totalSizeToAlloc;
@@ -3566,6 +3644,13 @@ public:
       SmallVectorImpl<Operand *> &endApplyInsts,
       SmallVectorImpl<Operand *> &abortApplyInsts,
       SmallVectorImpl<Operand *> *endBorrowInsts = nullptr) const;
+      
+  /// True if the `end_apply` and/or `abort_apply` resumptions for this
+  /// instruction are not yet in their final place. This should only be possible
+  /// in raw SILGen output that has not had lifetime resolution run on it yet.
+  bool isUnresolved() const { return IsUnresolved; }
+  
+  void setUnresolved(bool unresolved) { IsUnresolved = unresolved; }
 };
 
 /// AbortApplyInst - Unwind the full application of a yield_once coroutine.
@@ -4438,7 +4523,7 @@ class KeyPathInst final
   }
 
 public:
-  BoundGenericType *getKeyPathType() const;
+  NominalType *getKeyPathType() const;
 
   KeyPathPattern *getPattern() const;
   bool hasPattern() const { return (bool)Pattern; }
@@ -4568,7 +4653,7 @@ public:
   /// True if this builtin application has substitutions, which represent type
   /// parameters to the builtin.
   bool hasSubstitutions() const {
-    return Substitutions.hasAnySubstitutableParams();
+    return Substitutions.isEffectivelyGeneric();
   }
 
   /// Return the type parameters to the builtin.
@@ -5003,17 +5088,39 @@ public:
 /// Represents a load of a borrowed value. Must be paired with an end_borrow
 /// instruction in its use-def list.
 class LoadBorrowInst :
-    public UnaryInstructionBase<SILInstructionKind::LoadBorrowInst,
-                                SingleValueInstruction>
+    public InstructionBase<SILInstructionKind::LoadBorrowInst,
+                           SingleValueInstruction>
 {
   friend class SILBuilder;
+
+  FixedOperandList<2> Operands;
 
   bool Unchecked = false;
 
 public:
-  LoadBorrowInst(SILDebugLocation DebugLoc, SILValue LValue)
-      : UnaryInstructionBase(DebugLoc, LValue,
-                             LValue->getType().getObjectType()) {}
+  LoadBorrowInst(SILDebugLocation DebugLoc, SILValue address, SILValue valueHint)
+      : InstructionBase(DebugLoc, address->getType().getObjectType()),
+        Operands{this, address, valueHint} {}
+
+  SILValue getAddress() const { return getOperand(0); }
+
+  /// Returns the optional value hint.
+  ///
+  /// If present, the loaded value is exactly the value of the value hint.
+  /// This is used if the load_borrow cannot be replaced by the value hint in
+  /// OSSA because it would violate ownership rules, e.g. if the value hint is
+  /// consumed before the load_borrow. The value hint is not an ownership use.
+  ///
+  /// Must only be called if `hasValueHint()` is true.
+  SILValue getValueHint() const { return getOperand(1); }
+
+  /// Returns true if the load_borrow has a value hint.
+  bool hasValueHint() const { return (bool)Operands[1].get(); }
+
+  /// Sets the value hint, which must have the same type as the load_borrow.
+  ///
+  /// `v` must not be null, i.e. this cannot be used to remove a value hint.
+  void setValueHint(SILValue v) { Operands[1].set(v); }
 
   // True if the invariants on `load_borrow` have not been checked and
   // should not be strictly enforced.
@@ -5032,6 +5139,13 @@ public:
 
   /// Return a range over all EndBorrow instructions for this BeginBorrow.
   EndBorrowRange getEndBorrows() const;
+
+  ArrayRef<Operand> getAllOperands() const {
+    return Operands.asArray().drop_back(hasValueHint() ? 0 : 1);
+  }
+  MutableArrayRef<Operand> getAllOperands() {
+    return Operands.asArray().drop_back(hasValueHint() ? 0 : 1);
+  }
 };
 
 inline auto LoadBorrowInst::getEndBorrows() const -> EndBorrowRange {
@@ -5321,14 +5435,15 @@ public:
 class BeginAccessInst
     : public BeginAccessBase<UnaryInstructionBase<SILInstructionKind::BeginAccessInst,
                                   SingleValueInstruction>> {
+  bool IsUnresolved;
   friend class SILBuilder;
 
   BeginAccessInst(SILDebugLocation loc, SILValue lvalue,
                   SILAccessKind accessKind, SILAccessEnforcement enforcement,
-                  bool noNestedConflict, bool fromBuiltin)
+                  bool noNestedConflict, bool fromBuiltin,
+                  bool unresolved)
       : BeginAccessBase(loc, accessKind, enforcement, noNestedConflict,
-        fromBuiltin, lvalue, lvalue->getType()) {
-
+        fromBuiltin, lvalue, lvalue->getType()), IsUnresolved(unresolved) {
     static_assert(unsigned(SILAccessKind::Last) < (1 << 3),
                   "reserve sufficient bits for serialized SIL");
     static_assert(unsigned(SILAccessEnforcement::Last) < (1 << 3),
@@ -5352,6 +5467,13 @@ public:
 
   /// Find all the associated end_access instructions for this begin_access.
   EndAccessRange getEndAccesses() const;
+  
+  /// True if the `end_access` markers for this instruction are not yet in
+  /// their final place. This should only be possible in raw SILGen output
+  /// that has not had lifetime resolution run on it yet.
+  bool isUnresolved() const { return IsUnresolved; }
+  
+  void setUnresolved(bool unresolved) { IsUnresolved = unresolved; }
 };
 
 /// Represents the end of an access scope.
@@ -5792,12 +5914,19 @@ class DebugValueInst final
   using InstructionBaseWithTrailingOperands::numTrailingObjects;
   SIL_DEBUG_VAR_SUPPLEMENT_TRAILING_OBJS_IMPL()
 
-  /// Removes the last operand, shrinking the tail allocated operand list.
-  /// Only the last operand can be removed, to avoid invalidating other
-  /// existing Operand pointers. Pointers to this last operand are invalidated.
-  void eraseLastOperand();
-
 public:
+  /// The maximum number of operands a debug value can have. Every operand has
+  /// to be kept available up to the debug value, so salvaging gives up rather
+  /// than growing the operand list beyond it.
+  static constexpr unsigned MaxOperands = 16;
+
+  /// Replaces this instruction with an equivalent one whose operand list is
+  /// \p operands.
+  /// Returns the new instruction. The reconstruction block must already
+  /// reflect the new operand list.
+  /// This erases this instruction if the change can't be done in place.
+  DebugValueInst *replaceOperands(ArrayRef<SILValue> operands);
+
   /// Returns the single operand, asserting that there is exactly one.
   /// Should only be used in contexts where it is known that there is no
   /// debug reconstruction block.
@@ -5840,6 +5969,13 @@ public:
   /// reconstruction block, returns its return type. Otherwise returns the
   /// SSA operand type.
   SILType getVarType() const;
+
+  /// Returns true if the variable type is the type of the SSA operand, and
+  /// therefore follows a change of the operand's type. Otherwise it's a stored
+  /// type or the return type of a debug reconstruction block.
+  bool varTypeFollowsOperand() const {
+    return !HasAuxDebugVariableType && !getDebugReconstructionBlock();
+  }
 
   /// Return the debug variable information attached to this instruction.
   ///
@@ -5966,16 +6102,15 @@ public:
   /// created and attached to this instruction.
   /// The newly created basic block will be well-formed, returning the SSA
   /// value of this debug_value directly.
-  /// If this debug_value has an undef operand, the reconstruction block
-  /// has no arguments and returns undef directly, and the operand is dropped.
+  /// If this debug_value has an undef operand, the reconstruction block returns
+  /// undef directly, leaving its argument unused.
   SILBasicBlock *getOrCreateDebugReconstructionBlock();
 
   /// Kills the operand from this debug value.
   /// This function must be called by passes whenever the operand of this debug
   /// value is no longer valid and cannot be salvaged.
-  /// Uses inside a debug reconstruction block are replaced with undef. If this
-  /// is the last operand, the operand list is shrunk.
-  /// Any pointers to the killed Operand are invalidated.
+  /// The operand becomes undef, and its uses inside a debug reconstruction
+  /// block are replaced with undef, leaving its argument unused.
   /// If \p operandType is specified, that undef will use that type (in the
   /// appropriate address/object form) instead of the current operand's type.
   void killOperand(unsigned operandIdx, SILType operandType = SILType());
@@ -6280,15 +6415,30 @@ class ConvertFunctionInst final
   friend SILBuilder;
   USE_SHARED_UINT8;
 
+public:
+  /// The kind of a conversion. The values are part of the serialized format.
+  enum class Kind : uint8_t {
+    /// An ordinary conversion between ABI-compatible function types.
+    Ordinary = 0,
+
+    /// The conversion turns a non-escaping closure into an escaping function
+    /// type. See withoutActuallyEscaping().
+    WithoutActuallyEscaping = 1,
+
+    /// The conversion turns an exactly-once function into an at-most-once
+    /// function. See withoutActuallyDeiniting().
+    WithoutActuallyDeiniting = 2,
+  };
+
+private:
   ConvertFunctionInst(SILDebugLocation DebugLoc, SILValue Operand,
                       ArrayRef<SILValue> TypeDependentOperands, SILType Ty,
-                      bool WithoutActuallyEscaping,
+                      Kind ConversionKind,
                       ValueOwnershipKind forwardingOwnershipKind)
       : UnaryInstructionWithTypeDependentOperandsBase(DebugLoc, Operand,
                                                       TypeDependentOperands, Ty,
                                                       forwardingOwnershipKind) {
-    sharedUInt8().ConvertFunctionInst.withoutActuallyEscaping =
-        WithoutActuallyEscaping;
+    sharedUInt8().ConvertFunctionInst.conversionKind = uint8_t(ConversionKind);
     assert((Operand->getType().castTo<SILFunctionType>()->isNoEscape() ==
                 Ty.castTo<SILFunctionType>()->isNoEscape() ||
             Ty.castTo<SILFunctionType>()->getRepresentation() !=
@@ -6296,12 +6446,17 @@ class ConvertFunctionInst final
            "Change of escapeness is not ABI compatible");
   }
 
-  static ConvertFunctionInst *create(
-      SILDebugLocation DebugLoc, SILValue Operand, SILType Ty, SILModule &Mod,
-      SILFunction *F,
-      bool WithoutActuallyEscaping, ValueOwnershipKind forwardingOwnershipKind);
+  static ConvertFunctionInst *
+  create(SILDebugLocation DebugLoc, SILValue Operand, SILType Ty,
+         SILModule &Mod, SILFunction *F, Kind ConversionKind,
+         ValueOwnershipKind forwardingOwnershipKind);
 
 public:
+  /// Returns the kind of this conversion.
+  Kind getConversionKind() const {
+    return Kind(sharedUInt8().ConvertFunctionInst.conversionKind);
+  }
+
   /// Returns `true` if this converts a non-escaping closure into an escaping
   /// function type. `True` must be returned whenever the closure operand has an
   /// unboxed capture (via @inout_aliasable) *and* the resulting function type
@@ -6311,7 +6466,13 @@ public:
   /// not be @noescape. Note that a non-escaping closure may have unboxed
   /// captured even though its SIL function type is "escaping".
   bool withoutActuallyEscaping() const {
-    return sharedUInt8().ConvertFunctionInst.withoutActuallyEscaping;
+    return getConversionKind() == Kind::WithoutActuallyEscaping;
+  }
+
+  /// Returns `true` if this converts an exactly-once function into an
+  /// at-most-once function.
+  bool withoutActuallyDeiniting() const {
+    return getConversionKind() == Kind::WithoutActuallyDeiniting;
   }
 
   /// Returns `true` if the function conversion is between types with the same
@@ -6653,9 +6814,27 @@ class RawPointerToRefInst
     : public UnaryInstructionBase<SILInstructionKind::RawPointerToRefInst,
                                   SingleValueInstruction> {
   friend SILBuilder;
+  USE_SHARED_UINT8;
 
-  RawPointerToRefInst(SILDebugLocation DebugLoc, SILValue Operand, SILType Ty)
-      : UnaryInstructionBase(DebugLoc, Operand, Ty) {}
+  RawPointerToRefInst(SILDebugLocation DebugLoc, SILValue Operand, SILType Ty,
+                      bool isImmortal)
+      : UnaryInstructionBase(DebugLoc, Operand, Ty) {
+    sharedUInt8().RawPointerToRefInst.immortal = isImmortal;
+  }
+
+public:
+  /// True if the resulting object is immortal, i.e. its lifetime is not
+  /// managed by reference counting.
+  ///
+  /// An immortal result does not need to be released, therefore it has
+  /// OwnershipKind::None instead of OwnershipKind::Owned.
+  bool isImmortal() const {
+    return sharedUInt8().RawPointerToRefInst.immortal;
+  }
+
+  void setImmortal(bool isImmortal) {
+    sharedUInt8().RawPointerToRefInst.immortal = isImmortal;
+  }
 };
 
 /// Transparent reference storage to underlying reference type conversion.
@@ -6831,16 +7010,15 @@ class UnconditionalCheckedCastInst final
   friend SILBuilder;
 
   UnconditionalCheckedCastInst(SILDebugLocation DebugLoc,
-                               CheckedCastInstOptions Options,
-                               SILValue Operand,
+                               CheckedCastInstOptions Options, SILValue Operand,
                                ArrayRef<SILValue> TypeDependentOperands,
                                SILType DestLoweredTy, CanType DestFormalTy,
-                               ValueOwnershipKind forwardingOwnershipKind)
+                               ValueOwnershipKind forwardingOwnershipKind,
+                               bool preservesOwnership)
       : UnaryInstructionWithTypeDependentOperandsBase(
             DebugLoc, Operand, TypeDependentOperands, DestLoweredTy,
-            forwardingOwnershipKind),
-        DestFormalTy(DestFormalTy),
-        Options(Options) {}
+            forwardingOwnershipKind, preservesOwnership),
+        DestFormalTy(DestFormalTy), Options(Options) {}
 
   static UnconditionalCheckedCastInst *
   create(SILDebugLocation DebugLoc, CheckedCastInstOptions options,
@@ -6941,7 +7119,7 @@ public:
   }
 
   StructDecl *getStructDecl() const {
-    auto s = getType().getStructOrBoundGenericStruct();
+    auto s = getType().getStructDecl();
     assert(s && "A struct should always have a StructDecl associated with it");
     return s;
   }
@@ -7448,7 +7626,7 @@ public:
   }
 
   EnumDecl *getEnumDecl() const {
-    auto *E = getOperand()->getType().getEnumOrBoundGenericEnum();
+    auto *E = getOperand()->getType().getEnumDecl();
     assert(E && "Operand of unchecked_enum_data must be of enum type");
     return E;
   }
@@ -7570,7 +7748,7 @@ public:
   }
 
   EnumDecl *getEnumDecl() const {
-    auto *E = getEnum()->getType().getEnumOrBoundGenericEnum();
+    auto *E = getEnum()->getType().getEnumDecl();
     assert(E && "Operand of unchecked_take_enum_data_addr must be of enum"
                 " type");
     return E;
@@ -7764,7 +7942,7 @@ public:
     auto enumValue = getEnumOperand();
     SILType enumType = enumValue->getType();
 
-    EnumDecl *decl = enumType.getEnumOrBoundGenericEnum();
+    EnumDecl *decl = enumType.getEnumDecl();
     assert(decl && "switch_enum operand is not an enum");
 
     if (!enumType.isEffectivelyExhaustiveEnumType(this->getFunction())) {
@@ -8043,7 +8221,7 @@ public:
 
   NominalTypeDecl *getParentDecl() const {
     auto s =
-        ParentTy::getOperand(0)->getType().getNominalOrBoundGenericNominal();
+        ParentTy::getOperand(0)->getType().getNominalDecl();
     assert(s);
     return s;
   }
@@ -8100,6 +8278,19 @@ public:
   }
 };
 
+// Derive the address of an addressable object.
+class ValueToAddressInst
+    : public UnaryInstructionBase<SILInstructionKind::ValueToAddressInst,
+                                  SingleValueInstruction> {
+  friend SILBuilder;
+
+  ValueToAddressInst(SILDebugLocation DebugLoc, SILValue Operand)
+      : UnaryInstructionBase(DebugLoc, Operand,
+                             Operand->getType().getAddressType()) {
+    assert(Operand->getType().isObject() && "Expected an object operand");
+  }
+};
+
 /// RefElementAddrInst - Derive the address of a named element in a reference
 /// type instance.
 class RefElementAddrInst
@@ -8146,7 +8337,7 @@ class RefTailAddrInst
 
 public:
   ClassDecl *getClassDecl() const {
-    auto s = getOperand()->getType().getClassOrBoundGenericClass();
+    auto s = getOperand()->getType().getClassDecl();
     assert(s);
     return s;
   }
@@ -8229,6 +8420,22 @@ class ObjCMethodInst final
          SILDeclRef Member, SILType Ty, SILFunction *F);
 };
 
+/// COMMethodInst - Loads a protocol requirement from a COM interface vtable.
+class COMMethodInst final
+    : public UnaryInstructionWithTypeDependentOperandsBase<
+          SILInstructionKind::COMMethodInst, COMMethodInst, MethodInst> {
+  friend SILBuilder;
+
+  COMMethodInst(SILDebugLocation DebugLoc, SILValue Operand,
+                ArrayRef<SILValue> TypeDependentOperands, SILDeclRef Member,
+                SILType Ty)
+      : UnaryInstructionWithTypeDependentOperandsBase(
+            DebugLoc, Operand, TypeDependentOperands, Ty, Member) {}
+
+  static COMMethodInst *create(SILDebugLocation DebugLoc, SILValue Operand,
+                               SILDeclRef Member, SILType Ty, SILFunction *F);
+};
+
 /// ObjCSuperMethodInst - Given the address of a value of class type and a method
 /// constant, extracts the implementation of that method for the superclass of
 /// the static type of the class.
@@ -8295,8 +8502,8 @@ public:
 };
 
 /// Access allowed to the opened value by the open_existential_addr instruction.
-/// Allowing mutable access to the opened existential requires a boxed
-/// existential value's box to be unique.
+/// Allowing mutable access to a boxed existential requires its box to be
+/// unique.
 enum class OpenedExistentialAccess { Immutable, Mutable };
 
 OpenedExistentialAccess getOpenedExistentialAccessFor(AccessKind access);
@@ -8362,6 +8569,25 @@ class OpenExistentialRefInst
 
   OpenExistentialRefInst(SILDebugLocation DebugLoc, SILValue Operand,
                          SILType Ty,
+                         ValueOwnershipKind forwardingOwnershipKind);
+
+public:
+  CanExistentialArchetypeType getDefinedOpenedArchetype() const {
+    const auto archetype = getOpenedArchetypeOf(getType().getASTType());
+    assert(archetype && archetype->isRoot() &&
+           "Type should be a root opened archetype");
+    return archetype;
+  }
+};
+
+/// Opens a COM existential while preserving its one-word interface-pointer
+/// representation. The result is not a Swift class reference.
+class OpenCOMExistentialInst
+    : public UnaryInstructionBase<SILInstructionKind::OpenCOMExistentialInst,
+                                  OwnershipForwardingSingleValueInstruction> {
+  friend SILBuilder;
+
+  OpenCOMExistentialInst(SILDebugLocation dl, SILValue operand, SILType type,
                          ValueOwnershipKind forwardingOwnershipKind);
 
 public:
@@ -8843,6 +9069,13 @@ public:
   AnyPackIndexInst *getIndexOperand() const {
     return cast<AnyPackIndexInst>(getOperand());
   }
+
+  /// Build a SubstitutionMap that maps each element archetype in the opened
+  /// generic environment to the concrete type at the index in its corresponding
+  /// pack indicated by this instruction's index operand.
+  ///
+  /// If this is not possible, returns an empty SubstitutionMap.
+  SubstitutionMap tryGetElementArchetypeSubstitutionMap() const;
 };
 
 /// Get the value previously stored in a pack by pack_element_set.
@@ -9228,6 +9461,42 @@ class ExtendLifetimeInst
 
   ExtendLifetimeInst(SILDebugLocation loc, SILValue operand)
       : UnaryInstructionBase(loc, operand) {}
+};
+
+/// Marks a value as needing a diagnostic of the given kind to be emitted for it
+/// by a later diagnostic pass. Produces no result and does not consume its
+/// operand. Only valid in Raw SIL.
+class DiagnoseInst
+    : public UnaryInstructionBase<SILInstructionKind::DiagnoseInst,
+                                  NonValueInstruction> {
+  friend SILBuilder;
+
+public:
+  // The raw values must match Instruction.DiagnoseInst.DiagnoseKind in SwiftCompilerSources
+  enum class DiagnoseKind : unsigned {
+    /// Sentinel for an unrecognized attribute string.
+    Invalid = 0,
+
+    /// The marked value is a copy that is not permitted by the language model.
+    UnpermittedCopy,
+
+    /// The marked address is the destination of a second initialization of
+    /// immutable storage.
+    LetReinit,
+
+    /// The marked address holds `self` in a derived class initializer, which
+    /// may be used before `super.init` initializes its superclass part.
+    MissingSuperInit,
+  };
+
+private:
+  DiagnoseKind kind;
+
+  DiagnoseInst(SILDebugLocation loc, SILValue operand, DiagnoseKind kind)
+      : UnaryInstructionBase(loc, operand), kind(kind) {}
+
+public:
+  DiagnoseKind getKind() const { return kind; }
 };
 
 /// An unsafe conversion in between ownership kinds.
@@ -9795,6 +10064,7 @@ public:
     case CheckKind::InitableButNotConsumable:
       return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   IsStrict_t isStrict() const {
@@ -10199,13 +10469,60 @@ public:
 ///
 /// It is undefined behavior if the type of the operand does not match the
 /// most derived type of the allocated instance.
-class DeallocRefInst :
-  public UnaryInstructionBase<SILInstructionKind::DeallocRefInst,
-                              DeallocationInst> {
+///
+/// Optionally, it names the tail-allocated arrays the instance was allocated
+/// with, as in `alloc_ref`, so that the deallocation can pass the allocation's
+/// size (and, with typed allocation, its type ID). The instance is operand 0,
+/// followed by the tail element counts.
+class DeallocRefInst final : public InstructionBaseWithTrailingOperands<
+                                 SILInstructionKind::DeallocRefInst,
+                                 DeallocRefInst, DeallocationInst, SILType> {
   friend SILBuilder;
+  USE_SHARED_UINT8;
 
-  DeallocRefInst(SILDebugLocation DebugLoc, SILValue Operand)
-      : UnaryInstructionBase(DebugLoc, Operand) { }
+  DeallocRefInst(SILDebugLocation DebugLoc, ArrayRef<SILValue> AllOperands,
+                 ArrayRef<SILType> ElementTypes)
+      : InstructionBaseWithTrailingOperands(AllOperands, DebugLoc) {
+    sharedUInt8().DeallocRefInst.numTailTypes = ElementTypes.size();
+    assert(sharedUInt8().DeallocRefInst.numTailTypes == ElementTypes.size() &&
+           "Truncation");
+    assert(AllOperands.size() > ElementTypes.size());
+    std::uninitialized_copy(ElementTypes.begin(), ElementTypes.end(),
+                            getTrailingObjects<SILType>());
+  }
+
+  static DeallocRefInst *create(SILDebugLocation DebugLoc, SILFunction &F,
+                                SILValue Operand,
+                                ArrayRef<SILType> ElementTypes,
+                                ArrayRef<SILValue> ElementCountOperands);
+
+public:
+  /// The instance to deallocate.
+  SILValue getOperand() const { return getAllOperands()[0].get(); }
+
+  unsigned getNumTailTypes() const {
+    return sharedUInt8().DeallocRefInst.numTailTypes;
+  }
+
+  ArrayRef<SILType> getTailAllocatedTypes() const {
+    return {getTrailingObjects<SILType>(), getNumTailTypes()};
+  }
+
+  MutableArrayRef<SILType> getTailAllocatedTypes() {
+    return {getTrailingObjects<SILType>(), getNumTailTypes()};
+  }
+
+  ArrayRef<Operand> getTailAllocatedCounts() const {
+    return getAllOperands().slice(1, getNumTailTypes());
+  }
+
+  ArrayRef<Operand> getTypeDependentOperands() const {
+    return getAllOperands().slice(1 + getNumTailTypes());
+  }
+
+  MutableArrayRef<Operand> getTypeDependentOperands() {
+    return getAllOperands().slice(1 + getNumTailTypes());
+  }
 };
 
 /// Deallocate memory for a reference type instance from a failure path of a
@@ -11244,7 +11561,7 @@ public:
     if (!enumType.isEffectivelyExhaustiveEnumType(f))
       return nullptr;
 
-    EnumDecl *decl = enumType.getEnumOrBoundGenericEnum();
+    EnumDecl *decl = enumType.getEnumDecl();
     assert(decl && "switch_enum operand is not an enum");
 
     SmallPtrSet<EnumElementDecl *, 4> unswitchedElts;
@@ -11268,7 +11585,7 @@ public:
   getUniqueCaseForDestination(SILBasicBlock *block) {
     SILValue value = getOperand();
     SILType enumType = value->getType();
-    EnumDecl *decl = enumType.getEnumOrBoundGenericEnum();
+    EnumDecl *decl = enumType.getEnumDecl();
     assert(decl && "switch_enum operand is not an enum");
     (void)decl;
 
@@ -11484,6 +11801,11 @@ public:
 };
 
 /// Base class for cast instructions with address-type operands.
+///
+/// The operand list is `[src, dest?, typeDependentOperands...]`. The
+/// destination is present unless the derived class says otherwise by shadowing
+/// `hasDest()`; see `CheckedCastAddrBranchInst`, whose `test_only` form
+/// produces no value and therefore has no destination to write.
 template<SILInstructionKind Kind,
          typename Derived,
          typename Base>
@@ -11497,6 +11819,16 @@ protected:
   using TrailingObjects =
       InstructionBaseWithTrailingOperands<Kind, Derived, Operand>;
 
+  const Derived *asDerived() const {
+    return static_cast<const Derived *>(this);
+  }
+
+  /// The number of operands before the type-dependent ones: the source, plus
+  /// the destination if there is one.
+  unsigned getNumFixedOperands() const {
+    return asDerived()->hasDest() ? 2 : 1;
+  }
+
 public:
   template <typename... Args>
   AddrCastInstBase(SILDebugLocation debugLoc,
@@ -11509,20 +11841,43 @@ public:
                                               debugLoc, srcType, targetType,
                                               std::forward<Args>(args)...) {}
 
+  /// Construct from an already-assembled operand list, laid out as
+  /// `[src, dest?, typeDependentOperands...]`. For derived classes that may
+  /// omit the destination.
+  template <typename... Args>
+  AddrCastInstBase(ArrayRef<SILValue> allOperands, SILDebugLocation debugLoc,
+                   CanType srcType, CanType targetType, Args &&...args)
+      : InstructionBaseWithTrailingOperands<Kind, Derived, TypesForAddrCasts<Base>> (
+                                              allOperands,
+                                              debugLoc, srcType, targetType,
+                                              std::forward<Args>(args)...) {}
+
+  /// Does this instruction have a destination operand?
+  ///
+  /// Shadowed by derived classes that can omit it.
+  bool hasDest() const { return true; }
+
   unsigned getNumTypeDependentOperands() const {
-    return this->getAllOperands().size() - 2;
+    return this->getAllOperands().size() - getNumFixedOperands();
   }
 
   ArrayRef<Operand> getTypeDependentOperands() const {
-    return this->getAllOperands().slice(2);
+    return this->getAllOperands().slice(getNumFixedOperands());
   }
 
   MutableArrayRef<Operand> getTypeDependentOperands() {
-    return this->getAllOperands().slice(2);
+    return this->getAllOperands().slice(getNumFixedOperands());
   }
 
   SILValue getSrc() const { return this->getAllOperands()[Src].get(); }
-  SILValue getDest() const { return this->getAllOperands()[Dest].get(); }
+
+  /// The destination address, or an invalid SILValue if this instruction has
+  /// no destination operand. Check `hasDest()` before using it.
+  SILValue getDest() const {
+    if (!asDerived()->hasDest())
+      return SILValue();
+    return this->getAllOperands()[Dest].get();
+  }
 
   SILType getSourceLoweredType() const { return getSrc()->getType(); }
   SILType getTargetLoweredType() const { return getDest()->getType(); }
@@ -11589,6 +11944,9 @@ public:
 
 /// Perform a checked cast operation and branch on whether the cast succeeds.
 /// The result of the checked cast is left in the destination address.
+///
+/// A `test_only` cast is the exception: it reports only whether the cast would
+/// have succeeded, produces no value, and so has no destination operand at all.
 class CheckedCastAddrBranchInst final
     : public AddrCastInstBase<
               SILInstructionKind::CheckedCastAddrBranchInst,
@@ -11596,15 +11954,25 @@ class CheckedCastAddrBranchInst final
   friend SILBuilder;
   CheckedCastInstOptions Options;
 
+  /// The lowered type of the cast's target.
+  ///
+  /// Stored rather than read back from the destination operand, because a
+  /// `test_only` cast has no destination. `CheckedCastBranchInst` stores its
+  /// target type the same way.
+  SILType DestLoweredTy;
+
+  /// \param allOperands `[src, dest?, typeDependentOperands...]`.
   CheckedCastAddrBranchInst(SILDebugLocation DebugLoc,
                             CheckedCastInstOptions Options,
-                            CastConsumptionKind consumptionKind, SILValue src,
-                            CanType srcType, SILValue dest, CanType targetType,
-                            ArrayRef<SILValue> TypeDependentOperands,
+                            CastConsumptionKind consumptionKind,
+                            ArrayRef<SILValue> allOperands, CanType srcType,
+                            SILType destLoweredType, CanType targetType,
                             SILBasicBlock *successBB, SILBasicBlock *failureBB,
                             ProfileCounter Target1Count,
                             ProfileCounter Target2Count);
 
+  /// \param dest The destination address. Must be null for a `test_only` cast
+  ///             and non-null for every other consumption kind.
   static CheckedCastAddrBranchInst *
   create(SILDebugLocation DebugLoc,
          CheckedCastInstOptions options,
@@ -11616,6 +11984,16 @@ class CheckedCastAddrBranchInst final
 
 public:
   CheckedCastInstOptions getCheckedCastOptions() const { return Options; }
+
+  /// A `test_only` cast produces no value, so it has no destination operand;
+  /// `getDest()` returns an invalid SILValue for it.
+  bool hasDest() const {
+    return producesDestinationValue(getConsumptionKind());
+  }
+
+  /// Shadows AddrCastInstBase::getTargetLoweredType(), which reads the type
+  /// back from the destination operand this instruction may not have.
+  SILType getTargetLoweredType() const { return DestLoweredTy; }
 };
 
 /// Converts a heap object reference to a different type without any runtime
@@ -11659,20 +12037,24 @@ class UnconditionalCheckedCastAddrInst final
                UnconditionalCheckedCastAddrInst, NonValueInstruction> {
   friend SILBuilder;
   CheckedCastInstOptions Options;
+  USE_SHARED_UINT8;
 
   UnconditionalCheckedCastAddrInst(SILDebugLocation Loc,
-                                   CheckedCastInstOptions options,
+                                   CheckedCastInstOptions options, bool isCopy,
                                    SILValue src, CanType sourceType,
                                    SILValue dest, CanType targetType,
                                    ArrayRef<SILValue> TypeDependentOperands);
 
   static UnconditionalCheckedCastAddrInst *
-  create(SILDebugLocation DebugLoc, CheckedCastInstOptions options,
-         SILValue src, CanType sourceType,
-         SILValue dest, CanType targetType,
+  create(SILDebugLocation DebugLoc, CheckedCastInstOptions options, bool isCopy,
+         SILValue src, CanType sourceType, SILValue dest, CanType targetType,
          SILFunction &F);
 
 public:
+  bool isCopy() const {
+    return sharedUInt8().UnconditionalCheckedCastAddrInst.isCopy;
+  }
+
   CheckedCastInstOptions getCheckedCastOptions() const { return Options; }
 };
 
@@ -12006,6 +12388,7 @@ OwnershipForwardingSingleValueInstruction::classof(SILInstructionKind kind) {
   case SILInstructionKind::EnumInst:
   case SILInstructionKind::UncheckedEnumDataInst:
   case SILInstructionKind::OpenExistentialRefInst:
+  case SILInstructionKind::OpenCOMExistentialInst:
   case SILInstructionKind::InitExistentialRefInst:
   case SILInstructionKind::MarkDependenceInst:
   case SILInstructionKind::MoveOnlyWrapperToCopyableValueInst:
@@ -12206,7 +12589,7 @@ public:
          ValueOwnershipKind forwardingOwnershipKind);
 
   StructDecl *getStructDecl() const {
-    return getOperand()->getType().getStructOrBoundGenericStruct();
+    return getOperand()->getType().getStructDecl();
   }
 
   static bool classof(SILNodePointer node) {

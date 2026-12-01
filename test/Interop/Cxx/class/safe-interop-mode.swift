@@ -31,7 +31,7 @@ private:
 
 struct SWIFT_ESCAPABLE Owner {};
 
-struct Unannotated {
+struct Unannotated { // expected-note 2 {{this type has unknown escapability: its member 'pointer' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
     Unannotated();
     int *pointer;
 };
@@ -43,7 +43,7 @@ struct SafeEscapableAggregate {
     float b[5];
 };
 
-struct UnknownEscapabilityAggregate {
+struct UnknownEscapabilityAggregate { // expected-note {{this type has unknown escapability: it depends on 'Unannotated', whose escapability is unknown}}
     SafeEscapableAggregate agg;
     Unannotated unann;
 };
@@ -51,23 +51,23 @@ struct UnknownEscapabilityAggregate {
 template <typename T> struct SWIFT_ESCAPABLE_IF(T) EscapableIfT { T t; };
 using SafeEscapableIf = EscapableIfT<int>;
 
-struct ConditionalMemberBeforePointer {
+struct ConditionalMemberBeforePointer { // expected-note {{this type has unknown escapability: its member 'pointer' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
     SafeEscapableIf cond;
     int *pointer;
 };
 
-struct ConditionalMemberAfterPointer {
+struct ConditionalMemberAfterPointer { // expected-note {{this type has unknown escapability: its member 'pointer' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
     int *pointer;
     SafeEscapableIf cond;
 };
 
-struct SharedPtrBeforePointer {
+struct SharedPtrBeforePointer { // expected-note {{this type has unknown escapability: its member 'pointer' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
     std::shared_ptr<int> shared;
     int *pointer;
 };
 
 struct MyContainer {
-    int begin() const { return 0; }
+    int begin() const { return 0; } // expected-note {{'begin' and 'end' are assumed to return iterators, which do not keep the underlying storage alive}}
     int end() const { return -1; }
 };
 
@@ -80,25 +80,25 @@ using UnsafeTuple = std::tuple<int, int*, int>;
 
 View safeFunc(View v1 [[clang::noescape]], View v2 [[clang::lifetimebound]]);
 // Second non-escapable type is not annotated in any way.
-void unsafeFunc(View v1 [[clang::noescape]], View v2);
+void unsafeFunc(View v1 [[clang::noescape]], View v2); // expected-note {{non-'Escapable' parameter 'v2' has no lifetime annotation}}
 
-// expected-warning@+1{{the returned type 'View' is annotated as non-escapable; its lifetime dependencies must be annotated}}
-View returnsViewNoAnnotation(const Owner &o);
+// expected-warning@+1{{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
+View returnsViewNoAnnotation(const Owner &o); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 
 struct InferredNonEscapable {
   View v;
 };
-InferredNonEscapable returnsInferredNonEscapable(const Owner &o);
+InferredNonEscapable returnsInferredNonEscapable(const Owner &o); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 
 struct HasUnannotatedViewGetter {
-  // expected-warning@+2{{the returned type 'View' is annotated as non-escapable; its lifetime dependencies must be annotated}}
+  // expected-warning@+2{{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
   // expected-error@+1{{cannot infer lifetime dependence on a method because 'self' is BitwiseCopyable, specify '@_lifetime(borrow self)'}}
-  View getView() const;
+  View getView() const; // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 };
 
-// expected-warning@+2{{the returned type 'ViewWithUnannotatedCtor' is annotated as non-escapable; its lifetime dependencies must be annotated}}
+// expected-warning@+2{{the returned type 'ViewWithUnannotatedCtor' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 struct SWIFT_NONESCAPABLE ViewWithUnannotatedCtor {
-    ViewWithUnannotatedCtor(const Owner &o);
+    ViewWithUnannotatedCtor(const Owner &o); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 private:
     const int *member;
 };
@@ -108,41 +108,57 @@ View returnsViewLifetimebound(const Owner &o [[clang::lifetimebound]]);
 // A lifetime dependency whose target is Escapable is dropped, so the annotation
 // is not enforced: import the function as unsafe.
 // expected-warning@+1{{the returned type 'Owner' is annotated as escapable; it cannot have lifetime dependencies}}
-Owner returnsOwnerLifetimebound(const View &v [[clang::lifetimebound]]);
+Owner returnsOwnerLifetimebound(const View &v [[clang::lifetimebound]]); // expected-note {{this lifetime annotation is ignored: the result is Escapable, so Swift drops the dependency}}
 
+// A hand-written lifetime annotation says what the result depends on, so the
+// importer neither asks for an annotation nor infers one.
 __attribute__((swift_attr("@lifetime(borrow o)")))
-// expected-warning@+1{{the returned type 'View' is annotated as non-escapable; its lifetime dependencies must be annotated}}
 View returnsViewHandWrittenLifetime(const Owner &o);
 
-// expected-expansion@+5:6{{
+// expected-expansion@+4:6{{
 //   expected-error@1{{cannot borrow the lifetime of 'byValue', which is passed by value on a function}}
 // }}
 __attribute__((swift_attr("@lifetime(borrow byValue)")))
-// expected-warning@+1{{the returned type 'View' is annotated as non-escapable; its lifetime dependencies must be annotated}}
 View returnsViewByValueLifetime(Owner byValue);
 
 __attribute__((swift_attr("safe")))
-// expected-warning@+1{{the returned type 'View' is annotated as non-escapable; its lifetime dependencies must be annotated}}
+// expected-warning@+1{{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 View returnsViewAuditedSafe(const Owner &o);
 
 class SharedObject {
 public:
-  View getView() const [[clang::lifetimebound]];
+  View getView() const [[clang::lifetimebound]]; // expected-note {{Swift cannot represent the lifetime annotation on 'self', which is imported as a class}}
 private:
   int *p;
 } SWIFT_SHARED_REFERENCE(retainSharedObject, releaseSharedObject);
 
-View getViewFromSharedObject(SharedObject* p [[clang::lifetimebound]]);
+View getViewFromSharedObject(SharedObject* p [[clang::lifetimebound]]); // expected-note {{Swift cannot represent the lifetime annotation on parameter 'p', which is imported as a class}}
 
 inline void retainSharedObject(SharedObject *) {}
 inline void releaseSharedObject(SharedObject *) {}
 
 struct DerivedFromSharedObject : SharedObject {};
 
+// Swift retains an unretained foreign reference result, so 'lifetimebound' on
+// its source does not make the API unsafe.
+class SharedParent {
+public:
+  SharedObject *getChild() const SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimebound() const [[clang::lifetimebound]] SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimeboundRetained() const [[clang::lifetimebound]] SWIFT_RETURNS_RETAINED;
+} SWIFT_SHARED_REFERENCE(retainSharedParent, releaseSharedParent);
+
+inline void retainSharedParent(SharedParent *) {}
+inline void releaseSharedParent(SharedParent *) {}
+
+SharedObject *childOfSharedParent(SharedParent *p [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwner(const Owner &o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwnerByValue(Owner o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+
 // Unsafety of a reference type is inherited by the types derived from it, just
 // like for value types.
-struct HasUnsafeReferenceBase : UnsafeReference {};
-struct HasUnsafeReferenceBaseTransitively : HasUnsafeReferenceBase {};
+struct HasUnsafeReferenceBase : UnsafeReference {}; // expected-note {{'UnsafeReference' is annotated unsafe in C++}}
+struct HasUnsafeReferenceBaseTransitively : HasUnsafeReferenceBase {}; // expected-note {{'UnsafeReference' is annotated unsafe in C++}}
 struct SWIFT_SAFE WrapsUnsafeReferenceBase : UnsafeReference {};
 struct DerivedFromWrapsUnsafeReferenceBase : WrapsUnsafeReferenceBase {};
 
@@ -153,20 +169,20 @@ class SWIFT_UNSAFE ExplicitlyUnsafeSharedObject {
 inline void retainExplicitlyUnsafeSharedObject(ExplicitlyUnsafeSharedObject *) {}
 inline void releaseExplicitlyUnsafeSharedObject(ExplicitlyUnsafeSharedObject *) {}
 
-struct HasExplicitlyUnsafeSharedObjectBase : ExplicitlyUnsafeSharedObject {};
+struct HasExplicitlyUnsafeSharedObjectBase : ExplicitlyUnsafeSharedObject {}; // expected-note {{'ExplicitlyUnsafeSharedObject' is annotated unsafe in C++}}
 
 // The base class may be a class template specialization, as in CRTP.
 template <class Derived>
 struct SWIFT_UNSAFE_REFERENCE CRTPBase {};
 
-struct HasCRTPBase : CRTPBase<HasCRTPBase> {};
+struct HasCRTPBase : CRTPBase<HasCRTPBase> {}; // expected-note {{'CRTPBase' is annotated unsafe in C++}}
 struct SWIFT_SAFE WrapsCRTPBase : CRTPBase<WrapsCRTPBase> {};
 
-template <class T> struct DerivedFromParam : T {};
+template <class T> struct DerivedFromParam : T {}; // expected-note {{'UnsafeReference' is annotated unsafe in C++}}
 using HasUnsafeReferenceParamBase = DerivedFromParam<UnsafeReference>;
 
 template <class T> struct MiddleTemplate : CRTPBase<MiddleTemplate<T>> {};
-template <class T> struct BottomTemplate : MiddleTemplate<T> {};
+template <class T> struct BottomTemplate : MiddleTemplate<T> {}; // expected-note {{'CRTPBase' is annotated unsafe in C++}}
 using HasCRTPBaseTransitively = BottomTemplate<int>;
 
 struct OwnedData {
@@ -188,25 +204,26 @@ using TTakeUnsafeTuple = TTake<UnsafeTuple>;
 struct HoldsShared {
   SharedObject* obj;
 
+  // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'getObj'; it returns a pointer to foreign reference type 'SharedObject'}}
   SharedObject* getObj() const SWIFT_RETURNS_INDEPENDENT_VALUE
                                SWIFT_RETURNS_UNRETAINED;
 };
 
 template <typename F, typename S> struct SWIFT_ESCAPABLE_IF(F, S) TTake2 {};
-template <typename T> struct PassThru {
+template <typename T> struct PassThru { // expected-note {{this type has unknown escapability: it depends on 'IsUnsafe', whose escapability is unknown}}
   T field;
 };
-struct IsUnsafe { int *p; };
-struct HasUnsafe : TTake2<PassThru<HasUnsafe>, IsUnsafe> {};
+struct IsUnsafe { int *p; }; // expected-note 2 {{this type has unknown escapability: its member 'p' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
+struct HasUnsafe : TTake2<PassThru<HasUnsafe>, IsUnsafe> {}; // expected-note {{this type has unknown escapability: it depends on 'IsUnsafe', whose escapability is unknown}}
 using AlsoUnsafe = PassThru<HasUnsafe>;
 
 struct SWIFT_UNSAFE ExplicitlyUnsafeStruct {};
-struct HasUnsafeMember {
+struct HasUnsafeMember { // expected-note {{'ExplicitlyUnsafeStruct' is annotated unsafe in C++}}
   HasUnsafeMember();
   ExplicitlyUnsafeStruct member;
 };
 
-struct HasUnsafeBase : ExplicitlyUnsafeStruct {
+struct HasUnsafeBase : ExplicitlyUnsafeStruct { // expected-note {{'ExplicitlyUnsafeStruct' is annotated unsafe in C++}}
   HasUnsafeBase();
 };
 
@@ -270,6 +287,8 @@ func useSafeEscapableIf(x: SafeEscapableIf) {
 func useSafeParams(x: Owner, y: View, z: SafeEscapableAggregate, c: MyContainer) {
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = c.__beginUnsafe() // expected-note{{reference to unsafe instance method '__beginUnsafe()'}}
+    // expected-warning@-1{{'__beginUnsafe()' is deprecated: renamed to 'begin()'}}
+    // expected-note@-2{{use 'begin()' instead}}
 }
 
 #if canImport(CoreFoundation)
@@ -361,6 +380,16 @@ func useSharedReference(frt: SharedObject, x: OwnedData) {
   let _ = frt.getView() // expected-note{{reference to unsafe instance method 'getView()'}}
   // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
   let _ = getViewFromSharedObject(frt) // expected-note{{reference to unsafe global function 'getViewFromSharedObject'}}
+}
+
+@available(SwiftStdlib 5.8, *)
+func useLifetimeboundSharedReference(p: SharedParent, o: Owner) {
+  let _ = p.getChild()
+  let _ = p.getChildLifetimebound()
+  let _ = p.getChildLifetimeboundRetained()
+  let _ = childOfSharedParent(p)
+  let _ = childOfOwner(o)
+  let _ = childOfOwnerByValue(o)
 }
 
 @available(SwiftStdlib 5.8, *)
