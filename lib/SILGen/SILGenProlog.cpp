@@ -916,10 +916,11 @@ private:
         // We manually set calledCompletedUpdate to true since we want to use
         // the debug info from the box rather than insert a custom debug_value.
         calledCompletedUpdate = true;
-        SGF.VarLocs[pd] = SILGenFunction::VarLoc(destAddr,
-           pd->isImmutableInFunctionBody() ? SILAccessEnforcement::Unknown
-                                           : SILAccessEnforcement::Dynamic,
-           box);
+        SGF.VarLocs[pd] = SILGenFunction::VarLoc(
+            destAddr,
+            pd->isImmutable() ? SILAccessEnforcement::Unknown
+                              : SILAccessEnforcement::Dynamic,
+            box);
         return;
       }
 
@@ -996,7 +997,7 @@ private:
       assert(argrv.getType().isAddress() && "expected inout to be address");
     } else if (argrv.getType().is<SILPackType>()) {
       assert(argrv.getType().isAddress() && "expected pack to be address");
-    } else if (!pd->isImmutableInFunctionBody()) {
+    } else if (!pd->isImmutable()) {
       // If it's a locally mutable parameter, then we need to move the argument
       // value into a local box to hold the mutated value.
       // We don't need to mark_uninitialized since we immediately initialize.
@@ -1007,11 +1008,11 @@ private:
       argrv.ensurePlusOne(SGF, loc).forwardInto(SGF, loc, mutableBox.get());
       return;
     }
-    
+
     // If the variable is immutable, we can bind the value as is.
     // Leave the cleanup on the argument, if any, in place to consume the
     // argument if we're responsible for it.
-    SILDebugVariable varinfo(pd->isImmutableInFunctionBody(), ArgNo);
+    SILDebugVariable varinfo(pd->isImmutable(), ArgNo);
     if (!argrv.getType().isAddress()) {
       // Under opaque values, an argument that the caller passes by address is a
       // guaranteed object. The binding below can be a copy of it, so remember

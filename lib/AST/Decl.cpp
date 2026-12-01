@@ -9009,12 +9009,12 @@ StorageMutability
 VarDecl::mutability(const DeclContext *UseDC,
                     std::optional<const DeclRefExpr *> base) const {
   // Parameters are settable or not depending on their ownership convention.
-  if (auto *PD = dyn_cast<ParamDecl>(this))
-    return storageIsMutable(!PD->isImmutableInFunctionBody());
+  if (isa<ParamDecl>(this))
+    return storageIsMutable(!isImmutable());
 
   // If this is a 'var' decl, then we're settable if we have storage or a
   // setter.
-  if (!isLet()) {
+  if (!isImmutable()) {
     if (hasInitAccessor()) {
       if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(UseDC)) {
         // If we're referencing 'self.', it's mutable.
@@ -9494,15 +9494,13 @@ bool VarDecl::isMemberwiseInitialized(
   return true;
 }
 
+bool VarDecl::isImmutable() const { return isLet(); }
+
 bool VarDecl::isLet() const {
-  // An awful hack that stabilizes the value of 'isLet' for ParamDecl instances.
-  //
-  // All of the callers in SIL are actually looking for the semantic
-  // "is immutable" predicate (present on ParamDecl) and should be migrated to
-  // a high-level request. Once this is done, all callers of the introducer and
-  // specifier setters can be removed.
+  // The introducer of a ParamDecl is only updated once its specifier is
+  // computed, so ask for the specifier instead.
   if (auto *PD = dyn_cast<ParamDecl>(this)) {
-    return PD->isImmutableInFunctionBody();
+    return ParamDecl::isSpecifierImmutableInFunctionBody(PD->getSpecifier());
   }
   return getIntroducer() == Introducer::Let
     || getIntroducer() == Introducer::Borrowing;

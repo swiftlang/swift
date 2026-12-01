@@ -131,7 +131,7 @@ computeMemorySILType(MarkUninitializedInst *MUI, SILValue Address) {
   if (!VDecl)
     return {MemorySILType, false};
 
-  return {MemorySILType, VDecl->isLet()};
+  return {MemorySILType, VDecl->isImmutable()};
 }
 
 static SingleValueInstruction *

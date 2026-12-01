@@ -4283,9 +4283,7 @@ StorageImplInfoRequest::evaluate(Evaluator &evaluator,
 
   if (auto *param = dyn_cast<ParamDecl>(storage)) {
     return StorageImplInfo::getSimpleStored(
-      param->isImmutableInFunctionBody()
-        ? StorageIsNotMutable
-        : StorageIsMutable);
+        param->isImmutable() ? StorageIsNotMutable : StorageIsMutable);
   }
 
   // If we're in an @implementation extension, we care about the semantics of
