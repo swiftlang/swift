@@ -1485,7 +1485,8 @@ public:
     case ValueOwnership::Owned:
       if (kind == ConventionsKind::CFunction ||
           kind == ConventionsKind::CFunctionType ||
-          kind == ConventionsKind::CXXMethod)
+          kind == ConventionsKind::CXXMethod ||
+          kind == ConventionsKind::ObjCMethod)
         return getIndirectParameter(index, type, substTL);
       return ParameterConvention::Indirect_In;
     }
