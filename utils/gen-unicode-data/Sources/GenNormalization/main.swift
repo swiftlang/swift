@@ -13,7 +13,7 @@
 import GenUtils
 
 // Main entry point into the normalization generator.
-func generateNormalization(for platform: String) {
+func generateNormalization(for platform: String) -> NFCStarterTable {
   var result = readFile("Input/NormalizationData.h")
 
   let derivedNormalizationProps = readFile("Data/17/DerivedNormalizationProps.txt")
@@ -35,6 +35,10 @@ func generateNormalization(for platform: String) {
   // Take the NFX_QC info and CCC and emit it as a singular "normData".
   let flattenedNormData = flatten(Array(normData))
   emitNormData(flattenedNormData, into: &result)
+
+  // The NFC starter table is derived from the same data. It is written to its
+  // own header once, below, rather than into this one.
+  let nfcStarterTable = getNFCStarterTable(from: normData)
 
   // Get and emit decomposition data.
   let decompData = getDecompData(from: unicodeData)
@@ -58,8 +62,27 @@ func generateNormalization(for platform: String) {
 
   // Finally, write it out.
   write(result, to: "Output/\(platform)/NormalizationData.h")
+
+  return nfcStarterTable
 }
 
+var nfcStarterTables: [NFCStarterTable] = []
 for platform in ["Common", "Apple"] {
-  generateNormalization(for: platform)
+  nfcStarterTables.append(generateNormalization(for: platform))
 }
+
+// The platforms only differ in private use scalars' names, so there is one
+// table for both. Make sure that stays true.
+guard nfcStarterTables[0].blockIndices == nfcStarterTables[1].blockIndices,
+      nfcStarterTables[0].blocks == nfcStarterTables[1].blocks
+else {
+  fatalError("The Common and Apple NFC starter tables differ.")
+}
+
+var nfcStarterResult = readFile("Input/NFCStarterData.h")
+emitNFCStarterData(nfcStarterTables[0], into: &nfcStarterResult)
+nfcStarterResult += """
+#endif // #ifndef NFC_STARTER_DATA_H
+
+"""
+write(nfcStarterResult, to: "Output/Common/NFCStarterData.h")

@@ -73,7 +73,8 @@ tests.test("StringHashing/HashMatchesNFCCodeUnits") {
   }
 }
 
-// Scalars outside the BMP take the same paths.
+// Scalars outside the BMP are in the starter table as well, in a different
+// block than the BMP scalars above.
 tests.test("StringHashing/HashMatchesNFCCodeUnitsAboveBMP") {
   for value in stride(from: UInt32(0x10000), through: 0x10FFFF, by: 31) {
     guard let scalar = Unicode.Scalar(value) else { continue }

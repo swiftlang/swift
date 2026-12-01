@@ -234,6 +234,16 @@ func _swift_stdlib_getComposition(_ x: UInt32, _ y: UInt32) -> UInt32
 @_extern(c)
 var _swift_stdlib_nfd_decompositions: UnsafePointer<UInt8>?
 
+// One bit per scalar, set if the scalar is an NFC starter (canonical combining
+// class 0 and NFC_QC=Yes), in two levels. The first is a byte per block of 1024
+// scalars (`scalar >> 10`) giving the index of the block's bits in the second,
+// where each block is 16 words. Null if Unicode data is disabled.
+@_extern(c)
+var _swift_stdlib_nfc_starter_block_indices: UnsafePointer<UInt8>?
+
+@_extern(c)
+var _swift_stdlib_nfc_starter_blocks: UnsafePointer<UInt64>?
+
 //===----------------------------------------------------------------------===//
 // Grapheme Breaking
 //===----------------------------------------------------------------------===//

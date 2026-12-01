@@ -21,8 +21,40 @@ extension Unicode.Scalar {
   // segments can, as a process of normalization, expand, contract, and even
   // produce new sub-segments.
 
+  /// Whether this scalar is an NFC starter, as given by the generated
+  /// two-level table: `true` or `false`, or `nil` if there is no Unicode data.
+  /// Two dependent loads and a mask, with no call into the runtime.
+  ///
+  /// A scalar is an NFC starter if it has a canonical combining class of 0 and
+  /// its NFC_QC value is Yes, so this is the same question `_NormData` answers
+  /// with `ccc == 0 && isNFCQC`.
+  @inline(__always)
+  internal var _bitmapNFCStarter: Bool? {
+    // Every scalar below U+0300 is an NFC_QC=Yes starter, so ASCII and most
+    // Latin text can be answered without touching the table.
+    if self.value < 0x300 { return true }
+
+    guard let indices = unsafe _swift_stdlib_nfc_starter_block_indices,
+          let blocks = unsafe _swift_stdlib_nfc_starter_blocks
+    else {
+      return nil
+    }
+    let value = self.value
+    let block = unsafe Int(truncatingIfNeeded: indices[Int(truncatingIfNeeded: value &>> 10)])
+    let word = unsafe blocks[(block &<< 4) | Int(truncatingIfNeeded: (value &>> 6) & 15)]
+    return word & (1 &<< UInt64(truncatingIfNeeded: value & 63)) != 0
+  }
+
   // Quick check if a scalar is an NFC segment starter.
+  //
+  // Always inlined: the string comparison paths call this once per scalar they
+  // compare, and an out-of-line call there costs more than the check itself.
+  @inline(__always)
   internal var _isNFCStarter: Bool {
+    if let isStarter = _bitmapNFCStarter {
+      return isStarter
+    }
+
     // Fast path: All scalars up to U+300 are NFC_QC and have boundaries
     // before them.
     let normData = Unicode._NormData(self, fastUpperbound: 0x300)
@@ -57,6 +89,14 @@ internal func _isScalarNFCQC(
   _ scalar: Unicode.Scalar,
   _ prevCCC: inout UInt8
 ) -> Bool {
+  // Most scalars outside of Latin are starters, which are always NFC_QC and
+  // always reset the combining class ordering. The bitmap says so without a
+  // call into the runtime for each one.
+  if scalar._bitmapNFCStarter == true {
+    prevCCC = 0
+    return true
+  }
+
   let normData = Unicode._NormData(scalar, fastUpperbound: 0x300)
 
   if prevCCC > normData.ccc, normData.ccc != 0 {

@@ -18,6 +18,9 @@
 #include "Common/NormalizationData.h"
 #endif
 
+// The NFC starter table is the same on every platform.
+#include "Common/NFCStarterData.h"
+
 #else
 #include "swift/Runtime/Debug.h"
 #endif
@@ -57,6 +60,26 @@ const __swift_uint8_t * const _swift_stdlib_nfd_decompositions = _swift_stdlib_n
 #else
 SWIFT_RUNTIME_STDLIB_INTERNAL
 const __swift_uint8_t * const _swift_stdlib_nfd_decompositions = nullptr;
+#endif
+
+// One bit per scalar, set if the scalar is an NFC starter (canonical combining
+// class 0 and NFC_QC=Yes), in two levels: the index of the 1024-scalar block
+// that holds a scalar's bits is `_swift_stdlib_nfc_starter_block_indices[scalar
+// >> 10]`, and each block is 16 words in `_swift_stdlib_nfc_starter_blocks`.
+// Exposed as pointers so that Swift can test it inline, without a call per
+// scalar.
+#if SWIFT_STDLIB_ENABLE_UNICODE_DATA
+SWIFT_RUNTIME_STDLIB_INTERNAL
+const __swift_uint8_t * const _swift_stdlib_nfc_starter_block_indices = _swift_stdlib_nfcStarterBlockIndices;
+
+SWIFT_RUNTIME_STDLIB_INTERNAL
+const __swift_uint64_t * const _swift_stdlib_nfc_starter_blocks = _swift_stdlib_nfcStarterBlocks;
+#else
+SWIFT_RUNTIME_STDLIB_INTERNAL
+const __swift_uint8_t * const _swift_stdlib_nfc_starter_block_indices = nullptr;
+
+SWIFT_RUNTIME_STDLIB_INTERNAL
+const __swift_uint64_t * const _swift_stdlib_nfc_starter_blocks = nullptr;
 #endif
 
 SWIFT_RUNTIME_STDLIB_INTERNAL
