@@ -23,10 +23,9 @@ extension Unicode.Scalar {
 
   // Quick check if a scalar is an NFC segment starter.
   internal var _isNFCStarter: Bool {
-    // Fast path: All scalars up to U+300 are NFC_QC and have boundaries
-    // before them.
-    let normData = Unicode._NormData(self, fastUpperbound: 0x300)
-    return normData.ccc == 0 && normData.isNFCQC
+    // Every scalar below U+0300 is a starter.
+    if self.value < 0x300 { return true }
+    return _swift_stdlib_isNFCStarter(self.value)
   }
 }
 
@@ -57,6 +56,11 @@ internal func _isScalarNFCQC(
   _ scalar: Unicode.Scalar,
   _ prevCCC: inout UInt8
 ) -> Bool {
+  if scalar._isNFCStarter {
+    prevCCC = 0
+    return true
+  }
+
   let normData = Unicode._NormData(scalar, fastUpperbound: 0x300)
 
   if prevCCC > normData.ccc, normData.ccc != 0 {

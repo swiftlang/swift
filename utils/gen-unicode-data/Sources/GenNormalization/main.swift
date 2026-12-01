@@ -36,6 +36,10 @@ func generateNormalization(for platform: String) {
   let flattenedNormData = flatten(Array(normData))
   emitNormData(flattenedNormData, into: &result)
 
+  // Get and emit NFC starter data.
+  let nfcStarterTable = getNFCStarterTable(from: normData)
+  emitNFCStarterData(nfcStarterTable, into: &result)
+
   // Get and emit decomposition data.
   let decompData = getDecompData(from: unicodeData)
   let decompMph = mph(for: decompData.map { UInt64($0.0) })
