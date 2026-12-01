@@ -3261,8 +3261,10 @@ void SpecializedAttr::getTypeLevelSpecializations(
     // Skip the member if the requirements conflict (e.g. 'T == Int' with
     // 'T: StringProtocol' from its extension) or leave a generic parameter
     // unbound.
-    auto sig = sigWithError.getPointer();
-    if (sigWithError.getInt().contains(
+    //
+    // FIXME: Diagnose something instead of just dropping the error?
+    auto sig = sigWithError.getGenericSignature();
+    if (sigWithError.Errors.contains(
             GenericSignatureErrorFlags::HasInvalidRequirements) ||
         !sig || !llvm::all_of(sig.getGenericParams(), [&](auto param) {
           return sig->isConcreteType(param);

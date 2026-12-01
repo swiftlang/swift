@@ -1245,14 +1245,14 @@ void swift::validateGenericSignature(ASTContext &context,
         context, GenericSignature(), genericParams, requirements,
         DefaultRequirementOptions());
     // If there were any errors, the signature was invalid.
-    auto errorFlags = newSigWithError.getInt();
+    auto errorFlags = newSigWithError.Errors;
     if (errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements) ||
         errorFlags.contains(GenericSignatureErrorFlags::CompletionFailed)) {
       context.Diags.diagnose(SourceLoc(), diag::generic_signature_not_valid,
                              sig->getAsString());
     }
 
-    auto newSig = newSigWithError.getPointer();
+    auto newSig = newSigWithError.getGenericSignature();
 
     // The new signature should be equal.
     if (!newSig->isEqual(sig)) {
@@ -1283,10 +1283,10 @@ void swift::validateGenericSignature(ASTContext &context,
 
     // If there were any errors, we formed an invalid signature, so
     // just continue.
-    if (newSigWithError.getInt())
+    if (newSigWithError.Errors)
       continue;
 
-    auto newSig = newSigWithError.getPointer();
+    auto newSig = newSigWithError.getGenericSignature();
 
     // If the new signature once again contains the removed requirement, it's
     // not redundant.
@@ -1386,9 +1386,10 @@ swift::buildGenericSignature(ASTContext &ctx,
                              SmallVector<GenericTypeParamType *, 2> addedParameters,
                              SmallVector<Requirement, 2> addedRequirements,
                              DefaultRequirementOptions options) {
+  // This ignores all errors, except for completion failure, which is fatal.
   return buildGenericSignatureWithError(ctx, baseSignature,
                                         addedParameters, addedRequirements,
-                                        options).getPointer();
+                                        options).getGenericSignature();
 }
 
 GenericSignature GenericSignature::withoutMarkerProtocols() const {
@@ -1629,4 +1630,36 @@ void RequirementSignature::getRequirementsWithInverses(
 
     reqs.push_back(req);
   }
+}
+
+/// Report the result of completion in a context where we can't diagnose
+/// failure, either when building a rewrite system from an existing
+/// minimal signature (which should have been checked when it was
+/// minimized) or from buildGenericSignature() (where failure is fatal).
+void CompletionError::reportFatal() const {
+  ABORT([&](auto &out) {
+    switch (Kind) {
+    case CompletionError::MaxRuleCount:
+      out << "Rewrite system exceeded maximum rule count\n";
+      break;
+
+    case CompletionError::MaxRuleLength:
+      out << "Rewrite system exceeded rule length limit\n";
+      break;
+
+    case CompletionError::MaxConcreteNesting:
+      out << "Rewrite system exceeded concrete type nesting depth limit\n";
+      break;
+
+    case CompletionError::MaxConcreteSize:
+      out << "Rewrite system exceeded concrete type size limit\n";
+      break;
+
+    case CompletionError::MaxTypeDifferences:
+      out << "Rewrite system exceeded concrete type difference limit\n";
+      break;
+    }
+
+    out << "Failed rule was " << FailedRule << "\n";
+  });
 }

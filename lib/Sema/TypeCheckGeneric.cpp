@@ -978,7 +978,8 @@ GenericSignatureRequest::evaluate(Evaluator &evaluator,
       /*forExtension=*/dyn_cast<ExtensionDecl>(GC),
       ExpandDefaults};
   return evaluateOrDefault(ctx.evaluator, request,
-                           GenericSignatureWithError()).getPointer();
+                           GenericSignatureWithError())
+      .getGenericSignatureUnchecked();
 }
 
 ///
