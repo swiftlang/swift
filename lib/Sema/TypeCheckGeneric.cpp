@@ -187,9 +187,19 @@ OpaqueResultTypeRequest::evaluate(Evaluator &evaluator,
     requirements.emplace_back(kind, paramType, constraintType);
   }
 
-  GenericSignature interfaceSignature = buildGenericSignature(
+  // Build the opaque interface signature.
+  auto result = buildGenericSignatureWithError(
       ctx, outerGenericSignature, genericParamTypes, std::move(requirements),
       {ExpandDefaults, InferOutOfScopeImpliedInverses});
+  if (result.CompletionResult) {
+    result.CompletionResult->diagnose(
+        ctx, CompletionError::OpaqueReturnType, repr->getLoc());
+    repr->setInvalid();
+    return nullptr;
+  }
+
+  auto interfaceSignature = result.getGenericSignature();
+
   GenericParamList *genericParams = originatingGenericContext
       ? originatingGenericContext->getGenericParams()
       : nullptr;
