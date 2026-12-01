@@ -2288,14 +2288,12 @@ ImportTypeAttrs swift::getImportTypeAttrs(const clang::Decl *D, bool isParam) {
   bool sendableRequested = false;
   bool sendableDisqualified = false;
 
+  // Map __attribute__((noescape)) and SWIFT_NOESCAPE to @noescape.
+  if (isParam && isNoEscapeParam(cast<clang::ParmVarDecl>(D)))
+    attrs |= ImportTypeAttr::NoEscape;
+
   if (D->hasAttrs()) {
     for (auto attr : D->getAttrs()) {
-      // Map __attribute__((noescape)) to @noescape.
-      if (isParam && isa<clang::NoEscapeAttr>(attr)) {
-        attrs |= ImportTypeAttr::NoEscape;
-        continue;
-      }
-
       if (isa<clang::CFReturnsRetainedAttr>(attr)) {
         attrs |= ImportTypeAttr::CFRetainedOutParameter;
         continue;
