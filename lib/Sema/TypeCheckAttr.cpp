@@ -4206,8 +4206,7 @@ SerializeAttrGenericSignatureRequest::evaluate(Evaluator &evaluator,
       ExpandDefaults};
 
   auto specializedSig = evaluateOrDefault(Ctx.evaluator, request,
-                                          GenericSignatureWithError())
-      .getGenericSignatureUnchecked();
+                                          GenericSignature());
 
   // Check the validity of provided requirements.
   checkSpecializeAttrRequirements(attr, genericSig, specializedSig, Ctx);
@@ -7803,8 +7802,7 @@ bool resolveDifferentiableAttrDerivativeGenericSignature(
 
     // Compute generic signature for derivative functions.
     derivativeGenSig = evaluateOrDefault(ctx.evaluator, request,
-                                         GenericSignatureWithError())
-        .getGenericSignatureUnchecked();
+                                         GenericSignature());
 
     bool hadInvalidRequirements = false;
     for (auto req : derivativeGenSig.requirementsNotSatisfiedBy(originalGenSig)) {

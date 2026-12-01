@@ -758,7 +758,7 @@ AbstractGenericSignatureRequest::evaluate(
   }
 }
 
-GenericSignatureWithError
+GenericSignature
 InferredGenericSignatureRequest::evaluate(
         Evaluator &evaluator,
         const GenericSignatureImpl *parentSigImpl,
@@ -984,7 +984,7 @@ InferredGenericSignatureRequest::evaluate(
         llvm::dbgs() << genericSig << "\n";
       }
 
-      return GenericSignatureWithError(genericSig, *result);
+      return genericSig;
     }
 
     auto genericSig = machine->computeMinimalGenericSignature(
@@ -1064,6 +1064,6 @@ InferredGenericSignatureRequest::evaluate(
       llvm::dbgs() << genericSig << "\n";
     }
 
-    return GenericSignatureWithError(genericSig, errorFlags);
+    return genericSig;
   }
 }
