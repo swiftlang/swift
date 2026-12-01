@@ -1163,224 +1163,168 @@ extension Unicode {
   /// otherwise assigned a value take a default based on their code point, so
   /// this classification is defined for every scalar.
   @available(SwiftStdlib 6.5, *)
-  @frozen
-  public struct BidiClass: Hashable, RawRepresentable, Sendable {
-
+  @objc
+  public enum BidiClass: UInt8, Sendable {
     /// A strong left-to-right character.
     ///
     /// This value corresponds to the bidirectional class `Left_To_Right`
     /// (abbreviated `L`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var leftToRight: BidiClass { BidiClass(rawValue: 0) }
+    case leftToRight
 
     /// A strong right-to-left (non-Arabic-type) character.
     ///
     /// This value corresponds to the bidirectional class `Right_To_Left`
     /// (abbreviated `R`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var rightToLeft: BidiClass { BidiClass(rawValue: 1) }
+    case rightToLeft
 
     /// A strong right-to-left (Arabic-type) character.
     ///
     /// This value corresponds to the bidirectional class `Arabic_Letter`
     /// (abbreviated `AL`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var arabicLetter: BidiClass { BidiClass(rawValue: 2) }
+    case arabicLetter
 
     /// A European number.
     ///
     /// This value corresponds to the bidirectional class `European_Number`
     /// (abbreviated `EN`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var europeanNumber: BidiClass { BidiClass(rawValue: 3) }
+    case europeanNumber
 
     /// A European number separator.
     ///
     /// This value corresponds to the bidirectional class `European_Separator`
     /// (abbreviated `ES`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var europeanSeparator: BidiClass { BidiClass(rawValue: 4) }
+    case europeanSeparator
 
     /// A European number terminator.
     ///
     /// This value corresponds to the bidirectional class `European_Terminator`
     /// (abbreviated `ET`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var europeanTerminator: BidiClass { BidiClass(rawValue: 5) }
+    case europeanTerminator
 
     /// An Arabic number.
     ///
     /// This value corresponds to the bidirectional class `Arabic_Number`
     /// (abbreviated `AN`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var arabicNumber: BidiClass { BidiClass(rawValue: 6) }
+    case arabicNumber
 
     /// A common number separator.
     ///
     /// This value corresponds to the bidirectional class `Common_Separator`
     /// (abbreviated `CS`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var commonSeparator: BidiClass { BidiClass(rawValue: 7) }
+    case commonSeparator
 
     /// A nonspacing mark.
     ///
     /// This value corresponds to the bidirectional class `Nonspacing_Mark`
     /// (abbreviated `NSM`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var nonspacingMark: BidiClass { BidiClass(rawValue: 8) }
+    case nonspacingMark
 
     /// A boundary neutral.
     ///
     /// This value corresponds to the bidirectional class `Boundary_Neutral`
     /// (abbreviated `BN`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var boundaryNeutral: BidiClass { BidiClass(rawValue: 9) }
+    case boundaryNeutral
 
     /// A paragraph separator.
     ///
     /// This value corresponds to the bidirectional class `Paragraph_Separator`
     /// (abbreviated `B`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var paragraphSeparator: BidiClass { BidiClass(rawValue: 10) }
+    case paragraphSeparator
 
     /// A segment separator.
     ///
     /// This value corresponds to the bidirectional class `Segment_Separator`
     /// (abbreviated `S`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var segmentSeparator: BidiClass { BidiClass(rawValue: 11) }
+    case segmentSeparator
 
     /// A whitespace character.
     ///
     /// This value corresponds to the bidirectional class `White_Space`
     /// (abbreviated `WS`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var whitespace: BidiClass { BidiClass(rawValue: 12) }
+    case whitespace
 
     /// A neutral character of another type.
     ///
     /// This value corresponds to the bidirectional class `Other_Neutral`
     /// (abbreviated `ON`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var otherNeutral: BidiClass { BidiClass(rawValue: 13) }
+    case otherNeutral
 
     /// A left-to-right embedding format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Left_To_Right_Embedding` (abbreviated `LRE`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var leftToRightEmbedding: BidiClass {
-      BidiClass(rawValue: 14)
-    }
+    case leftToRightEmbedding
 
     /// A left-to-right override format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Left_To_Right_Override` (abbreviated `LRO`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var leftToRightOverride: BidiClass {
-      BidiClass(rawValue: 15)
-    }
+    case leftToRightOverride
 
     /// A right-to-left embedding format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Right_To_Left_Embedding` (abbreviated `RLE`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var rightToLeftEmbedding: BidiClass {
-      BidiClass(rawValue: 16)
-    }
+    case rightToLeftEmbedding
 
     /// A right-to-left override format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Right_To_Left_Override` (abbreviated `RLO`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var rightToLeftOverride: BidiClass {
-      BidiClass(rawValue: 17)
-    }
+    case rightToLeftOverride
 
     /// A pop directional format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Pop_Directional_Format` (abbreviated `PDF`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var popDirectionalFormat: BidiClass {
-      BidiClass(rawValue: 18)
-    }
+    case popDirectionalFormat
 
     /// A left-to-right isolate format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Left_To_Right_Isolate` (abbreviated `LRI`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var leftToRightIsolate: BidiClass {
-      BidiClass(rawValue: 19)
-    }
+    case leftToRightIsolate
 
     /// A right-to-left isolate format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Right_To_Left_Isolate` (abbreviated `RLI`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var rightToLeftIsolate: BidiClass {
-      BidiClass(rawValue: 20)
-    }
+    case rightToLeftIsolate
 
     /// A first strong isolate format character.
     ///
     /// This value corresponds to the bidirectional class `First_Strong_Isolate`
     /// (abbreviated `FSI`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var firstStrongIsolate: BidiClass {
-      BidiClass(rawValue: 21)
-    }
+    case firstStrongIsolate
 
     /// A pop directional isolate format character.
     ///
     /// This value corresponds to the bidirectional class
     /// `Pop_Directional_Isolate` (abbreviated `PDI`) in the
     /// [Unicode Standard](https://unicode.org/reports/tr44/#Bidi_Class_Values).
-    @export(implementation)
-    public static var popDirectionalIsolate: BidiClass {
-      BidiClass(rawValue: 22)
-    }
-
-    /// The raw integer value of the bidirectional class.
-    ///
-    /// The raw values are assigned by the standard library and are stable, but
-    /// are not defined by the Unicode Standard, which assigns no integers to
-    /// `Bidi_Class` values.
-    public let rawValue: UInt8
-
-    /// Creates a new bidirectional class with the given raw integer value.
-    ///
-    /// - Parameter rawValue: The raw integer value of the bidirectional class.
-    public init(rawValue: UInt8) {
-      self.rawValue = rawValue
-    }
+    case popDirectionalIsolate
   }
 }
 
@@ -1393,7 +1337,10 @@ extension Unicode.Scalar.Properties {
   @available(SwiftStdlib 6.5, *)
   public var bidiClass: Unicode.BidiClass {
     let rawValue = _swift_stdlib_getBidiClass(_scalar.value)
-    return Unicode.BidiClass(rawValue: rawValue)
+    guard let bidiClass = Unicode.BidiClass(rawValue: rawValue) else {
+      fatalError("Unknown bidi class")
+    }
+    return bidiClass
   }
 }
 

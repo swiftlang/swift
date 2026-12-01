@@ -288,6 +288,27 @@ UnicodeScalarPropertiesTests.test("properties.bidiClass") {
   expectEqual(.leftToRight, us("\u{0378}").properties.bidiClass)
 }
 
+UnicodeScalarPropertiesTests.test("BidiClass.rawValue") {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+  expectEqual(1, MemoryLayout<Unicode.BidiClass>.size)
+
+  expectEqual(0, Unicode.BidiClass.leftToRight.rawValue)
+  expectEqual(22, Unicode.BidiClass.popDirectionalIsolate.rawValue)
+
+  // Each raw value in the data round-trips through the scalars' classes.
+  // U+05D0 HEBREW LETTER ALEF, U+0627 ARABIC LETTER ALEF,
+  // U+0660 ARABIC-INDIC DIGIT ZERO, U+2069 POP DIRECTIONAL ISOLATE
+  for scalar in [us("A"), us("\u{05D0}"), us("\u{0627}"), us("\u{0660}"),
+                 us("\u{2069}")] {
+    let bidiClass = scalar.properties.bidiClass
+    expectEqual(bidiClass, Unicode.BidiClass(rawValue: bidiClass.rawValue))
+  }
+
+  // Raw values that identify no case are rejected.
+  expectNil(Unicode.BidiClass(rawValue: 23))
+  expectNil(Unicode.BidiClass(rawValue: 255))
+}
+
 UnicodeScalarPropertiesTests.test("properties.canonicalCombiningClass") {
   expectEqual(.notReordered, us("A").properties.canonicalCombiningClass)
   expectEqual(.above, us("\u{0301}").properties.canonicalCombiningClass)

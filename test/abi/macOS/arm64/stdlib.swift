@@ -1395,41 +1395,18 @@ Added: _$ss9ConstCellVMn
 // Removed: _createOffsetBasedKeyPath
 Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
 
-// Unicode.Scalar.Properties.bidiClass and the Unicode.BidiClass struct
-Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0Vvg
-Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0VvpMV
-Added: _$ss7UnicodeO9BidiClassV10whitespaceADvpZMV
-Added: _$ss7UnicodeO9BidiClassV11leftToRightADvpZMV
-Added: _$ss7UnicodeO9BidiClassV11rightToLeftADvpZMV
-Added: _$ss7UnicodeO9BidiClassV12arabicLetterADvpZMV
-Added: _$ss7UnicodeO9BidiClassV12arabicNumberADvpZMV
-Added: _$ss7UnicodeO9BidiClassV12otherNeutralADvpZMV
-Added: _$ss7UnicodeO9BidiClassV14europeanNumberADvpZMV
-Added: _$ss7UnicodeO9BidiClassV14nonspacingMarkADvpZMV
-Added: _$ss7UnicodeO9BidiClassV15boundaryNeutralADvpZMV
-Added: _$ss7UnicodeO9BidiClassV15commonSeparatorADvpZMV
-Added: _$ss7UnicodeO9BidiClassV16segmentSeparatorADvpZMV
-Added: _$ss7UnicodeO9BidiClassV17europeanSeparatorADvpZMV
-Added: _$ss7UnicodeO9BidiClassV18europeanTerminatorADvpZMV
-Added: _$ss7UnicodeO9BidiClassV18firstStrongIsolateADvpZMV
-Added: _$ss7UnicodeO9BidiClassV18leftToRightIsolateADvpZMV
-Added: _$ss7UnicodeO9BidiClassV18paragraphSeparatorADvpZMV
-Added: _$ss7UnicodeO9BidiClassV18rightToLeftIsolateADvpZMV
-Added: _$ss7UnicodeO9BidiClassV19leftToRightOverrideADvpZMV
-Added: _$ss7UnicodeO9BidiClassV19rightToLeftOverrideADvpZMV
-Added: _$ss7UnicodeO9BidiClassV20leftToRightEmbeddingADvpZMV
-Added: _$ss7UnicodeO9BidiClassV20popDirectionalFormatADvpZMV
-Added: _$ss7UnicodeO9BidiClassV20rightToLeftEmbeddingADvpZMV
-Added: _$ss7UnicodeO9BidiClassV21popDirectionalIsolateADvpZMV
-Added: _$ss7UnicodeO9BidiClassV8rawValueADs5UInt8V_tcfC
-Added: _$ss7UnicodeO9BidiClassV8rawValues5UInt8Vvg
-Added: _$ss7UnicodeO9BidiClassV8rawValues5UInt8VvpMV
-Added: _$ss7UnicodeO9BidiClassVMa
-Added: _$ss7UnicodeO9BidiClassVMn
-Added: _$ss7UnicodeO9BidiClassVN
-Added: _$ss7UnicodeO9BidiClassVSHsMc
-Added: _$ss7UnicodeO9BidiClassVSHsWP
-Added: _$ss7UnicodeO9BidiClassVSQsMc
-Added: _$ss7UnicodeO9BidiClassVSQsWP
-Added: _$ss7UnicodeO9BidiClassVSYsMc
-Added: _$ss7UnicodeO9BidiClassVSYsWP
+// Unicode.Scalar.Properties.bidiClass and the Unicode.BidiClass enum
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0Ovg
+Added: _$ss7UnicodeO6ScalarV10PropertiesV9bidiClassAB04BidiE0OvpMV
+Added: _$ss7UnicodeO9BidiClassO8rawValueADSgs5UInt8V_tcfC
+Added: _$ss7UnicodeO9BidiClassO8rawValues5UInt8Vvg
+Added: _$ss7UnicodeO9BidiClassO8rawValues5UInt8VvpMV
+Added: _$ss7UnicodeO9BidiClassOMa
+Added: _$ss7UnicodeO9BidiClassOMn
+Added: _$ss7UnicodeO9BidiClassON
+Added: _$ss7UnicodeO9BidiClassOSHsMc
+Added: _$ss7UnicodeO9BidiClassOSHsWP
+Added: _$ss7UnicodeO9BidiClassOSQsMc
+Added: _$ss7UnicodeO9BidiClassOSQsWP
+Added: _$ss7UnicodeO9BidiClassOSYsMc
+Added: _$ss7UnicodeO9BidiClassOSYsWP
