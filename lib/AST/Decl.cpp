@@ -9008,7 +9008,8 @@ static StorageMutability storageIsMutable(bool isMutable) {
 StorageMutability
 VarDecl::mutability(const DeclContext *UseDC,
                     std::optional<const DeclRefExpr *> base) const {
-  // Parameters are settable or not depending on their ownership convention.
+  // Parameters are settable or not depending on their ownership convention
+  // and their type.
   if (isa<ParamDecl>(this))
     return storageIsMutable(!isImmutable());
 
@@ -9501,7 +9502,20 @@ bool VarDecl::isNonEscapingFunction() const {
   return fnType && fnType->isNoEscape();
 }
 
-bool VarDecl::isImmutable() const { return isLet(); }
+bool VarDecl::isImmutable() const {
+  if (isLet())
+    return true;
+
+  // A parameter that holds a non-escaping noncopyable function is implicitly
+  // consuming. However, a binding holding a non-escaping closure may not be
+  // re-assigned, so the parameter is still immutable in this case.
+  auto *PD = dyn_cast<ParamDecl>(this);
+  if (!PD || !PD->isNonEscapingFunction())
+    return false;
+  return PD->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
 
 bool VarDecl::isLet() const {
   // The introducer of a ParamDecl is only updated once its specifier is

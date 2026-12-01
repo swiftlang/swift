@@ -2264,6 +2264,25 @@ AssignmentFailure::AssignmentFailure(Expr *destExpr, const Solution &solution,
       DeclDiagnostic(findDeclDiagnostic(getASTContext(), destExpr)),
       TypeDiagnostic(diag::assignment_lhs_not_lvalue) {}
 
+/// If \p param holds a non-escaping exactly-once or at-most-once function of
+/// type \p type, returns why it can't be reassigned, such as
+/// " is a non-escaping '@once' parameter".
+static std::optional<std::string>
+describeNonEscapingCalledAtMostOnceParameter(const ParamDecl *param,
+                                             Type type) {
+  if (param->isInOut())
+    return std::nullopt;
+  auto *fnType = type->getRValueType()->getAs<AnyFunctionType>();
+  if (!fnType || !fnType->isNoEscape() ||
+      !fnType->hasCalledAtMostOnceSemantics())
+    return std::nullopt;
+
+  std::string description = " is a non-escaping ";
+  description += fnType->isCalledOnce() ? "'@once'" : "'@callable(once)'";
+  description += " parameter";
+  return description;
+}
+
 bool AssignmentFailure::diagnoseAsError() {
   auto *DC = getDC();
 
@@ -2311,12 +2330,28 @@ bool AssignmentFailure::diagnoseAsError() {
 
       auto type = getType(immutableExpr);
 
+      // The type of a closure parameter is only known from the solution, and
+      // its specifier is only updated to match once the closure is applied.
+      std::optional<std::string> onceDescription;
+      if (auto *PD = dyn_cast<ParamDecl>(VD)) {
+        Type paramType;
+        if (getSolution().hasType(PD))
+          paramType = getType(PD);
+        else if (PD->hasInterfaceType())
+          paramType = PD->getInterfaceType();
+        if (paramType)
+          onceDescription =
+              describeNonEscapingCalledAtMostOnceParameter(PD, paramType);
+      }
+
       if (type->isKnownKeyPathType())
         message += " is read-only";
       else if (VD->isCaptureList())
         message += " is an immutable capture";
       else if (VD->isImplicit())
         message += " is immutable";
+      else if (onceDescription)
+        message += *onceDescription;
       else if (VD->isLet())
         message += " is a 'let' constant";
       else if (!VD->isSettable(DC))

@@ -7140,7 +7140,9 @@ public:
   /// initialized.
   ///
   /// Variables declared with 'let' are immutable. Parameters are typically
-  /// immutable as long as they aren't 'inout' or 'consuming'.
+  /// immutable as long as they aren't 'inout' or 'consuming'. However, a
+  /// 'consuming' parameter is also immutable if it holds a non-escaping
+  /// noncopyable function.
   bool isImmutable() const;
 
   /// Is this an "async let" property?

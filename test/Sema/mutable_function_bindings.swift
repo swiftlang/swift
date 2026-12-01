@@ -141,4 +141,77 @@ func reassignLocalOnceVariable() {
   f()
 }
 
+// A parameter that holds a non-escaping exactly-once or at-most-once function
+// is implicitly consuming, but it can't be reassigned.
+
+func takeInoutOnce(_ f: inout @once () -> Void) {}
+
+func reassignOnceParameter(_ body: @once () -> Void) {
+  body()
+  body = makeOnce() // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@once' parameter}}
+  body()
+}
+
+func reassignAtMostOnceParameter(
+  _ body: @callable(once) () -> Void, _ other: @callable(once) () -> Void
+) {
+  body = other // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@callable(once)' parameter}}
+  body()
+}
+
+func reassignAutoclosureParameter(
+  _ body: @autoclosure @callable(once) () -> Int
+) {
+  body = 1 // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@callable(once)' parameter}}
+}
+
+func reassignConsumingParameter(_ body: consuming @once () -> Void) {
+  body()
+  body = makeOnce() // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@once' parameter}}
+  body()
+}
+
+func reassignParameterInClosure(_ body: @once () -> Void) {
+  let reassign = { @once in
+    body = makeOnce() // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@once' parameter}}
+  }
+  reassign()
+}
+
+func reassignClosureParameter() {
+  let closure = { (body: @once () -> Void) in
+    body = makeOnce() // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@once' parameter}}
+    body()
+  }
+  closure {}
+}
+
+// The type of an untyped closure parameter is only known from the solution.
+func reassignUntypedClosureParameter() {
+  takeOnceHandler { body in
+    body = makeOnce() // expected-once-error {{cannot assign to value: 'body' is a non-escaping '@once' parameter}}
+    body()
+  }
+}
+
+func passParameterInout(_ body: @once () -> Void) {
+  takeInoutOnce(&body)
+  // expected-once-error@-1 {{converting non-escaping value to '@once () -> Void' may allow it to escape}}
+  // expected-once-error@-2 {{cannot pass immutable value as inout argument: 'body' is a non-escaping '@once' parameter}}
+}
+
+// An escaping exactly-once or at-most-once parameter can be reassigned. An
+// `inout` function is escaping.
+
+func reassignEscapingParameter(_ body: @escaping @once () -> Void) {
+  body()
+  body = makeOnce()
+  body()
+}
+
+func reassignInoutParameter(_ body: inout @once () -> Void) {
+  body()
+  body = makeOnce()
+}
+
 #endif
