@@ -209,22 +209,85 @@ func testIsolatedConformancesOfActor(a: SomeActor) {
   acceptSendableMetaP(a) // expected-error{{main actor-isolated conformance of 'SomeActor' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter}}
 }
 
+// The instances are passed in as parameters rather than created in place,
+// because initializing a main actor-isolated class from here would be
+// diagnosed as well.
 @SomeGlobalActor
-func testIsolatedConformancesOfOtherGlobalActor(c: CMismatchedIsolation) {
+func testIsolatedConformancesOfOtherGlobalActor(
+    c: CMismatchedIsolation, mainActorC: C
+) {
   acceptP(c)
   acceptMultipleP(c, c) // okay
-  acceptMultipleP(c, C()) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in global actor 'SomeGlobalActor'-isolated context}}
-  acceptMultipleP(C(), c) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in global actor 'SomeGlobalActor'-isolated context}}
+  acceptMultipleP(c, mainActorC) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in global actor 'SomeGlobalActor'-isolated context}}
+  acceptMultipleP(mainActorC, c) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in global actor 'SomeGlobalActor'-isolated context}}
   acceptSendableMetaP(c)  // expected-error{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot satisfy conformance requirement for a 'Sendable' type parameter}}
 }
 
-func testIsolationConformancesFromOutside(c: C) {
+func testIsolationConformancesFromOutside(c: C, other: CMismatchedIsolation) {
   acceptP(c) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
-  acceptMultipleP(c, CMismatchedIsolation())
+  // The same conformance used for both arguments is only diagnosed once.
+  acceptMultipleP(c, c) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
+  // Both conformances are diagnosed, not just the first one.
+  acceptMultipleP(c, other)
   // expected-warning@-1{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
   // expected-warning@-2{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in nonisolated context}}
   let _: any P = c // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
   let _ = PWrapper<C>() // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
+}
+
+// ----------------------------------------------------------------------------
+// Isolated conformances that are nested inside of other conformances.
+// ----------------------------------------------------------------------------
+
+struct PBox<T> { }
+
+// The conformance of 'PBox<T>' to 'P' is not isolated, but it depends on the
+// conformance of 'T' to 'P', and that one can be.
+extension PBox: P where T: P {
+  func f() { }
+}
+
+@MainActor
+func testNestedIsolatedConformancesInCall(
+    box: PBox<C>, otherBox: PBox<CMismatchedIsolation>
+) {
+  acceptP(box) // okay
+  acceptP(otherBox) // expected-warning{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in main actor-isolated context}}
+  acceptMultipleP(NonisolatedP(), otherBox) // expected-warning{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in main actor-isolated context}}
+  acceptMultipleP(box, otherBox) // expected-warning{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in main actor-isolated context}}
+}
+
+func testNestedIsolatedConformancesFromOutside(
+    box: PBox<C>, nestedBox: PBox<PBox<C>>
+) {
+  acceptP(box) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
+  acceptP(nestedBox) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in nonisolated context}}
+}
+
+// ----------------------------------------------------------------------------
+// Isolated conformances in nonisolated(nonsending) contexts.
+// ----------------------------------------------------------------------------
+
+// A nonisolated(nonsending) function runs on its caller's isolation, so the
+// isolated conformances it uses are fine as long as they all agree on a
+// global actor.
+nonisolated(nonsending)
+func testNonsendingSameIsolation(c: C, box: PBox<C>) async {
+  acceptP(c)
+  acceptMultipleP(c, c)
+  acceptMultipleP(c, box)
+}
+
+// The caller can't be on two different global actors at once.
+nonisolated(nonsending)
+func testNonsendingConflictingIsolation(
+    c: C, other: CMismatchedIsolation, otherBox: PBox<CMismatchedIsolation>
+) async {
+  acceptP(other)
+  acceptMultipleP(other, other)
+  acceptMultipleP(c, other) // expected-warning{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in main actor-isolated context}}
+  acceptMultipleP(other, c) // expected-warning{{main actor-isolated conformance of 'C' to 'P' cannot be used in global actor 'SomeGlobalActor'-isolated context}}
+  acceptMultipleP(c, otherBox) // expected-warning{{global actor 'SomeGlobalActor'-isolated conformance of 'CMismatchedIsolation' to 'P' cannot be used in main actor-isolated context}}
 }
 
 protocol HasAssociatedType {

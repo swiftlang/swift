@@ -9336,9 +9336,11 @@ namespace {
     // or will be lazy loaded from the 'fromDC' context otherwise.
     mutable std::optional<ActorIsolation> isolation;
 
-    // Tracks the isolated global actor seen in a nonisolated(nonsending) context,
-    // to detect conflicting isolated conformances.
-    mutable std::optional<ActorIsolation> nonisolatedNonsendingIsolation;
+    // In a nonisolated(nonsending) context, the isolation of the first isolated
+    // conformance we encounter. The function runs on its caller's isolation, so
+    // all of the isolated conformances it uses have to agree on one global
+    // actor, even though we cannot know which one that is.
+    std::optional<ActorIsolation> nonsendingConformanceIsolation;
 
   public:
     MismatchedIsolatedConformances(const DeclContext *fromDC,
@@ -9368,6 +9370,17 @@ namespace {
 
     explicit operator bool() const { return !badIsolatedConformances.empty(); }
 
+    /// Visit one conformance, recording it if it is isolated differently
+    /// from the context.
+    ///
+    /// This always returns false, because 'forEachConformance' stops walking
+    /// as soon as its callback returns true. We have to keep going past a
+    /// conformance even when it is fine, for two reasons:
+    ///   * a later generic argument can have a mismatched isolated conformance
+    ///     (e.g., 'f(MainActorType(), OtherActorType())'), and
+    ///   * the conformance can itself depend on isolated conformances, via
+    ///     its own substitution map (e.g., 'Array<T>: Decodable' is a
+    ///     nonisolated conformance that depends on 'T: Decodable').
     bool operator()(ProtocolConformanceRef conformance) {
       if (conformance.isAbstract() || conformance.isPack())
         return false;
@@ -9383,19 +9396,25 @@ namespace {
           conformanceIsolation == getIsolation())
         return false;
 
-      // In a nonisolated(nonsending) context the conformance is valid because
-      // effectively always is on the caller's isolation.
+      // In a nonisolated(nonsending) context an isolated conformance is
+      // valid because the function effectively always runs on the caller's
+      // isolation. That only holds for a single global actor, so the first
+      // isolated conformance picks the actor and any conformance isolated to
+      // a different one is a mismatch.
       if (getIsolation().isNonisolatedNonsending()) {
-        if (!nonisolatedNonsendingIsolation) {
-          nonisolatedNonsendingIsolation = conformanceIsolation;
+        if (!nonsendingConformanceIsolation) {
+          nonsendingConformanceIsolation = conformanceIsolation;
           return false;
         }
 
-        if (*nonisolatedNonsendingIsolation == conformanceIsolation)
+        if (*nonsendingConformanceIsolation == conformanceIsolation)
           return false;
       }
 
-      badIsolatedConformances.push_back(concrete);
+      // The same conformance can be reached more than once when several
+      // conformances or substitution maps are checked with this one object.
+      if (!llvm::is_contained(badIsolatedConformances, concrete))
+        badIsolatedConformances.push_back(concrete);
       return false;
     }
 
@@ -9416,16 +9435,15 @@ namespace {
       }
 
       ASTContext &ctx = fromDC->getASTContext();
-      auto targetDomain = (getIsolation().isNonisolatedNonsending() &&
-                           nonisolatedNonsendingIsolation)
-                              ? *nonisolatedNonsendingIsolation
-                              : getIsolation();
 
-      llvm::SmallPtrSet<ProtocolConformance *, 4> diagnosed;
+      // In a nonisolated(nonsending) context, the conformances are measured
+      // against the global actor that the first isolated conformance chose.
+      ActorIsolation targetDomain =
+          nonsendingConformanceIsolation.value_or(getIsolation());
+
+      // Diagnose every mismatched conformance, not just the first one, so
+      // that fixing one doesn't just reveal the next.
       for (auto *conformance : badIsolatedConformances) {
-        if (!diagnosed.insert(conformance).second)
-          continue;
-
         ctx.Diags
             .diagnose(
                 loc, diag::isolated_conformance_wrong_domain,

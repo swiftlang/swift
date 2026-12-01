@@ -98,3 +98,23 @@ nonisolated func testConformancesFromNonisolated() {
   let _: any RawRepresentable.Type = RawRepresentableEnum.self
   let _: any Encodable.Type = CodableClass.self // expected-error{{main actor-isolated conformance of 'CodableClass' to 'Encodable' cannot be used in nonisolated context}}
 }
+
+// Conformances that are reached through another, nonisolated conformance
+// (e.g., a conditional conformance of a standard library type) are checked too.
+nonisolated func acceptEncodable<T: Encodable>(_: T.Type) { }
+
+nonisolated func testNestedConformancesFromNonisolated(
+    values: [EquatableStruct], value: EquatableStruct
+) {
+  acceptEncodable(CodableClass.self) // expected-error{{main actor-isolated conformance of 'CodableClass' to 'Encodable' cannot be used in nonisolated context}}
+  acceptEncodable([CodableClass].self) // expected-error{{main actor-isolated conformance of 'CodableClass' to 'Encodable' cannot be used in nonisolated context}}
+  acceptEncodable([String: [CodableClass]].self) // expected-error{{main actor-isolated conformance of 'CodableClass' to 'Encodable' cannot be used in nonisolated context}}
+  _ = values.contains(value) // expected-error{{main actor-isolated conformance of 'EquatableStruct' to 'Equatable' cannot be used in nonisolated context}}
+}
+
+func testNestedConformancesFromMainActor(
+    values: [EquatableStruct], value: EquatableStruct
+) {
+  acceptEncodable([CodableClass].self) // okay
+  _ = values.contains(value) // okay
+}
