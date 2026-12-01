@@ -5072,8 +5072,16 @@ namespace {
             : inheritIndices(size), scopeIndices(size) {}
       };
       std::map<unsigned, TargetDependenceIndices> capturedArgDependences;
+      // 'lifetimebound' on an unretained foreign reference result lets C++
+      // static analysis check that it is retained before use. Swift inserts
+      // that retain, so the call stays safe. Constructors are not covered.
+      bool resultIsForeignReference = importedAsClass(retType, false);
       auto processLifetimeBound = [&](unsigned idx, clang::QualType ty,
                                       bool forSelf = false) {
+        if (resultIsForeignReference) {
+          paramHasAnnotation[idx] = true;
+          return;
+        }
         warnForEscapableReturnType();
         // 'self' has no ParmVarDecl to point at, so it goes unnamed.
         const clang::NamedDecl *annotated =
