@@ -2292,9 +2292,14 @@ private:
       llvm::DINodeArray Annotations = nullptr;
       // Foreign reference types are mangled like C structs, so nothing else
       // tells the debugger that their values are references.
-      if (Decl->isForeignReferenceType())
+      if (Decl->isForeignReferenceType()) {
         Annotations = DBuilder.getOrCreateArray(
             {createFlagAnnotation("swift.ForeignReferenceType")});
+      } else if (Decl->getForeignClassKind() ==
+                 ClassDecl::ForeignKind::CFType) {
+        Annotations =
+            DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
+      }
       if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
         if (ClassTy->isSpecialized())
           return createSpecializedStructOrClassType(
