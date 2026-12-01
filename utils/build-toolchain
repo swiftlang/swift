@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
 #
 # utils/build-toolchain - documents process for building a toolchain
 #
@@ -10,168 +10,157 @@
 # See https://swift.org/LICENSE.txt for license information
 # See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
 
-function usage() {
-  echo "$0 <bundle_prefix> [OPTIONS]"
-  echo ""
-  echo "<bundle_prefix> - Prefix to use for bundle name"
-  echo ""
-  echo "OPTIONS"
-  echo ""
-  echo "-h --help"
-  echo "Show help information."
-  echo ""
-  echo "-n --dry-run"
-  echo "Do a dry run."
-  echo ""
-  echo "-t --test"
-  echo "Run tests."
-  echo ""
-  echo "-a --no-assert"
-  echo "No assertions"
-  echo ""
-  echo "--distcc"
-  echo "Build with distcc to speed up the toolchain build"
-  echo ""
-  echo "--sccache"
-  echo "Build with sccache to speed up the toolchain build"
-  echo ""
-  echo "--preset-file"
-  echo "load build-script presets from the specified file"
-  echo ""
-  echo "--preset-prefix"
-  echo "Customize the preset invoked by prepending a prefix"
-  echo ""
-  echo "--macos-only"
-  echo "On Darwin, only build for macOS instead of for all platforms"
-  echo ""
-  echo "--use-os-runtime"
-  echo "Require this toolchain to link against the OS runtime rather than the toolchains packaged runtime"
-  echo ""
-}
+import argparse
+import datetime
+import os
+import platform
+import shlex
+import subprocess
+import sys
 
-RESULT_DIR=$PWD
-cd "$(dirname $0)/.." || exit
 
-# Set defaults
-DISTCC_FLAG=
-SCCACHE_FLAG=
-DRY_RUN=
-BUNDLE_PREFIX=
-PRESET_FILE_FLAGS=
-PRESET_PREFIX=
-NO_TEST=",no_test"
-USE_OS_RUNTIME=
-MACOS_ONLY=
-NO_ASSERTIONS=
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Build a Swift toolchain")
+    parser.add_argument(
+        "bundle_prefix", metavar="bundle_prefix",
+        help="Prefix to use for bundle name")
+    parser.add_argument(
+        "-n", "--dry-run", action="store_true",
+        help="Do a dry run.")
+    parser.add_argument(
+        "-t", "--test", action="store_true",
+        help="Run tests.")
+    parser.add_argument(
+        "-a", "--no-assert", action="store_true",
+        help="No assertions")
+    parser.add_argument(
+        "--distcc", action="store_true",
+        help="Build with distcc to speed up the toolchain build")
+    parser.add_argument(
+        "--sccache", action="store_true",
+        help="Build with sccache to speed up the toolchain build")
+    parser.add_argument(
+        "--enable-caching", action="store_true",
+        help="Enable compilation caching using clang-cache and swift "
+             "cache-compile-job (incompatible with --sccache). Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-cas-path", metavar="PATH",
+        help="The path to the CAS directory for caching builds. Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-depscan-socket", metavar="PATH",
+        help="The socket path for the clang-cache depscan daemon. Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--caching-plugin-path", metavar="PATH",
+        help="The path to the CAS plugin for caching builds. Passed "
+             "through to build-script.")
+    parser.add_argument(
+        "--preset-file", action="append", default=[], metavar="FILE",
+        help="Load build-script presets from the specified file. May be "
+             "passed multiple times.")
+    parser.add_argument(
+        "--preset-prefix", default="",
+        help="Customize the preset invoked by prepending a prefix")
+    parser.add_argument(
+        "--macos-only", action="store_true",
+        help="On Darwin, only build for macOS instead of for all platforms")
+    parser.add_argument(
+        "--use-os-runtime", action="store_true",
+        help="Require this toolchain to link against the OS runtime rather "
+             "than the toolchains packaged runtime")
+    args = parser.parse_args()
+    if not args.bundle_prefix:
+        parser.error("Bundle prefix cannot be empty.")
+    return args
 
-case $(uname -s) in
-  Darwin)
-    SWIFT_PACKAGE=buildbot_osx_package
-    OS_SUFFIX=osx
-  ;;
-  Linux)
-    SWIFT_PACKAGE=buildbot_linux
-    OS_SUFFIX=linux
-  ;;
-  *)
-    echo "Unrecognised platform $(uname -s)"
-    exit 1
-  ;;
-esac
 
-# Process command line arguments
-FIRST_ARG_PROCESSED=0
-while [ $# -ne 0 ]; do
-  case "$1" in
-    -n|--dry-run)
-      DRY_RUN="-n"
-  ;;
-    -t|--test)
-      NO_TEST=
-  ;;
-    --distcc)
-      DISTCC_FLAG="--distcc"
-  ;;
-    --sccache)
-      SCCACHE_FLAG="--sccache"
-  ;;
-    --preset-file)
-      shift
-      PRESET_FILE_FLAGS="${PRESET_FILE_FLAGS} --preset-file=$1"
-  ;;
-    --preset-prefix)
-      shift
-      PRESET_PREFIX="$1"
-  ;;
-    --use-os-runtime)
-      USE_OS_RUNTIME=",use_os_runtime"
-  ;;
-    --macos-only)
-      MACOS_ONLY=",macos_only"
-  ;;
-    -a|--no-assert)
-      NO_ASSERTIONS=",no_assertions"
-  ;;
-  -h|--help)
-    usage
-    exit 0
-  ;;
-  *)
-    if [ ${FIRST_ARG_PROCESSED} -eq 0 ]; then
-      # This is the bundle prefix
-      BUNDLE_PREFIX="$1"
-    else
-      echo "Unrecognised argument \"$1\""
-      exit 1
-    fi
-  ;;
-  esac
-  FIRST_ARG_PROCESSED=1
-  shift
-done
+def main():
+    args = parse_args()
 
-if [ -z "${BUNDLE_PREFIX}" ]; then
-  echo "Bundle prefix cannot be empty. See $0 --help"
-  exit 1
-fi
+    result_dir = os.getcwd()
+    swift_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Report the commands being run
-set -x
-YEAR=$(date +"%Y")
-MONTH=$(date +"%m")
-DAY=$(date +"%d")
-TOOLCHAIN_VERSION="5.8.${YEAR}${MONTH}${DAY}"
-TOOLCHAIN_NAME="swift-LOCAL-${YEAR}-${MONTH}-${DAY}-a"
-DARWIN_TOOLCHAIN_VERSION="0.0.${YEAR}${MONTH}${DAY}"
-ARCHIVE="${TOOLCHAIN_NAME}-${OS_SUFFIX}.tar.gz"
-SYM_ARCHIVE="${TOOLCHAIN_NAME}-${OS_SUFFIX}-symbols.tar.gz"
-BUNDLE_PREFIX=${BUNDLE_PREFIX:?Please specify a bundle prefix}
-BUNDLE_IDENTIFIER="${BUNDLE_PREFIX}.${YEAR}${MONTH}${DAY}"
-DISPLAY_NAME_SHORT="Local Swift Development Snapshot"
-DISPLAY_NAME="${DISPLAY_NAME_SHORT} ${YEAR}-${MONTH}-${DAY}"
+    system = platform.system()
+    if system == "Darwin":
+        swift_package = "buildbot_osx_package"
+        os_suffix = "osx"
+    elif system == "Linux":
+        swift_package = "buildbot_linux"
+        os_suffix = "linux"
+    else:
+        print("Unrecognised platform {}".format(system), file=sys.stderr)
+        return 1
 
-SWIFT_INSTALLABLE_PACKAGE="${RESULT_DIR}/${ARCHIVE}"
-SWIFT_INSTALL_DIR="${RESULT_DIR}/swift-nightly-install"
-SWIFT_INSTALL_SYMROOT="${RESULT_DIR}/swift-nightly-symroot"
-SWIFT_TOOLCHAIN_DIR="/Library/Developer/Toolchains/${TOOLCHAIN_NAME}.xctoolchain"
-SYMBOLS_PACKAGE="${RESULT_DIR}/${SYM_ARCHIVE}"
-DRY_RUN="${DRY_RUN}"
-DISTCC_FLAG="${DISTCC_FLAG}"
-PRESET_FILE_FLAGS="${PRESET_FILE_FLAGS}"
-SCCACHE_FLAG="${SCCACHE_FLAG}"
+    now = datetime.date.today()
+    ymd = now.strftime("%Y%m%d")
+    year, month, day = now.strftime("%Y"), now.strftime("%m"), now.strftime("%d")
 
-./utils/build-script ${DRY_RUN} ${DISTCC_FLAG} ${PRESET_FILE_FLAGS} \
-        ${SCCACHE_FLAG} \
-        --preset="${PRESET_PREFIX}${SWIFT_PACKAGE}${NO_ASSERTIONS}${NO_TEST}${USE_OS_RUNTIME}${MACOS_ONLY}" \
-        install_destdir="${SWIFT_INSTALL_DIR}" \
-        installable_package="${SWIFT_INSTALLABLE_PACKAGE}" \
-        install_toolchain_dir="${SWIFT_TOOLCHAIN_DIR}" \
-        install_symroot="${SWIFT_INSTALL_SYMROOT}" \
-        symbols_package="${SYMBOLS_PACKAGE}" \
-        darwin_toolchain_bundle_identifier="${BUNDLE_IDENTIFIER}" \
-        darwin_toolchain_display_name="${DISPLAY_NAME}" \
-        darwin_toolchain_display_name_short="${DISPLAY_NAME_SHORT}" \
-        darwin_toolchain_xctoolchain_name="${TOOLCHAIN_NAME}" \
-        darwin_toolchain_version="${TOOLCHAIN_VERSION}" \
-        darwin_toolchain_alias="Local" \
-        darwin_toolchain_require_use_os_runtime="${REQUIRE_USE_OS_RUNTIME}"
+    toolchain_version = "5.8.{}".format(ymd)
+    toolchain_name = "swift-LOCAL-{}-{}-{}-a".format(year, month, day)
+    darwin_toolchain_version = "0.0.{}".format(ymd)
+    archive = "{}-{}.tar.gz".format(toolchain_name, os_suffix)
+    sym_archive = "{}-{}-symbols.tar.gz".format(toolchain_name, os_suffix)
+    bundle_identifier = "{}.{}".format(args.bundle_prefix, ymd)
+    display_name_short = "Local Swift Development Snapshot"
+    display_name = "{} {}-{}-{}".format(display_name_short, year, month, day)
+
+    install_dir = os.path.join(result_dir, "swift-nightly-install")
+    install_symroot = os.path.join(result_dir, "swift-nightly-symroot")
+    toolchain_dir = "/Library/Developer/Toolchains/{}.xctoolchain".format(
+        toolchain_name)
+
+    # Preset names are a comma separated list of the base preset plus mixins.
+    preset = args.preset_prefix + swift_package
+    if args.no_assert:
+        preset += ",no_assertions"
+    if not args.test:
+        preset += ",no_test"
+    if args.use_os_runtime:
+        preset += ",use_os_runtime"
+    if args.macos_only:
+        preset += ",macos_only"
+
+    cmd = [os.path.join(swift_root, "utils", "build-script")]
+    if args.dry_run:
+        cmd.append("-n")
+    if args.distcc:
+        cmd.append("--distcc")
+    for preset_file in args.preset_file:
+        cmd.append("--preset-file={}".format(preset_file))
+    if args.sccache:
+        cmd.append("--sccache")
+    if args.enable_caching:
+        cmd.append("--enable-caching")
+    for flag in ("caching_cas_path", "caching_depscan_socket",
+                 "caching_plugin_path"):
+        value = getattr(args, flag)
+        if value is not None:
+            cmd.append("--{}={}".format(flag.replace("_", "-"), value))
+    cmd += [
+        "--preset={}".format(preset),
+        "install_destdir={}".format(install_dir),
+        "installable_package={}".format(os.path.join(result_dir, archive)),
+        "install_toolchain_dir={}".format(toolchain_dir),
+        "install_symroot={}".format(install_symroot),
+        "symbols_package={}".format(os.path.join(result_dir, sym_archive)),
+        "darwin_toolchain_bundle_identifier={}".format(bundle_identifier),
+        "darwin_toolchain_display_name={}".format(display_name),
+        "darwin_toolchain_display_name_short={}".format(display_name_short),
+        "darwin_toolchain_xctoolchain_name={}".format(toolchain_name),
+        "darwin_toolchain_version={}".format(toolchain_version),
+        "darwin_toolchain_alias=Local",
+    ]
+
+    # Report the commands being run (the shell script used `set -x`).
+    print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
+    sys.stderr.flush()
+
+    # Run from the swift source root, as the shell script did.
+    return subprocess.call(cmd, cwd=swift_root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
