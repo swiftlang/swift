@@ -246,6 +246,7 @@ extension _StringBreadcrumbs {
 
   // Fetch the lower-bound index corresponding to the given offset, returning
   // the index and the remaining offset to adjust
+  @inline(__always)
   internal func getBreadcrumb(
     forOffset offset: Int
   ) -> (lowerBound: String.Index, remaining: Int) {
