@@ -1940,7 +1940,7 @@ StructInst::StructInst(SILDebugLocation Loc, SILType Ty,
     : InstructionBaseWithTrailingOperands(
       Elems, Loc, Ty, forwardingOwnershipKind)
 {
-  assert(!Ty.getStructDecl()->hasUnreferenceableStorage());
+  assert(!Ty.aggregateHasUnreferenceableStorage());
 }
 
 BorrowedFromInst *BorrowedFromInst::create(SILDebugLocation DebugLoc, SILValue borrowedValue,
@@ -2113,6 +2113,8 @@ VarDecl *swift::getIndexedField(NominalTypeDecl *decl, unsigned index) {
 
 // FIXME: this should be cached during cacheFieldIndex().
 bool StructExtractInst::isTrivialFieldOfOneRCIDStruct() const {
+  if (getStructDecl()->hasMissingStoredProperties())
+    return false;
   auto *F = getFunction();
 
   // If we are not trivial, bail.
@@ -2162,6 +2164,8 @@ bool StructExtractInst::isTrivialFieldOfOneRCIDStruct() const {
 ///
 /// FIXME: this should be cached during cacheFieldIndex().
 bool StructExtractInst::isFieldOnlyNonTrivialField() const {
+  if (getStructDecl()->hasMissingStoredProperties())
+    return false;
   auto *F = getFunction();
 
   // If the field we are extracting is trivial, we cannot be a non-trivial
@@ -4044,6 +4048,8 @@ DestructureStructInst::create(const SILFunction &F, SILDebugLocation Loc,
 
   assert(Operand->getType().getStructDecl() &&
          "Expected a struct typed operand?!");
+  assert(!Operand->getType().getStructDecl()->hasMissingStoredProperties() &&
+         "cannot destructure a struct with missing stored properties");
 
   llvm::SmallVector<SILType, 8> Types;
   llvm::SmallVector<ValueOwnershipKind, 8> OwnershipKinds;

@@ -329,6 +329,9 @@ void PhiExpansionPass::run() {
 }
 
 bool PhiExpansionPass::optimizeArg(SILPhiArgument *initialArg) {
+  if (auto *decl = initialArg->getType().getStructDecl())
+    if (decl->hasMissingStoredProperties())
+      return false;
   llvm::SmallVector<const SILPhiArgument *, 8> collectedPhiArgs;
   llvm::SmallPtrSet<const SILPhiArgument *, 8> handled;
   collectedPhiArgs.push_back(initialArg);

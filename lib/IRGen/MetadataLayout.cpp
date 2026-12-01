@@ -719,6 +719,10 @@ Offset StructMetadataLayout::getFieldOffset(IRGenFunction &IGF,
   // TODO: implement resilient metadata layout
   return Offset(getStaticFieldOffset(field));
 }
+Offset StructMetadataLayout::getFieldOffsetByIndex(unsigned index) const {
+  assert(index < getDecl()->getStoredPropertiesAndMissingMemberPlaceholders().size());
+  return Offset(getFieldOffsetVectorOffset().getStatic() + Size(4 * index));
+}
 Size StructMetadataLayout::getStaticFieldOffset(VarDecl *field) const {
   auto &stored = getStoredFieldOffset(field);
   assert(stored.isStatic() && "resilient struct metadata layout unsupported!");

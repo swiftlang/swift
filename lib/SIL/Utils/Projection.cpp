@@ -318,6 +318,8 @@ void Projection::getFirstLevelProjections(
     SILType Ty, SILModule &Mod, TypeExpansionContext context,
     llvm::SmallVectorImpl<Projection> &Out) {
   if (auto *S = Ty.getStructDecl()) {
+    if (S->hasMissingStoredProperties())
+      return;
     unsigned Count = 0;
     for (auto *VDecl : S->getStoredProperties()) {
       (void) VDecl;

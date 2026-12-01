@@ -560,6 +560,8 @@ void OwnershipModelEliminatorVisitor::splitDestroy(DestroyValueInst *destroy) {
   NominalTypeDecl *nominalDecl = operandTy.getNominalDecl();
 
   if (isa<StructDecl>(nominalDecl)) {
+    assert(!cast<StructDecl>(nominalDecl)->hasMissingStoredProperties() &&
+           "cannot memberwise destroy missing storage after drop_deinit");
     withBuilder<void>(destroy, [&](SILBuilder &builder, SILLocation loc) {
       llvm::SmallVector<Projection, 8> projections;
       Projection::getFirstLevelProjections(

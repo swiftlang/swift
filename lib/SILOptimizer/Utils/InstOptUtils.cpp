@@ -2829,7 +2829,7 @@ static bool findUnreferenceableStorageInType(SILType ty, SILFunction *func) {
 
 bool swift::findUnreferenceableStorage(StructDecl *decl, SILType structType,
                                        SILFunction *func) {
-  if (decl->hasUnreferenceableStorage()) {
+  if (structType.aggregateHasUnreferenceableStorage()) {
     return true;
   }
   for (auto *field : decl->getStoredProperties()) {

@@ -1049,11 +1049,8 @@ namespace {
     SILTypeProperties
     visitHiddenType(CanHiddenType type, AbstractionPattern origType,
                     IsTypeExpansionSensitive_t isSensitive) {
-      auto *layoutInfo = type->getLayoutInfoDecl();
-      assert(layoutInfo && layoutInfo->Layout &&
-             "HiddenTypeLayoutInfoDecl should have abstract layout");
       return mergeIsTypeExpansionSensitive(
-          isSensitive, layoutInfo->Layout->typeProperties);
+          isSensitive, type->getLayout()->typeProperties);
     }
 
   private:
@@ -2741,13 +2738,11 @@ namespace {
     TypeLowering *
     visitHiddenType(CanHiddenType type, AbstractionPattern origType,
                     IsTypeExpansionSensitive_t isSensitive) {
-      auto *layoutInfo = type->getLayoutInfoDecl();
-      assert(layoutInfo && layoutInfo->Layout &&
-             "HiddenTypeLayoutInfoDecl should have abstract layout");
+      auto *layout = type->getLayout();
       auto properties = mergeIsTypeExpansionSensitive(
-          isSensitive, layoutInfo->Layout->typeProperties);
-      if (layoutInfo->Layout->referenceCountingSystem) {
-        if (*layoutInfo->Layout->referenceCountingSystem ==
+          isSensitive, layout->typeProperties);
+      if (layout->referenceCountingSystem) {
+        if (*layout->referenceCountingSystem ==
             ReferenceCounting::None)
           return handleTrivial(type, properties);
         return handleReference(type, properties);
@@ -3005,9 +3000,18 @@ namespace {
         }
       }
 
+      auto fields = D->getStoredPropertiesAndMissingMemberPlaceholders();
       // [is_or_contains_pack_unsubstituted] Visit the fields of the
       // unsubstituted type to find pack types which would be substituted away.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          assert(missing->StorageLayout && "missing struct field has no layout");
+          properties = mergeHasPack(
+              missing->StorageLayout->typeProperties.isOrContainsPack(),
+              properties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto fieldInterfaceTy = field->getInterfaceType()->getCanonicalType();
         auto origFieldType = AbstractionPattern(
             D->getGenericSignature().getCanonicalSignature(), fieldInterfaceTy);
@@ -3056,7 +3060,15 @@ namespace {
       }
 
       // Classify the type according to its stored properties.
-      for (auto field : D->getStoredProperties()) {
+      for (auto *member : fields) {
+        if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+          auto *layout = missing->StorageLayout;
+          assert(layout && "missing struct field has no layout");
+          layout = layout->getWithSubstitutions(TC.Context, subMap);
+          properties.addSubobject(layout->typeProperties);
+          continue;
+        }
+        auto *field = cast<VarDecl>(member);
         auto pointerAuthQual = field->getPointerAuthQualifier();
         if (pointerAuthQual.isPresent()) {
           properties.setAddressOnly();
@@ -3094,6 +3106,8 @@ namespace {
         }
         if (properties.isAddressOnly())
           return handleMoveOnlyAddressOnly(structType, properties);
+        if (D->hasMissingStoredProperties())
+          return handleNonTrivialAggregate(structType, properties);
         return new (TC) MoveOnlyLoadableStructTypeLowering(
             structType, properties, Expansion);
       }
@@ -3109,6 +3123,11 @@ namespace {
           properties.setCustomDeinit(HasOnlyDefaultDeinit);
         }
       }
+      // Missing fields have no VarDecl for memberwise SIL projections. Keep
+      // whole-value operations while retaining the aggregate's type properties.
+      if (!properties.isTrivial() && !properties.isAddressOnly() &&
+          D->hasMissingStoredProperties())
+        return handleNonTrivialAggregate(structType, properties);
       return handleAggregateByProperties<LoadableStructTypeLowering>(structType,
                                                                     properties);
     }
@@ -5974,6 +5993,10 @@ static void countNumberOfInnerFields(unsigned &fieldsCount, TypeConverter &TC,
                                      SILType Ty,
                                      TypeExpansionContext expansion) {
   if (auto *structDecl = Ty.getStructDecl()) {
+    if (structDecl->hasMissingStoredProperties()) {
+      ++fieldsCount;
+      return;
+    }
     assert(
         !structDecl->isResilient(&TC.M, expansion.getResilienceExpansion()) &&
         " FSO should not be trying to explode resilient (ie address-only) "
@@ -6071,7 +6094,8 @@ bool TypeLowering::isLoadableOrOpaque(const SILFunction &F) const {
 }
 
 void TypeLowering::printProperties(llvm::raw_ostream &os,
-                                   unsigned indentation) const {
+                                   unsigned indentation,
+                                   bool includeExpansion) const {
   auto BOOL = [&](bool b) -> StringRef {
     if (b)
       return "true";
@@ -6082,7 +6106,9 @@ void TypeLowering::printProperties(llvm::raw_ostream &os,
     os.indent(indentation) << name << ": " << value << ".\n";
   };
 
-  os.indent(indentation) << "Expansion: " << getResilienceExpansion() << "\n";
+  if (includeExpansion)
+    os.indent(indentation)
+        << "Expansion: " << getResilienceExpansion() << "\n";
   printProperty("isTrivial", BOOL(Properties.isTrivial()));
   printProperty("isEscapable", BOOL(Properties.isEscapable()));
   printProperty("isNonTrivialOnlyBecauseNonEscapable",
@@ -6114,7 +6140,7 @@ void TypeLowering::printProperties(llvm::raw_ostream &os,
 
 void TypeLowering::print(llvm::raw_ostream &os) const {
   os << "Type Lowering for lowered type: " << LoweredType << ".\n";
-  printProperties(os, 0);
+  printProperties(os, 0, true);
 }
 
 void TypeLowering::printForAbstractTypeLayoutInfoBase(
@@ -6122,7 +6148,7 @@ void TypeLowering::printForAbstractTypeLayoutInfoBase(
     llvm::StringRef concreteTypeName) const {
   os.indent(indentation) << "TypeLowering:\n";
   os.indent(indentation + 2) << "class: " << concreteTypeName << "\n";
-  printProperties(os, indentation + 2);
+  printProperties(os, indentation + 2, false);
 }
 
 void TypeLowering::dump() const {

@@ -371,9 +371,14 @@ static bool canDestroyFixedABIValue(SILModule &M, SILType type,
     if (nominal->hasValueTypeDestructor())
       return false;
     if (auto *structDecl = dyn_cast<StructDecl>(nominal)) {
-      for (VarDecl *field : structDecl->getStoredProperties()) {
-        if (!canDestroyFixedABIValue(
-                M, type.getFieldType(field, M, forExpansion), forExpansion))
+      for (auto *field :
+           structDecl->getStoredPropertiesAndMissingMemberPlaceholders()) {
+        auto fieldType = isa<VarDecl>(field)
+                             ? type.getFieldType(cast<VarDecl>(field), M,
+                                                 forExpansion)
+                             : type.getFieldType(cast<MissingMemberDecl>(field),
+                                                 M.Types, forExpansion);
+        if (!canDestroyFixedABIValue(M, fieldType, forExpansion))
           return false;
       }
       return true;
