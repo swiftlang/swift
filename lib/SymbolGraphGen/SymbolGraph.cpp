@@ -13,6 +13,7 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/Basic/Module.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
@@ -710,8 +711,21 @@ const ValueDecl *getProtocolRequirement(const ValueDecl *VD) {
 
 }
 
+bool SymbolGraph::isHiddenCArrayProjection(const Decl *D) {
+  auto *attr = D->getAttrs().getAttribute<CArrayProjectionAttr>();
+  if (!attr)
+    return false;
+  auto *clangLoader = D->getASTContext().getClangModuleLoader();
+  return clangLoader &&
+         clangLoader->getVisibleCArrayProjection() != attr->getProjection();
+}
+
 bool SymbolGraph::isImplicitlyPrivate(
     const Decl *D, llvm::function_ref<bool(const Decl *)> IgnoreContext) const {
+  // The printer skips hidden C array projections, so they can't be symbols.
+  if (isHiddenCArrayProjection(D))
+    return true;
+
   // Don't record unconditionally private declarations
   if (D->isPrivateSystemDecl(/*treatNonBuiltinProtocolsAsPublic=*/false)) {
     return true;
