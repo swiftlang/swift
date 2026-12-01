@@ -3364,6 +3364,10 @@ namespace {
         }
 
         auto *vd = cast<VarDecl>(member);
+        // Static data members are not initialized by the record's initializers
+        if (vd->isStatic())
+          continue;
+
         auto getFieldDecl =
             [](const clang::NamedDecl *decl) -> const clang::FieldDecl * {
           if (const clang::FieldDecl *fd = dyn_cast<clang::FieldDecl>(decl))
