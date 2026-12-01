@@ -236,6 +236,19 @@ tgkill(int tgid, int tid, int sig) {
   return syscall(SYS_tgkill, tgid, tid, sig);
 }
 
+// Change the signal mask with the rt_sigprocmask syscall.  It never touches
+// per-thread data, so it is safe on the memserver thread, which isn't a POSIX
+// thread.  The kernel's signal set is 64 bits, even where sigset_t is smaller.
+int
+setsigmask(int how, uint64_t mask) {
+  return syscall(SYS_rt_sigprocmask, how, &mask, nullptr, sizeof(mask));
+}
+
+uint64_t
+sigmask_bit(int signum) {
+  return UINT64_C(1) << (signum - 1);
+}
+
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
@@ -360,10 +373,7 @@ handle_fatal_signal(int signum,
     sigaction(signalsToHandle[n], &previousHandlers[n], nullptr);
 
   if (pinfo->si_code <= 0) {
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, signum);
-    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    setsigmask(SIG_BLOCK, sigmask_bit(signum));
     syscall(SYS_rt_tgsigqueueinfo, getpid(), self.tid, signum, pinfo);
   }
 
@@ -874,11 +884,7 @@ memserver_entry(void *dummy __attribute__((unused))) {
 
   // We start with the signal mask of the crashing thread, which may block
   // these signals (Bionic's abort() blocks everything except SIGABRT).
-  sigset_t mask;
-  sigemptyset(&mask);
-  sigaddset(&mask, SIGSEGV);
-  sigaddset(&mask, SIGBUS);
-  pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+  setsigmask(SIG_UNBLOCK, sigmask_bit(SIGSEGV) | sigmask_bit(SIGBUS));
 
   for (;;) {
     struct memserver_req req;
