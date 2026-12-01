@@ -202,6 +202,26 @@ public func span_iterate_over_indices_with_trap(_ v: Span<Int>) -> Int {
   return sum
 }
 
+// The outer nextSpan chunk loop of `for e in span` should be optimized away,
+// leaving the same loop as iterating over `v.indices`: the entry block checks
+// the span count itself for emptiness instead of entering a loop over chunks.
+// rdar://190606508
+
+// CHECK-IR:       define {{.*}} @"$s23span_bounds_check_tests0A15_for_in_wo_trapySis4SpanVySiGF"(ptr {{.*}}, {{i[0-9]+}} [[COUNT:%[0-9]+]])
+// CHECK-IR-NEXT:  entry:
+// CHECK-IR-NEXT:    icmp sgt {{i[0-9]+}} [[COUNT]], -1
+// CHECK-IR-NEXT:    call void @llvm.assume
+// CHECK-IR-NEXT:    icmp eq {{i[0-9]+}} [[COUNT]], 0
+// CHECK-IR-NEXT:    br i1
+// CHECK-IR:       @llvm.vector.reduce.add
+public func span_for_in_wo_trap(_ v: Span<Int>) -> Int {
+  var sum = 0
+  for e in v {
+    sum &+= e
+  }
+  return sum &+ 2 // adding 2 to avoid LLVM function merging
+}
+
 // Eliminate duplicate bounds check
 
 // CHECK-SIL-LABEL: sil @$s23span_bounds_check_tests0A17_element_equalityySbs4SpanVySiG_SitF :

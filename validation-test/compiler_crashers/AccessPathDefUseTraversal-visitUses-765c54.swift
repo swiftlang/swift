@@ -7,7 +7,7 @@ open class a<b> {
   }
   var d: b?
   func e() async -> b {
-    fatalError()
+    d!
   }
 }
 public class f: a<Mirror> {

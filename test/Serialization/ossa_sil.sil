@@ -1,6 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-build-swift -emit-module -module-name ossa -o %t/ossa.swiftmodule %s
 // RUN: %target-sil-opt -sil-print-types %t/ossa.swiftmodule | %FileCheck %s
+// Every record of the SIL block has a name in the block info, such as the
+// `SIL_VALUES` record of `return_borrow`.
+// RUN: %llvm-bcanalyzer %t/ossa.swiftmodule | %FileCheck %s --check-prefix=BCANALYZER
+// BCANALYZER-NOT: UnknownCode
 
 sil_stage canonical
 

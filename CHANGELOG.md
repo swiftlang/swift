@@ -217,6 +217,16 @@
   instance will still dynamically allocated, Such cases can be detected
   by enabling the KeyPathAllocation diagnostic group.
 
+* [SE-0552][]: The `pi` property requirement of the `FloatingPoint` protocol 
+  was previously documented as being rounded towards zero. The documentation
+  has been changed to reflect that the value of `pi` should always be the
+  closest representable value, regardless of whether it is larger or smaller.
+
+  Accordingly, the value `Float.pi` has been changed from 0x1.921fb4p1
+  (3.141592502593994140625, the closest representable `Float` value smaller
+  than π) to 0x1.921fb6p1 (3.1415927410125732421875, the closest representable
+  `Float` value, which is slightly larger than π).
+
 ## Swift 6.4
 
 * [SE-0522][]: Introduced the `@diagnose` declaration attribute for source-level
@@ -11436,6 +11446,7 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [SE-0522]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0522-source-warning-control.md
 [SE-0526]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0526-deadline.md
 [SE-0551]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0551-span-of-one.md
+[SE-0552]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0552-float-pi-rounding.md
 [SE-0558]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md
 [SE-0564]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md
 [#64927]: <https://github.com/apple/swift/issues/64927>
