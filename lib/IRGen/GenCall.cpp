@@ -325,7 +325,7 @@ static void addAlignmentAttributeToBuilder(IRGenModule &IGM,
 
 static void addIndirectValueParameterAttributes(
     IRGenModule &IGM, llvm::AttributeList &attrs, const TypeInfo &ti,
-    unsigned argIndex, bool addressable, bool aliasable = false) {
+    unsigned argIndex, bool mayCaptureAddress, bool aliasable = false) {
   llvm::AttrBuilder b(IGM.getLLVMContext());
   // Value parameter pointers can't alias or be captured. Values with interior
   // mutability may be aliased while borrowed, though.
@@ -333,7 +333,7 @@ static void addIndirectValueParameterAttributes(
     b.addAttribute(llvm::Attribute::NoAlias);
   // Bitwise takable value types are guaranteed not to capture
   // a pointer into itself.
-  if (!addressable && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
+  if (!mayCaptureAddress && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
     b.addCapturesAttr(llvm::CaptureInfo::none());
   // The parameter must reference dereferenceable memory of the type.
   addDereferenceableAttributeToBuilder(IGM, b, ti);
@@ -363,7 +363,7 @@ static void addPackParameterAttributes(IRGenModule &IGM,
 static void addInoutParameterAttributes(IRGenModule &IGM, SILType paramSILType,
                                         llvm::AttributeList &attrs,
                                         const TypeInfo &ti, unsigned argIndex,
-                                        bool aliasable, bool addressable) {
+                                        bool aliasable, bool mayCaptureAddress) {
   llvm::AttrBuilder b(IGM.getLLVMContext());
   // Thanks to exclusivity checking, it is not possible to alias inouts except
   // those that are inout_aliasable.
@@ -372,7 +372,7 @@ static void addInoutParameterAttributes(IRGenModule &IGM, SILType paramSILType,
   }
   // Bitwise takable value types are guaranteed not to capture
   // a pointer into itself.
-  if (!addressable && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
+  if (!mayCaptureAddress && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
     b.addCapturesAttr(llvm::CaptureInfo::none());
   // The inout must reference dereferenceable memory of the type.
   addDereferenceableAttributeToBuilder(IGM, b, ti);
@@ -635,7 +635,7 @@ namespace {
     const TypeInfo &expand(unsigned paramIdx);
     llvm::Type *addIndirectResult(SILType resultType, bool useInReg = false);
 
-    bool isAddressableParam(unsigned paramIdx);
+    bool mayCaptureParamAddress(unsigned paramIdx);
     bool hasInteriorMutability(SILType paramSILType);
 
     SILFunctionConventions getSILFuncConventions() const {
@@ -1911,7 +1911,7 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
   case ParameterConvention::Indirect_In_CXX: {
     bool interiorMutable = hasInteriorMutability(paramSILType);
     addIndirectValueParameterAttributes(IGM, Attrs, ti, ParamIRTypes.size(),
-                                        isAddressableParam(paramIdx),
+                                        mayCaptureParamAddress(paramIdx),
                                         interiorMutable);
     addOpaquePointerParameter();
     return ti;
@@ -1922,7 +1922,7 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
     addInoutParameterAttributes(
         IGM, paramSILType, Attrs, ti, ParamIRTypes.size(),
         conv == ParameterConvention::Indirect_InoutAliasable,
-        isAddressableParam(paramIdx));
+        mayCaptureParamAddress(paramIdx));
     addOpaquePointerParameter();
     return ti;
 
@@ -1946,7 +1946,7 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
       if (nativeSchema.requiresIndirect()) {
         addIndirectValueParameterAttributes(IGM, Attrs, ti,
                                             ParamIRTypes.size(),
-                                            /*addressable*/ false);
+                                            /*mayCaptureAddress*/ false);
         addOpaquePointerParameter();
         return ti;
       }
@@ -1966,11 +1966,31 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
   llvm_unreachable("bad parameter convention");
 }
 
-bool SignatureExpansion::isAddressableParam(unsigned paramIdx) {
-  return FnType->isAddressable(paramIdx, IGM.IRGen.SIL,
-                               IGM.getGenericEnvironment(),
-                               IGM.getSILTypes(),
-                               IGM.getMaximalTypeExpansionContext());
+/// Returns true if the callee may capture the address of the indirect
+/// parameter at `paramIdx`, so that the parameter must not be
+/// `captures(none)`.
+///
+/// This is the case for addressable parameters, and also for any parameter
+/// that the result or another parameter has a scoped lifetime dependence on.
+/// Even when such a dependence is not addressable, the callee can escape the
+/// parameter's address into the dependent value, for example:
+///
+///   @_lifetime(&x)
+///   func makeSpan(_ x: inout Int) -> MutableSpan<Int> {
+///     MutableSpan(ofOne: &x)
+///   }
+///
+/// This matches `ApplySite.mayEscapeAddress(of:)` in EscapeUtils.
+bool SignatureExpansion::mayCaptureParamAddress(unsigned paramIdx) {
+  if (FnType->isAddressable(paramIdx, IGM.IRGen.SIL,
+                            IGM.getGenericEnvironment(), IGM.getSILTypes(),
+                            IGM.getMaximalTypeExpansionContext()))
+    return true;
+  for (auto &depInfo : FnType->getLifetimeDependencies()) {
+    if (depInfo.checkScope(paramIdx))
+      return true;
+  }
+  return false;
 }
 
 /// Raw-layout storage (e.g. `_Cell`, `Atomic`, `Mutex`) may be mutated through
