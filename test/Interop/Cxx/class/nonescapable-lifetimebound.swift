@@ -4,6 +4,7 @@
 // RUN: %target-swift-frontend  -I %t/Inputs -emit-sil %t/test.swift -cxx-interoperability-mode=default -diagnostic-style llvm 2>&1 | %FileCheck %s
 // RUN: %target-swift-frontend  -I %t%{fs-sep}Inputs -emit-sil -verify %t%{fs-sep}escaping_scopes.swift -enable-experimental-feature Lifetimes -cxx-interoperability-mode=default -diagnostic-style llvm -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}nonescapable.h
 // RUN: %target-swift-frontend  -I %t%{fs-sep}Inputs -typecheck -verify -verify-ignore-unrelated %t%{fs-sep}variadic.swift -cxx-interoperability-mode=default
+// RUN: %target-swift-frontend  -I %t%{fs-sep}Inputs -typecheck -verify %t%{fs-sep}explicit_specialization.swift -cxx-interoperability-mode=default -diagnostic-style llvm -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}explicit-specialization.h
 
 // REQUIRES: swift_feature_LifetimeDependence
 // REQUIRES: swift_feature_Lifetimes
@@ -12,6 +13,39 @@
 module Test {
     header "nonescapable.h"
     requires cplusplus
+}
+
+module ExplicitSpecialization {
+    header "explicit-specialization.h"
+    requires cplusplus
+}
+
+//--- Inputs/explicit-specialization.h
+#include "swift/bridging"
+
+struct SWIFT_NONESCAPABLE SpecView {
+    SpecView(const SpecView &) = default;
+    const int *p;
+};
+
+struct SpecOwner { int data; };
+
+// A call is type checked against the primary template, so annotating only the
+// explicit specialization that is called is not enough.
+// expected-warning@+2 {{the returned type 'SpecView' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
+// expected-error@+1 {{a function cannot return a non-'Escapable' result}}
+template <typename T> SpecView viewOnlyFromSpecialization(const SpecOwner &o, T);
+template <>
+SpecView
+viewOnlyFromSpecialization<int>(const SpecOwner &o [[clang::lifetimebound]],
+                                int);
+
+//--- explicit_specialization.swift
+
+import ExplicitSpecialization
+
+func viaUnannotatedPrimaryTemplate(_ o: SpecOwner) {
+  let _ = viewOnlyFromSpecialization(o, CInt(0))
 }
 
 //--- Inputs/nonescapable.h
@@ -397,6 +431,90 @@ struct VariadicOwner {
     View view(int n, ...) const [[clang::lifetimebound]];
 };
 
+// A function template is imported as a generic function, which Swift calls
+// through a thunk around the specialization. A template parameter the signature
+// does not mention becomes a trailing metatype parameter of the thunk.
+template <typename T>
+View viewOfTemplate(const Owner &o [[clang::lifetimebound]], T) {
+    return View(&o.data);
+}
+
+struct TemplateOwner {
+    int data;
+
+    template <typename T>
+    View view(T) const [[clang::lifetimebound]] { return View(&data); }
+
+    template <typename T>
+    View viewOfMetatype() const [[clang::lifetimebound]] { return View(&data); }
+
+    // No 'self': the metatype parameter only shifts the result.
+    template <typename T>
+    static View staticViewOfMetatype(const Owner &o [[clang::lifetimebound]]) {
+        return View(&o.data);
+    }
+};
+
+// A capture into 'self' is a dependence whose target is shifted too.
+struct SWIFT_NONESCAPABLE TemplateCapture {
+    TemplateCapture(View v [[clang::lifetimebound]]) : view(v) {}
+
+    template <typename T>
+    void captureOfMetatype(View v [[clang::lifetime_capture_by_this]]) {
+        view = v;
+    }
+
+    View view;
+};
+
+template <typename E>
+struct ClassTemplateOwner {
+    int data;
+
+    template <typename T>
+    View view(T) const [[clang::lifetimebound]] { return View(&data); }
+};
+using IntClassTemplateOwner = ClassTemplateOwner<int>;
+
+// Called with 'Int', so Swift replaces the specialization with one taking and
+// returning 'Int', which keeps the capture.
+struct SWIFT_NONESCAPABLE TemplateCapturer {
+    TemplateCapturer() {}
+    View view;
+};
+template <typename T>
+T captureIntoAndReturn(View v [[clang::lifetime_capture_by(c)]],
+                       TemplateCapturer &c, T t) {
+    c.view = v;
+    return t;
+}
+
+struct SWIFT_NONESCAPABLE TemplateCtorView {
+    template <typename T>
+    TemplateCtorView(const T &t [[clang::lifetimebound]]) : p(nullptr) {}
+    TemplateCtorView(const TemplateCtorView &) = default;
+    const int *p;
+};
+
+// A call to a function template is type checked against the primary template,
+// so that needs the annotations; see explicit_specialization.swift. The
+// explicit specialization that is called keeps the ones it inherits from the
+// primary and adds its own.
+template <typename T>
+View viewFromPrimary(const Owner &o [[clang::lifetimebound]], T) {
+    return View(&o.data);
+}
+template <> View viewFromPrimary<int>(const Owner &o, int);
+
+template <typename T>
+View viewFromEither(const Owner &a [[clang::lifetimebound]], const Owner &b,
+                    T) {
+    return View(&a.data);
+}
+template <>
+View viewFromEither<int>(const Owner &a,
+                         const Owner &b [[clang::lifetimebound]], int);
+
 // CHECK: sil {{.*}}[clang makeOwner] {{.*}}: $@convention(c) () -> Owner
 // CHECK: sil {{.*}}[clang getView] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
 // CHECK: sil {{.*}}[clang getViewFromFirst] {{.*}} : $@convention(c) (@in_guaranteed Owner, @in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
@@ -441,6 +559,21 @@ struct VariadicOwner {
 // CHECK: sil {{.*}}[clang IndependentCaptures.capture] {{.*}} : $@convention(cxx_method) (View, @lifetime(copy 0, copy 1) @inout IndependentCaptures) -> @lifetime(immortal) @owned View
 // CHECK: sil {{.*}}[clang IndependentCapturingCtor.init] {{.*}} : $@convention(c) (View) -> @lifetime(copy 0) @out IndependentCapturingCtor
 // CHECK: sil {{.*}}[clang RefCapturingCtor.init] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow {{.*}}0) @out RefCapturingCtor
+// CHECK: sil {{.*}}[clang viewOfTemplate] {{.*}} : $@convention(c) (@in_guaranteed Owner, Int32) -> @lifetime(borrow address 0) @owned View
+// CHECK: sil {{.*}}[clang TemplateOwner.view] {{.*}} : $@convention(cxx_method) (Int32, @in_guaranteed TemplateOwner) -> @lifetime(borrow address_for_deps 1) @owned View
+// The thunks that drop the metatype parameters shift the indices after them.
+// CHECK: sil {{.*}}@$sSo13TemplateOwnerV14viewOfMetatype{{.*}} : $@convention(method) (@thin Int32.Type, @in_guaranteed TemplateOwner) -> @lifetime(borrow address 1) @owned View
+// CHECK: sil {{.*}}@$sSo13TemplateOwnerV20staticViewOfMetatype{{.*}} : $@convention(method) (@in_guaranteed Owner, @thin Int32.Type, @thin TemplateOwner.Type) -> @lifetime(borrow address 0) @owned View
+// CHECK: sil {{.*}}@$sSo15TemplateCaptureV17captureOfMetatype{{.*}} : $@convention(method) (@guaranteed View, @thin Int32.Type, @lifetime(copy 0, copy 2) @inout TemplateCapture) -> ()
+// CHECK: sil {{.*}}[clang ClassTemplateOwner<CInt>.view] {{.*}} : $@convention(cxx_method) (Int32, @in_guaranteed ClassTemplateOwner<CInt>) -> @lifetime(borrow address_for_deps 1) @owned View
+// CHECK: sil {{.*}}[clang captureIntoAndReturn] {{.*}} : $@convention(c) (View, @lifetime(copy 0, copy 1) @inout TemplateCapturer, Int) -> Int
+// CHECK: sil {{.*}}[clang TemplateCtorView.init] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @out TemplateCtorView
+// An explicit specialization inherits the primary template's annotations.
+// CHECK: sil {{.*}}[clang viewFromPrimary] {{.*}} : $@convention(c) (@in_guaranteed Owner, Int32) -> @lifetime(borrow address 0) @owned View
+// CHECK: sil {{.*}}[clang viewFromEither] {{.*}} : $@convention(c) (@in_guaranteed Owner, @in_guaranteed Owner, Int32) -> @lifetime(borrow address 0, borrow address 1) @owned View
+// CHECK: sil {{.*}}[clang TemplateOwner.__swift_specializedThunk_{{.*}}viewOfMetatype{{.*}}] {{.*}} : $@convention(cxx_method) (@in_guaranteed TemplateOwner) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK: sil {{.*}}[clang TemplateOwner.__swift_specializedThunk_{{.*}}staticViewOfMetatype{{.*}}] {{.*}} : $@convention(c) (@in_guaranteed Owner) -> @lifetime(borrow address 0) @owned View
+// CHECK: sil {{.*}}[clang TemplateCapture.__swift_specializedThunk_{{.*}}] {{.*}} : $@convention(cxx_method) (View, @lifetime(copy 0, copy 1) @inout TemplateCapture) -> ()
 
 //--- test.swift
 
@@ -533,6 +666,25 @@ func independentCaptures(_ o: Owner, _ v: View) {
     let _ = ic.capture(v)
     let _ = IndependentCapturingCtor(v)
     let _ = RefCapturingCtor(o)
+}
+
+func templates(_ o: Owner, _ t: TemplateOwner, _ v: View,
+               _ c: IntClassTemplateOwner) {
+    let _ = viewOfTemplate(o, CInt(0))
+    let _ = t.view(CInt(0))
+    let _ = t.viewOfMetatype(T: CInt.self)
+    let _ = TemplateOwner.staticViewOfMetatype(o, T: CInt.self)
+    var tc = TemplateCapture(v)
+    tc.captureOfMetatype(v, T: CInt.self)
+    let _ = c.view(CInt(0))
+    var capturer = TemplateCapturer()
+    let _ = captureIntoAndReturn(v, &capturer, 1)
+    let _ = TemplateCtorView(o)
+}
+
+func explicitSpecializations(_ o: Owner, _ o2: Owner) {
+    let _ = viewFromPrimary(o, CInt(0))
+    let _ = viewFromEither(o, o2, CInt(0))
 }
 
 //--- escaping_scopes.swift
@@ -783,6 +935,50 @@ func independentCaptureEscapesLocal() -> View {
 @_lifetime(immortal)
 func independentCtorCaptureEscapes() -> IndependentCapturingCtor {
   return IndependentCapturingCtor(globalOwner.handOutView())
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+var globalTemplateOwner = TemplateOwner(data: 0)
+
+@_lifetime(immortal)
+func viaFunctionTemplate() -> View {
+  return viewOfTemplate(globalOwner, CInt(0))
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+@_lifetime(immortal)
+func viaMethodTemplate() -> View {
+  return globalTemplateOwner.view(CInt(0))
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalTemplateOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+@_lifetime(immortal)
+func viaMethodTemplateWithMetatype() -> View {
+  return globalTemplateOwner.viewOfMetatype(T: CInt.self)
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalTemplateOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+@_lifetime(immortal)
+func viaConstructorTemplate() -> TemplateCtorView {
+  return TemplateCtorView(globalOwner)
+  // expected-error @-1 {{lifetime-dependent value escapes its scope}}
+  // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
+  // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
+}
+
+// Only the explicit specialization makes the result depend on its second
+// argument.
+@_lifetime(borrow x)
+func viaExplicitSpecialization(_ x: borrowing Owner) -> View {
+  return viewFromEither(x, globalOwner, CInt(0))
   // expected-error @-1 {{lifetime-dependent value escapes its scope}}
   // expected-note @-2 {{it depends on this scoped access to variable 'globalOwner'}}
   // expected-note @-3 {{this use causes the lifetime-dependent value to escape}}
