@@ -776,6 +776,13 @@ static bool printDirectReturnOrParamCType(
     os << "// Stub struct to be used to pass/return values to/from Swift "
           "functions.\n";
     os << "struct " << stubName << " {\n";
+
+    uint64_t chunkSize = emittedModule->getASTContext()
+                             .LangOpts.Target.getArchPointerBitWidth() /
+                         8;
+    uint64_t cEnd = 0;
+    uint64_t swiftEnd = 0;
+
     abiTypeInfo.enumerateRecordMembers([&](clang::CharUnits offset,
                                            clang::CharUnits end, Type t) {
       auto info =
@@ -786,7 +793,34 @@ static bool printDirectReturnOrParamCType(
       os << "  " << info->name;
       if (info->canBeNullable)
         os << " _Nullable";
-      os << " _" << (fields.size() + 1) << ";\n";
+      os << " _" << (fields.size() + 1);
+
+      // The generated stub has one field per swiftcc component. Clang lowers
+      // the stub for swiftcc by merging integer fields that share a
+      // pointer-sized chunk. When the C layout places a field in an earlier
+      // chunk than swiftcc expects, the fields arrive with the wrong value. Use
+      // `aligned` in these cases to ensure each field belongs in the chunk that
+      // swiftcc expects.
+      uint64_t cSize = llvm::PowerOf2Ceil((end - offset).getQuantity());
+      uint64_t cOffset = llvm::alignTo(cEnd, std::min(cSize, chunkSize));
+      if (!fields.empty()) {
+        // Whether this field starts in a new chunk in Swift.
+        bool isSwiftNewChunk =
+            offset.getQuantity() / chunkSize != swiftEnd / chunkSize;
+
+        // Whether this field starts in a new chunk in C.
+        bool isCNewChunk = cOffset / chunkSize != (cEnd - 1) / chunkSize;
+
+        if ((isSwiftNewChunk && !isCNewChunk) || cOffset % cSize != 0) {
+          uint64_t alignment = std::max(cSize, chunkSize);
+          os << " __attribute__((aligned(" << alignment << ")))";
+          cOffset = llvm::alignTo(cEnd, alignment);
+        }
+      }
+
+      cEnd = cOffset + cSize;
+      swiftEnd = end.getQuantity() - 1;
+      os << ";\n";
       fields.push_back(std::make_pair(offset, end));
     });
     os << "};\n\n";
