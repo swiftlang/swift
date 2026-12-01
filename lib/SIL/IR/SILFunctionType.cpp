@@ -4547,6 +4547,33 @@ getImplementedCXXMethod(const ValueDecl *decl) {
   return dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
 }
 
+/// Find the imported Objective-C method that Objective-C callers of \p fn
+/// call: Objective-C dispatches by selector, so this is a method of the same
+/// selector declared by its class or a superclass (implemented with
+/// `@objc @implementation` or overridden), or by an imported protocol.
+static const clang::ObjCMethodDecl *
+findObjCMethodBySelector(AbstractFunctionDecl *fn) {
+  auto *classDecl = fn->getDeclContext()->getSelfClassDecl();
+  if (!classDecl || !fn->isObjC())
+    return nullptr;
+  auto find = [&](NominalTypeDecl *nominal) -> const clang::ObjCMethodDecl * {
+    for (auto *decl : nominal->lookupDirect(fn->getObjCSelector(),
+                                            fn->isObjCInstanceMethod()))
+      if (auto *method =
+              dyn_cast_or_null<clang::ObjCMethodDecl>(decl->getClangDecl()))
+        return method;
+    return nullptr;
+  };
+  for (auto *cls = classDecl; cls; cls = cls->getSuperclassDecl())
+    if (auto *method = find(cls))
+      return method;
+  for (auto *proto : classDecl->getAllProtocols())
+    if (proto->hasClangNode())
+      if (auto *method = find(proto))
+        return method;
+  return nullptr;
+}
+
 /// Try to find a clang method declaration for the given function.
 static const clang::Decl *findClangMethod(ValueDecl *method) {
   if (auto *methodFn = dyn_cast<FuncDecl>(method)) {
@@ -4554,7 +4581,8 @@ static const clang::Decl *findClangMethod(ValueDecl *method) {
       return decl;
 
     if (auto overridden = methodFn->getOverriddenDecl())
-      return findClangMethod(overridden);
+      if (auto *decl = findClangMethod(overridden))
+        return decl;
 
     if (auto *implementedDecl = method->getImplementedObjCDecl())
       if (auto *implementedFunction = implementedDecl->getClangDecl())
@@ -4565,6 +4593,9 @@ static const clang::Decl *findClangMethod(ValueDecl *method) {
     if (auto *decl = constructor->getClangDecl())
       return decl;
   }
+
+  if (auto *fn = dyn_cast<AbstractFunctionDecl>(method))
+    return findObjCMethodBySelector(fn);
 
   return nullptr;
 }
