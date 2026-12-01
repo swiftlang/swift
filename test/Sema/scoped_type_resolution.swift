@@ -754,12 +754,10 @@ func elidedBesideOpaqueResult(_ a: MyArray) -> (MyRef, some P) { fatalError() }
 
 func scopedInOpaqueResult(_ a: MyArray) -> (@_scoped(&a) MyRef) -> some P { fatalError() }
 // expected-error@-1:46 {{'@_scoped' is not supported here}}
-// expected-error@-2:77 {{underlying type for opaque result type '(_) -> some P' could not be inferred from return expression}}
 
 extension MyArray {
   func selfScopedInOpaqueResult() -> (@_scoped(&self) MyRef) -> some P { fatalError() }
   // expected-error@-1:40 {{'@_scoped' is not supported here}}
-  // expected-error@-2:74 {{underlying type for opaque result type '(_) -> some P' could not be inferred from return expression}}
 }
 
 // TODO: Can we not cascade here?
