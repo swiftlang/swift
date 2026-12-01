@@ -213,6 +213,28 @@ StringBridgeTests.test("Character from NSString") {
   expectNil((ns3 as String).utf8.withContiguousStorageIfAvailable(returnOne))
 }
 
+StringBridgeTests.test("Characters of NSString with unpaired surrogates") {
+  // Unpaired surrogates at the start, middle, and end, plus one valid pair.
+  let units: [UInt16] = [
+    0xDC00, 0x0041, 0xD800, 0x0042, 0xDC01, 0x00E9, 0xD83D, 0xDE00, 0xD801,
+  ]
+  let s = NSString(characters: units, length: units.count) as String
+  expectTrue(s._guts.isForeign)
+
+  let expected: [Character] = [
+    "\u{FFFD}", "A", "\u{FFFD}", "B", "\u{FFFD}", "\u{E9}", "\u{1F600}",
+    "\u{FFFD}",
+  ]
+  expectEqual(expected, Array(s))
+  expectEqual(expected, s.indices.map { s[$0] })
+  expectEqual(Array(expected.reversed()), Array(s.reversed()))
+
+  let sub = s.dropFirst().dropLast()
+  let expectedSub = Array(expected.dropFirst().dropLast())
+  expectEqual(expectedSub, Array(sub))
+  expectEqual(expectedSub, sub.indices.map { sub[$0] })
+}
+
 StringBridgeTests.test("lengthOfBytes(using:)") {
   let ascii = "The quick brown fox jumps over the lazy dog"
   let utf8 = "The quick brown fox jümps over the lazy dog"

@@ -378,12 +378,16 @@ extension String {
 
     public mutating func next() -> Character? {
       // Prior to Swift 5.7, this function used to be inlinable.
-      guard _fastPath(_position < _end) else { return nil }
 
-      let len = _guts._opaqueCharacterStride(startingAt: _position)
-      let nextPosition = _position &+ len
+      // `_position` starts at 0 and only advances by a grapheme stride, which
+      // is always positive.
+      let position = _assumeNonNegative(_position)
+      guard _fastPath(position < _end) else { return nil }
+
+      let len = _guts._opaqueCharacterStride(startingAt: position)
+      let nextPosition = position &+ len
       let result = _guts.errorCorrectedCharacter(
-        startingAt: _position, endingAt: nextPosition)
+        startingAt: position, endingAt: nextPosition)
       _position = nextPosition
       return result
     }
