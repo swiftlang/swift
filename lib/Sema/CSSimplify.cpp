@@ -3051,18 +3051,14 @@ ConstraintSystem::SolutionKind ConstraintSystem::matchFunctionTransferability(
   // A Transferable function can be a subtype of a non-Transferable function.
   if (func1NonTransferable != func2NonTransferable &&
       (func1NonTransferable || kind < ConstraintKind::Subtype)) {
-    if (!shouldAttemptFixes())
-      return SolutionKind::Error;
-
     // The fix requires both sides to be resolved.
     if (dep1)
       func1 = simplifyType(func1)->castTo<FunctionType>();
     if (dep2)
       func2 = simplifyType(func2)->castTo<FunctionType>();
 
-    auto *fix = DropNonTransferableAttribute::create(
-        *this, func1, func2, getConstraintLocator(locator));
-    if (recordFix(fix, FixImpact::FunctionTypeMismatch))
+    if (DropNonTransferableAttribute::attempt(*this, kind, func1, func2,
+                                              locator))
       return SolutionKind::Error;
   }
 

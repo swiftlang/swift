@@ -1215,9 +1215,10 @@ public:
 /// function types, repair it by dropping `@nontransferable` attribute.
 class DropNonTransferableAttribute final : public ContextualMismatch {
   DropNonTransferableAttribute(ConstraintSystem &cs, FunctionType *fromType,
-                               FunctionType *toType, ConstraintLocator *locator)
+                               FunctionType *toType, ConstraintLocator *locator,
+                               FixBehavior fixBehavior)
       : ContextualMismatch(cs, FixKind::DropNonTransferableAttribute, fromType,
-                           toType, locator) {
+                           toType, locator, fixBehavior) {
     ASSERT(fromType->isNonTransferable() != toType->isNonTransferable());
   }
 
@@ -1233,10 +1234,17 @@ public:
     return diagnose(*commonFixes.front().first);
   }
 
-  static DropNonTransferableAttribute *create(ConstraintSystem &cs,
-                                              FunctionType *fromType,
-                                              FunctionType *toType,
-                                              ConstraintLocator *locator);
+  static DropNonTransferableAttribute *
+  create(ConstraintSystem &cs, FunctionType *fromType, FunctionType *toType,
+         ConstraintLocator *locator, FixBehavior fixBehavior);
+
+  /// Try to apply this fix to the given types.
+  ///
+  /// \returns \c true if the fix cannot be applied and the solver must fail,
+  /// or \c false if the fix has been applied and the solver can continue.
+  static bool attempt(ConstraintSystem &cs, ConstraintKind constraintKind,
+                      FunctionType *fromType, FunctionType *toType,
+                      ConstraintLocatorBuilder locator);
 
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::DropNonTransferableAttribute;

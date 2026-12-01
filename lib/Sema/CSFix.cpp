@@ -1932,16 +1932,37 @@ DropAsyncAttribute *DropAsyncAttribute::create(ConstraintSystem &cs,
 
 bool DropNonTransferableAttribute::diagnose(const Solution &solution,
                                             bool asNote) const {
-  NonTransferableFunctionConversionFailure failure(solution, getFromType(),
-                                                   getToType(), getLocator());
+  NonTransferableFunctionConversionFailure failure(
+      solution, getFromType(), getToType(), getLocator(), fixBehavior);
   return failure.diagnose(asNote);
 }
 
 DropNonTransferableAttribute *DropNonTransferableAttribute::create(
     ConstraintSystem &cs, FunctionType *fromType, FunctionType *toType,
-    ConstraintLocator *locator) {
+    ConstraintLocator *locator, FixBehavior fixBehavior) {
   return new (cs.getAllocator())
-      DropNonTransferableAttribute(cs, fromType, toType, locator);
+      DropNonTransferableAttribute(cs, fromType, toType, locator, fixBehavior);
+}
+
+bool DropNonTransferableAttribute::attempt(ConstraintSystem &cs,
+                                           ConstraintKind constraintKind,
+                                           FunctionType *fromType,
+                                           FunctionType *toType,
+                                           ConstraintLocatorBuilder locator) {
+  auto fixBehavior = getConcurrencyFixBehavior(cs, constraintKind, locator,
+                                               /*forSendable=*/false);
+  if (!fixBehavior)
+    return true;
+
+  // Unlike Sendable ones, these are only ever downgraded: the context of a
+  // non-'Transferable' function is reference counted non-atomically whatever
+  // the concurrency checking of the code that converts it.
+  if (*fixBehavior == FixBehavior::Suppress)
+    fixBehavior = FixBehavior::DowngradeToWarning;
+
+  auto *fix = DropNonTransferableAttribute::create(
+      cs, fromType, toType, cs.getConstraintLocator(locator), *fixBehavior);
+  return cs.recordFix(fix, FixImpact::FunctionTypeMismatch);
 }
 
 bool IgnoreContextualType::diagnose(const Solution &solution,

@@ -1038,9 +1038,11 @@ public:
 /// type and a Transferable one.
 class NonTransferableFunctionConversionFailure final : public ContextualFailure {
 public:
-  NonTransferableFunctionConversionFailure(const Solution &solution, Type fromType,
-                                 Type toType, ConstraintLocator *locator)
-      : ContextualFailure(solution, fromType, toType, locator) {
+  NonTransferableFunctionConversionFailure(const Solution &solution,
+                                           Type fromType, Type toType,
+                                           ConstraintLocator *locator,
+                                           FixBehavior fixBehavior)
+      : ContextualFailure(solution, fromType, toType, locator, fixBehavior) {
 #ifndef NDEBUG
     auto fnType1 = fromType->castTo<FunctionType>();
     auto fnType2 = toType->castTo<FunctionType>();
