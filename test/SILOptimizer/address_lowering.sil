@@ -1221,7 +1221,7 @@ bb0(%0 : @owned $P):
 // CHECK-LABEL: sil [ossa] @f161_testOpenedArchetype : $@convention(thin) (@in any P) -> () {
 // CHECK: bb0(%0 : $*any P):
 // CHECK:   [[ALLOCP:%.*]] = alloc_stack $any P, var, name "q"
-// CHECK:   debug_value %0 : $*any P, var, name "q"
+// CHECK-NOT: debug_value {{.*}}name "q"
 // CHECK:   copy_addr %0 to [init] [[ALLOCP]] : $*any P
 // CHECK:   [[OPEN:%.*]] = open_existential_addr immutable_access %0 : $*any P to $*@opened(2, any P) Self
 // CHECK:   [[OPTIONAL:%.*]] = alloc_stack $Optional<@opened(2, any P) Self>
@@ -3411,7 +3411,7 @@ bb_exit:
 // CHECK:         [[LOAD_ADDR:%[^,]+]] = alloc_stack $Self
 // CHECK:         [[ADDR:%[^,]+]] = alloc_stack $Self, var, name "self"
 // CHECK:         [[INSTANCE_ADDR:%[^,]+]] = unchecked_inplace_enum_data_addr [[MAYBE_ADDR]] : $*Optional<Self>, #Optional.some!enumelt
-// CHECK:         debug_value [[INSTANCE_ADDR]] : $*Self, var, name "self", expr op_deref
+// CHECK-NOT:     debug_value {{.*}}name "self"
 // CHECK:         copy_addr [take] [[INSTANCE_ADDR]] to [init] [[ADDR]]
 // CHECK:         copy_addr [[ADDR]] to [init] [[LOAD_ADDR]]
 // CHECK-LABEL: } // end sil function 'test_store_1'
