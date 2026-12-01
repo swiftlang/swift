@@ -69,16 +69,21 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   uint16_t ArgNo = 1; // Hardcoded for destructors.
   auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
 
-  //Mark the value with  mark_unresolved_non_copyable_value so we can't escape
+  // Mark the value with mark_unresolved_non_copyable_value so we can't escape
   // it.
-  SILValue addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
-  addr = B.createMarkUnresolvedNonCopyableValueInst(
-      selfDecl, addr,
-      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
+  SILValue addr;
   if (selfValue->getType().isObject()) {
+    addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, addr,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
     B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
   } else {
-    B.createCopyAddr(selfDecl, selfValue, addr, IsTake, IsInitialization);
+    // An address-only self is passed @in, so the deinit owns its memory and
+    // can use it in place, like any other consumed @in parameter.
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, selfValue,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
   // drop_deinit invalidates any user-defined struct/enum deinit
   // before the individual members are destroyed.
