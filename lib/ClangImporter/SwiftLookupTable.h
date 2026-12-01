@@ -658,8 +658,12 @@ class NameImporter;
 
 /// Add the given named declaration as an entry to the given Swift name
 /// lookup table, including any of its child entries.
+///
+/// If \p includeNamespaceMembers is false and \p named is a namespace, only
+/// the namespace itself is added; its members are not walked.
 void addEntryToLookupTable(SwiftLookupTable &table, clang::NamedDecl *named,
-                           NameImporter &);
+                           NameImporter &,
+                           bool includeNamespaceMembers = true);
 
 /// Add the macros from the given Clang preprocessor to the given
 /// Swift name lookup table.

@@ -1949,7 +1949,8 @@ SwiftNameLookupExtension::hashExtension(ExtensionHashBuilder &HBuilder) const {
 
 void importer::addEntryToLookupTable(SwiftLookupTable &table,
                                      clang::NamedDecl *named,
-                                     NameImporter &nameImporter) {
+                                     NameImporter &nameImporter,
+                                     bool includeNamespaceMembers) {
   auto &clangContext = nameImporter.getClangContext();
   auto &swiftCtx = nameImporter.getContext();
   clang::PrettyStackTraceDecl trace(
@@ -2101,7 +2102,7 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
         addEntryToLookupTable(table, namedMember, nameImporter);
     }
   }
-  if (isa<clang::NamespaceDecl>(named)) {
+  if (isa<clang::NamespaceDecl>(named) && includeNamespaceMembers) {
     llvm::SmallPtrSet<clang::Decl *, 8> alreadyAdded;
     alreadyAdded.insert(named->getCanonicalDecl());
 

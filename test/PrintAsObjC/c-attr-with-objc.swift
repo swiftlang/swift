@@ -18,7 +18,7 @@
 
 @c(cFunc)
 func cFunc() { }
-// CHECK: cFunc
+// CHECK: cFunc(void){{.*}};
 // CHECK-NOT: cFunc
 
 /// The class would break C parsing if printed in wrong block
@@ -27,5 +27,5 @@ class ObjCClass {}
 
 @_cdecl("objcFunc")
 func objcFunc() -> ObjCClass! { return ObjCClass() }
-// CHECK: objcFunc
+// CHECK: objcFunc(void){{.*}};
 // CHECK-NOT: objcFunc
