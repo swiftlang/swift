@@ -1239,6 +1239,9 @@ namespace {
         llvm_unreachable("C++ type in ABI lowering?");
 
       case clang::Type::Pipe:
+#if LLVM_VERSION_MAJOR >= 24
+      case clang::Type::CooperativeMatrix:
+#endif
         llvm_unreachable("OpenCL type in ABI lowering?");
 
       case clang::Type::BitInt:

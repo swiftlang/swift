@@ -434,6 +434,18 @@ namespace {
       return Type();
     }
 
+#if LLVM_VERSION_MAJOR >= 24
+    ImportResult
+    VisitCooperativeMatrixType(const clang::CooperativeMatrixType *type) {
+      Impl.addImportDiagnostic(
+          type,
+          Diagnostic(diag::unsupported_builtin_type, type->getTypeClassName()),
+          clang::SourceLocation());
+      // OpenCL cooperative matrix types are not supported in Swift.
+      return Type();
+    }
+#endif
+
     ImportResult VisitComplexType(const clang::ComplexType *type) {
       Impl.addImportDiagnostic(type, Diagnostic(diag::unsupported_builtin_type,
                                                 type->getTypeClassName()),
@@ -4093,6 +4105,9 @@ public:
 
   RECURSE(Vector, getElementType())
   RECURSE(Matrix, getElementType())
+#if LLVM_VERSION_MAJOR >= 24
+  RECURSE(CooperativeMatrix, getElementType())
+#endif
 
   CArrayProjection VisitFunctionType(const clang::FunctionType *funcType) {
     auto result = CArrayProjection::Modern;
