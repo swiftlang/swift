@@ -18,6 +18,11 @@
 // RUN:   -Wwarning PrefixMappedFilePath -cache-replay-prefix-map %t/src /original/src \
 // RUN:   -verify-additional-prefix enabled-
 
+/// A prefix with a trailing separator matches the same paths.
+// RUN: %target-swift-frontend -typecheck -verify -swift-version 5 %t/src/main.swift \
+// RUN:   -Wwarning PrefixMappedFilePath -cache-replay-prefix-map %t/src/ /original/src/ \
+// RUN:   -verify-additional-prefix enabled- -verify-additional-prefix swift5-
+
 /// With compilation caching, the warnings show the prefix-mapped path and are
 /// replayed from the cache.
 // RUN: %target-swift-frontend -scan-dependencies -module-load-mode prefer-serialized -module-name Test -O \

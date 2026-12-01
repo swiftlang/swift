@@ -1040,7 +1040,6 @@ static llvm::Error replayCompilation(SwiftScanReplayInstance &Instance,
   // No diags are captured in replay instance.
   CDP->endDiagnosticCapture();
   // Replay settings.
-  bool Remarks = Instance.Invocation.getCASOptions().EnableCachingRemarks;
   bool UseCASBackend = Invocation.getIRGenOptions().UseCASBackend;
 
   // OutputBackend for replay.
@@ -1048,10 +1047,9 @@ static llvm::Error replayCompilation(SwiftScanReplayInstance &Instance,
       makeIntrusiveRefCnt<llvm::vfs::OnDiskOutputBackend>(), Out);
 
   if (!replayCachedCompilerOutputsForInput(
-          CAS, Comp.Output, Input, Comp.InputIndex, Inst.getDiags(),
-          Backend, Instance.Invocation.getFrontendOptions(), *CDP, Remarks,
-          UseCASBackend,
-          Instance.Invocation.getCASOptions().WriteOutputHashXAttr)) {
+          CAS, Comp.Output, Input, Comp.InputIndex, Inst.getDiags(), Backend,
+          Instance.Invocation.getFrontendOptions(),
+          Instance.Invocation.getCASOptions(), *CDP, UseCASBackend)) {
     Inst.getDiags().diagnose(SourceLoc(), diag::cache_replay_failed,
                              "failed to load all outputs");
   }

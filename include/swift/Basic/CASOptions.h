@@ -21,6 +21,7 @@
 #include "clang/CAS/CASOptions.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/CAS/CASConfiguration.h"
+#include "llvm/Support/PrefixMapper.h"
 
 namespace swift {
 
@@ -72,10 +73,11 @@ public:
   /// content no longer contributes to the cache key.
   bool CASFSInputOverlay = false;
 
-  /// Path prefixes that the dependency scanner substituted into this
-  /// invocation, i.e. the `<prefix>` arguments of `-cache-replay-prefix-map`.
-  /// Paths under these prefixes are not the original paths on disk.
-  std::vector<std::string> ScannerMappedPrefixes;
+  /// Mapper built from `FrontendOptions::CacheReplayPrefixMap`, applied to
+  /// paths in outputs and diagnostics replayed from cache. It maps the
+  /// prefixes that the dependency scanner substituted into this invocation
+  /// back to the original paths on disk.
+  llvm::PrefixMapper CacheReplayPrefixMapper;
 
   /// Get the CAS configuration flags.
   void enumerateCASConfigurationFlags(

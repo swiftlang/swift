@@ -25,24 +25,12 @@
 
 using namespace swift;
 
-PluginLoader::PluginLoader(
-    ASTContext &Ctx, DependencyTracker *DepTracker,
-    std::optional<std::vector<std::pair<std::string, std::string>>> Remap,
-    bool disableSandbox)
-    : Ctx(Ctx), DepTracker(DepTracker), disableSandbox(disableSandbox) {
-  if (Remap && !Remap->empty()) {
-    SmallVector<llvm::MappedPrefix, 4> prefixes;
-    llvm::MappedPrefix::transformPairs(*Remap, prefixes);
-    PathRemapper.emplace();
-    PathRemapper->addRange(prefixes);
-    PathRemapper->sort();
-  }
-}
+PluginLoader::PluginLoader(ASTContext &Ctx, DependencyTracker *DepTracker,
+                           bool disableSandbox)
+    : Ctx(Ctx), DepTracker(DepTracker), disableSandbox(disableSandbox) {}
 
 std::string PluginLoader::remapPath(StringRef path) {
-  if (!PathRemapper)
-    return path.str();
-  return PathRemapper->mapToString(path);
+  return Ctx.CASOpts.CacheReplayPrefixMapper.mapToString(path);
 }
 
 void PluginLoader::setRegistry(PluginRegistry *newValue) {

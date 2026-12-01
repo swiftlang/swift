@@ -58,7 +58,7 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/Support/Path.h"
+#include "llvm/Support/PrefixMapper.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 #define DEBUG_TYPE "Sema"
@@ -7589,7 +7589,7 @@ void swift::diagnoseImplicitForceUnwrapOfIUOParams(const ValueDecl *decl,
 static void diagnosePrefixMappedFilePath(const Expr *E, const DeclContext *DC) {
   auto &ctx = DC->getASTContext();
   auto *sf = DC->getParentSourceFile();
-  if (ctx.CASOpts.ScannerMappedPrefixes.empty() || !sf ||
+  if (ctx.CASOpts.CacheReplayPrefixMapper.empty() || !sf ||
       !ctx.Diags.isDiagnosticGroupEnabled(sf,
                                           DiagGroupID::PrefixMappedFilePath))
     return;
@@ -7597,15 +7597,11 @@ static void diagnosePrefixMappedFilePath(const Expr *E, const DeclContext *DC) {
   class PrefixMappedFilePathFinder : public BaseDiagnosticWalker {
     ASTContext &Ctx;
 
+    /// The replay prefix mapper maps the prefixes that the scanner substituted
+    /// back to the original paths, so a path is prefix-mapped if it maps.
     bool isPrefixMapped(StringRef path) const {
-      return llvm::any_of(Ctx.CASOpts.ScannerMappedPrefixes,
-                          [&](StringRef prefix) {
-                            StringRef suffix = path;
-                            return suffix.consume_front(prefix) &&
-                                   (suffix.empty() ||
-                                    llvm::sys::path::is_separator(
-                                        suffix.front()));
-                          });
+      std::string originalPath;
+      return Ctx.CASOpts.CacheReplayPrefixMapper.map(path, originalPath);
     }
 
   public:

@@ -13,6 +13,7 @@
 #ifndef SWIFT_FRONTEND_CACHINGUTILS_H
 #define SWIFT_FRONTEND_CACHINGUTILS_H
 
+#include "swift/Basic/CASOptions.h"
 #include "swift/Frontend/CASOutputBackends.h"
 #include "swift/Frontend/CachedDiagnostics.h"
 #include "swift/Frontend/FrontendInputsAndOutputs.h"
@@ -41,27 +42,20 @@ createSwiftCachingOutputBackend(
 
 /// Replay the output of the compilation from cache.
 /// Return true if outputs are replayed, false otherwise.
-bool replayCachedCompilerOutputs(llvm::cas::ObjectStore &CAS,
-                                 llvm::cas::ActionCache &Cache,
-                                 llvm::cas::ObjectRef BaseKey,
-                                 DiagnosticEngine &Diag,
-                                 const FrontendOptions &Opts,
-                                 CachingDiagnosticsProcessor &CDP,
-                                 bool CacheRemarks, bool UseCASBackend,
-                                 bool WriteOutputHashXAttr);
+bool replayCachedCompilerOutputs(
+    llvm::cas::ObjectStore &CAS, llvm::cas::ActionCache &Cache,
+    llvm::cas::ObjectRef BaseKey, DiagnosticEngine &Diag,
+    const FrontendOptions &Opts, const CASOptions &CASOpts,
+    CachingDiagnosticsProcessor &CDP, bool UseCASBackend);
 
 /// Replay the output of the compilation from cache for one input file.
 /// Return true if outputs are replayed, false otherwise.
-bool replayCachedCompilerOutputsForInput(llvm::cas::ObjectStore &CAS,
-                                         llvm::cas::ObjectRef OutputRef,
-                                         const InputFile &Input,
-                                         unsigned InputIndex,
-                                         DiagnosticEngine &Diag,
-                                         llvm::vfs::OutputBackend &OutBackend,
-                                         const FrontendOptions &Opts,
-                                         CachingDiagnosticsProcessor &CDP,
-                                         bool CacheRemarks, bool UseCASBackend,
-                                         bool WriteOutputHashXAttr);
+bool replayCachedCompilerOutputsForInput(
+    llvm::cas::ObjectStore &CAS, llvm::cas::ObjectRef OutputRef,
+    const InputFile &Input, unsigned InputIndex, DiagnosticEngine &Diag,
+    llvm::vfs::OutputBackend &OutBackend, const FrontendOptions &Opts,
+    const CASOptions &CASOpts, CachingDiagnosticsProcessor &CDP,
+    bool UseCASBackend);
 
 /// Load the cached compile result from cache.
 std::unique_ptr<llvm::MemoryBuffer> loadCachedCompileResultFromCacheKey(

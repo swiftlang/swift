@@ -20,6 +20,7 @@
 #include "llvm/ADT/StringRef.h"
 
 namespace llvm {
+class PrefixMapper;
 class raw_ostream;
 } // namespace llvm
 
@@ -38,6 +39,7 @@ bool emitMakeDependenciesIfNeeded(CompilerInstance &instance,
 bool emitMakeDependenciesFromSerializedBuffer(llvm::StringRef buffer,
                                               llvm::raw_ostream &os,
                                               const FrontendOptions &opts,
+                                              const llvm::PrefixMapper &mapper,
                                               const InputFile &input,
                                               DiagnosticEngine &diags);
 

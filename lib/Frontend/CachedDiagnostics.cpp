@@ -106,7 +106,8 @@ struct SerializedGeneratedFileInfo {
 
 struct DiagnosticSerializer {
   DiagnosticSerializer(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
-                       llvm::PrefixMapper &Mapper, llvm::cas::ObjectStore &CAS)
+                       const llvm::PrefixMapper &Mapper,
+                       llvm::cas::ObjectStore &CAS)
       : SrcMgr(FS), Mapper(Mapper), CAS(CAS) {}
 
   using ReplayFunc = llvm::function_ref<llvm::Error(const DiagnosticInfo &)>;
@@ -117,8 +118,8 @@ struct DiagnosticSerializer {
   llvm::Error serializeEmittedDiagnostics(llvm::raw_ostream &os);
 
   static llvm::Error
-  emitDiagnosticsFromCached(llvm::StringRef Buffer,
-                            DiagnosticEngine &Diags, llvm::PrefixMapper &Mapper,
+  emitDiagnosticsFromCached(llvm::StringRef Buffer, DiagnosticEngine &Diags,
+                            const llvm::PrefixMapper &Mapper,
                             llvm::cas::ObjectStore &CAS,
                             const FrontendInputsAndOutputs &InAndOut) {
     // Create a new DiagnosticSerializer since this cannot be shared with a
@@ -202,7 +203,7 @@ private:
 
   // Serializing SourceManager.
   SourceManager SrcMgr;
-  llvm::PrefixMapper &Mapper;
+  const llvm::PrefixMapper &Mapper;
 
   // CAS for file system backing.
   llvm::cas::ObjectStore &CAS;
@@ -737,14 +738,10 @@ public:
       : InstanceSourceMgr(Instance.getSourceMgr()),
         InAndOut(
             Instance.getInvocation().getFrontendOptions().InputsAndOutputs),
-        Diags(Instance.getDiags()), CAS(*Instance.getSharedCASInstance()) {
-    SmallVector<llvm::MappedPrefix, 4> Prefixes;
-    llvm::MappedPrefix::transformPairs(
-        Instance.getInvocation().getFrontendOptions().CacheReplayPrefixMap,
-        Prefixes);
-    Mapper.addRange(Prefixes);
-    Mapper.sort();
-  }
+        Diags(Instance.getDiags()),
+        Mapper(
+            Instance.getInvocation().getCASOptions().CacheReplayPrefixMapper),
+        CAS(*Instance.getSharedCASInstance()) {}
   ~Implementation() {}
 
   void startDiagnosticCapture() {
@@ -841,7 +838,7 @@ private:
   SourceManager &InstanceSourceMgr;
   const FrontendInputsAndOutputs &InAndOut;
   DiagnosticEngine &Diags;
-  llvm::PrefixMapper Mapper;
+  const llvm::PrefixMapper &Mapper;
   llvm::cas::ObjectStore &CAS;
 
   llvm::unique_function<bool(StringRef)> serializedOutputCallback;
