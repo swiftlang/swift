@@ -1007,6 +1007,14 @@ TypeResolver::resolveDependentMemberType(Type baseTy,
   if (!genericSig)
     return ErrorType::get(baseTy);
 
+  // Ad-hoc circularity check.
+  if (ctx.isRecursivelyConstructingRequirementMachine(
+        genericSig.getCanonicalSignature())) {
+    // FIXME: Terrible diagnostic.
+    diagnose(repr->getLoc(), diag::circular_reference);
+    return ErrorType::get(baseTy);
+  }
+
   // Look for a nested type with the given name.
   if (auto nestedType = genericSig->lookupNestedType(baseTy, refIdentifier)) {
     if (options.isGenericRequirement()) {
