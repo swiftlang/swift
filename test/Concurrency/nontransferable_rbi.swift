@@ -157,3 +157,13 @@ func convertMainActorToConcurrent(
   let g: nonisolated(nonsending) @nontransferable () async -> Void = f // Ok
   await g()
 }
+
+// Code with downgraded diagnostics.
+
+@preconcurrency @MainActor func preconcurrencyUseOnMain(_: NT) {}
+
+func sendFreshToPreconcurrency() async {
+  let nt = NT()
+  await preconcurrencyUseOnMain(nt)
+  // expected-warning@-1 {{non-'Transferable' type 'NT' cannot be sent into main actor-isolated context in call to global function 'preconcurrencyUseOnMain'}}
+}

@@ -930,6 +930,59 @@ SendableCheckContext::preconcurrencyBehavior(Type type) const {
       const_cast<DeclContext *>(fromDC));
 }
 
+/// Suppressing 'Transferable' is a concurrency annotation, so like a missing
+/// 'Sendable' conformance, it can be newer than the code that uses the type.
+/// '@preconcurrency' on a declaration, or on the import of its module, says
+/// that it is. Code using \p type can only have been written before
+/// \p type stopped being 'Transferable' if that holds for every declaration
+/// that makes it non-'Transferable'.
+bool swift::isNonTransferableOnlyByPreconcurrency(Type type,
+                                                 const DeclContext *dc) {
+  ASSERT(!type->isTransferable());
+
+  auto onlyByPreconcurrency = [&](Type component) {
+    return component->isTransferable() ||
+           isNonTransferableOnlyByPreconcurrency(component, dc);
+  };
+
+  if (auto *tuple = type->getAs<TupleType>())
+    return llvm::all_of(tuple->getElementTypes(), onlyByPreconcurrency);
+
+  auto *nominal = type->getAnyNominal();
+  if (!nominal)
+    return false;
+
+  if (nominal->preconcurrency() || moduleImportForPreconcurrency(nominal, dc))
+    return true;
+
+  switch (nominal->canBeTransferable()) {
+  case TypeDecl::CanBeInvertible::Always:
+    ABORT("a type of a Transferable declaration is Transferable");
+
+  case TypeDecl::CanBeInvertible::Never: {
+    // A subclass inherits '~Transferable' from its superclass, unless it
+    // suppresses 'Transferable' itself.
+    if (!isa<ClassDecl>(nominal) ||
+        nominal->suppressesConformance(KnownProtocolKind::Transferable))
+      return false;
+
+    auto superclass = type->getSuperclass();
+    ASSERT(superclass);
+    return isNonTransferableOnlyByPreconcurrency(superclass, dc);
+  }
+
+  case TypeDecl::CanBeInvertible::Conditionally: {
+    // A conditional conformance to 'Transferable' can only require generic
+    // arguments to be 'Transferable'.
+    auto arguments = type->getContextSubstitutionMap().getReplacementTypes();
+    ASSERT(llvm::any_of(
+        arguments, [](Type argument) { return !argument->isTransferable(); }));
+    return llvm::all_of(arguments, onlyByPreconcurrency);
+  }
+  }
+  llvm_unreachable("covered switch");
+}
+
 static bool shouldDiagnosePreconcurrencyImports(SourceFile &sf) {
   switch (sf.Kind) {
   case SourceFileKind::Interface:
@@ -3180,7 +3233,8 @@ namespace {
     /// A non-'Transferable' value can't change its isolation domain, so a
     /// closure can only capture one if it runs in the isolation of its parent.
     bool diagnoseNonTransferableCapture(AbstractClosureExpr *closure,
-                                        const CapturedValue &capture) {
+                                        const CapturedValue &capture,
+                                        bool preconcurrency) {
       // Other closures can't capture non-'Transferable' values at all, which
       // is diagnosed when their captures are computed.
       auto *closureType = closure->getType()->getAs<AnyFunctionType>();
@@ -3198,10 +3252,15 @@ namespace {
           isSameIsolationContextAsParent(closure))
         return false;
 
-      ctx.Diags.diagnose(
-          capture.getLoc(), diag::non_transferable_isolated_capture, type,
-          var->getName(),
-          getActorIsolationOfContext(closure, getClosureActorIsolation));
+      ctx.Diags
+          .diagnose(
+              capture.getLoc(), diag::non_transferable_isolated_capture, type,
+              var->getName(),
+              getActorIsolationOfContext(closure, getClosureActorIsolation))
+          .limitBehaviorIf(
+              preconcurrency ||
+                  isNonTransferableOnlyByPreconcurrency(type, getDeclContext()),
+              DiagnosticBehavior::Warning);
       return true;
     }
 
@@ -3247,7 +3306,8 @@ namespace {
         // which the declaration occurred, it's okay.
         auto decl = capture.getDecl();
 
-        if (closure && diagnoseNonTransferableCapture(closure, capture))
+        if (closure &&
+            diagnoseNonTransferableCapture(closure, capture, preconcurrency))
           continue;
 
         // 'nonisolated' local variables are always okay to capture in
@@ -4642,10 +4702,16 @@ namespace {
         if (type->hasError() || type->isTransferable())
           return;
 
+        bool preconcurrency =
+            calleeIsolation.preconcurrency() ||
+            isNonTransferableOnlyByPreconcurrency(type, getDeclContext());
+
         auto isolation = exits ? contextIsolation : calleeIsolation;
         if (!calleeDecl) {
-          ctx.Diags.diagnose(loc, diag::non_transferable_crosses_isolation,
-                             isResult, type, contextIsolation, calleeIsolation);
+          ctx.Diags
+              .diagnose(loc, diag::non_transferable_crosses_isolation, isResult,
+                        type, contextIsolation, calleeIsolation)
+              .limitBehaviorIf(preconcurrency, DiagnosticBehavior::Warning);
           return;
         }
 
@@ -4654,7 +4720,8 @@ namespace {
                                  : diag::non_transferable_result_into_actor)
                         : (exits ? diag::non_transferable_arg_exits_actor
                                  : diag::non_transferable_arg_into_actor);
-        ctx.Diags.diagnose(loc, diag, type, calleeDecl, isolation);
+        ctx.Diags.diagnose(loc, diag, type, calleeDecl, isolation)
+            .limitBehaviorIf(preconcurrency, DiagnosticBehavior::Warning);
       };
 
       if (auto *selfApply = dyn_cast<SelfApplyExpr>(

@@ -519,9 +519,11 @@ public:
       return;
 
     if (DiagnosedNonTransferableCaptures.insert(var).second) {
-      Context.Diags.diagnose(
-          capture.getLoc(),
-          diag::non_transferable_capture_in_transferable_closure, var);
+      Context.Diags
+          .diagnose(capture.getLoc(),
+                    diag::non_transferable_capture_in_transferable_closure, var)
+          .limitBehaviorIf(isNonTransferableOnlyByPreconcurrency(type, CurDC),
+                           DiagnosticBehavior::Warning);
     }
   }
 

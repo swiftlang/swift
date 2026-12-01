@@ -3391,12 +3391,17 @@ static void diagnoseNonTransferableCaptureListEntries(const Expr *E,
   auto &ctx = DC->getASTContext();
   walkCaptureListEntries(
       E, [](Type closureType) { return closureType->isTransferable(); },
-      [&ctx](ValueDecl *capture, Type captureType) {
+      [&ctx, DC](ValueDecl *capture, Type captureType) {
         if (!captureType->isTransferable())
-          ctx.Diags.diagnose(
-              capture->getLoc(),
-              diag::non_transferable_capture_list_entry_in_transferable_closure,
-              capture, captureType);
+          ctx.Diags
+              .diagnose(
+                  capture->getLoc(),
+                  diag::
+                      non_transferable_capture_list_entry_in_transferable_closure,
+                  capture, captureType)
+              .limitBehaviorIf(
+                  isNonTransferableOnlyByPreconcurrency(captureType, DC),
+                  DiagnosticBehavior::Warning);
       });
 }
 

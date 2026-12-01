@@ -445,6 +445,10 @@ struct SendableCheckContext {
   bool warnInMinimalChecking() const;
 };
 
+/// Whether, like for 'Sendable', diagnostics about non-'Transferable' \p type
+/// in \p dc are warnings because of '@preconcurrency'.
+bool isNonTransferableOnlyByPreconcurrency(Type type, const DeclContext *dc);
+
 /// Diagnose any non-Sendable types that occur within the given type, using
 /// the given diagnostic.
 ///

@@ -25,7 +25,6 @@ func useHere(_: NonTransferable) {}
 @MainActor func runMainActorClosureOnMain(_: @MainActor @nontransferable () -> Void) {}
 func runOnMainNonisolated(_: @MainActor @nontransferable () -> Void) {}
 @MainActor func useBoxOnMain(_: MainActorClosureBox) {}
-@preconcurrency @MainActor func preconcurrencyUseOnMain(_: NonTransferable) {}
 @MainActor func makeOnMain() -> NonTransferable { NonTransferable() }
 @concurrent func makeConcurrently() async -> NonTransferable { NonTransferable() }
 nonisolated(nonsending) func makeNonsending() async -> NonTransferable { NonTransferable() }
@@ -133,12 +132,6 @@ func sendNonisolatedUnsafe() async {
   nonisolated(unsafe) let nt = NonTransferable()
   await useOnMain(nt)
   // expected-error@-1 {{non-'Transferable' type 'NonTransferable' cannot be sent into main actor-isolated context in call to global function 'useOnMain'}}
-}
-
-func sendToPreconcurrency() async {
-  let nt = NonTransferable()
-  await preconcurrencyUseOnMain(nt)
-  // expected-error@-1 {{non-'Transferable' type 'NonTransferable' cannot be sent into main actor-isolated context in call to global function 'preconcurrencyUseOnMain'}}
 }
 
 // The region of 'fn' is main actor-isolated, but it's created in a @concurrent context.
@@ -487,4 +480,51 @@ func convertMainActorToConcurrent(
 ) async {
   let g: nonisolated(nonsending) @nontransferable () async -> Void = f // Ok
   await g()
+}
+
+// MARK: - Downgrades
+
+// Like Sendable diagnostics, '@preconcurrency' downgrades these to warnings,
+// even though that can corrupt the reference counts of a non-'Transferable'
+// value.
+
+@preconcurrency @MainActor func preconcurrencyUseOnMain(_: NonTransferable) {}
+@preconcurrency @MainActor func preconcurrencyMakeOnMain() -> NonTransferable { NonTransferable() }
+@preconcurrency @MainActor func preconcurrencyRunOnMain(_: @nontransferable () -> Void) {}
+@preconcurrency func preconcurrencyRunMainActorClosure(_: @MainActor @nontransferable () -> Void) {}
+
+@preconcurrency @MainActor final class PreconcurrencyMainActorClass {
+  func take(_: NonTransferable) {}
+}
+
+func sendToPreconcurrency(nt: NonTransferable) async {
+  await preconcurrencyUseOnMain(nt)
+  // expected-warning@-1 {{non-'Transferable' type 'NonTransferable' cannot be sent into main actor-isolated context in call to global function 'preconcurrencyUseOnMain'}}
+  let fresh = NonTransferable()
+  await preconcurrencyUseOnMain(fresh)
+  // expected-warning@-1 {{non-'Transferable' type 'NonTransferable' cannot be sent into main actor-isolated context in call to global function 'preconcurrencyUseOnMain'}}
+  let fn: @nontransferable () -> Void = { fresh.use() }
+  await preconcurrencyRunOnMain(fn)
+  // expected-warning@-1 {{non-'Transferable' type '@nontransferable () -> Void' cannot be sent into main actor-isolated context in call to global function 'preconcurrencyRunOnMain'}}
+  let result = await preconcurrencyMakeOnMain()
+  // expected-warning@-1 {{non-'Transferable' result type 'NonTransferable' cannot be sent from main actor-isolated context in call to global function 'preconcurrencyMakeOnMain()'}}
+  result.use()
+}
+
+func sendToPreconcurrencyMember(c: PreconcurrencyMainActorClass) async {
+  await c.take(NonTransferable())
+  // expected-warning@-1 {{non-'Transferable' type 'NonTransferable' cannot be sent into main actor-isolated context in call to instance method 'take'}}
+}
+
+@preconcurrency struct PreconcurrencyNonTransferable: ~Transferable {}
+@MainActor func usePreconcurrencyTypeOnMain(_: PreconcurrencyNonTransferable) {}
+
+func sendPreconcurrencyType() async {
+  await usePreconcurrencyTypeOnMain(PreconcurrencyNonTransferable())
+  // expected-warning@-1 {{non-'Transferable' type 'PreconcurrencyNonTransferable' cannot be sent into main actor-isolated context in call to global function 'usePreconcurrencyTypeOnMain'}}
+}
+
+func captureInPreconcurrencyIsolatedClosure(nt: NonTransferable) {
+  preconcurrencyRunMainActorClosure { nt.use() }
+  // expected-warning@-1 {{capture of 'nt' with non-'Transferable' type 'NonTransferable' in a main actor-isolated closure}}
 }
