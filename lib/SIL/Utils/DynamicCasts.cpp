@@ -141,6 +141,14 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
     if (!matchesActorIsolation(conformance, function))
       return DynamicCastFeasibility::MaySucceed;
 
+    // The conformance alone doesn't satisfy the Copyable/Escapable
+    // requirements of the existential. A concrete source that lacks them
+    // was rejected above, but an archetype source may or may not have them
+    // at runtime, e.g. a `T: P, ~Copyable` that is cast to `any P`.
+    if ((source->isNoncopyable() && !target->isNoncopyable()) ||
+        (!source->isEscapable() && target->isEscapable()))
+      return DynamicCastFeasibility::MaySucceed;
+
     // The compile-time conformance may be provided by a @reparented
     // extension whose availability isn't the same as the availability of
     // the resilient-parent protocol itself. In that case, if the deployment
