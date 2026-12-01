@@ -39,7 +39,7 @@ public func nestedEscapes(_ g: () -> Void, _ h: () -> Void) {
 }
 // SIL-LABEL: sil [ossa] @$s1M13nestedEscapesyyyyXE_yyXEtF :
 // SIL: cond_fail {{%[0-9]+}}, "non-escaping closure has escaped", loc "{{.*}}":[[@LINE-4]]:3
-// SIL-LABEL: sil private [closure] [ossa] @$s1M13nestedEscapesyyyyXE_yyXEtFyyycXEfU_ :
+// SIL-LABEL: sil private {{.*}}@$s1M13nestedEscapesyyyyXE_yyXEtFyyycXEfU_ :
 // SIL: cond_fail {{%[0-9]+}}, "non-escaping closure has escaped", loc "{{.*}}":[[@LINE-7]]:5
 
 public func elaboratePerform<T>(
@@ -58,7 +58,7 @@ public func elaboratePerform<T>(
 }
 // SIL-LABEL: sil [ossa] @$s1M16elaboratePerform4work7combine6sampleS2iyXE_yxXExtYalF :
 // SIL: cond_fail {{%[0-9]+}}, "non-escaping closure has escaped", loc "{{.*}}":[[@LINE-3]]:3
-// SIL-LABEL: sil private [closure] [ossa] @$s1M16elaboratePerform4work7combine6sampleS2iyXE_yxXExtYalFS2iycYaXEfU_ :
+// SIL-LABEL: sil private {{.*}}@$s1M16elaboratePerform4work7combine6sampleS2iyXE_yxXExtYalFS2iycYaXEfU_ :
 // SIL: cond_fail {{%[0-9]+}}, "non-escaping closure has escaped", loc "{{.*}}":[[@LINE-6]]:5
 
 public func caller() async {
