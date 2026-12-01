@@ -43,7 +43,9 @@ clang::CanQualType IRGenModule::getClangType(SILParameterInfo params,
   // @block_storage types must be @inout_aliasable and have
   // special lowering
   if (!paramTy.is<SILBlockStorageType>()) {
-    if (params.isIndirectMutating()) {
+    // A C++ rvalue reference may be moved from, so it is not const.
+    if (params.isIndirectMutating() ||
+        params.getConvention() == ParameterConvention::Indirect_In_CXX) {
       return getClangASTContext().getPointerType(clangType);
     }
     if (params.isFormalIndirect() &&
