@@ -793,6 +793,26 @@ static void synthesizeFRTFactories(
   }
 }
 
+ClangImporter::Implementation::ClangRecordInfo &
+ClangImporter::Implementation::getRecordInfo(const clang::RecordDecl *record) {
+  auto *&info =
+      ImportedRecords[cast<clang::RecordDecl>(record->getCanonicalDecl())];
+  if (!info)
+    info = SwiftContext.Allocate<ClangRecordInfo>();
+  return *info;
+}
+
+void ClangImporter::Implementation::resetRecordInfo(
+    const clang::RecordDecl *record) {
+  // Reset the info in place rather than erasing it: the ASTContext never frees
+  // individual allocations, so erasing would only strand this info and
+  // allocate another one if the record is looked up again.
+  auto it =
+      ImportedRecords.find(cast<clang::RecordDecl>(record->getCanonicalDecl()));
+  if (it != ImportedRecords.end())
+    *it->second = ClangRecordInfo();
+}
+
 llvm::ArrayRef<ValueDecl *>
 ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
     ClassDecl *Record) {
@@ -803,11 +823,13 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
   if (!CXXRecord)
     return {};
 
-  if (auto [it, inserted] = frtFactoryCache.try_emplace(Record); !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  if (info.synthesizedInits.isLoaded())
+    return info.synthesizedInits.getElements();
 
   // From this point onward, if we return early, future calls to this function
-  // will return the empty vector we cached.
+  // will return no factories.
+  info.synthesizedInits.setEmpty();
 
   CXXRecord = CXXRecord->getDefinition();
   if (!CXXRecord)
@@ -816,7 +838,7 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
   llvm::SmallVector<clang::CXXMethodDecl *, 4> clangFactories;
   synthesizeFRTFactories(*this, CXXRecord, clangFactories);
 
-  TinyPtrVector<ValueDecl *> factories;
+  llvm::SmallVector<ValueDecl *, 4> factories;
   for (const auto *clangFactory : clangFactories) {
     auto *factory =
         cast_or_null<ValueDecl>(importDecl(clangFactory, CurrentVersion));
@@ -826,10 +848,7 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
     factories.push_back(factory);
   }
 
-  // Importing may have inserted into the cache, so look up the entry again.
-  auto &cached = frtFactoryCache[Record];
-  cached = std::move(factories);
-  return cached;
+  return info.synthesizedInits.setElements(SwiftContext, factories);
 }
 
 TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
@@ -1289,14 +1308,14 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
   if (!CXXRecord)
     return {};
 
-  if (auto [it, inserted] = importedPointeeCache.try_emplace(
-          Struct, std::make_tuple(nullptr, nullptr, nullptr));
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.pointee.isLoaded())
+    return {info.pointee.get(), info.operatorStar, info.mutatingOperatorStar};
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.pointee.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1385,7 +1404,9 @@ ClangImporter::Implementation::lookupAndImportPointeeAndOperatorStar(
 
   auto pointeeAndOpStar =
       std::make_tuple(pointee, getter ? getter : setter, setter);
-  importedPointeeCache[Struct] = pointeeAndOpStar;
+  info.pointee.set(pointee);
+  info.operatorStar = getter ? getter : setter;
+  info.mutatingOperatorStar = setter;
   return pointeeAndOpStar;
 }
 
@@ -1405,13 +1426,14 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportSuccessor(
     // which would be a ClassDecl rather than a StructDecl.
     return nullptr;
 
-  if (auto [it, inserted] = importedSuccessorCache.try_emplace(Struct, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.successor.isLoaded())
+    return info.successor.get();
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.successor.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1459,7 +1481,7 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportSuccessor(
   importAttributes(CXXMethod.method, succ);
 
   Struct->addMember(succ);
-  importedSuccessorCache[Struct] = succ;
+  info.successor.set(succ);
   return succ;
 }
 
@@ -1472,21 +1494,19 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
   if (!CXXRecord)
     return {};
 
-  auto [it, inserted] = importedSubscriptsCache.try_emplace(
-      Struct, llvm::SmallVector<SubscriptDecl *, 1>{});
-  auto &result = it->second;
-
-  if (noSynthesize) {
-    ASSERT(result.empty() && "should not have cached synthesized subscripts");
-    return result;
+  auto &info = getRecordInfo(Struct);
+  if (info.subscripts.isLoaded()) {
+    ASSERT((!noSynthesize || info.subscripts.getElements().empty()) &&
+           "should not have cached synthesized subscripts");
+    return info.subscripts.getElements();
   }
 
-  if (!inserted)
-    return result;
-
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will return (a reference to) the empty vector we cached.
-  // Note that this may silently suppress unintentional cycles.
+  // to this function will return no subscripts. Note that this may silently
+  // suppress unintentional cycles.
+  info.subscripts.setEmpty();
+  if (noSynthesize)
+    return {};
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1534,7 +1554,7 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
       CXXGetter.pickPreferringConst(overload);
   }
 
-  llvm::SmallVector<SubscriptDecl *, 1> subscripts;
+  llvm::SmallVector<SubscriptDecl *, 1> result;
   for (auto &[_, pair] : CXXSubscripts) {
     auto CXXGetter = pair.first, CXXSetter = pair.second;
     ASSERT((CXXGetter || CXXSetter) &&
@@ -1665,7 +1685,7 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
       importSubscriptAttributes(legacySubscript);
   }
 
-  return result;
+  return info.subscripts.setElements(SwiftContext, result);
 }
 
 FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
@@ -1676,14 +1696,14 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
   if (!CXXRecord)
     return nullptr;
 
-  if (auto [it, inserted] =
-          importedOperatorBoolCache.try_emplace(Struct, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Struct);
+  if (info.operatorBool.isLoaded())
+    return info.operatorBool.get();
 
   // From this point onward, if we encounter some error and return, future calls
-  // to this function will pick up the nullptr we cached using try_emplace. Note
-  // that this may silently suppress unintentional cycles.
+  // to this function will pick up the nullptr we cache here. Note that this may
+  // silently suppress unintentional cycles.
+  info.operatorBool.set(nullptr);
 
   auto &Ctx = getClangASTContext();
   auto &Sema = getClangSema();
@@ -1791,10 +1811,7 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
   markMemberSynthesizedPerType(func);
   importAttributes(OpBool, func);
 
-  // The iterator from the try_emplace() at the beginning of this function may
-  // have been invalidated during importUnavailableMethod(), so we must perform
-  // the look up again:
-  importedOperatorBoolCache[Struct] = func;
+  info.operatorBool.set(func);
   return func;
 }
 

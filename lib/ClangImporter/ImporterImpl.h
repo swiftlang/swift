@@ -31,6 +31,7 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/RequirementSignature.h"
 #include "swift/AST/Type.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -964,6 +965,8 @@ public:
       LookupAmbiguity,
       NotAFunction,
       WrongSignature,
+      /// The annotation has not been validated yet.
+      NotYetValidated,
     };
 
   private:
@@ -972,6 +975,11 @@ public:
     llvm::PointerIntPair<ConstructorDecl *, 3, Error> toSmartPtrAndError;
 
   public:
+    /// An annotation that has not been validated yet.
+    RefCountedPtrInfo()
+        : toRawPtrAndError(nullptr, Error::NotYetValidated),
+          toSmartPtrAndError(nullptr, Error::NotYetValidated) {}
+
     /// A record that is not annotated with SWIFT_REFCOUNTED_PTR
     static RefCountedPtrInfo notAnnotated() {
       return {"", nullptr, Error::NoError, nullptr, Error::Missing};
@@ -996,6 +1004,10 @@ public:
 
     bool isAnnotated() const {
       return toSmartPtrAndError.getInt() != Error::Missing;
+    }
+
+    bool isValidated() const {
+      return toRawPtrAndError.getInt() != Error::NotYetValidated;
     }
 
     /// Whether the record is not a valid SWIFT_REFCOUNTED_PTR, including when
@@ -1032,18 +1044,106 @@ public:
   /// publicly inherits from one without being annotated itself.
   VarDecl *lookupAndImportAsReference(NominalTypeDecl *Record);
 
+  /// The importer's state for one Clang record: the Swift type imported from
+  /// it, and the members synthesized for that type lazily.
+  ///
+  /// Allocated in the ASTContext and never moved, so references to it remain
+  /// valid across imports, which may create more records' infos.
+  struct ClangRecordInfo {
+    /// A lazily computed declaration, or null if there is none. Once set to
+    /// a declaration, this cannot be set again.
+    template <typename T>
+    class LazyMember {
+      /// The decl pointer and a spare bit that records whether it has been set.
+      llvm::PointerIntPair<T *, 1, bool> value;
+
+    public:
+      bool isLoaded() const { return value.getInt(); }
+      T *get() const {
+        ASSERT(isLoaded());
+        return value.getPointer();
+      }
+      void set(T *decl) {
+        ASSERT((!isLoaded() || !value.getPointer()) && "decl already set");
+        value.setPointerAndInt(decl, true);
+      }
+    };
+
+    /// A lazily computed, fixed size array of declarations, allocated in the
+    /// Swift ASTContext. Once set to non-empty, this cannot be set again.
+    template <typename T>
+    class LazyFixedArray {
+      /// The elements and a spare bit that records whether they have been set.
+      llvm::PointerIntPair<T *const *, 1, bool> data;
+      uint32_t size = 0;
+
+    public:
+      bool isLoaded() const { return data.getInt(); }
+
+      ArrayRef<T *> getElements() const {
+        ASSERT(isLoaded());
+        return {data.getPointer(), size};
+      }
+
+      void setEmpty() {
+        ASSERT((!isLoaded() || size == 0) && "decls already non-empty");
+        data.setPointerAndInt(nullptr, true);
+        size = 0;
+      }
+
+      /// Copies \p decls into the ASTContext, and returns the copy.
+      ArrayRef<T *> setElements(const ASTContext &ctx, ArrayRef<T *> decls) {
+        if (decls.empty()) {
+          setEmpty();
+          return {};
+        }
+        ASSERT((!isLoaded() || size == 0) && "overwriting non-empty decls");
+        auto copy = ctx.AllocateCopy(decls);
+        data.setPointerAndInt(copy.data(), true);
+        size = copy.size();
+        return copy;
+      }
+    };
+
+    /// The Swift type imported from the record. Set by VisitRecordDecl.
+    NominalTypeDecl *nominal = nullptr;
+
+    /// .pointee, and the __operatorStar() and mutating __operatorStar() it is
+    /// built on, which are only valid once pointee is loaded.
+    LazyMember<VarDecl> pointee;
+    FuncDecl *operatorStar = nullptr;
+    FuncDecl *mutatingOperatorStar = nullptr;
+
+    LazyMember<FuncDecl> successor;
+    LazyMember<FuncDecl> operatorBool;
+    LazyMember<VarDecl> asReference;
+    LazyFixedArray<SubscriptDecl> subscripts;
+
+    /// The initializers synthesized for the record that are not imported from
+    /// a C++ constructor.
+    LazyFixedArray<ValueDecl> synthesizedInits;
+
+    RefCountedPtrInfo refCountedPtr;
+  };
+  static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
+                "ClangRecordInfo is allocated in the ASTContext");
+
+  /// Returns the info for \a record, creating it if needed.
+  ClangRecordInfo &getRecordInfo(const clang::RecordDecl *record);
+
+  /// Returns the info for the record that \a nominal is imported from,
+  /// creating it if needed.
+  ClangRecordInfo &getRecordInfo(const NominalTypeDecl *nominal) {
+    return getRecordInfo(cast<clang::RecordDecl>(nominal->getClangDecl()));
+  }
+
+  /// Resets the info for \a record, if any, e.g., when its import fails.
+  void resetRecordInfo(const clang::RecordDecl *record);
+
 private:
-  /// Stores <.pointee, func __operatorStar(), mutating func __operatorStar()>
-  llvm::DenseMap<NominalTypeDecl *,
-                 std::tuple<VarDecl *, FuncDecl *, FuncDecl *>>
-      importedPointeeCache;
-  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedSuccessorCache;
-  llvm::DenseMap<NominalTypeDecl *, llvm::SmallVector<SubscriptDecl *, 1>>
-      importedSubscriptsCache;
-  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedOperatorBoolCache;
-  llvm::DenseMap<ClassDecl *, TinyPtrVector<ValueDecl *>> frtFactoryCache;
-  llvm::DenseMap<NominalTypeDecl *, RefCountedPtrInfo> refCountedPtrInfoCache;
-  llvm::DenseMap<NominalTypeDecl *, VarDecl *> importedAsReferenceCache;
+  /// The info for each Clang record that the importer has visited, keyed by
+  /// the record's canonical declaration.
+  llvm::DenseMap<const clang::RecordDecl *, ClangRecordInfo *> ImportedRecords;
 
 public:
   /// Cache of synthesized derived-to-base pointer upcast functions,

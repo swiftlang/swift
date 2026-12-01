@@ -3171,12 +3171,19 @@ namespace {
       }
       Impl.cacheImportedDecl(canonicalKey, result, /*isComplete=*/false);
       SWIFT_DEFER { Impl.markImportedDeclComplete(canonicalKey); };
+      auto &recordInfo = Impl.getRecordInfo(decl);
+      ASSERT((!recordInfo.nominal || recordInfo.nominal == result) &&
+             "imported one Clang record as two Swift types");
+      recordInfo.nominal = result;
       // We've written a partial entry into ImportedDecls so that nested
       // member imports (especially those that recurse into us via
       // VisitRecordDecl) can find this StructDecl/ClassDecl instead of
       // looping. If we later decide to bail out and return nullptr, we need to
-      // erase the partial entry.
-      auto eraseCacheOnBailOut = [&] { Impl.eraseImportedDecl(canonicalKey); };
+      // erase the partial entry, and anything recorded for it.
+      auto eraseCacheOnBailOut = [&] {
+        Impl.eraseImportedDecl(canonicalKey);
+        Impl.resetRecordInfo(decl);
+      };
 
       if (getCxxValueSemanticsKind(declTy, Impl) !=
           CxxValueSemanticsKind::Copyable) {
