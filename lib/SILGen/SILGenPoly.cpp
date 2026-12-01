@@ -4876,8 +4876,8 @@ void ResultPlanner::planExpandedIntoDirect(AbstractionPattern innerOrigType,
   // use the indirect path for the tuple and then add a load operation,
   // because we can't do pack loops on scalar tuples in SIL.
   if (innerSubstType->containsPackExpansionType()) {
-    auto temporary =
-      SGF.emitTemporaryAllocation(Loc, outerTupleTy.getObjectType());
+    auto temporary = SGF.emitTemporaryAllocation(
+        Loc, SGF.F.mapTypeIntoEnvironment(outerTupleTy.getObjectType()));
     expandInnerTupleOuterIndirect(innerOrigType, innerSubstType,
                                   outerOrigType, outerSubstType,
                                   ManagedValue::forLValue(temporary));
