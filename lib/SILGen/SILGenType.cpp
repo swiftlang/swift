@@ -639,6 +639,7 @@ public:
     return witness;
   }
 
+  /// FIXME: Remove this and just serialize the witness thunk signature
   Witness completeDeserializedWitness(ValueDecl *req, Witness witness) {
     auto *proto = Conformance->getProtocol();
     GenericSignature reqSig = proto->getGenericSignature();
@@ -651,7 +652,7 @@ public:
     }
 
     RequirementEnvironment reqEnv(Conformance->getDeclContext(), reqSig, proto,
-                                  /*covariantSelf*/ nullptr, Conformance);
+                                  /*covariantSelf*/ nullptr, Conformance, nullptr);
     // Deserialized substitutions are expressed in terms of the interface
     // types of the witness thunk signature, rather than its archetypes.
     auto subs = witness.getSubstitutions();
