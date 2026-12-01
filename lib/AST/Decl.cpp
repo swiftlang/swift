@@ -8386,7 +8386,7 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(
