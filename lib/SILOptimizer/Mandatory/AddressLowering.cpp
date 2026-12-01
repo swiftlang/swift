@@ -5254,7 +5254,7 @@ void UseRewriter::rewriteStore(SILValue srcVal, SILValue destAddr,
   SILBuilderWithScope::insertAfter(storeInst, [&](auto &builder) {
     builder.createCopyAddr(loc, srcAddr, destAddr, isTake, isInit);
   });
-  pass.deleter.forceDelete(storeInst);
+  storeInst->eraseFromParent();
 }
 
 // If the source is a copy that projects storage from its def, then the copy
