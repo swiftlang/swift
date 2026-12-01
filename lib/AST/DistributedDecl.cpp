@@ -415,12 +415,18 @@ swift::getAssociatedDistributedInvocationDecoderDecodeNextArgumentFunction(
     return nullptr;
 
   auto systemTy = getConcreteReplacementForProtocolActorSystemType(thunk);
-  if (!systemTy || systemTy->is<GenericTypeParamType>())
+  if (!systemTy)
     return nullptr;
 
-  auto decoderTy =
-      getDistributedActorSystemInvocationDecoderType(
-          systemTy->getAnyNominal());
+  // The actor system may not be a concrete type, e.g. a generic parameter
+  // (`Worker<ActorSystem: DistributedActorSystem<...>>`) or a dependent
+  // member type (`typealias ActorSystem = Base.ActorSystem`). There is no
+  // concrete decoder to refer to in that case.
+  auto *systemNominal = systemTy->getAnyNominal();
+  if (!systemNominal)
+    return nullptr;
+
+  auto decoderTy = getDistributedActorSystemInvocationDecoderType(systemNominal);
   if (!decoderTy)
     return nullptr;
 

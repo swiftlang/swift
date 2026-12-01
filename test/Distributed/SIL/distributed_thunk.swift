@@ -85,3 +85,22 @@ distributed actor DA5: Server2 {
   // CHECK-LABEL: sil private [transparent] [distributed_thunk] [ossa] @$s17distributed_thunk3DA5CAA7Server2A2aDP8sayHelloyyYaKFTWTE
   // CHECK: function_ref @$s17distributed_thunk7Server2PAA11Distributed012LocalTestingD11ActorSystemC0gH0RtzrlE8sayHelloyyYaKFTE
 }
+
+// The actor system can be a dependent member type rather than a concrete
+// type or a generic parameter. There is no concrete decoder in that case, so
+// the thunk does not reference a `decodeNextArgument` ad-hoc requirement
+// witness.
+protocol HasSystem: DistributedActor
+    where ActorSystem: DistributedActorSystem<any Codable> {}
+
+distributed actor DependentSystem<Base: HasSystem> {
+  typealias ActorSystem = Base.ActorSystem
+
+  init(_ base: Base) {
+    self.actorSystem = base.actorSystem
+  }
+
+  // CHECK-LABEL: sil hidden [thunk] [distributed] [ossa] @$s17distributed_thunk15DependentSystemC5helloyyYaKFTE :
+  // CHECK: function_ref @swift_distributed_actor_is_remote
+  distributed func hello() { }
+}
