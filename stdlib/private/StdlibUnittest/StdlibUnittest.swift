@@ -718,13 +718,22 @@ public func expectThrows<ErrorType: Error & Equatable>(
   file: String = #file, line: UInt = #line) {
   do {
     try test()
+    expectationFailure(
+      "expected error thrown, but succeeded", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   } catch let error as ErrorType {
     if let expectedError = expectedError {
-      expectEqual(expectedError, error)
+      expectEqual(
+        expectedError, error, message(),
+        stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+      )
     }
   } catch {
-    expectationFailure("unexpected error thrown: \"\(error)\"", trace: message(),
-      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line))
+    expectationFailure(
+      "unexpected error thrown: \"\(error)\"", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   }
 }
 
