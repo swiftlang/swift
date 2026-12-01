@@ -1628,9 +1628,25 @@ private:
     os << "SWIFT_EXTERN ";
     printFunctionDeclAsCFunctionDecl(FD, FD->getCDeclName(), resultTy);
     os << " SWIFT_NOEXCEPT";
+    printCFunctionSymbolUSR(FD);
     printFunctionClangAttributes(FD, funcTy, resultTy);
     printAvailability(FD);
     os << ";\n";
+  }
+
+  /// Print the USR of the Swift declaration of the C function \p FD, so that
+  /// clang indexes references to the function under that USR. Otherwise, the
+  /// 'external_source_symbol' attribute applied to the whole header makes
+  /// clang qualify the USR of the function by the module.
+  void printCFunctionSymbolUSR(FuncDecl *FD) {
+    auto usr = evaluateOrDefault(getASTContext().evaluator,
+                                 USRGenerationRequest{FD, {}}, std::string());
+    if (usr.empty())
+      return;
+    os << " SWIFT_SYMBOL_USR(\"";
+    ClangSyntaxPrinter(getASTContext(), os)
+        .printBaseName(FD->getModuleContext());
+    os << "\", \"" << usr << "\")";
   }
 
   struct FunctionSwiftABIInformation {
