@@ -520,6 +520,70 @@ suite.test("setCapacity(_:)")
   }
 }
 
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// Returns the number of bytes currently allocated on the heap, or
+/// `nil` if the deployment platform doesn't provide that information.
+public func _heapBytesInUse() -> Int? {
+#if canImport(Darwin)
+  var stats = malloc_statistics_t()
+  unsafe malloc_zone_statistics(nil, &stats)
+  return stats.size_in_use
+#else
+  return nil
+#endif
+}
+
+/// Runs the closure, then reports a test failure if the heap grew by
+/// the given number of bytes during the closure's execution.
+///
+/// This is useful for catching leaks of raw allocations (such as storage
+/// buffers) that cannot be detected by `LifetimeTracked` cannot detect.
+/// To get a reliable signal, `body` should repeat the operation under test
+/// many times, so that a leak would grow the heap well beyond `tolerance`.
+/// Avoid calling `expect*` functions within `body`, or any other function
+/// that allocates memory besides the allocations under investigation.
+func expectNoHeapGrowth<E: Error, R: ~Copyable>(
+  tolerance: Int,
+  _ message: @autoclosure () -> String = "",
+  file: String = #file,
+  line: UInt = #line,
+  _ body: () throws(E) -> R
+) throws(E) -> R {
+  guard let before = _heapBytesInUse() else { return try body() }
+  defer {
+    let growth = _heapBytesInUse()! - before
+    if growth >= tolerance {
+      expectationFailure(
+        "Heap grew by \(growth) bytes (tolerance: \(tolerance))",
+        trace: message(),
+        stackTrace: SourceLocStack().withCurrentLoc(file: file, line: line)
+      )
+    }
+  }
+  return try body()
+}
+
+suite.test("setCapacity(0) doesn't leak")
+.require(.minimumStdlib(.stdlib_6_5)).code {
+  expectNoHeapGrowth(tolerance: 64 * 1024) {
+    // Leaking a zero-capacity allocation adds 16 bytes or more per iteration.
+    for _ in 0 ..< 10_000 {
+      var a = UniqueArray<Int>(capacity: 10)
+      a.setCapacity(0)
+      expectEqual(a.capacity, 0)
+      a.setCapacity(5)
+      a.append(1)
+      a.removeAll()
+      a.setCapacity(0)
+      expectEqual(a.capacity, 0)
+      _ = consume a
+    }
+  }
+}
+
 suite.test("reserveCapacity(_:)")
 .require(.minimumStdlib(.stdlib_6_4)).code {
   withSomeArrayLayouts("layout", ofCapacities: [0, 10, 100]) { layout in
