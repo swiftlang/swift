@@ -865,6 +865,18 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     case CaptureKind::Constant: {
       assert(!isPack);
 
+      // While evaluating delegating initializer arguments, the owned self
+      // may already have been taken from its box.
+      if (vd->isSelfParameter() &&
+          SelfInitDelegationState == DidExclusiveBorrowSelf &&
+          val == InitDelegationSelfBox) {
+        auto self = emitRValueForSelfInDelegationInit(
+                        loc, valueType->getCanonicalType(), val, SGFContext())
+                        .getScalarValue();
+        capturedArgs.push_back(self);
+        break;
+      }
+
       // let declarations.
       // Our 'let' binding can guarantee the lifetime for the callee,
       // if we don't need to do anything more to it.
