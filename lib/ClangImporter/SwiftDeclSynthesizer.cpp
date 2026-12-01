@@ -2333,6 +2333,10 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
     getterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
     subscript->setIsGetterMutating(true);
   }
+  // Propagate @_addressableSelf to the new getter. We need to maintain the
+  // ability to safely return inner pointers to 'this'.
+  if (getterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
+    getterDecl->addAttribute(new (ctx) AddressableSelfAttr(/*Implicit=*/true));
 
   AccessorDecl *setterDecl = nullptr;
   if (setterImpl) {
@@ -2454,6 +2458,10 @@ SwiftDeclSynthesizer::makeDereferencedPointeeProperty(FuncDecl *getter,
     getterDecl->setSelfAccessKind(SelfAccessKind::NonMutating);
     result->setIsGetterMutating(false);
   }
+  // Propagate @_addressableSelf to the new getter. We need to maintain the
+  // ability to safely return inner pointers to 'this'.
+  if (getterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
+    getterDecl->addAttribute(new (ctx) AddressableSelfAttr(/*Implicit=*/true));
 
   AccessorDecl *setterDecl = nullptr;
   if (setterImpl) {
