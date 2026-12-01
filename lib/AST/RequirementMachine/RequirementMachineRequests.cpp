@@ -373,14 +373,7 @@ RequirementSignatureRequest::evaluate(Evaluator &evaluator,
       // All we can do at this point is diagnose and give each protocol an empty
       // requirement signature.
       for (const auto *otherProto : component) {
-        ctx.Diags.diagnose(otherProto->getLoc(),
-                           diag::requirement_machine_completion_failed,
-                           /*protocol=*/1,
-                           unsigned(result->Kind));
-
-        ctx.Diags.diagnose(otherProto->getLoc(),
-                           diag::requirement_machine_completion_rule,
-                           result->FailedRule);
+        result->diagnose(ctx, CompletionError::Protocol, otherProto->getLoc());
 
         if (otherProto != proto) {
           ctx.evaluator.cacheOutput(
@@ -968,14 +961,7 @@ InferredGenericSignatureRequest::evaluate(
 
     // If completion failed, diagnose an error and return a dummy signature.
     if (result) {
-      ctx.Diags.diagnose(loc,
-                         diag::requirement_machine_completion_failed,
-                         /*protocol=*/0,
-                         unsigned(result->Kind));
-
-      ctx.Diags.diagnose(loc,
-                         diag::requirement_machine_completion_rule,
-                         result->FailedRule);
+      result->diagnose(ctx, CompletionError::GenericSignature, loc);
 
       auto genericSig = GenericSignature::forInvalid(genericParams);
 

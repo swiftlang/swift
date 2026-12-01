@@ -3931,7 +3931,7 @@ WARNING(associated_type_override_typealias,none,
         (Identifier, const NominalTypeDecl *))
 
 ERROR(requirement_machine_completion_failed,none,
-      "cannot build rewrite system for %select{generic signature|protocol}0; "
+      "cannot build rewrite system for %select{generic signature|protocol|opaque return type|witness matching}0; "
       "%select{rule count|rule length|concrete type nesting|concrete type size|concrete type difference}1 limit exceeded",
       (unsigned, unsigned))
 NOTE(requirement_machine_completion_rule,none,

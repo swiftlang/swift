@@ -664,6 +664,8 @@ GenericSignature buildGenericSignature(
 
 /// Represents a failed run of Knuth-Bendix completion.
 struct CompletionError {
+  /// Must be kept in sync with requirement_machine_completion_failed in
+  /// DiagnosticsSema.def.
   enum FailureKind {
     /// Maximum number of rules exceeded.
     MaxRuleCount,
@@ -691,6 +693,17 @@ struct CompletionError {
     : Kind(kind), FailedRule(failedRule) {}
 
   void reportFatal() const;
+
+  /// Must be kept in sync with requirement_machine_completion_failed in
+  /// DiagnosticsSema.def.
+  enum OwnerKind {
+    GenericSignature,
+    Protocol,
+    OpaqueReturnType,
+    WitnessMatching
+  };
+
+  void diagnose(ASTContext &ctx, OwnerKind owner, SourceLoc loc) const;
 };
 
 /// Summary of error conditions detected by the Requirement Machine.
