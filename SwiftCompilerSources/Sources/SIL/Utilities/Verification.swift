@@ -339,8 +339,9 @@ private struct MutatingUsesWalker : AddressDefUseWalker {
     var instWorklist = InstructionWorklist(context)
     defer { instWorklist.deinitialize() }
 
-    // It would be good enough to only consider `end_borrow`s (and branches), but adding all users doesn't harm.
-    for use in startInst.uses {
+    // It would be good enough to only consider `end_borrow` for `load_borrow` and `end_access` for
+    // `begin_access`, but adding all real users doesn't harm.
+    for use in startInst.uses.ignoreDebugAndNonUses {
       instWorklist.pushPredecessors(of: use.instruction, ignoring: startInst)
     }
 
