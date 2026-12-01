@@ -34,7 +34,7 @@ import CoreLib
 @c(CFunc)
 public func CFunc(e: CEnum) {}
 // CHECK: SWIFT_ENUM_FWD_DECL(int, CEnum)
-// CHECK: SWIFT_EXTERN void CFunc(SWIFT_ENUM_TAG CEnum e) SWIFT_NOEXCEPT;
+// CHECK: SWIFT_EXTERN void CFunc(SWIFT_ENUM_TAG CEnum e) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("MiddleLib", "c:@F@CFunc");
 
 //--- Client.c
 #include "CoreLib.h"

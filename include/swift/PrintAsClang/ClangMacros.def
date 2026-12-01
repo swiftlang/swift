@@ -261,6 +261,15 @@ CLANG_MACRO("SWIFT_CONTEXT", , "__attribute__((swift_context))")
 
 CLANG_MACRO("SWIFT_ERROR_RESULT", , "__attribute__((swift_error_result))")
 
+// Gives a declaration the USR of the Swift declaration it represents, so that
+// clang indexes references to it under the same USR as the Swift declaration.
+// Without support for the 'USR' clause, the declaration keeps the
+// 'external_source_symbol' attribute applied to the whole header.
+CLANG_MACRO_CONDITIONAL("SWIFT_SYMBOL_USR", "(moduleValue, usrValue)", \
+    "__has_attribute(external_source_symbol) > 1", \
+    "__attribute__((external_source_symbol(language=\"Swift\", " \
+    "defined_in=moduleValue, generated_declaration, USR=usrValue)))")
+
 // The expansion of this depends on whether stdlib is built as a dynamic library, so do that print
 // in PrintAsClang.cpp instead of here since it can't be done in a preprocessor macro
 CLANG_MACRO_DEFINED("SWIFT_IMPORT_STDLIB_SYMBOL")
