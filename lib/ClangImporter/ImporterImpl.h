@@ -758,6 +758,10 @@ public:
   llvm::DenseSet<const clang::FunctionDecl *>
       DiagnosedRedundantReturnsIndependentValue;
 
+  /// The declarations, or templates, with SWIFT_NOESCAPE annotations that were
+  /// already diagnosed. Unannotated declarations are not recorded.
+  llvm::DenseSet<const clang::Decl *> CheckedNoEscapeAnnotations;
+
   // Caches used by ObjCInterfaceAndImplementationRequest.
   llvm::DenseMap<Decl *, Decl *> ImplementationsByInterface;
   llvm::DenseMap<Decl *, llvm::TinyPtrVector<Decl*>> InterfacesByImplementation;
@@ -1539,6 +1543,10 @@ public:
   ///
   /// \param decl The Clang record or function declaration to validate.
   void validateSwiftAttributes(const clang::NamedDecl *decl);
+
+  /// Diagnose \c SWIFT_NOESCAPE annotations on \p decl and its parameters that
+  /// are ignored or contradict other lifetime annotations.
+  void diagnoseNoEscapeAnnotations(const clang::NamedDecl *decl);
 
   /// Determines the key that should be used to store or look up \p ClangDecl
   /// in \c ImportedDecls . This will usually canonicalize the decl, although
@@ -2825,6 +2833,11 @@ bool hasIteratorAPIAttr(const clang::Decl *decl);
 
 /// Whether \p method is imported as a \c mutating Swift method.
 bool isCXXMethodMutating(const clang::CXXMethodDecl *method);
+
+/// Whether \p param does not escape its function: it is annotated with either
+/// \c [[clang::noescape]] or \c SWIFT_NOESCAPE. The two are treated the same,
+/// but \c SWIFT_NOESCAPE has no effect on the C++ function type.
+bool isNoEscapeParam(const clang::ParmVarDecl *param);
 
 bool hasNonEscapableAttr(const clang::RecordDecl *decl);
 bool hasNonCopyableAttr(const clang::RecordDecl *decl);
