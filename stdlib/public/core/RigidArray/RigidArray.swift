@@ -251,6 +251,14 @@ extension _RigidArray where Element: ~Copyable {
   internal mutating func setCapacity(_ newCapacity: Int) {
     let newCapacity = Swift.max(newCapacity, count)
     guard newCapacity != capacity else { return }
+    if newCapacity == 0 {
+      // A capacity of 0 means that nothing is allocated: free the storage
+      // without replacing it.
+      unsafe _storage.deallocate()
+      unsafe _ptr = ._dangling()
+      _capacity = 0
+      return
+    }
     let newStorage: UnsafeMutableBufferPointer<Element> = .allocate(
       capacity: newCapacity)
     let i = unsafe newStorage.moveInitialize(fromContentsOf: _items)
