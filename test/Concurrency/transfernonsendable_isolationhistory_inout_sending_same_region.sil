@@ -49,7 +49,7 @@ bb0(%a : $*NonSendableKlass, %b : $*NonSendableKlass):
   end_access %acc : $*NonSendableKlass
 
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameters 'a' and 'b' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'a' and 'b' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 }
 
 // MARK: Two hops — the two parameters reach each other through a named local.
@@ -69,7 +69,7 @@ bb0(%a : $*NonSendableKlass, %b : $*NonSendableKlass):
 
   destroy_value %z : $NonSendableKlass
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameters 'a' and 'b' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'a' and 'b' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 }
 
 // MARK: Three parameters in one region — the multi-pair case. One chain per
@@ -123,5 +123,5 @@ bb2:
 
 bb3:
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameters 'a' and 'b' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'a' and 'b' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 }

@@ -805,7 +805,7 @@ protocol B23086402 {
 }
 
 func test23086402(a: A23086402) {
-  print(a.b.c + "") // should not crash but: expected-error {{}}
+  print(a.b.c + "") // should not crash but: expected-error {{'+' is unavailable: Operator '+' cannot be used to append a String to a sequence of strings}}
 }
 
 // <rdar://problem/23550816> QoI: Poor diagnostic in argument list of "print" (varargs related)

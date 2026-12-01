@@ -92,7 +92,7 @@ func blub<T>() -> T where T == some P { return 1 } // expected-error{{'some' typ
 protocol OP: some P {} // expected-error{{'some' types are only permitted}}
 
 func foo() -> some P {
-  let x = (some P).self // expected-error*{{}}
+  let x = (some P).self // expected-error*{{'some' types are only permitted in properties, subscripts, and functions}}
   return 1
 }
 
@@ -113,40 +113,40 @@ func typeIdentity() {
   do {
     var a = alice()
     a = alice()
-    a = bob() // expected-error{{}}
-    a = grace(1) // expected-error{{}}
-    a = grace("two") // expected-error{{}}
+    a = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'alice()')}}
+    a = grace(1) // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'alice()')}}
+    a = grace("two") // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'alice()')}}
   }
 
   do {
     var af = alice
     af = alice
-    af = bob // expected-error{{}}
+    af = bob // expected-error{{cannot assign value of type '() -> some opaque.P' to type '() -> some opaque.P'}}
     af = grace // expected-error{{generic parameter 'T' could not be inferred}}
     // expected-error@-1 {{cannot assign value of type '(T) -> some P' to type '() -> some P'}}
   }
 
   do {
     var b = bob()
-    b = alice() // expected-error{{}}
+    b = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'bob()')}}
     b = bob()
-    b = grace(1) // expected-error{{}}
-    b = grace("two") // expected-error{{}}
+    b = grace(1) // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'bob()')}}
+    b = grace("two") // expected-error{{cannot assign value of type 'some P' (result of 'grace') to type 'some P' (result of 'bob()')}}
   }
 
   do {
     var gi = grace(1)
-    gi = alice() // expected-error{{}}
-    gi = bob() // expected-error{{}}
+    gi = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'grace')}}
+    gi = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'grace')}}
     gi = grace(2)
-    gi = grace("three") // expected-error{{}}
+    gi = grace("three") // expected-error{{cannot convert value of type 'String' to expected argument type 'Int'}}
   }
 
   do {
     var gs = grace("one")
-    gs = alice() // expected-error{{}}
-    gs = bob() // expected-error{{}}
-    gs = grace(2) // expected-error{{}}
+    gs = alice() // expected-error{{cannot assign value of type 'some P' (result of 'alice()') to type 'some P' (result of 'grace')}}
+    gs = bob() // expected-error{{cannot assign value of type 'some P' (result of 'bob()') to type 'some P' (result of 'grace')}}
+    gs = grace(2) // expected-error{{cannot convert value of type 'Int' to expected argument type 'String'}}
     gs = grace("three")
   }
 
@@ -206,7 +206,7 @@ struct MismatchedReturnTypesSubscript {
 }
 
 protocol R {
-  associatedtype S: P, Q // expected-note*{{}}
+  associatedtype S: P, Q // expected-note*{{associated type 'S' of protocol 'R' declared here}}
 
   func r_out() -> S
   func r_in(_: S)
@@ -238,19 +238,19 @@ func associatedTypeIdentity() {
 
   var cr = c.r_out()
   cr = candace().r_out()
-  cr = doug().r_out() // expected-error{{}}
+  cr = doug().r_out() // expected-error{{cannot assign value of type '(some opaque.R).S' to type '(some opaque.R).S'}}
 
   var dr = d.r_out()
-  dr = candace().r_out() // expected-error{{}}
+  dr = candace().r_out() // expected-error{{cannot assign value of type '(some opaque.R).S' to type '(some opaque.R).S'}}
   dr = doug().r_out()
 
   c.r_in(cr)
   c.r_in(c.r_out())
-  c.r_in(dr) // expected-error{{}}
-  c.r_in(d.r_out()) // expected-error{{}}
+  c.r_in(dr) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
+  c.r_in(d.r_out()) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
 
-  d.r_in(cr) // expected-error{{}}
-  d.r_in(c.r_out()) // expected-error{{}}
+  d.r_in(cr) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
+  d.r_in(c.r_out()) // expected-error{{cannot convert value of type '(some opaque.R).S' (associated type of protocol 'R') to expected argument type '(some opaque.R).S' (associated type of protocol 'R')}}
   d.r_in(dr)
   d.r_in(d.r_out())
 

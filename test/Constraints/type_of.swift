@@ -7,15 +7,15 @@ let _: S.Type = type(of: S())
 let _ = type(of: S())
 let _: P.Type = type(of: S() as P)
 let _ = type(of: S() as P)
-let _: P.Protocol = type(of: S() as P) // expected-error{{}}
+let _: P.Protocol = type(of: S() as P) // expected-error{{cannot convert value of type 'any P.Type' to specified type '(any P).Type'}}
 
 let _: S.Type = Swift.type(of: S())
 let _ = Swift.type(of: S())
 let _: P.Type = Swift.type(of: S() as P)
 let _ = Swift.type(of: S() as P)
-let _: P.Protocol = Swift.type(of: S() as P) // expected-error{{}}
+let _: P.Protocol = Swift.type(of: S() as P) // expected-error{{cannot convert value of type 'any P.Type' to specified type '(any P).Type'}}
 
-let _: (S) -> S.Type = type(of:) // expected-error{{}}
+let _: (S) -> S.Type = type(of:) // expected-error{{cannot convert value of type '(main.S) -> main.S.Type' to specified type '(main.S) -> main.S.Type'}}
 
 func type(_: S) -> S {}
 func type(kinda _: S) -> Any.Type {}
@@ -33,8 +33,8 @@ func type(of: Q) -> R {}
 let _: R = type(of: Q())
 let _: Q.Type = type(of: Q())
 let _: Q.Type = Swift.type(of: Q())
-let _: R = Swift.type(of: Q()) // expected-error{{}}
-let _: Q.Type = main.type(of: Q()) // expected-error{{}}
+let _: R = Swift.type(of: Q()) // expected-error{{cannot convert value of type 'Q.Type' to specified type 'R'}}
+let _: Q.Type = main.type(of: Q()) // expected-error{{cannot convert value of type 'R' to specified type 'Q.Type'}}
 let _: R = main.type(of: Q()) 
 
 // Let's make sure that binding of the left-hand side

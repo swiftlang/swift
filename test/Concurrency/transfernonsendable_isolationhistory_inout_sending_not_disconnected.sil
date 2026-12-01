@@ -66,7 +66,7 @@ bb0(%x : @guaranteed $NonSendableKlass, %out : $*NonSendableKlass):
   end_access %acc : $*NonSendableKlass
 
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameter 'out' is accessible to code in the current isolation context at end of function; this is an error in the Swift 6 language mode}} expected-note {{'out' risks causing races in between code in the current isolation context and caller uses since caller assumes value is not actor isolated}}
 }
 
 // MARK: Two hops — routed through a named intermediate local 'y'. The chain
@@ -90,7 +90,7 @@ bb0(%x : @guaranteed $NonSendableKlass, %out : $*NonSendableKlass):
 
   destroy_value %y : $NonSendableKlass
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameter 'out' is accessible to code in the current isolation context at end of function; this is an error in the Swift 6 language mode}} expected-note {{'out' risks causing races in between code in the current isolation context and caller uses since caller assumes value is not actor isolated}}
 }
 
 // MARK: CFG diamond — the merge that isolates 'out' happens in one arm only.
@@ -138,5 +138,5 @@ bb2:
 
 bb3:
   %r = tuple ()
-  return %r : $() // expected-warning {{}} expected-note {{}}
+  return %r : $() // expected-warning {{'inout sending' parameter 'out' is accessible to code in the current isolation context at end of function; this is an error in the Swift 6 language mode}} expected-note {{'out' risks causing races in between code in the current isolation context and caller uses since caller assumes value is not actor isolated}}
 }

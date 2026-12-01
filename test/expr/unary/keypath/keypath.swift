@@ -127,7 +127,7 @@ func testKeyPath(sub: Sub, optSub: OptSub,
   // expected-error@+1{{generic parameter 'T' could not be inferred}}
   _ = \C.value
 
-  // expected-error@+1{{}}
+  // expected-error@+1{{value of type '() -> ()' has no member 'noMember'}}
   _ = \(() -> ()).noMember
 
   let _: (A) -> Prop = \.property
@@ -302,7 +302,7 @@ func tupleGeneric<T, U>(_ v: (T, U)) {
   _ = v[keyPath: tuple_el_1()]
 
   _ = ("tuple", "too", "big")[keyPath: tuple_el_1()]
-  // expected-note@-12 {{}}
+  // expected-note@-12 {{in call to function 'tuple_el_1()'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}
   // expected-error@-4 {{key path with root type '(T, U)' cannot be applied to a base of type '(String, String, String)'}}

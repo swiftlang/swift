@@ -22,7 +22,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 func suppress_direct<T>(_ t: T) -> sending T {
-  return t // expected-warning {{}} expected-note {{}}
+  return t // expected-warning {{returning 't' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 't' risks causing data races since the caller assumes that 't' can be safely sent to other isolation domains}}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -33,7 +33,7 @@ func suppress_direct<T>(_ t: T) -> sending T {
 func one_hop<T>(_ t: T) -> sending T {
   // expected-note@+1 {{'y' is connected to 't' which is accessible to code in the current isolation context}}
   let y = t
-  return y // expected-warning {{}} expected-note {{}}
+  return y // expected-warning {{returning 'y' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'y' risks causing data races since the caller assumes that 'y' can be safely sent to other isolation domains}}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -44,7 +44,7 @@ func two_hop<T>(_ t: T) -> sending T {
   // expected-note@+1 {{'y' is connected to 't' which is accessible to code in the current isolation context}}
   let y = t
   let z = y // expected-note {{'z' is connected to 'y'}}
-  return z // expected-warning {{}} expected-note {{}}
+  return z // expected-warning {{returning 'z' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'z' risks causing data races since the caller assumes that 'z' can be safely sent to other isolation domains}}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -87,5 +87,5 @@ func diamond<T>(_ t: T, _ makeFresh: () -> T, _ cond: Bool) -> sending T {
     // expected-note@+1 {{'$return_value' is connected to 't' which is accessible to code in the current isolation context}}
     y = makeFresh()
   }
-  return y // expected-warning {{}} expected-note {{}}
+  return y // expected-warning {{returning 'y' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'y' risks causing data races since the caller assumes that 'y' can be safely sent to other isolation domains}}
 }

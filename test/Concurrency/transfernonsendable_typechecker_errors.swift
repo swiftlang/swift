@@ -7,7 +7,7 @@
 // emit errors in the type checker before we run sns. This ensures that we know that
 // these cases can't happen when SNS is enabled.
 
-class NonSendableKlass { // expected-note 2{{}}
+class NonSendableKlass { // expected-note 2{{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
   var field: NonSendableKlass? = nil
   var boolean: Bool = false
 
@@ -43,7 +43,7 @@ struct SingleFieldKlassBox {
   var k = NonSendableKlass()
 }
 
-struct TwoFieldKlassBox { // expected-note 2{{}}
+struct TwoFieldKlassBox { // expected-note 2{{consider making struct 'TwoFieldKlassBox' conform to the 'Sendable' protocol}}
   var k1 = NonSendableKlass()
   var k2 = NonSendableKlass()
 }
