@@ -2052,7 +2052,10 @@ BoundsCheckOpts::cloneFixedStorageIndex(SILValue indexValue,
       return true;
     }
 
-    if (!inst->isTriviallyDuplicatable() || inst->mayHaveSideEffects()) {
+    // Don't clone instructions that have memory side-effects: the clone is
+    // placed before `insertPos` and memory may be written before the original
+    // instruction.
+    if (!inst->isTriviallyDuplicatable() || inst->mayReadOrWriteMemory()) {
       return false;
     }
 
