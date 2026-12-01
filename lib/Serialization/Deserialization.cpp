@@ -10114,11 +10114,10 @@ void ModuleFile::finishNormalConformance(NormalProtocolConformance *conformance,
         fatal(witnessSubstitutions.takeError());
     }
 
-    // Determine whether we need to enter the actor isolation of the witness.
-    std::optional<ActorIsolation> enterIsolation;
-    if (*rawIDIter++ && witness) {
-      enterIsolation = getActorIsolation(witness);
-    }
+    GenericSignatureID witnessThunkSigID = *rawIDIter++;
+    SubstitutionMapID reqtToWitnessThunkSubsID = *rawIDIter++;
+    GenericSignatureID derivativeSigID = *rawIDIter++;
+    unsigned enterIsolationID = *rawIDIter++;
 
     // Handle opaque witnesses that couldn't be deserialized.
     if (isOpaque) {
@@ -10126,10 +10125,35 @@ void ModuleFile::finishNormalConformance(NormalProtocolConformance *conformance,
       continue;
     }
 
+    // The witness thunk signature.
+    auto witnessThunkSig = getGenericSignatureChecked(witnessThunkSigID);
+    if (!witnessThunkSig)
+      fatal(witnessThunkSig.takeError());
+
+    // Requirement to witness thunk substitutions.
+    auto reqtToWitnessThunkSubs = getSubstitutionMapChecked(reqtToWitnessThunkSubsID);
+    if (!reqtToWitnessThunkSubs)
+      fatal(reqtToWitnessThunkSubs.takeError());
+
+    // The derivative signature for AutoDiff.
+    auto derivativeSig = getGenericSignatureChecked(derivativeSigID);
+    if (!derivativeSig)
+      fatal(derivativeSig.takeError());
+
+    // Determine whether we need to enter the actor isolation of the witness.
+    std::optional<ActorIsolation> enterIsolation;
+    if (enterIsolationID && witness) {
+      enterIsolation = getActorIsolation(witness);
+    }
+
     // Set the witness.
     trySetWitness(
-        Witness::forDeserialized(
-          witness, witnessSubstitutions.get(), enterIsolation));
+        Witness(witness,
+                witnessSubstitutions.get(),
+                witnessThunkSig.get(),
+                reqtToWitnessThunkSubs.get(),
+                derivativeSig.get(),
+                enterIsolation));
   }
   assert(rawIDIter <= rawIDs.end() && "read too much");
 
