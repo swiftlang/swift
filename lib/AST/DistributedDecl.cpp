@@ -423,6 +423,8 @@ swift::getAssociatedDistributedInvocationDecoderDecodeNextArgumentFunction(
   // member type (`typealias ActorSystem = Base.ActorSystem`). There is no
   // concrete decoder to refer to in that case.
   auto *systemNominal = systemTy->getAnyNominal();
+  ASSERT((systemNominal || systemTy->isTypeParameter()) &&
+         "actor system must be a nominal type or a type parameter");
   if (!systemNominal)
     return nullptr;
 
