@@ -283,12 +283,12 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
       auto &classTI = IGF.IGM.getTypeInfo(loweredTy).as<ClassTypeInfo>();
       auto &classLayout = classTI.getClassLayout(
           IGF.IGM, loweredTy, /*forBackwardDeployment=*/false);
-      descriptor =
-          classLayout.computeTypedMallocTypeDescriptor(IGF.IGM, loweredTy);
+      descriptor = classLayout.computeTypedMallocTypeDescriptor(
+          IGF.IGM, loweredTy, /*isAllocation=*/false);
     } else {
       SmallVector<SILType, 1> fieldTypes{loweredTy};
       descriptor = computeTypedMallocTypeDescriptor(
-          IGF.IGM, HeapHeaderKind::None, fieldTypes);
+          IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false);
     }
     if (descriptor) {
       out.add(llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor));
@@ -731,7 +731,7 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
     llvm::Value *alloc;
     if (auto descriptor = computeTypedMallocTypeDescriptor(
-            IGF.IGM, HeapHeaderKind::None, fieldTypes,
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/true,
             TypedMemoryCallsiteFlags::Array)) {
       auto descriptorConst =
           llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
@@ -755,7 +755,7 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto boundTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
     SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
     if (auto descriptor = computeTypedMallocTypeDescriptor(
-            IGF.IGM, HeapHeaderKind::None, fieldTypes,
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false,
             TypedMemoryCallsiteFlags::Array)) {
       auto descriptorConst =
           llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
@@ -776,11 +776,11 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
     auto *typedMetadata =
         IGF.Builder.CreateBitCast(metadata, IGF.IGM.TypeMetadataPtrTy);
-    auto *alloc =
-        IGF.emitAllocObjectCall(typedMetadata, size, alignMask,
-                                computeTypedMallocTypeDescriptor(
-                                    IGF.IGM, HeapHeaderKind::Swift, fieldTypes),
-                                "builtin-allocErrorBoxTyped");
+    auto *alloc = IGF.emitAllocObjectCall(
+        typedMetadata, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/true),
+        "builtin-allocErrorBoxTyped");
     out.add(IGF.Builder.CreateBitCast(alloc, IGF.IGM.Int8PtrTy));
     return;
   }
@@ -793,9 +793,10 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
     auto *object =
         IGF.Builder.CreateBitCast(pointer, IGF.IGM.RefCountedPtrTy);
-    emitDeallocateHeapObject(IGF, object, size, alignMask,
-                             computeTypedMallocTypeDescriptor(
-                                 IGF.IGM, HeapHeaderKind::Swift, fieldTypes));
+    emitDeallocateHeapObject(
+        IGF, object, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/false));
     return;
   }
 
