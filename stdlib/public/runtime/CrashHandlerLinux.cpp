@@ -239,7 +239,7 @@ tgkill(int tgid, int tid, int sig) {
 // Change the signal mask with the rt_sigprocmask syscall.  It doesn't go
 // through libc's signal code or ART's libsigchain, so it is safe on the
 // memserver thread, which isn't a POSIX thread.  The kernel's signal set is
-// 64 bits, even where sigset_t is smaller.
+// 64 bits (except on MIPS), even where sigset_t is smaller.
 int
 setsigmask(int how, uint64_t mask) {
   return syscall(SYS_rt_sigprocmask, how, &mask, nullptr, sizeof(mask));
