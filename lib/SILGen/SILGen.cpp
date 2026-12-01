@@ -554,6 +554,15 @@ Type SILGenModule::getConfiguredExecutorFactory() {
   // Failing that, look at the top level
   Type factory = ctx.getNamedSwiftType(ctx.MainModule, "DefaultExecutorFactory");
 
+  // Failing that, use the default executors of the platform, if the program
+  // loads the _DefaultExecutors module, which picks them. With
+  // -enable-implicit-default-executors-module-import, every source file
+  // imports it implicitly.
+  if (!factory) {
+    if (auto *module = ctx.getLoadedModule(ctx.Id_DefaultExecutors))
+      factory = ctx.getNamedSwiftType(module, "DefaultPlatformExecutorsFactory");
+  }
+
   // If we don't find it, fall back to _Concurrency.PlatformExecutorFactory
   if (!factory)
     factory = getDefaultExecutorFactory();

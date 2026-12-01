@@ -1236,6 +1236,9 @@ static bool ParseLangArgs(LangOptions &Opts, ArgList &Args,
   Opts.DisableImplicitStringProcessingModuleImport |=
     Args.hasArg(OPT_disable_implicit_string_processing_module_import);
 
+  Opts.EnableImplicitDefaultExecutorsModuleImport |=
+    Args.hasArg(OPT_enable_implicit_default_executors_module_import);
+
   Opts.DisableImplicitCOMModuleImport |=
       Args.hasArg(OPT_disable_implicit_com_module_import);
 
