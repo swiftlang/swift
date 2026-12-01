@@ -1,4 +1,4 @@
-// RUN: %target-run-simple-swift(-enable-experimental-feature SubscriptParametersWithOwnership) | %FileCheck %s
+// RUN: %target-run-simple-swift | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil -sil-verify-all -enable-experimental-feature SubscriptParametersWithOwnership %s -o /dev/null
 // REQUIRES: executable_test
 
