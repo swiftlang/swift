@@ -2654,19 +2654,20 @@ static FuncDecl *getAsCoroutine(std::optional<SILDeclRef> constant) {
   return fd;
 }
 
-static void destructureYieldsForReadAccessor(TypeConverter &TC,
-                                         TypeExpansionContext expansion,
-                                         AbstractionPattern origType,
-                                         CanType valueType,
-                                         SmallVectorImpl<SILYieldInfo> &yields){
+static void destructureNonInOutYields(TypeConverter &TC,
+                                      TypeExpansionContext expansion,
+                                      AbstractionPattern origType,
+                                      CanType valueType,
+                                      YieldTypeFlags yieldFlags,
+                                      SmallVectorImpl<SILYieldInfo> &yields) {
   // Recursively destructure tuples.
   if (origType.isTuple()) {
     auto valueTupleType = cast<TupleType>(valueType);
     for (auto i : indices(valueTupleType.getElementTypes())) {
       auto origEltType = origType.getTupleElementType(i);
       auto valueEltType = valueTupleType.getElementType(i);
-      destructureYieldsForReadAccessor(TC, expansion, origEltType, valueEltType,
-                                       yields);
+      destructureNonInOutYields(TC, expansion, origEltType, valueEltType,
+                                yieldFlags, yields);
     }
     return;
   }
@@ -2677,11 +2678,14 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
   auto &tl =
       TC.getTypeLowering(origType, valueType, expansion);
   auto convention = [&] {
-    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-      return ParameterConvention::Indirect_In_Guaranteed;
+    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv)) {
+      return yieldFlags.isOwned() ? ParameterConvention::Indirect_In
+                                  : ParameterConvention::Indirect_In_Guaranteed;
+    }
     if (tlConv.isTrivial())
       return ParameterConvention::Direct_Unowned;
-    return ParameterConvention::Direct_Guaranteed;
+    return yieldFlags.isOwned() ? ParameterConvention::Direct_Owned
+                                : ParameterConvention::Direct_Guaranteed;
   }();
   
   yields.push_back(SILYieldInfo(tl.getLoweredType().getASTType(),
@@ -2700,10 +2704,10 @@ destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
                                   ParameterConvention::Indirect_Inout));
   } else {
-    // 'read' yields a borrowed value of the target type, destructuring
-    // tuples as necessary.
-    destructureYieldsForReadAccessor(TC, expansion, origType, canValueType,
-                                     yields);
+    // Otherwise yield a borrowed or owned value of the target type,
+    // destructuring tuples as necessary.
+    destructureNonInOutYields(TC, expansion, origType, canValueType, yieldFlags,
+                              yields);
   }
 }
 
@@ -2886,6 +2890,7 @@ static CanSILFunctionType getSILFunctionType(
     auto valueType = yieldType.getType();
     yieldFlags = yieldType.getFlags();
     assert(yieldFlags.isInOut() == origType.getFunctionYieldFlags(0).isInOut());
+    assert(yieldFlags.isOwned() == origType.getFunctionYieldFlags(0).isOwned());
 
     if (reqtSubs)
       valueType = valueType.subst(*reqtSubs);
