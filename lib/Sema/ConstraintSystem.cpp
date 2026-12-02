@@ -2846,14 +2846,18 @@ static bool diagnoseContextualFunctionCallGenericAmbiguity(
   if (!AE)
     return false;
 
-  auto fnLocator = cs.getConstraintLocator(AE->getSemanticFn());
+  auto applyLocator = cs.getConstraintLocator(AE);
 
   auto getResultTypeVar = [&](FixInContext contextualFix) -> TypeVariableType * {
-    auto overload = contextualFix.first->getOverloadChoiceIfAvailable(fnLocator);
+    auto overload =
+        contextualFix.first->getCalleeOverloadChoiceIfAvailable(applyLocator);
     if (!overload)
       return nullptr;
 
-    auto applyFnType = overload->adjustedOpenedType->castTo<FunctionType>();
+    auto applyFnType = overload->adjustedOpenedType->getAs<FunctionType>();
+    if (!applyFnType)
+      return nullptr;
+
     return applyFnType->getResult()->getAs<TypeVariableType>();
   };
 
@@ -2901,8 +2905,14 @@ static bool diagnoseContextualFunctionCallGenericAmbiguity(
 
     // FIXME: We're just looking at the first solution's overload here,
     // is that correct?
-    auto overload = contextualFix.first->getOverloadChoiceIfAvailable(fnLocator);
-    auto applyFnType = overload->adjustedOpenedType->castTo<FunctionType>();
+    auto overload =
+        contextualFix.first->getCalleeOverloadChoiceIfAvailable(applyLocator);
+    if (!overload)
+      return false;
+
+    auto applyFnType = overload->adjustedOpenedType->getAs<FunctionType>();
+    if (!applyFnType)
+      return false;
     auto param = applyFnType->getParams()[argParamMatch.front()];
     auto paramFnType = param.getPlainType()->getAs<FunctionType>();
     if (!paramFnType)
