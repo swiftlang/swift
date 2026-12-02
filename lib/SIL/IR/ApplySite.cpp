@@ -50,6 +50,44 @@ void ApplySite::insertAfterApplication(
   llvm_unreachable("covered switch isn't covered");
 }
 
+CoroutineApplySite CoroutineApplySite::forToken(SILValue value) {
+  if (auto *result = isaResultOf<BeginApplyInst>(value)) {
+    if (result->isBeginApplyToken()) {
+      return result->getParent<BeginApplyInst>();
+    }
+    return CoroutineApplySite();
+  }
+  if (auto *arg = SILArgument::isTerminatorResult(value)) {
+    if (auto *tbai =
+            dyn_cast_or_null<TryBeginApplyInst>(arg->getTerminatorForResult())) {
+      if (tbai->getTokenArgument() == arg) {
+        return tbai;
+      }
+    }
+  }
+  return CoroutineApplySite();
+}
+
+CoroutineApplySite CoroutineApplySite::forYieldedValue(SILValue value) {
+  if (auto *result = isaResultOf<BeginApplyInst>(value)) {
+    auto *bai = result->getParent<BeginApplyInst>();
+    if (result->getIndex() < bai->getYieldedValues().size()) {
+      return bai;
+    }
+    return CoroutineApplySite();
+  }
+  if (auto *arg = SILArgument::isTerminatorResult(value)) {
+    if (auto *tbai =
+            dyn_cast_or_null<TryBeginApplyInst>(arg->getTerminatorForResult())) {
+      if (arg->getParent() == tbai->getNormalBB() &&
+          arg->getIndex() < tbai->getNumYields()) {
+        return tbai;
+      }
+    }
+  }
+  return CoroutineApplySite();
+}
+
 bool ApplySite::isAddressable(const Operand &operand) const {
   unsigned calleeArgIndex = getSubstCalleeArgIndex(operand);
   assert(calleeArgIndex >= getSubstCalleeConv().getSILArgIndexOfFirstParam());

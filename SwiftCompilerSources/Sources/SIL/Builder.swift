@@ -950,7 +950,7 @@ public struct Builder {
   }
 
   @discardableResult
-  public func createEndApply(beginApply: BeginApplyInst) -> EndApplyInst {
+  public func createEndApply(beginApply: any CoroutineApplySite) -> EndApplyInst {
     let endApply = bridged.createEndApply(beginApply.token.bridged)
     return notifyNew(endApply.getAs(EndApplyInst.self))
   }

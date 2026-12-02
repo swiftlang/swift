@@ -3556,6 +3556,7 @@ public:
 class EndApplyInst;
 class AbortApplyInst;
 class EndBorrowInst;
+class CoroutineApplySite;
 
 struct EndApplyFilter {
   std::optional<Operand*> operator()(Operand *use) const;
@@ -3685,18 +3686,13 @@ class EndApplyInst
   EndApplyInst(SILDebugLocation debugLoc, SILValue beginApplyToken,
                SILType Ty)
     : UnaryInstructionBase(debugLoc, beginApplyToken, Ty) {
-    assert(isaResultOf<BeginApplyInst>(beginApplyToken) &&
-           isaResultOf<BeginApplyInst>(beginApplyToken)->isBeginApplyToken());
+    assert(beginApplyToken->isBeginApplyToken());
   }
 
 public:
-  MultipleValueInstructionResult *getToken() const {
-    return getAsResultOf<BeginApplyInst>(getOperand());
-  }
+  SILValue getToken() const { return getOperand(); }
 
-  BeginApplyInst *getBeginApply() const {
-    return getToken()->getParent<BeginApplyInst>();
-  }
+  CoroutineApplySite getBeginApply() const;
 };
 
 inline std::optional<Operand*>

@@ -196,10 +196,16 @@ bool ValueBase::isGuaranteedForwarding() const {
 }
 
 bool ValueBase::isBeginApplyToken() const {
-  auto *result = isaResultOf<BeginApplyInst>(this);
-  if (!result)
-    return false;
-  return result->isBeginApplyToken();
+  if (auto *result = isaResultOf<BeginApplyInst>(this)) {
+    return result->isBeginApplyToken();
+  }
+  // Only a try_begin_apply token may be a block argument of SILToken type.
+  // This doesn't look at the terminator, which the cloner creates only after
+  // the instructions in its successors.
+  if (isa<SILPhiArgument>(this)) {
+    return getType().isObject() && getType().is<SILTokenType>();
+  }
+  return false;
 }
 
 bool ValueBase::isBorrowAccessorResult() const {

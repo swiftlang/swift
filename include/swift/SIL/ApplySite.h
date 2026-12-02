@@ -1131,6 +1131,122 @@ public:
   }
 };
 
+//===----------------------------------------------------------------------===//
+//                             CoroutineApplySite
+//===----------------------------------------------------------------------===//
+
+/// A begin_apply or a try_begin_apply.
+class CoroutineApplySite : public FullApplySite {
+public:
+  CoroutineApplySite() : FullApplySite() {}
+  explicit CoroutineApplySite(SILInstruction *inst) : FullApplySite(inst) {
+    assert(classof(inst) && "not a coroutine apply instruction?");
+  }
+  CoroutineApplySite(BeginApplyInst *inst) : FullApplySite(inst) {}
+  CoroutineApplySite(TryBeginApplyInst *inst) : FullApplySite(inst) {}
+
+  static CoroutineApplySite isa(SILInstruction *inst) {
+    if (auto *bai = dyn_cast<BeginApplyInst>(inst)) {
+      return bai;
+    }
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(inst)) {
+      return tbai;
+    }
+    return CoroutineApplySite();
+  }
+
+  /// Returns the coroutine apply site whose token is \p value, or an empty
+  /// site if \p value is not a token.
+  static CoroutineApplySite forToken(SILValue value);
+
+  /// Returns the coroutine apply site that yields \p value, or an empty site
+  /// if \p value is not a yielded value.
+  static CoroutineApplySite forYieldedValue(SILValue value);
+
+  bool isCalleeAllocated() const {
+    return getSubstCalleeType()->isCalleeAllocatedCoroutine();
+  }
+
+  SILValue getToken() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getTokenResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getTokenArgument();
+  }
+
+  /// Returns null if the coroutine is not callee-allocated.
+  SILValue getCalleeAllocation() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getCalleeAllocationResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())
+        ->getCalleeAllocationArgument();
+  }
+
+  unsigned getNumYields() const {
+    return getSubstCalleeType()->getNumYields();
+  }
+
+  SILValue getYieldedValue(unsigned index) const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getYieldedValues()[index];
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getYieldedValues()[index];
+  }
+
+  void getYieldedValues(SmallVectorImpl<SILValue> &values) const {
+    for (unsigned i : range(getNumYields())) {
+      values.push_back(getYieldedValue(i));
+    }
+  }
+
+  EndApplyRange getEndApplyUses() const {
+    return makeOptionalTransformRange(getToken()->getUses(), EndApplyFilter());
+  }
+
+  /// The block in which the coroutine is suspended: the parent block of a
+  /// begin_apply, or the normal block of a try_begin_apply.
+  SILBasicBlock *getSuspendedBlock() const {
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(getInstruction())) {
+      return tbai->getNormalBB();
+    }
+    return getParent();
+  }
+
+  /// True if the coroutine's end points are not yet in their final place.
+  /// try_begin_apply is never unresolved.
+  bool isUnresolved() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->isUnresolved();
+    }
+    return false;
+  }
+
+  void getCoroutineEndPoints(
+      SmallVectorImpl<EndApplyInst *> &endApplyInsts,
+      SmallVectorImpl<AbortApplyInst *> &abortApplyInsts,
+      SmallVectorImpl<EndBorrowInst *> *endBorrowInsts = nullptr) const {
+    for (auto *use : getEndApplyUses()) {
+      auto *user = use->getUser();
+      if (auto *end = dyn_cast<EndApplyInst>(user)) {
+        endApplyInsts.push_back(end);
+        continue;
+      }
+      if (auto *abort = dyn_cast<AbortApplyInst>(user)) {
+        abortApplyInsts.push_back(abort);
+        continue;
+      }
+      if (endBorrowInsts) {
+        endBorrowInsts->push_back(cast<EndBorrowInst>(user));
+      }
+    }
+  }
+
+  static bool classof(const SILInstruction *inst) {
+    return ::llvm::isa<BeginApplyInst, TryBeginApplyInst>(inst);
+  }
+};
+
 } // namespace swift
 
 namespace llvm {
@@ -1208,6 +1324,10 @@ namespace swift {
 
 inline FullApplySite ApplySite::asFullApplySite() const {
   return FullApplySite::isa(getInstruction());
+}
+
+inline CoroutineApplySite EndApplyInst::getBeginApply() const {
+  return CoroutineApplySite::forToken(getToken());
 }
 
 inline bool ApplySite::isIndirectResultOperand(const Operand &op) const {

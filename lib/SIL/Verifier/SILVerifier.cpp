@@ -2665,11 +2665,11 @@ public:
   }
 
   void checkEndApplyInst(EndApplyInst *AI) {
-    require(getAsResultOf<BeginApplyInst>(AI->getOperand())->isBeginApplyToken(),
+    require(AI->getOperand()->isBeginApplyToken(),
             "operand of end_apply must be a begin_apply");
 
-    BeginApplyInst *bai = AI->getBeginApply();
-    SILFunctionConventions calleeConv(bai->getSubstCalleeType(), fnConv.silConv);
+    auto bai = AI->getBeginApply();
+    SILFunctionConventions calleeConv(bai.getSubstCalleeType(), fnConv.silConv);
 
     requireSameType(
       AI->getType(), calleeConv.getSILResultType(F.getTypeExpansionContext()),
@@ -4436,13 +4436,15 @@ public:
 
   void checkDeallocStackInst(DeallocStackInst *DI) {
     auto isTokenFromCalleeAllocatedBeginApply = [](SILValue value) -> bool {
-      auto *inst = value->getDefiningInstruction();
-      if (!inst)
+      auto *inst = value->getDefiningInstructionOrTerminator();
+      if (!inst) {
         return false;
-      auto *bai = dyn_cast<BeginApplyInst>(inst);
-      if (!bai)
+      }
+      auto coroutine = CoroutineApplySite::isa(inst);
+      if (!coroutine) {
         return false;
-      return value == bai->getCalleeAllocationResult();
+      }
+      return value == coroutine.getCalleeAllocation();
     };
     require(isa<SILUndef>(DI->getOperand()) ||
                 isa<AllocStackInst>(DI->getOperand()) ||
