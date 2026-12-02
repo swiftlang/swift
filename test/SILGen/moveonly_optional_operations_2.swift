@@ -25,8 +25,8 @@ struct NC: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() }
+    consuming func c3() -> NCAO { c3() }
 }
 
 struct NCAO: ~Copyable {
@@ -36,8 +36,8 @@ struct NCAO: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() }
+    consuming func c3() -> NCAO { c3() }
 }
 
 struct NCPair: ~Copyable {

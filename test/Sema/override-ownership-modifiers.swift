@@ -1,13 +1,13 @@
 // RUN: %target-swift-frontend -typecheck -verify %s
 
 class Base {
-  init(noExplicitOwnership: String) {} // expected-note * {{}}
-  init(consume: consuming String) {} // expected-note * {{}}
-  init(borrow: borrowing String) {} // expected-note * {{}}}
+  init(noExplicitOwnership: String) {} // expected-note * {{potential overridden initializer 'init(noExplicitOwnership:)' here}}
+  init(consume: consuming String) {} // expected-note * {{potential overridden initializer 'init(consume:)' here}}
+  init(borrow: borrowing String) {} // expected-note * {{potential overridden initializer 'init(borrow:)' here}}}
   
-  func noExplicitOwnership(arg: String) {} // expected-note * {{}}
-  func borrow(arg: borrowing String) {} // expected-note * {{}}}
-  func consume(arg: consuming String) {} // expected-note * {{}}}
+  func noExplicitOwnership(arg: String) {} // expected-note * {{potential overridden instance method 'noExplicitOwnership(arg:)' here}}
+  func borrow(arg: borrowing String) {} // expected-note * {{potential overridden instance method 'borrow(arg:)' here}}}
+  func consume(arg: consuming String) {} // expected-note * {{potential overridden instance method 'consume(arg:)' here}}}
 }
 
 class ExplicitImplicit: Base {

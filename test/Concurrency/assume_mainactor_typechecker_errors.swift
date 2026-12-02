@@ -17,7 +17,7 @@ class SendableData : @unchecked Sendable {}
 nonisolated func getDataFromSocket() -> SendableData { SendableData() }
 // expected-swift5-warning@-1 {{call to main actor-isolated initializer 'init()' in a synchronous nonisolated context}}
 
-class Klass { // expected-swift5-note 3 {{}} expected-swift6-note 3 {{}}
+class Klass { // expected-swift5-note 3 {{class 'Klass' does not conform to the 'Sendable' protocol}} expected-swift6-note 3 {{class 'Klass' does not conform to the 'Sendable' protocol}}
   let s = SendableData()
   // expected-swift5-note@-1 2 {{}}
 

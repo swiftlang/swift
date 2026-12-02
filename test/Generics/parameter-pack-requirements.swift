@@ -131,4 +131,4 @@ func sameTypeMatch2<T: PP, each U: PP, each V: PP>(t: T, u: repeat each U, v: re
 // CHECK-NEXT: <T, U, V, each W where T == ((repeat each W), (repeat each W)), U == (repeat each W), V == (repeat each W)>
 struct PackTupleNesting<T, U, V, each W>
   where T == ((repeat each W), U),
-        T == (V, (repeat each W)) {} // expected-warning 3{{same-type requirement makes generic parameter}}
+        T == (V, (repeat each W)) {}

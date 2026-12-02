@@ -137,7 +137,7 @@ func testKeyPath(sub: Sub, optSub: OptSub,
   // expected-error@+1{{generic parameter 'T' could not be inferred}}
   _ = \C.value
 
-  // expected-error@+1{{}}
+  // expected-error@+1{{value of type '() -> ()' has no member 'noMember'}}
   _ = \(() -> ()).noMember
 
   let _: (A) -> Prop = \.property

@@ -37,7 +37,7 @@ struct MyType<T: Sendable> : Sendable {
         ) -> any Error {
             fatalError()
         }
-        var next: @Sendable () async throws // expected-warning {{}}
+        var next: @Sendable () async throws // expected-warning {{variable 'next' was never mutated; consider changing to 'let' constant}}
           -> () = {
               let input: OperationInput = try await wrappingErrors {
                   try deserializer()

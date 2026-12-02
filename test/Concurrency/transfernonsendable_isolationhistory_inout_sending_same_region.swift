@@ -24,7 +24,7 @@ class NS {}
 
 func one_hop(_ x: inout sending NS, _ y: inout sending NS) {
   x = y // expected-note {{'x' is connected to 'y'}}
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameters 'x' and 'y' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'x' and 'y' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Two hops — the two parameters reach each other through a named local.
@@ -33,7 +33,7 @@ func one_hop(_ x: inout sending NS, _ y: inout sending NS) {
 func two_hop(_ x: inout sending NS, _ y: inout sending NS) {
   let z = y // expected-note {{'z' is connected to 'y'}}
   x = z // expected-note {{'x' is connected to 'z'}}
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameters 'x' and 'y' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'x' and 'y' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Three parameters in one region — the multi-pair case, and the reason each
@@ -62,4 +62,4 @@ func diamond(_ x: inout sending NS, _ y: inout sending NS, _ cond: Bool) {
   } else {
     x = NS()
   }
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameters 'x' and 'y' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'x' and 'y' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}

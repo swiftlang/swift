@@ -1,7 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module %S/Inputs/PrivateObjC.swift -o %t
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 4 -I %t -verify-ignore-unknown
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -I %t -verify-ignore-unknown
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 4 -I %t -verify-ignore-unknown \
+// RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -I %t -verify-ignore-unknown \
+// RUN:   %if OS=macosx %{ -verify-additional-prefix macos- %} %else %{ -verify-additional-prefix non-macos- %}
 
 // REQUIRES: objc_interop
 
@@ -350,7 +352,8 @@ func dynamicInitCrash(ao: AnyObject.Type) {
   // This is going to produce difference results on macOS/iOS due to
   // different availability of `init(...)` overloads attached to `AnyObject`
   let sdk = ao.init(blahblah: ())
-  // expected-error@-1 {{}}
+  // expected-macos-error@-1 {{no exact matches in call to initializer}}
+  // expected-non-macos-error@-2 {{incorrect argument label in call (have 'blahblah:', expected 'toMemory:')}}
 }
 
 // Test that we correctly diagnose ambiguity for different typed members available

@@ -323,7 +323,7 @@ func someFuncUsingOldAttribute() { }
 
 
 // <rdar://problem/23853709> Compiler crash on call to unavailable "print"
-@available(*, unavailable, message: "Please use the 'to' label for the target stream: 'print((...), to: &...)'") // expected-note {{}}
+@available(*, unavailable, message: "Please use the 'to' label for the target stream: 'print((...), to: &...)'") // expected-note {{'print' has been explicitly marked unavailable here}}
 func print<T>(_: T, _: inout TextOutputStream) {}
 func TextOutputStreamTest(message: String, to: inout TextOutputStream) {
   print(message, &to)  // expected-error {{'print' is unavailable: Please use the 'to' label for the target stream: 'print((...), to: &...)'}}

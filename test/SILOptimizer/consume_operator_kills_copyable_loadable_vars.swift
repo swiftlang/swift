@@ -708,12 +708,12 @@ func multipleCapture2(_ k: Klass) -> () {
 }
 
 func consumeString() {
-  var s = "asdf" // expected-warning{{}}
+  var s = "asdf" // expected-warning{{variable 's' was never mutated; consider changing to 'let' constant}}
   _ = consume s
 }
 
 func consumeArray() {
-  var x:[Int] = [] // expected-warning{{}}
+  var x:[Int] = [] // expected-warning{{variable 'x' was never mutated; consider changing to 'let' constant}}
   _ = consume x
 }
 

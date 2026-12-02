@@ -88,8 +88,8 @@ bb0:
   %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
   %2 = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %3 = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   apply %3(%1) : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   // expected-note @-1 {{access can happen concurrently}}
@@ -106,8 +106,8 @@ bb0:
   %3 = store_borrow %1 to %2 : $*NonSendableKlass
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   yield %3 : $*NonSendableKlass, resume bb1, unwind bb2
   // expected-note @-1 {{access can happen concurrently}}
 
@@ -134,8 +134,8 @@ bb0:
   store %1a to [init] %2 : $*FakeOptional<NonSendableKlass>
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<FakeOptional<NonSendableKlass>>(%2) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'FakeOptional<NonSendableKlass>' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'FakeOptional<NonSendableKlass>' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   switch_enum_addr %2 : $*FakeOptional<NonSendableKlass>, case #FakeOptional.some!enumelt: bb1, case #FakeOptional.none!enumelt: bb2
   // expected-note @-1 {{access can happen concurrently}}
 
@@ -161,8 +161,8 @@ bb0:
   %2 = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   %1a = explicit_copy_value %1 : $NonSendableKlass
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1a) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %3 = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   apply %3(%1) : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   // expected-note @-1 {{access can happen concurrently}}
@@ -179,8 +179,8 @@ bb0:
   %2 = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   %1a = move_value %1 : $NonSendableKlass
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1a) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %3 = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   apply %3(%1a) : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   // expected-note @-1 {{access can happen concurrently}}
@@ -199,8 +199,8 @@ bb0:
   store %1 to [init] %unresolved : $*NonSendableMoveOnlyStruct
   %4 = function_ref @transferMoveOnlyStructIndirectly : $@convention(thin) @async (@in_guaranteed NonSendableMoveOnlyStruct) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4(%unresolved) : $@convention(thin) @async (@in_guaranteed NonSendableMoveOnlyStruct) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableMoveOnlyStruct' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableMoveOnlyStruct' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %5 = function_ref @useMoveOnlyStructIndirectly : $@convention(thin) (@in_guaranteed NonSendableMoveOnlyStruct) -> ()
   apply %5(%unresolved) : $@convention(thin) (@in_guaranteed NonSendableMoveOnlyStruct) -> ()
   // expected-note @-1 {{access can happen concurrently}}
@@ -220,8 +220,8 @@ bb0:
 
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableKlass>(%project) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %5 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %5<NonSendableKlass>(%project) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   // expected-note @-1 {{access can happen concurrently}}
@@ -240,8 +240,8 @@ bb0:
   %0b = begin_borrow %0a : $@moveOnly NonSendableKlass
   %0c = moveonlywrapper_to_copyable [guaranteed] %0b : $@moveOnly NonSendableKlass
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%0c) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   end_borrow %0b : $@moveOnly NonSendableKlass
   %3 = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
   %0bb = begin_borrow %0a : $@moveOnly NonSendableKlass
@@ -266,8 +266,8 @@ bb0:
 
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableKlass>(%unwrappedProject) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %5 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %5<NonSendableKlass>(%unwrappedProject) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -300,8 +300,8 @@ bb0:
   %pa = partial_apply %f2(%copiedUnwrappedBox) : $@convention(thin) (@guaranteed { var NonSendableKlass }) -> ()
   %4 = function_ref @transfer_partial_apply : $@convention(thin) @async (@guaranteed @callee_owned () -> ()) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4(%pa) : $@convention(thin) @async (@guaranteed @callee_owned () -> ()) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type '@callee_owned () -> ()' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type '@callee_owned () -> ()' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %bb2 = begin_borrow %unwrappedBox : ${ var NonSendableKlass }
   %p2 = project_box %bb2 : ${ var NonSendableKlass }, 0
   %5 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -325,8 +325,8 @@ bb0(%0 : @owned $NonSendableStruct):
 
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableStruct>(%2) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableStruct' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableStruct' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
 
   %5 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %5<NonSendableStruct>(%2) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -344,8 +344,8 @@ bb0(%0 : $*NonSendableStruct):
   %2 = moveonlywrapper_to_copyable_addr %1 : $*@moveOnly NonSendableStruct
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableStruct>(%2) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableStruct' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableStruct' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   %9999 = tuple ()
   return %9999 : $()
 }
@@ -357,8 +357,8 @@ bb0(%0 : @owned $@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for 
   store %0 to [init] %blockAddr : $*@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <()>
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<() -> ()>(%blockAddr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type '@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <()>' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type '@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <()>' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
 
   %5 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %5<() -> ()>(%blockAddr) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -375,8 +375,8 @@ bb0:
   %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
   %2 = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   fix_lifetime %1 : $NonSendableKlass
   // expected-note @-1 {{access can happen concurrently}}
   destroy_value %1 : $NonSendableKlass
@@ -390,8 +390,8 @@ bb0(%0 : $*NonSendableKlass):
   mark_unresolved_move_addr %0 to %1 : $*NonSendableKlass
   %4 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %4<NonSendableKlass>(%1) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   destroy_addr %0 : $*NonSendableKlass
   destroy_addr %1 : $*NonSendableKlass
   dealloc_stack %1 : $*NonSendableKlass
@@ -410,8 +410,8 @@ bb0:
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%2) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   // No error here since just a requires on the first.
   %useNonSendableKlass = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
@@ -438,8 +438,8 @@ sil [ossa] @mark_dependence_test_base_has_a_require : $@convention(thin) @async 
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%2) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   // No error here since just a requires on the first.
   %useNonSendableKlass = function_ref @useNonSendableKlass : $@convention(thin) (@guaranteed NonSendableKlass) -> ()
@@ -463,8 +463,8 @@ sil [ossa] @mark_dependence_test_base_is_a_require : $@convention(thin) @async (
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%0) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %1a = begin_borrow %1 : $NonSendableKlass
   %2 = mark_dependence %1a : $NonSendableKlass on %0 : $NonSendableKlass
@@ -530,11 +530,11 @@ bb0(%0 : $Builtin.RawPointer):
   // Should error on both since the raw pointer is from an argument.
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%4) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%6) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
 
   destroy_value %4 : $NonSendableKlass
   destroy_value %6 : $NonSendableKlass
@@ -566,17 +566,17 @@ bb0(%0 : $Builtin.RawPointer):
   // But if we transfer the raw pointers and use them later we get separate errors.
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%0) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%2) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing races in between code in the current isolation context and global actor '<null>'-isolated uses}}
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%3a) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%5a) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %useRawPointer = function_ref @useRawPointer : $@convention(thin) (Builtin.RawPointer) -> ()
   apply %useRawPointer(%3a) : $@convention(thin) (Builtin.RawPointer) -> ()
@@ -602,8 +602,8 @@ bb0:
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   // Test that this is viewed as a use of %construct
   %3 = raw_pointer_to_ref [immortal] %3a : $Builtin.RawPointer to $SendableKlass
@@ -623,8 +623,8 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $NonSendableKlass
   // expected-note @-1 {{access can happen concurrently}}
@@ -643,15 +643,15 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $SendableKlass
 
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
-  // expected-note @-3 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{access can happen concurrently}}
+  // expected-note @-3 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %rawPointer : $Builtin.RawPointer
   // expected-note @-1 {{access can happen concurrently}}
@@ -668,8 +668,8 @@ bb0:
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %word = unchecked_trivial_bit_cast %value : $NonSendableKlass to $Builtin.Word
   // expected-note @-1 {{access can happen concurrently}}
@@ -703,8 +703,8 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $NonSendableKlass
   // expected-note @-1 {{access can happen concurrently}}
@@ -723,15 +723,15 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $SendableKlass
 
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
-  // expected-note @-3 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{access can happen concurrently}}
+  // expected-note @-3 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %rawPointer : $Builtin.RawPointer
   // expected-note @-1 {{access can happen concurrently}}
@@ -748,8 +748,8 @@ bb0:
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %word = unchecked_bitwise_cast %value : $NonSendableKlass to $Builtin.Word
   // expected-note @-1 {{access can happen concurrently}}
@@ -784,8 +784,8 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 lang}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $NonSendableKlass
   // expected-note @-1 {{access can happen concurrently}}
@@ -806,15 +806,15 @@ bb0:
 
   %transferRawPointer = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %value : $SendableKlass
 
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferRawPointer(%rawPointer) : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
-  // expected-note @-3 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{access can happen concurrently}}
+  // expected-note @-3 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   fix_lifetime %rawPointer : $Builtin.RawPointer
   // expected-note @-1 {{access can happen concurrently}}
@@ -832,8 +832,8 @@ bb0:
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  // expected-warning @-1 {{}}
-  // expected-note @-2 {{}}
+  // expected-warning @-1 {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-2 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %valueB = begin_borrow %value : $NonSendableKlass
   %word = unchecked_value_cast %valueB : $NonSendableKlass to $Builtin.Word
@@ -904,8 +904,8 @@ bb0:
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %value2 = unchecked_ref_cast %value : $NonSendableKlass to $Builtin.BridgeObject
   %1 = classify_bridge_object %value2 : $Builtin.BridgeObject // expected-note {{access can happen concurrently}}
   destroy_value %value2 : $Builtin.BridgeObject
@@ -920,8 +920,8 @@ bb0:
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %value2 = unchecked_ref_cast %value : $NonSendableKlass to $Builtin.BridgeObject
   %1 = bridge_object_to_word %value2 : $Builtin.BridgeObject to $Builtin.Word // expected-note {{access can happen concurrently}}
@@ -948,8 +948,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   destroy_value %value : $NonSendableKlass
   %1 = is_unique %a : $*NonSendableKlass // expected-note {{access can happen concurrently}}
@@ -970,8 +970,8 @@ bb0:
   store %1_copy to [init] %a : $*NonSendableStruct
 
   %f = function_ref @transferStruct : $@convention(thin) @async (@guaranteed NonSendableStruct) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableStruct) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableStruct) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableStruct' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableStruct' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %s = struct_element_addr %a : $*NonSendableStruct, #NonSendableStruct.ns
   %f2 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -997,8 +997,8 @@ bb0:
   store %tup to [init] %a : $*(NonSendableKlass, NonSendableKlass)
 
   %f = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %s = tuple_element_addr %a : $*(NonSendableKlass, NonSendableKlass), 0
   %f2 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -1058,8 +1058,8 @@ bb0:
   %0 = function_ref @constructNonSendableKlass : $@convention(thin) () -> @owned NonSendableKlass
   %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
   %f = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %2 = begin_borrow %1 : $NonSendableKlass
   %3 = ref_tail_addr %2 : $NonSendableKlass, $*SendableKlass // expected-note {{access can happen concurrently}}
 
@@ -1095,15 +1095,15 @@ bb0:
   %0 = function_ref @constructNonSendableKlass : $@convention(thin) () -> @owned NonSendableKlass
   %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
   %f = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %2 = begin_borrow %1 : $NonSendableKlass
   %3 = ref_tail_addr [immutable] %2 : $NonSendableKlass, $*NonSendableKlass // expected-note {{access can happen concurrently}}
 
   // Since this is as assign, we should be able to get a separate error on the ref_tail_addr
   %f2 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %f3 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %f3<NonSendableKlass>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
@@ -1119,15 +1119,15 @@ bb0:
   %0 = function_ref @constructNonSendableKlass : $@convention(thin) () -> @owned NonSendableKlass
   %1 = apply %0() : $@convention(thin) () -> @owned NonSendableKlass
   %f = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %2 = begin_borrow %1 : $NonSendableKlass
   %3 = ref_tail_addr %2 : $NonSendableKlass, $*NonSendableKlass // expected-note {{access can happen concurrently}}
 
   // Since this is as assign, we should be able to get a separate error on the ref_tail_addr
   %f2 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %f3 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %f3<NonSendableKlass>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
@@ -1147,8 +1147,8 @@ bb0:
   %3 = ref_element_addr %2 : $KlassContainingKlasses, #KlassContainingKlasses.nsMutable
 
   %f2 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %f3 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %f3<NonSendableKlass>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
@@ -1169,8 +1169,8 @@ bb0:
   %3 = ref_element_addr %2 : $KlassContainingKlasses, #KlassContainingKlasses.nsImmutable
 
   %f2 = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f2<NonSendableKlass>(%3) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %f3 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %f3<NonSendableKlass>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
@@ -1190,8 +1190,8 @@ bb0:
   %f = function_ref @transferKlassContainingKlasses : $@convention(thin) @async (@guaranteed KlassContainingKlasses) -> ()
   // TODO: Improve diagnostic to make it clear that the reason we are failing is
   // that we could race on a write to the ref_element_addr.
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor]  %f(%1) : $@convention(thin) @async (@guaranteed KlassContainingKlasses) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor]  %f(%1) : $@convention(thin) @async (@guaranteed KlassContainingKlasses) -> () // expected-warning {{sending value of non-Sendable type 'KlassContainingKlasses' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'KlassContainingKlasses' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %2 = begin_borrow %1 : $KlassContainingKlasses
   %3 = ref_element_addr %2 : $KlassContainingKlasses, #KlassContainingKlasses.sMutable // expected-note {{access can happen concurrently}}
@@ -1233,8 +1233,8 @@ bb0:
   %2a = copy_value %1 : $NonSendableKlass
   (%uniq, %2) = begin_cow_mutation %2a : $NonSendableKlass
   %f = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f(%1) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   destroy_value %2 : $NonSendableKlass
 
   %3a = copy_value %1 : $NonSendableKlass
@@ -1258,14 +1258,14 @@ bb0:
   apply %initIndirect<NonSendableKlass>(%a) : $@convention(thin) <T> () -> @out T
 
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   // This is a copy_addr [take] [init] + cast.
   unchecked_ref_cast_addr NonSendableKlass in %a : $*NonSendableKlass to NonSendableKlass in %b : $*NonSendableKlass // expected-note {{access can happen concurrently}}
 
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %use = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %use<NonSendableKlass>(%b) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
 
@@ -1287,14 +1287,14 @@ bb0:
   apply %initIndirect<NonSendableKlass>(%a) : $@convention(thin) <T> () -> @out T
 
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   // This is a copy_addr [take] [init] + cast.
   unconditional_checked_cast_addr NonSendableKlass in %a : $*NonSendableKlass to NonSendableKlass in %b : $*NonSendableKlass // expected-note {{access can happen concurrently}}
 
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global a}}
   %use = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %use<NonSendableKlass>(%b) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
 
@@ -1314,16 +1314,16 @@ bb0:
 
   %aValue = load [copy] %a : $*NonSendableKlass
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%a) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
 
   %b = alloc_stack $@sil_unowned NonSendableKlass
   store_unowned %aValue to [init] %b : $*@sil_unowned NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %aValue : $NonSendableKlass
 
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<@sil_unowned NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<@sil_unowned NonSendableKlass>(%b) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %use = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %use<@sil_unowned NonSendableKlass>(%b) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
 
@@ -1352,8 +1352,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   destroy_value %value : $NonSendableKlass
   mark_function_escape %a : $*NonSendableKlass // expected-note {{access can happen concurrently}}
@@ -1373,8 +1373,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   unmanaged_retain_value %value : $NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %value : $NonSendableKlass
@@ -1394,8 +1394,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   unmanaged_release_value %value : $NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %value : $NonSendableKlass
@@ -1415,8 +1415,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   unmanaged_autorelease_value %value : $NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %value : $NonSendableKlass
@@ -1438,8 +1438,8 @@ bb0:
   %0 = function_ref @initRawPointer : $@convention(thin) () -> Builtin.RawPointer
   %1 = apply %0() : $@convention(thin) () -> Builtin.RawPointer
   %2 = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (Builtin.RawPointer) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (Builtin.RawPointer) -> () // expected-warning {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %4 = integer_literal $Builtin.Word, 1
   %5 = bind_memory %1 : $Builtin.RawPointer, %4 : $Builtin.Word to $NonSendableKlass // expected-note {{access can happen concurrently}}
   %9999 = tuple ()
@@ -1451,8 +1451,8 @@ bb0:
   %0 = function_ref @initRawPointer : $@convention(thin) () -> Builtin.RawPointer
   %1 = apply %0() : $@convention(thin) () -> Builtin.RawPointer
   %2 = function_ref @transferRawPointer : $@convention(thin) @async (Builtin.RawPointer) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (Builtin.RawPointer) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %2(%1) : $@convention(thin) @async (Builtin.RawPointer) -> () // expected-warning {{sending value of non-Sendable type 'Builtin.RawPointer' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'Builtin.RawPointer' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %4 = integer_literal $Builtin.Word, 1
   %5 = rebind_memory %1 : $Builtin.RawPointer to %4 : $Builtin.Word // expected-note {{access can happen concurrently}}
   %9999 = tuple ()
@@ -1471,8 +1471,8 @@ bb0:
   %addr = pack_element_get %index of %pack : $*Pack{NonSendableKlass, repeat each T} as $*NonSendableKlass
   store %0 to [init] %addr : $*NonSendableKlass
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %addr2 = pack_element_get %index of %pack : $*Pack{NonSendableKlass, repeat each T} as $*NonSendableKlass // expected-note {{access can happen concurrently}}
   %f2 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -1503,8 +1503,8 @@ bb0:
   store %0 to [init] %addr1 : $*SendableKlass
 
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr0) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %addr2 = pack_element_get %index1 of %pack : $*Pack{NonSendableKlass, SendableKlass, repeat each T} as $*SendableKlass // expected-note {{access can happen concurrently}}
   dealloc_pack %pack : $*Pack{NonSendableKlass, SendableKlass, repeat each T}
@@ -1527,15 +1527,15 @@ bb0:
   %addr = pack_element_get %index of %pack : $*Pack{NonSendableKlass, repeat each T} as $*NonSendableKlass
   store %0 to [init] %addr : $*NonSendableKlass
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   pack_element_set %addr : $*NonSendableKlass into %index of %pack2 : $*Pack{NonSendableKlass, repeat each T}
   // expected-note @-1 {{access can happen concurrently}}
 
   // Now transfer %addr and use it.
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
   %f2 = function_ref @useIndirect : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   apply %f2<NonSendableKlass>(%addr) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-note {{access can happen concurrently}}
 
@@ -1564,8 +1564,8 @@ bb0:
   store %ns to [init] %addr : $*NonSendableKlass
 
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<NonSendableKlass>(%addr) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   pack_element_set %alloc : $*SendableKlass into %index1 of %pack : $*Pack{NonSendableKlass, SendableKlass, repeat each T} // expected-note {{access can happen concurrently}}
 
@@ -1588,8 +1588,8 @@ bb0(%index : $Builtin.Word):
   open_pack_element %pi of <each U_1> at <Pack{NonSendableKlass, T, T, Int}>, shape $U_1, id 1
   %elt = tuple_pack_element_addr %pi of %tuple : $*(NonSendableKlass, T, T, Int) as $*@pack_element(1) U_1
   %f = function_ref @transferIndirect : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<@pack_element(1) U_1>(%elt) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<@pack_element(1) U_1>(%elt) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> () // expected-warning {{sending value of non-Sendable type 'τ_1_0' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'τ_1_0' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %elt2 = tuple_pack_element_addr %pi of %tuple : $*(NonSendableKlass, T, T, Int) as $*@pack_element(1) U_1 // expected-note {{access can happen concurrently}}
   apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %f<@pack_element(1) U_1>(%elt2) : $@convention(thin) @async <τ_0_0> (@in_guaranteed τ_0_0) -> ()
@@ -1624,8 +1624,8 @@ bb0:
   store %valueCopy to [init] %a : $*NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %9 = alloc_stack $Builtin.UnsafeValueBuffer
   begin_unpaired_access [read] [dynamic] [no_nested_conflict] %a : $*NonSendableKlass, %9 : $*Builtin.UnsafeValueBuffer // expected-note {{access can happen concurrently}}
@@ -1670,8 +1670,8 @@ bb0:
   store_unowned %value to [init] %a : $*@sil_unowned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %b = load_unowned [take] %a : $*@sil_unowned NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %b : $NonSendableKlass
@@ -1687,8 +1687,8 @@ bb0:
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %borrowedValue = begin_borrow %value : $NonSendableKlass
   %v = ref_to_unmanaged %borrowedValue : $NonSendableKlass to $@sil_unmanaged NonSendableKlass
@@ -1713,8 +1713,8 @@ bb0(%arg : $Builtin.Word):
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %b = ref_to_bridge_object %value : $NonSendableKlass, %arg : $Builtin.Word
   %bridgeUse = function_ref @use_bridge_object : $@convention(thin) (@guaranteed Builtin.BridgeObject) -> ()
@@ -1803,8 +1803,8 @@ bb0:
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %value2 = move_value [var_decl] %value : $NonSendableKlass // expected-note {{access can happen concurrently}}
   destroy_value %value2 : $NonSendableKlass
@@ -1835,8 +1835,8 @@ bb0:
   %value = apply %constructFn() : $@convention(thin) () -> @owned NonSendableKlass
 
   %transferNonSendableKlass = function_ref @transferNonSendableKlass : $@convention(thin) @async (@guaranteed NonSendableKlass) -> ()
-  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{}}
-  // expected-note @-1 {{}}
+  apply [caller_isolation=nonisolated] [callee_isolation=global_actor] %transferNonSendableKlass(%value) : $@convention(thin) @async (@guaranteed NonSendableKlass) -> () // expected-warning {{sending value of non-Sendable type 'NonSendableKlass' risks causing data races; this is an error in the Swift 6 language mode}}
+  // expected-note @-1 {{sending value of non-Sendable type 'NonSendableKlass' to global actor '<null>'-isolated callee risks causing data races between global actor '<null>'-isolated and local nonisolated uses}}
 
   %value2 = begin_borrow [var_decl] %value : $NonSendableKlass // expected-note {{access can happen concurrently}}
   end_borrow %value2 : $NonSendableKlass

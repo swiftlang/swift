@@ -63,7 +63,7 @@ func test(consuming foo: consuming Bar) { // expected-error{{'foo' used after co
     case .payload(.payload(let x)) // expected-error{{cannot be consumed}}
       where hungryCondition(x): // expected-note{{consumed here}}
         eat(payload: x) // expected-note{{consumed here}}
-    case .payload(.payload(let x)): // expected-warning{{}}
+    case .payload(.payload(let x)): // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     case .payload(.noPayload):
         ()
@@ -80,7 +80,7 @@ func test(consuming foo: consuming Bar) { // expected-error{{'foo' used after co
       where hungryCondition(x): // expected-note{{consumed here}}
         // consuming in the case block is OK though
         eat(payload: x)
-    case .payload(.payload(let x)): // expected-warning{{}}
+    case .payload(.payload(let x)): // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     case .payload(.noPayload):
         ()
@@ -89,7 +89,7 @@ func test(consuming foo: consuming Bar) { // expected-error{{'foo' used after co
     }
 
     switch foo { // expected-note{{used here}}
-    case let x: // expected-warning{{}}
+    case let x: // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     }
 }
@@ -101,7 +101,7 @@ func test(borrowing foo: borrowing Bar) { // expected-error{{'foo' is borrowed a
     // can't use consuming patterns on a borrow
     // TODO: improve diagnostic
     switch consume foo { // expected-note{{consumed here}}
-    case .payload(.payload(let x)): // expected-warning{{}}
+    case .payload(.payload(let x)): // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     case .payload(.noPayload):
         ()
@@ -116,7 +116,7 @@ func test(borrowing foo: borrowing Bar) { // expected-error{{'foo' is borrowed a
     case .payload(.payload(let x)) // expected-error{{'x' is borrowed and cannot be consumed}}
       where hungryCondition(x): // expected-note{{consumed here}}
         eat(payload: x) // expected-note{{consumed here}}
-    case .payload(.payload(let x)): // expected-warning{{}}
+    case .payload(.payload(let x)): // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     case .payload(.noPayload):
         ()
@@ -238,7 +238,7 @@ func testOuterAO(consuming bas: consuming AOBas) { // expected-error{{'bas' used
     }
 
     switch bas { // expected-note{{used here}}
-    case let x: // expected-warning{{}}
+    case let x: // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
     }
 }
@@ -271,7 +271,7 @@ extension E {
 
     func g() {
         switch self {
-        case .a(let t): // expected-warning{{}}
+        case .a(let t): // expected-warning{{immutable value 't' was never used; consider replacing with '_' or removing it}}
             print("a")
         }
     }

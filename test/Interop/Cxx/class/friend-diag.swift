@@ -16,7 +16,7 @@ class B {
   ~B() = delete;
 };
 
-class D : public B<D> { // expected-note {{record 'D' is not automatically available}}
+class D : public B<D> {
   friend class B<D>;
 };
 

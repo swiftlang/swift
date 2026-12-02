@@ -177,7 +177,7 @@ func testLoadableConsumingEscapingClosure3(_ x: consuming NonTrivialStruct) {
     consume(x) // expected-error {{non-'Copyable' 'x' cannot be consumed when captured by an escaping closure}}
 }
 
-func testLoadableConsumingNonEscapingClosure(_ x: consuming NonTrivialStruct) { // expected-error{{}}
+func testLoadableConsumingNonEscapingClosure(_ x: consuming NonTrivialStruct) { // expected-error{{missing reinitialization of inout parameter 'x' after consume}}
     func useNonEscaping(_ f: () -> ()) {}
     useNonEscaping {
         consume(x) // expected-note{{consumed here}}
@@ -186,7 +186,7 @@ func testLoadableConsumingNonEscapingClosure(_ x: consuming NonTrivialStruct) { 
 
 func testLoadableConsumingNonEscapingClosure2(_ x: consuming NonTrivialStruct) {
     // expected-error @-1 {{'x' used after consume}}
-    // expected-error @-2 {{}}
+    // expected-error @-2 {{missing reinitialization of inout parameter 'x' after consume}}
     consume(x) // expected-note {{consumed here}}
     func useNonEscaping(_ f: () -> ()) {}
     useNonEscaping { // expected-note {{used here}}
