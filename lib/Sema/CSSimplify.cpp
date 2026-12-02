@@ -12001,8 +12001,15 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyMemberConstraint(
 
       addDisjunctionConstraint(optionalities, locator);
 
-      // Look through one level of optional.
-      addValueMemberConstraint(unwrapTy, member, innerTV, useDC,
+      // Look through one level of optional, preserving l-valueness of the
+      // base just like `x?.member` and `x!.member` do. Otherwise a mutating
+      // member referenced on a mutable optional base would be incorrectly
+      // diagnosed as being used on an immutable value.
+      Type unwrappedBaseTy = unwrapTy;
+      if (baseTy->is<LValueType>())
+        unwrappedBaseTy = LValueType::get(unwrapTy);
+
+      addValueMemberConstraint(unwrappedBaseTy, member, innerTV, useDC,
                                functionRefInfo, outerAlternatives, locator);
       return SolutionKind::Solved;
     }
