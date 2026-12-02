@@ -4477,9 +4477,18 @@ public:
     if (auto convention = getFRTResultConvention(resultTL, TheDecl, Ctx))
       return convention.value();
 
-    if (isPointerImportedAsClass(resultTL, TheDecl->getReturnType()) &&
-        TheDecl->hasAttr<clang::CFReturnsRetainedAttr>())
-      return ResultConvention::Owned;
+    if (isPointerImportedAsClass(resultTL, TheDecl->getReturnType())) {
+      // Route through the shared CF helper with a CFRR-only +1 flag (C++
+      // methods have no create rule). CFRR yields Owned, matching the
+      // historical check; FRT yields Unowned, matching super's FRT arm
+      // (the FRT query above already returned when ownership is explicit);
+      // anything else falls through to super, preserving the C tail.
+      auto convention = getCFPointeeResultConvention(
+          resultTL, Ctx, TheDecl,
+          TheDecl->hasAttr<clang::CFReturnsRetainedAttr>());
+      if (convention != ResultConvention::Autoreleased)
+        return convention;
+    }
 
     return CFunctionTypeConventions::getResult(resultTL);
   }
