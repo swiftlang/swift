@@ -124,6 +124,8 @@ def run_build_script_helper(action, host_target, product, args):
         '--toolchain', toolchain_path,
         '--ninja-bin', product.toolchain.ninja,
         '--cmake-bin', product.toolchain.cmake,
+        '--cc-bin', product.toolchain.cc,
+        '--cxx-bin', product.toolchain.cxx,
         '--local_compiler_build'
     ]
 
