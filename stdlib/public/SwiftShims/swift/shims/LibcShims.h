@@ -32,6 +32,12 @@
 extern "C" {
 #endif
 
+// Windows C runtime's "Application C RunTime IMPort".
+#if defined(_WIN32) && defined(_DLL)
+#define SWIFT_ACRTIMP __declspec(dllimport)
+#else
+#define SWIFT_ACRTIMP
+#endif
 
 // Input/output <stdio.h>
 SWIFT_RUNTIME_STDLIB_INTERNAL
@@ -44,7 +50,7 @@ void _swift_stdlib_fputs_stderr(const char *str);
 // General utilities <stdlib.h>
 // Memory management functions
 static inline void _swift_stdlib_free(void *_Nullable ptr) {
-  extern void free(void *_Nullable);
+  extern SWIFT_ACRTIMP void free(void *_Nullable);
   free(ptr);
 }
 
@@ -120,7 +126,7 @@ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
 #elif defined(_WIN32)
 #define HAS_MALLOC_SIZE 1
 static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
-  extern __swift_size_t _msize(void *ptr);
+  extern SWIFT_ACRTIMP __swift_size_t _msize(void *ptr);
   return _msize(CONST_CAST(void *, ptr));
 }
 #else
