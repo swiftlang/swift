@@ -492,8 +492,10 @@ if(SWIFT_BUILD_STDLIB AND NOT SWIFT_STDLIB_BUILD_ONLY_CORE_MODULES)
     if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
       add_subdirectory(_PlatformExecutorsCollections)
       add_subdirectory(PlatformExecutors)
-      # The module that picks the default executors of the platform.
-      add_subdirectory(_DefaultExecutors)
+      if(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
+        # The module that picks the default executors of the platform.
+        add_subdirectory(_DefaultExecutors)
+      endif()
       if(SWIFT_ENABLE_ASYNC_IO)
         # swift-system is only needed for the `ExperimentalIOUring` trait of
         # the package.

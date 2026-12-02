@@ -1581,9 +1581,24 @@ if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
   endif()
 endif()
 
+# `AsyncIO` and `_DefaultExecutors` are only for the platforms other than the
+# Apple platforms.
+list_intersect("${SWIFT_SDKS}" "ANDROID;LINUX;LINUX_STATIC;FREEBSD;WINDOWS"
+  _platform_executors_non_apple_sdks)
+
+# `_DefaultExecutors` picks the platform executors as the default executors of a
+# program. The Apple platforms keep the default executors of `_Concurrency`.
+set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE FALSE)
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
+   _platform_executors_non_apple_sdks)
+  set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE TRUE)
+endif()
+
 # `AsyncIO` has the I/O implementations, so it is only built with them.
 set(SWIFT_ENABLE_ASYNC_IO ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO})
-if(SWIFT_ENABLE_ASYNC_IO AND NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
+if(SWIFT_ENABLE_ASYNC_IO AND
+   (NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR
+    NOT _platform_executors_non_apple_sdks))
   set(SWIFT_ENABLE_ASYNC_IO FALSE)
 endif()
 
@@ -1714,6 +1729,7 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Volatile Support:                   ${SWIFT_ENABLE_VOLATILE}")
   message(STATUS "Platform Executors:                 ${SWIFT_ENABLE_PLATFORM_EXECUTORS}")
   message(STATUS "Platform Executors (non-Apple):     ${SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS}")
+  message(STATUS "Default Executors (non-Apple):      ${SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE}")
   message(STATUS "Async I/O Core:                     ${SWIFT_ENABLE_ASYNC_IO_CORE}")
   message(STATUS "Async I/O (non-Apple):              ${SWIFT_ENABLE_ASYNC_IO}")
   message(STATUS "Async I/O (io_uring):               ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING}")

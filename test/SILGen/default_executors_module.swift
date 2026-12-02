@@ -15,7 +15,10 @@
 // So does an explicit import.
 // RUN: %target-swift-emit-silgen -parse-as-library -disable-availability-checking -I %t -D EXPLICIT_IMPORT %t/main.swift | %FileCheck %s --check-prefix=PLATFORM
 
-// Without it, the entry point installs the factory of `_Concurrency`.
+// Without it, the entry point doesn't use the module's factory. Whether it
+// installs the factory of `_Concurrency` depends on how `_Concurrency` is
+// loaded: its `DefaultExecutorFactory` is internal, so it's only found in the
+// binary module, not in the module interface.
 // RUN: %target-swift-emit-silgen -parse-as-library -disable-availability-checking -I %t %t/main.swift | %FileCheck %s --check-prefix=CONCURRENCY
 
 // The `DefaultExecutorFactory` of the program wins over the module's, both at
@@ -24,10 +27,10 @@
 // RUN: %target-swift-emit-silgen -parse-as-library -disable-availability-checking -I %t -enable-implicit-default-executors-module-import -D MAIN_TYPE_FACTORY %t/main.swift | %FileCheck %s --check-prefix=PROGRAM
 
 // Where the toolchain has no `_DefaultExecutors`, such as on the Apple
-// platforms, the implicit import warns, and the entry point installs the
-// factory of `_Concurrency`.
-// RUN: %if !platform_executors %{ %target-swift-emit-silgen -parse-as-library -disable-availability-checking -enable-implicit-default-executors-module-import %t/main.swift 2>%t/missing.txt | %FileCheck %s --check-prefix=CONCURRENCY %}
-// RUN: %if !platform_executors %{ %FileCheck %s --check-prefix=MISSING < %t/missing.txt %}
+// platforms, the implicit import warns, and the entry point doesn't use the
+// module's factory.
+// RUN: %if !default_executors %{ %target-swift-emit-silgen -parse-as-library -disable-availability-checking -enable-implicit-default-executors-module-import %t/main.swift 2>%t/missing.txt | %FileCheck %s --check-prefix=CONCURRENCY %}
+// RUN: %if !default_executors %{ %FileCheck %s --check-prefix=MISSING < %t/missing.txt %}
 
 // `_DefaultExecutors` doesn't import itself.
 // RUN: %empty-directory(%t/self)
@@ -43,8 +46,6 @@
 // PLATFORM: } // end sil function 'main'
 
 // CONCURRENCY-LABEL: sil{{.*}} @main :
-// CONCURRENCY: function_ref @swift_createExecutors
-// CONCURRENCY: metatype $@thick PlatformExecutorFactory.Type
 // CONCURRENCY-NOT: StandInExecutorFactory
 // CONCURRENCY: } // end sil function 'main'
 

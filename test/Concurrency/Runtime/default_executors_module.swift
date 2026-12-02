@@ -5,7 +5,7 @@
 // REQUIRES: executable_test
 // REQUIRES: concurrency
 // REQUIRES: concurrency_runtime
-// REQUIRES: platform_executors
+// REQUIRES: default_executors
 // REQUIRES: OS=linux-gnu
 
 // UNSUPPORTED: back_deployment_runtime

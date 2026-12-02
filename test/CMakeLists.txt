@@ -285,6 +285,10 @@ function(setup_lit_args ARGS_VAR_OUT tested_sdk test_results_dir resource_dir_ov
     list(APPEND swift_lit_args_result "--param" "platform_executors")
   endif()
 
+  if(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE)
+    list(APPEND swift_lit_args_result "--param" "default_executors")
+  endif()
+
   if(SWIFT_ENABLE_ASYNC_IO)
     list(APPEND swift_lit_args_result "--param" "async_io")
   endif()

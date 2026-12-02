@@ -177,6 +177,8 @@ if "@SWIFT_ENABLE_ASYNC_IO_CORE@" == "TRUE":
     config.available_features.add('async_io_core')
 if "@SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS@" == "TRUE":
     config.available_features.add('platform_executors')
+if "@SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE@" == "TRUE":
+    config.available_features.add('default_executors')
 if "@SWIFT_ENABLE_ASYNC_IO@" == "TRUE":
     config.available_features.add('async_io')
 if "@SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING@" == "TRUE":
