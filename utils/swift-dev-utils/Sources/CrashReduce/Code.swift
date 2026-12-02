@@ -35,8 +35,8 @@ extension Code {
   private static let repeatedWhitespaceRegex = #/\s\s+/#
   private static let leadingWhitespaceRegex = #/^\s+/#
   private static let trailingWhitespaceRegex = #/\s+$/#
-  private static let importRegex = #/^\s*import\s+\w+/#
-  private static let autoDiffRegex = #/^\s*import _Differentiation\s*$/#
+  private static let importRegex = #/^\s*import\s+\w+/#.anchorsMatchLineEndings()
+  private static let autoDiffRegex = #/^\s*import _Differentiation\s*$/#.anchorsMatchLineEndings()
   private static let objCRegex = #/@objc|#keyPath/#
 
   private static func cleanupLine(
