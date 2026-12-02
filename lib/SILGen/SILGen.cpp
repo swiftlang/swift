@@ -465,6 +465,17 @@ FuncDecl *SILGenModule::getCreateExecutors() {
   return lookupConcurrencyIntrinsic(getASTContext(), "_createExecutors");
 }
 
+static FuncDecl *lookupCExit(ASTContext &C, ModuleDecl *module) {
+  auto *exitFunction = evaluateOrDefault(
+      C.evaluator, LookupIntrinsicRequest{module, C.getIdentifier("exit")},
+      /*default=*/nullptr);
+  // The caller uses the foreign entry point of exit(). A Swift function named
+  // exit() is therefore not usable.
+  if (exitFunction && !exitFunction->hasClangNode())
+    return nullptr;
+  return exitFunction;
+}
+
 FuncDecl *SILGenModule::getExit() {
   ASTContext &C = getASTContext();
 
@@ -484,12 +495,8 @@ FuncDecl *SILGenModule::getExit() {
   }
   ModuleDecl *exitModule = C.getModuleByIdentifier(mostLikelyIdentifier);
   FuncDecl *exitFunction = nullptr;
-  if (exitModule) {
-    exitFunction = evaluateOrDefault(
-        C.evaluator,
-        LookupIntrinsicRequest{exitModule, C.getIdentifier("exit")},
-        /*default=*/nullptr);
-  }
+  if (exitModule)
+    exitFunction = lookupCExit(C, exitModule);
 
   if (!exitFunction) {
     // No go, look for it in any loaded module. Several of the internal
@@ -501,12 +508,8 @@ FuncDecl *SILGenModule::getExit() {
       }
 
       ModuleDecl *loadedModule = loadedModuleVector.second;
-      if (loadedModule) {
-        exitFunction = evaluateOrDefault(
-            C.evaluator,
-            LookupIntrinsicRequest{loadedModule, C.getIdentifier("exit")},
-            /*default=*/nullptr);
-      }
+      if (loadedModule)
+        exitFunction = lookupCExit(C, loadedModule);
       if (exitFunction) {
         break;
       }
