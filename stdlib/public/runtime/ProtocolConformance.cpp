@@ -522,7 +522,8 @@ static bool _checkWitnessTableIsolation(
 
 namespace {
   struct ConformanceSection {
-    const ProtocolConformanceRecord *Begin, *End;
+    const ProtocolConformanceRecord *__ptrauth_swift_conformance_section Begin;
+    const ProtocolConformanceRecord *__ptrauth_swift_conformance_section End;
 
     ConformanceSection(const ProtocolConformanceRecord *begin,
                        const ProtocolConformanceRecord *end)
