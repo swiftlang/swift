@@ -7123,11 +7123,27 @@ public:
   VarDecl *getOverriddenDecl() const {
     return cast_or_null<VarDecl>(AbstractStorageDecl::getOverriddenDecl());
   }
-  
-  /// Is this an immutable 'let' property?
+
+  /// Whether this variable holds a non-escaping function.
+  bool isNonEscapingFunction() const;
+
+  /// Whether this variable was declared using 'let' or some other way that
+  /// requires it to be immutable. For a \c ParamDecl, its specifier may make it
+  /// immutable in the function body.
   ///
-  /// For \c ParamDecl instances, using \c isImmutable is preferred.
+  /// Some bindings may be immutable due to their type, regardless of how they
+  /// were written. To definitively check whether a variable can be modified,
+  /// use \c isImmutable instead.
   bool isLet() const;
+
+  /// Whether modification of this variable is disallowed after it's
+  /// initialized.
+  ///
+  /// Variables declared with 'let' are immutable. Parameters are typically
+  /// immutable as long as they aren't 'inout' or 'consuming'. However, a
+  /// 'consuming' parameter is also immutable if it holds a non-escaping
+  /// noncopyable function.
+  bool isImmutable() const;
 
   /// Is this an "async let" property?
   bool isAsyncLet() const;
@@ -7892,9 +7908,10 @@ public:
   /// Is the type of this parameter 'inout'?
   bool isInOut() const { return getSpecifier() == Specifier::InOut; }
 
-  bool isImmutableInFunctionBody() const {
-    return isSpecifierImmutableInFunctionBody(getSpecifier());
-  }
+  /// Whether a parameter with the specifier \p sp prevents mutation in the body
+  /// of its function. Note that the specifier alone cannot completely determine
+  /// mutability. To check the mutability of a specific parameter, use
+  /// \c VarDecl::isImmutable, which also considers the type.
   static bool isSpecifierImmutableInFunctionBody(Specifier sp) {
     switch (sp) {
     case Specifier::Default:

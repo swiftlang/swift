@@ -2206,7 +2206,7 @@ private:
   bool isOnlyReadParam(ParamDecl *param) {
     if (param->isInOut())
       return false;
-    if (param->isImmutableInFunctionBody())
+    if (param->isImmutable())
       return true;
     ASSERT(OnlyReadParams);
     auto known = OnlyReadParams->find(param);
