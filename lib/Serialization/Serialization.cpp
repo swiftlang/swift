@@ -609,6 +609,8 @@ Serializer::addGenericEnvironmentRef(GenericEnvironment *env) {
 
 SubstitutionMapID
 Serializer::addSubstitutionMapRef(SubstitutionMap substitutions) {
+  if (!substitutions)
+    return 0;
   return SubstitutionMapsToSerialize.addRef(substitutions);
 }
 
@@ -2056,15 +2058,11 @@ void Serializer::writeLocalNormalProtocolConformance(
       // for diagnostics and we reference fewer declarations that way.
       subs = subs.getCanonical();
 
-      // Map archetypes to type parameters, since we always substitute them
-      // away. Note that in a merge-modules pass, we're serializing conformances
-      // that we deserialized, so they will already have their replacement types
-      // in terms of interface types; hence the hasPrimaryArchetype() check is
-      // necessary for correctness, not just as a fast path.
-      if (subs.getRecursiveProperties().hasPrimaryArchetype())
-        subs = subs.mapReplacementTypesOutOfEnvironment();
-
       data.push_back(addSubstitutionMapRef(subs));
+      data.push_back(addGenericSignatureRef(witness.getWitnessThunkSignature()));
+      data.push_back(addSubstitutionMapRef(witness.getRequirementToWitnessThunkSubs()));
+      data.push_back(addGenericSignatureRef(witness.getDerivativeGenericSignature()));
+
       data.push_back(witness.getEnterIsolation().has_value() ? 1 : 0);
   }, /*useResolver=*/true);
 
