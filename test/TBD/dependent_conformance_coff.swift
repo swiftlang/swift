@@ -6,8 +6,10 @@
 // so a conformance of a generic type whose associated conformance comes from
 // another module gets a witness table pattern instead of a witness table.
 
-// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -emit-module %t/Other.swift -module-name Other -o %t/Other.swiftmodule
-// RUN: %swift -target x86_64-unknown-windows-msvc -parse-stdlib -emit-ir %t/Lib.swift -module-name Lib -I %t -o /dev/null -validate-tbd-against-ir=all
+// RUN: %if OS=windows-msvc %{ %target-swift-frontend %} %else %{ %swift -target x86_64-unknown-windows-msvc %} \
+// RUN:   -parse-stdlib -emit-module %t/Other.swift -module-name Other -o %t/Other.swiftmodule
+// RUN: %if OS=windows-msvc %{ %target-swift-frontend %} %else %{ %swift -target x86_64-unknown-windows-msvc %} \
+// RUN:   -parse-stdlib -emit-ir %t/Lib.swift -module-name Lib -I %t -o /dev/null -validate-tbd-against-ir=all
 
 //--- Other.swift
 public protocol Q {}
