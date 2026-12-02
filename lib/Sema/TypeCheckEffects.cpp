@@ -640,7 +640,11 @@ public:
       return AbstractFunction(closure);
     }
 
-    // Everything else is opaque.
+    // Everything else is opaque. If a 'self' was applied (as when constructing
+    // an enum case with associated values), use the applied expression so the
+    // opaque function's type lines up with the call's arguments.
+    if (appliedSelf)
+      return AbstractFunction(Kind::Opaque, appliedSelf);
     return AbstractFunction(Kind::Opaque, fn);
   }
 };
