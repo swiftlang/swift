@@ -155,6 +155,10 @@ extension Sequence where Element == Operand {
     ignore(usersOfType: DebugValueInst.self)
   }
 
+  public var ignoreDebugAndNonUses: LazyFilterSequence<Self> {
+    self.lazy.filter { !$0.ownership.isDebugOrNonUse }
+  }
+
   public func filter<I: Instruction>(usersOfType: I.Type) -> LazyFilterSequence<Self> {
     self.lazy.filter { $0.instruction is I }
   }
@@ -316,6 +320,15 @@ public enum OperandOwnership {
       return false
     case .destroyingConsume, .forwardingConsume, .endBorrow, .reborrow:
       return true
+    }
+  }
+
+  public var isDebugOrNonUse: Bool {
+    switch self {
+    case .debugUse, .nonUse:
+      return true
+    default:
+      return false
     }
   }
 
