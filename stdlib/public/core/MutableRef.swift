@@ -68,3 +68,41 @@ extension MutableRef where Value: ~Copyable {
     }
   }
 }
+
+@available(SwiftStdlib 6.5, *)
+extension MutableRef: Equatable where Value: Equatable & ~Copyable {}
+
+@available(SwiftStdlib 6.5, *)
+extension MutableRef: Hashable where Value: Hashable & ~Copyable {}
+
+extension MutableRef where Value: Equatable & ~Copyable {
+  /// Returns a Boolean value indicating whether two mutable references refer
+  /// to equal values.
+  ///
+  /// `==` compares the referenced values, not where they are stored. Two
+  /// mutable references to different values are equal when the values are
+  /// equal:
+  ///
+  ///     var number1 = 1
+  ///     var anotherNumber1 = 1
+  ///     MutableRef(&number1) == MutableRef(&anotherNumber1) // true
+  ///
+  /// - Parameters:
+  ///   - lhs: A mutable reference to compare.
+  ///   - rhs: Another mutable reference to compare.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.value == rhs.value
+  }
+}
+
+extension MutableRef where Value: Hashable & ~Copyable {
+  /// Hashes the referenced value by feeding it into the given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the referenced
+  ///   value.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.value.hash(into: &hasher)
+  }
+}

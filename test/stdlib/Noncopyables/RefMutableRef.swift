@@ -173,4 +173,33 @@ suite.test("Ref Equatable and Hashable with noncopyable values")
   checkEquatableHashable(expectedEqual: false, Ref(value1), Ref(value3))
 }
 
+suite.test("MutableRef Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var value1 = 1
+  var value2 = 1
+  var ref1 = MutableRef(&value1)
+  let ref2 = MutableRef(&value2)
+
+  checkEquatableHashable(expectedEqual: true, ref1, ref1)
+  checkEquatableHashable(expectedEqual: true, ref1, ref2)
+  ref1.value = 2
+  checkEquatableHashable(expectedEqual: false, ref1, ref2)
+  expectEqual(ref1.hashValue, value1.hashValue)
+}
+
+suite.test("MutableRef Equatable and Hashable with noncopyable values")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var value1 = NCInt(x: 1)
+  var value2 = NCInt(x: 1)
+  var ref1 = MutableRef(&value1)
+  let ref2 = MutableRef(&value2)
+  checkEquatableHashable(expectedEqual: true, ref1, ref2)
+  ref1.value.x = 42
+  checkEquatableHashable(expectedEqual: false, ref1, ref2)
+}
+
 runAllTests()
