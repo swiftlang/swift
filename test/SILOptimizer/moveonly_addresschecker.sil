@@ -1874,3 +1874,30 @@ bb2:
   dealloc_stack %1 : $*T
   unwind
 }
+
+sil @owned_address_yield : $@yield_once_2 @convention(thin) () -> @yields @in NonTrivialStruct
+
+// The caller owns a value yielded @in, so it can consume it without
+// reinitializing it before the coroutine resumes.
+// CHECK-LABEL: sil [ossa] @consume_owned_address_yield : $@convention(thin) () -> () {
+// CHECK:         ([[ADDR:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply
+// CHECK-NEXT:    [[VALUE:%.*]] = load [take] [[ADDR]]
+// CHECK-NEXT:    end_apply [[TOKEN]]
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[CONSUME:%.*]] = function_ref @consumeNonTrivialStruct
+// CHECK-NEXT:    apply [[CONSUME]]([[VALUE]])
+// CHECK-LABEL: } // end sil function 'consume_owned_address_yield'
+sil [ossa] @consume_owned_address_yield : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @owned_address_yield : $@yield_once_2 @convention(thin) () -> @yields @in NonTrivialStruct
+  (%1, %2, %3) = begin_apply %0() : $@yield_once_2 @convention(thin) () -> @yields @in NonTrivialStruct
+  %4 = mark_unresolved_non_copyable_value [consumable_and_assignable] %1
+  %5 = load [take] %4
+  %6 = end_apply %2 as $()
+  dealloc_stack %3
+  %8 = function_ref @consumeNonTrivialStruct : $@convention(thin) (@owned NonTrivialStruct) -> ()
+  %9 = apply %8(%5) : $@convention(thin) (@owned NonTrivialStruct) -> ()
+  %10 = tuple ()
+  return %10
+}

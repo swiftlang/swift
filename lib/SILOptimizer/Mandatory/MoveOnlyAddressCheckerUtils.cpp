@@ -498,6 +498,13 @@ static bool visitScopeEndsRequiringInit(
   // Check for yields from a modify coroutine.
   if (auto bai =
           dyn_cast_or_null<BeginApplyInst>(operand->getDefiningInstruction())) {
+    // The caller owns a value yielded @in, so it needn't be reinitialized.
+    auto index = *bai->getIndexOfResult(operand);
+    if (bai->getSubstCalleeConv()
+            .getYieldInfoForOperandIndex(index)
+            .isConsumedInCaller()) {
+      return false;
+    }
     for (auto *use : bai->getEndApplyUses()) {
       auto *inst = use->getUser();
       assert(isa<EndApplyInst>(inst) || isa<AbortApplyInst>(inst) ||
