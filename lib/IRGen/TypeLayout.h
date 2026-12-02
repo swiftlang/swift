@@ -568,7 +568,8 @@ public:
   // Support for FoldingSet.
   void Profile(llvm::FoldingSetNodeID &id) const;
   static void Profile(llvm::FoldingSetNodeID &ID, unsigned numEmptyCases,
-                      const std::vector<TypeLayoutEntry *> &cases);
+                      const std::vector<TypeLayoutEntry *> &cases,
+                      const FixedTypeInfo *fixedTypeInfo);
 
   llvm::Value *alignmentMask(IRGenFunction &IGF) const override;
   llvm::Value *size(IRGenFunction &IGF) const override;

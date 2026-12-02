@@ -812,6 +812,8 @@ static llvm::Value *computeExtraTagBytes(IRGenFunction &IGF, IRBuilder &Builder,
   numTags = Builder.CreateLShr(numTags, bits);
   numTags = Builder.CreateAdd(numTags, one);
 
+  // Deliberately `< 256` / `< 65536`; see getEnumTagBytesForTagCount in
+  // swift/ABI/Enum.h.
   auto *notLT256BB = llvm::BasicBlock::Create(Ctx);
   auto *isLT256 =
       Builder.CreateICmpULT(numTags, llvm::ConstantInt::get(int32Ty, 256U));

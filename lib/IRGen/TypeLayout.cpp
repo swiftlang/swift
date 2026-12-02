@@ -23,6 +23,7 @@
 #include "IRGenModule.h"
 #include "ReferenceTypeInfo.h"
 #include "SwitchBuilder.h"
+#include "swift/ABI/Enum.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/Basic/Assertions.h"
@@ -810,6 +811,8 @@ static EnumTagInfo getEnumTagBytes(IRGenFunction &IGF, llvm::Value *size,
   numTagsPhi->addIncoming(numTags, block1);
   numTagsPhi->addIncoming(numTagsSomeEmptyCases, someEmptyCasesMergeBB);
 
+  // Deliberately `< 256` / `< 65536`; see getEnumTagBytesForTagCount in
+  // swift/ABI/Enum.h.
   // unsigned numTagBytes = (numTags <=    1 ? 0 :
   //                         numTags <   256 ? 1 :
   //                         numTags < 65536 ? 2 : 4);
@@ -827,30 +830,11 @@ static EnumTagInfo getEnumTagBytes(IRGenFunction &IGF, llvm::Value *size,
   return {numTagsPhi, numTagBytes};
 }
 
-struct FixedEnumTagInfo {
-  uint32_t numTags;
-  uint32_t numTagBytes;
-};
-
-///  Given the size of of an enum, number of empty and payload cases of an enum,
+///  Given the size of an enum, number of empty and payload cases of an enum,
 ///  figure out how many tags we need, and how big those tags are.
-static FixedEnumTagInfo getFixedEnumTagBytes(Size size, uint32_t emptyCases,
-                                             uint32_t payloadCases) {
-  unsigned numTags = payloadCases;
-  if (emptyCases > 0) {
-    if (size.getValue() >= 4)
-      numTags += 1;
-    else {
-      unsigned bits = size.getValue() * 8U;
-      unsigned casesPerTagBitValue = 1U << bits;
-      numTags += ((emptyCases + (casesPerTagBitValue - 1U)) >> bits);
-    }
-  }
-  unsigned numTagBytes = (numTags <= 1      ? 0
-                          : numTags < 256   ? 1
-                          : numTags < 65536 ? 2
-                                            : 4);
-  return {numTags, numTagBytes};
+static EnumTagCounts getFixedEnumTagBytes(Size size, uint32_t emptyCases,
+                                          uint32_t payloadCases) {
+  return getEnumTagCounts(size.getValue(), emptyCases, payloadCases);
 }
 
 llvm::Value *TypeLayoutEntry::getEnumTagSinglePayloadGeneric(
@@ -2360,13 +2344,19 @@ LLVM_DUMP_METHOD void ArchetypeLayoutEntry::dump() const {
 #endif
 
 void EnumTypeLayoutEntry::Profile(llvm::FoldingSetNodeID &id) const {
-  EnumTypeLayoutEntry::Profile(id, numEmptyCases, cases);
+  EnumTypeLayoutEntry::Profile(id, numEmptyCases, cases,
+                               fixedTypeInfo ? *fixedTypeInfo : nullptr);
 }
 
 void EnumTypeLayoutEntry::Profile(llvm::FoldingSetNodeID &id,
                                   unsigned numEmptyCases,
-                                  const std::vector<TypeLayoutEntry *> &cases) {
+                                  const std::vector<TypeLayoutEntry *> &cases,
+                                  const FixedTypeInfo *fixedTypeInfo) {
   id.AddInteger(numEmptyCases);
+  // Enums with the same cases can have different layouts if one of them uses
+  // fixed layout optimizations, so a fixed-layout entry is specific to its
+  // TypeInfo.
+  id.AddPointer(fixedTypeInfo);
   for (auto *layout : cases)
     id.AddPointer(layout);
 }
@@ -2453,19 +2443,14 @@ bool EnumTypeLayoutEntry::buildSinglePayloadRefCountString(
   }
 
   if (xiTagValues < numEmptyCases) {
-    if (payloadTI.getFixedSize() >= Size(4)) {
-      extraTagByteCount = 1;
+    if (auto enumTI = getFixedTypeInfo()) {
+      extraTagByteCount =
+          ((*enumTI)->getFixedSize() - payloadTI.getFixedSize()).getValue();
     } else {
-      auto tagsWithoutInhabitants = numEmptyCases - xiTagValues;
-
-      unsigned tagsPerTagBitValue =
-          1 << payloadTI.getFixedSize().getValueInBits();
-      auto numExtraTagValues =
-          (tagsWithoutInhabitants + (tagsPerTagBitValue - 1)) /
-              tagsPerTagBitValue +
-          1;
-      auto extraTagBitCount = llvm::Log2_32(numExtraTagValues - 1) + 1;
-      extraTagByteCount = (extraTagBitCount + 7U) / 8U;
+      extraTagByteCount =
+          getEnumTagCounts(payloadTI.getFixedSize().getValue(),
+                           numEmptyCases - xiTagValues, 1 /*payload case*/)
+              .numTagBytes;
     }
   }
 
@@ -2750,7 +2735,7 @@ bool EnumTypeLayoutEntry::canValueWitnessExtraInhabitantsUpTo(
     if (!enumSize) {
       return false;
     }
-    FixedEnumTagInfo tagInfo =
+    EnumTagCounts tagInfo =
         getFixedEnumTagBytes(*enumSize, cases.size(), numEmptyCases);
     return cases[0]->canValueWitnessExtraInhabitantsUpTo(
         IGM, index + tagInfo.numTags);
@@ -4451,21 +4436,22 @@ EnumTypeLayoutEntry *TypeLayoutCache::getOrCreateEnumEntry(
     unsigned numEmptyCases, const std::vector<TypeLayoutEntry *> &nonEmptyCases,
     SILType ty, const TypeInfo &ti) {
 
-  llvm::FoldingSetNodeID id;
-  EnumTypeLayoutEntry::Profile(id, numEmptyCases, nonEmptyCases);
-  llvm::FoldingSetInsertToken insertToken;
-  if (auto *entry = enumEntries.lookup(id, insertToken)) {
-    return entry;
-  }
-  auto bytes = sizeof(EnumTypeLayoutEntry);
-  auto mem = bumpAllocator.Allocate(bytes, alignof(EnumTypeLayoutEntry));
-
   std::optional<Size> fixedSize;
   std::optional<const FixedTypeInfo *> fixedTypeInfo;
   if (const auto *fixedTI = dyn_cast<const FixedTypeInfo>(&ti)) {
     fixedSize = fixedTI->getFixedSize();
     fixedTypeInfo = fixedTI;
   }
+
+  llvm::FoldingSetNodeID id;
+  EnumTypeLayoutEntry::Profile(id, numEmptyCases, nonEmptyCases,
+                               fixedTypeInfo ? *fixedTypeInfo : nullptr);
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *entry = enumEntries.lookup(id, insertToken)) {
+    return entry;
+  }
+  auto bytes = sizeof(EnumTypeLayoutEntry);
+  auto mem = bumpAllocator.Allocate(bytes, alignof(EnumTypeLayoutEntry));
 
   auto newEntry = new (mem)
       EnumTypeLayoutEntry(numEmptyCases, nonEmptyCases, ty, fixedTypeInfo,
