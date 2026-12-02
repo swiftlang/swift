@@ -354,6 +354,11 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
 
   auto *VD = cast<ValueDecl>(D);
 
+  // Children folded into a typedef skip the check below, so hidden C array
+  // projections have to be filtered out separately.
+  if (BaseDecl && SymbolGraph::isHiddenCArrayProjection(VD))
+    return false;
+
   if (!BaseDecl && !SG->canIncludeDeclAsNode(VD)) {
     return false;
   }
