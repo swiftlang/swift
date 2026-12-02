@@ -1415,6 +1415,65 @@ namespace {
                : AccessLevel::Public;
   }
 
+  /// Bind type parameters that come from an Objective-C generic context
+  /// outside of \p dc to their existential types.
+  ///
+  /// A method imported into a non-generic subclass of a generic
+  /// Objective-C class can otherwise mention the base class's parameters
+  /// with no generic environment available to map them into. This mirrors
+  /// the binding ImportType applies to a raw class reference.
+  ///
+  /// Returns the original type when there is nothing to bind or when a
+  /// parameter cannot be bound.
+  static Type bindObjCGenericParamsFromOutsideContext(Type type,
+                                                      const DeclContext *dc) {
+    if (!type || !type->hasTypeParameter() ||
+        dc->getGenericEnvironmentOfContext())
+      return type;
+
+    // Look through sugar such as the block typedef: the walker below does
+    // not descend into it, so parameters hiding behind it would never be
+    // found. Sugar is not preserved on the bound result.
+    type = type->getDesugaredType();
+
+    // Seed from the first parameter. Every parameter should resolve to the
+    // same nominal context: single inheritance admits no other source of
+    // foreign parameters in an Objective-C method signature.
+    GenericTypeParamType *seed = nullptr;
+    type.findIf([&](Type t) -> bool {
+      seed = t->getAs<GenericTypeParamType>();
+      return seed != nullptr;
+    });
+    if (!seed)
+      return type;
+
+    auto *paramDecl = seed->getDecl();
+    auto *nominal =
+        paramDecl ? dyn_cast<NominalTypeDecl>(paramDecl->getDeclContext())
+                  : nullptr;
+    auto *env = nominal && nominal->hasClangNode()
+                    ? nominal->getGenericEnvironment()
+                    : nullptr;
+    auto sig = env ? nominal->getGenericSignature() : nullptr;
+    if (!sig)
+      return type;
+
+    // Bind every signature parameter in order to its existential type.
+    SmallVector<Type, 2> replacements;
+    for (auto *gp : sig.getGenericParams()) {
+      Type bound = importer::getExistentialBoundForParam(env, gp);
+      if (!bound)
+        return type;
+      replacements.push_back(bound);
+    }
+
+    auto bound = type.subst(SubstitutionMap::get(
+        sig, replacements, LookUpConformanceInModule()));
+    if (!bound || bound->hasTypeParameter())
+      return type;
+    return bound;
+  }
+
   /// Convert Clang declarations into the corresponding Swift
   /// declarations.
   class SwiftDeclConverter
@@ -1718,8 +1777,37 @@ namespace {
           dc, clangDecl, params, isVariadic, isFromSystemModule, bodyParams,
           importedName, asyncConv, errorConv, kind);
 
-      return didImportType(result, bodyParams,
-                           asyncConv ? &asyncConv.value() : nullptr);
+      result = didImportType(result, bodyParams,
+                             asyncConv ? &asyncConv.value() : nullptr);
+
+      // A method imported into a non-generic subclass of a generic
+      // Objective-C class can mention the base class's parameters with no
+      // generic environment available. The parameters live in the body
+      // parameters (the imported type above is only the result type), so
+      // bind them there as well as in the result type.
+      if (result && !dc->getGenericEnvironmentOfContext()) {
+        auto boundType =
+            bindObjCGenericParamsFromOutsideContext(result.getType(), dc);
+        if (!boundType->isEqual(result.getType()))
+          result = ImportedType(boundType, result.isImplicitlyUnwrapped());
+        if (bodyParams && *bodyParams) {
+          for (auto *param : **bodyParams) {
+            auto boundParamType = bindObjCGenericParamsFromOutsideContext(
+                param->getInterfaceType(), dc);
+            if (boundParamType &&
+                !boundParamType->isEqual(param->getInterfaceType()))
+              param->setInterfaceType(boundParamType);
+          }
+        }
+        if (asyncConv) {
+          if (auto boundHandler = bindObjCGenericParamsFromOutsideContext(
+                  asyncConv->CompletionHandlerType, dc))
+            asyncConv->CompletionHandlerType =
+                boundHandler->getCanonicalType();
+        }
+      }
+
+      return result;
     }
 
     /// Import the given function type.

@@ -1271,10 +1271,10 @@ namespace {
             auto *genericEnv = imported->getGenericEnvironment();
 
             for (auto typeParam : imported->getGenericParams()->getParams()) {
-              Type importedTypeArg = genericEnv->mapTypeIntoEnvironment(
-                  typeParam->getDeclaredInterfaceType())
-                  ->castTo<ArchetypeType>()
-                  ->getExistentialType();
+              Type importedTypeArg = importer::getExistentialBoundForParam(
+                  genericEnv, typeParam->getDeclaredInterfaceType());
+              assert(importedTypeArg &&
+                     "generic context must map its own parameters");
               importedTypeArgs.push_back(importedTypeArg);
             }
           }
@@ -4262,6 +4262,13 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
 
     return tupleType;
   });
+}
+
+Type importer::getExistentialBoundForParam(GenericEnvironment *env,
+                                              Type param) {
+  auto *archetype =
+      env->mapTypeIntoEnvironment(param)->getAs<ArchetypeType>();
+  return archetype ? archetype->getExistentialType() : Type();
 }
 
 ImportedType importer::computeLegacyCArrayType(ImportedType modernType,
