@@ -129,3 +129,19 @@ return %7 : $()                          // expected-error {{accessor must yield
 bb5:
 unwind
 }
+
+sil @testThrowAddrAfterYield : $@yield_once_2 @convention(thin) <E where E : Error> (Int64, @in E) -> (@yields Int64, @error_indirect E) {
+bb0(%0 : $*E, %1 : $Int64, %2 : $*E):
+yield %1 : $Int64, resume bb1, unwind bb3 // expected-note {{function yields here}}
+
+bb1:
+copy_addr [take] %2 to [init] %0 : $*E
+br bb2
+
+bb2:
+throw_addr                                // expected-error {{cannot throw after the function yields}}
+
+bb3:
+destroy_addr %2 : $*E
+unwind
+}
