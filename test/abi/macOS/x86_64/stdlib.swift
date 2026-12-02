@@ -1386,5 +1386,39 @@ Added: _$ss4CellVMn
 Added: _$ss9ConstCellVMa
 Added: _$ss9ConstCellVMn
 
+<<<<<<< HEAD
 // Removed: _createOffsetBasedKeyPath
 Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
+=======
+// Equatable and Hashable conformance for Span, RawSpan, MutableSpan, MutableRawSpan, OutputSpan, OutputRawSpan, Ref and MutableRef.
+Added: _$ss4SpanVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss4SpanVyxGSHsSHRzRi_zrlMc
+Added: _$ss4SpanVyxGSQsSQRzRi_zrlMc
+Added: _$ss7RawSpanV9hashValueSivg
+Added: _$ss7RawSpanVSHsMc
+Added: _$ss7RawSpanVSQsMc
+Added: _$ss7RawSpanVSHsWP
+Added: _$ss7RawSpanVSQsWP
+Added: _$ss11MutableSpanVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss11MutableSpanVyxGSHsSHRzRi_zrlMc
+Added: _$ss11MutableSpanVyxGSQsSQRzRi_zrlMc
+Added: _$ss14MutableRawSpanV9hashValueSivg
+Added: _$ss14MutableRawSpanVSHsMc
+Added: _$ss14MutableRawSpanVSQsMc
+Added: _$ss14MutableRawSpanVSHsWP
+Added: _$ss14MutableRawSpanVSQsWP
+Added: _$ss10OutputSpanVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss10OutputSpanVyxGSHsSHRzRi_zrlMc
+Added: _$ss10OutputSpanVyxGSQsSQRzRi_zrlMc
+Added: _$ss13OutputRawSpanV9hashValueSivg
+Added: _$ss13OutputRawSpanVSHsMc
+Added: _$ss13OutputRawSpanVSQsMc
+Added: _$ss13OutputRawSpanVSHsWP
+Added: _$ss13OutputRawSpanVSQsWP
+Added: _$ss3RefVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss3RefVyxGSHsSHRzRi_zrlMc
+Added: _$ss3RefVyxGSQsSQRzRi_zrlMc
+Added: _$ss10MutableRefVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss10MutableRefVyxGSHsSHRzRi_zrlMc
+Added: _$ss10MutableRefVyxGSQsSQRzRi_zrlMc
+>>>>>>> 24b4ddc4951 ([test] Add ABI entries of the new span and ref conformances)
