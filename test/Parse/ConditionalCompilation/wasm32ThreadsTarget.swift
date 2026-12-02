@@ -8,3 +8,13 @@
     foo() // expected-error {{cannot find 'foo' in scope}}
   }
 #endif
+
+#if os(WASIp2) || os(WASIp3)
+// This block should not be type checked.
+let i: Int = "Hello"
+#endif
+
+#if os(WASI) && os(WASIp1)
+func hasWASIp1() { }
+#endif
+hasWASIp1()

@@ -61,7 +61,7 @@ add_swift_target_library(swiftWASILibc ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_SD
       ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
       ${swift_platform_compile_flags}
     LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
-    TARGET_SDKS WASI
+    TARGET_SDKS WASI WASIP3
     INSTALL_IN_COMPONENT sdk-overlay
     DEPENDS wasilibc_modulemap)
 
@@ -403,9 +403,19 @@ add_dependencies(sdk-overlay android_modulemap)
 
 set(wasilibc_modulemap_target_list)
 if("WASI" IN_LIST SWIFT_SDKS)
+  list(TRANSFORM SWIFT_SDK_WASI_ARCHITECTURES
+       PREPEND "${SWIFT_SDK_WASI_LIB_SUBDIR}/"
+       OUTPUT_VARIABLE wasilibc_arch_subdirs_wasi)
+endif()
+if("WASIP3" IN_LIST SWIFT_SDKS)
+  list(TRANSFORM SWIFT_SDK_WASIP3_ARCHITECTURES
+       PREPEND "${SWIFT_SDK_WASIP3_LIB_SUBDIR}/"
+       OUTPUT_VARIABLE wasilibc_arch_subdirs_wasip3)
+endif()
+if(wasilibc_arch_subdirs_wasi OR wasilibc_arch_subdirs_wasip3)
   set(wasilibc_modulemap_source "wasi-libc.modulemap")
-  foreach(arch ${SWIFT_SDK_WASI_ARCHITECTURES})
-    set(arch_subdir "${SWIFT_SDK_WASI_LIB_SUBDIR}/${arch}")
+  foreach(arch_subdir IN LISTS wasilibc_arch_subdirs_wasi wasilibc_arch_subdirs_wasip3)
+    get_filename_component(arch "${arch_subdir}" NAME)
     set(module_dir "${SWIFTLIB_DIR}/${arch_subdir}")
     set(module_dir_static "${SWIFTSTATICLIB_DIR}/${arch_subdir}")
     set(module_dir_embedded "${SWIFTLIB_DIR}/embedded/${arch}")
@@ -589,9 +599,8 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
   add_custom_target(embedded-stdlib-platform)
   add_dependencies(embedded-libraries embedded-stdlib-platform)
 
-  if(SWIFT_WASI_SYSROOT_PATH)
+  foreach(triple IN LISTS SWIFT_EMBEDDED_WASI_TRIPLES)
     set(arch "wasm32")
-    set(triple "${SWIFT_EMBEDDED_WASI_TRIPLE}")
 
     set(SWIFT_SDK_embedded_ARCH_${arch}_MODULE "${triple}")
     set(SWIFT_SDK_embedded_ARCH_${arch}_TRIPLE "${triple}")
@@ -616,7 +625,7 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
       INSTALL_IN_COMPONENT sdk-overlay
     )
     add_dependencies(embedded-stdlib-platform embedded-stdlib-platform-${triple})
-  endif()
+  endforeach()
 
   if(SWIFT_EMSCRIPTEN_SYSROOT_PATH)
     set(arch "wasm32")

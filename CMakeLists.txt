@@ -546,6 +546,9 @@ set(SWIFT_NATIVE_SWIFT_TOOLS_PATH "" CACHE STRING
 set(SWIFT_WASI_SYSROOT_PATH "" CACHE PATH
   "Path to the directory that contains WASI Sysroot")
 
+set(SWIFT_WASIP3_SYSROOT_PATH "" CACHE PATH
+  "Path to the directory that contains WASIp3 Sysroot")
+
 set(SWIFT_EMSCRIPTEN_SYSROOT_PATH "" CACHE PATH
   "Path to the directory that contains Emscripten Sysroot")
 
@@ -1462,6 +1465,12 @@ endif()
 is_sdk_requested(WASI swift_build_wasm)
 if(swift_build_wasm AND NOT "${SWIFT_HOST_VARIANT_SDK}" STREQUAL "WASI")
   configure_sdk_unix(WASI wasm32)
+endif()
+
+# Should we cross-compile the standard library for WASIp3?
+is_sdk_requested(WASIP3 swift_build_wasip3)
+if(swift_build_wasip3 AND NOT "${SWIFT_HOST_VARIANT_SDK}" STREQUAL "WASIP3")
+  configure_sdk_unix(WASIP3 wasm32)
 endif()
 
 if("${SWIFT_SDKS}" STREQUAL "")

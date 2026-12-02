@@ -818,6 +818,39 @@ function Record-OperationTime {
   }
 }
 
+# Records the time of each custom target just built in $Bin, from the Ninja log.
+function Add-NinjaTargetTimingData([Hashtable] $Platform, [string] $Bin, [string[]] $Targets) {
+  if (!$RecordTimings -or !$Targets) { return }
+
+  $BuildEnd = $BuildStopwatch.Elapsed
+  $LogPath = Join-Path $Bin ".ninja_log"
+  if (-not (Test-Path $LogPath)) { return }
+
+  # Custom targets always rerun, so the last entry is from this build.
+  $Edges = @{}
+  $Log = Import-Csv -Path $LogPath -Delimiter "`t" -Header @("Start", "End", "MTime", "Output", "CmdHash")
+  foreach ($Entry in $Log) {
+    if (!$Entry.Output) { continue }
+    $Output = $Entry.Output.Replace("\", "/")
+    foreach ($Target in $Targets) {
+      if ($Output -eq "CMakeFiles/$Target" -or $Output.EndsWith("/CMakeFiles/$Target")) {
+        $Edges[$Target] = @{ Start = [long] $Entry.Start; End = [long] $Entry.End }
+      }
+    }
+  }
+  if ($Edges.Count -eq 0) { return }
+
+  # Log times are relative to Ninja's start; anchor the last one at now.
+  $LastEnd = ($Edges.Values | ForEach-Object { $_.End } | Measure-Object -Maximum).Maximum
+  foreach ($Target in $Targets) {
+    $Edge = $Edges[$Target]
+    if (-not $Edge) { continue }
+    $TimingEntry = Add-TimingData $Platform $Target -Parent $script:CurrentOperation
+    $TimingEntry.Start = $BuildEnd - [TimeSpan]::FromMilliseconds($LastEnd - $Edge.Start)
+    $TimingEntry."Elapsed Time" = [TimeSpan]::FromMilliseconds($Edge.End - $Edge.Start)
+  }
+}
+
 function Flatten-TimingEntry {
   param(
     [Parameter(Mandatory)]
@@ -3788,9 +3821,13 @@ function Test-Compilers([Hashtable] $Platform, [string] $Variant, [switch] $Test
     Invoke-WithLitTimeTraces "$($BuildCMakeArgs.Bin)\lit-time-traces" {
       if ($Targets) {
         Build-CMakeProject @BuildCMakeArgs -BuildTargets $Targets
+        Add-NinjaTargetTimingData $Platform $BuildCMakeArgs.Bin $Targets
       }
       if ($TestSwift) {
         Build-CMakeProject @BuildCMakeArgs -BuildTargets @("check-swift")
+        # check-swift is an alias of the primary variant test target.
+        $SwiftVariant = "$($Platform.OS.ToString().ToLowerInvariant())-$($Platform.Architecture.LLVMName)"
+        Add-NinjaTargetTimingData $Platform $BuildCMakeArgs.Bin @("check-swift-$SwiftVariant")
       }
     }
 
@@ -3798,6 +3835,7 @@ function Test-Compilers([Hashtable] $Platform, [string] $Variant, [switch] $Test
       Invoke-IsolatingEnvVars {
         $env:SDKROOT = $SwiftSDK
         Build-CMakeProject @BuildCMakeArgs -BuildTargets $LLDBTargets
+        Add-NinjaTargetTimingData $Platform $BuildCMakeArgs.Bin $LLDBTargets
       }
     }
   }

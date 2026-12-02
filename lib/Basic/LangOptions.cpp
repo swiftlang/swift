@@ -101,6 +101,9 @@ static const SupportedConditionalValue SupportedConditionalCompilationOSs[] = {
   "Cygwin",
   "Haiku",
   "WASI",
+  "WASIp1",
+  "WASIp2",
+  "WASIp3",
   "Emscripten",
   "none",
 };
@@ -528,6 +531,11 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
         addPlatformConditionValue(PlatformConditionKind::OS, "anyAppleOS");
       };
 
+  auto addWASIPlatformConditionValues = [this](StringRef version) {
+    addPlatformConditionValue(PlatformConditionKind::OS, version);
+    addPlatformConditionValue(PlatformConditionKind::OS, "WASI");
+  };
+
   // Set the "os" platform condition.
   switch (Target.getOS()) {
   case llvm::Triple::Darwin:
@@ -578,9 +586,13 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
     break;
   case llvm::Triple::WASI:
   case llvm::Triple::WASIp1:
+    addWASIPlatformConditionValues("WASIp1");
+    break;
   case llvm::Triple::WASIp2:
+    addWASIPlatformConditionValues("WASIp2");
+    break;
   case llvm::Triple::WASIp3:
-    addPlatformConditionValue(PlatformConditionKind::OS, "WASI");
+    addWASIPlatformConditionValues("WASIp3");
     break;
   case llvm::Triple::Emscripten:
     addPlatformConditionValue(PlatformConditionKind::OS, "Emscripten");
