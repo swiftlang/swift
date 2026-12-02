@@ -48,7 +48,7 @@ class NonObjCDeallocNotAllowed {
 }
 
 @objc protocol ObjCProtocol {
-  func protocolMethod() // expected-note {{}}
+  func protocolMethod() // expected-note {{protocol requires function 'protocolMethod()' with type '() -> ()'}}
 
   @nonobjc func nonObjCProtocolMethodNotAllowed() // expected-error {{declaration is a member of an '@objc' protocol, and cannot be marked '@nonobjc'}}
 

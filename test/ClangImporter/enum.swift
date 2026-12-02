@@ -173,7 +173,7 @@ _ = NSSwiftNameBad.`class`
 
 #if !IRGEN
 var qualifiedName = NSRuncingMode.mince
-var topLevelCaseName = RuncingMince // expected-error{{}}
+var topLevelCaseName = RuncingMince // expected-error{{cannot find 'RuncingMince' in scope}}
 #endif
 
 let _: EnumViaAttribute = .first

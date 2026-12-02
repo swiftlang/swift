@@ -21,6 +21,6 @@ public struct Header<TitleContent> {
 
   func testGet() -> @MainActor () -> Text
       where TitleContent == Text {
-    return titleContent // expected-warning * {{}}
+    return titleContent // expected-warning * {{converting function value of type '@MainActor () -> Text' to '() -> Text' loses global actor 'MainActor'; this is an error in the Swift 6 language mode}}
   }
 }

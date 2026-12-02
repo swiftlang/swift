@@ -106,13 +106,21 @@ public struct Reproducer: Sendable {
   }
 
   private func getTestCaseRequirements() -> String {
-    enum TestCaseRequirement: String, Hashable {
-      case macOS = "OS=macosx"
-      case targetSameAsHost = "target-same-as-host"
-      case noAsan = "no_asan"
-      case objcInterop = "objc_interop"
-      case swiftParser = "swift_swift_parser"
-      case autoDiff = "differentiable_programming"
+    struct TestCaseRequirement: RawRepresentable, Hashable {
+      var rawValue: String
+      init(rawValue: String) { self.rawValue = rawValue }
+      init(_ rawValue: String) { self.rawValue = rawValue }
+
+      static let macOS = Self("OS=macosx")
+      static let targetSameAsHost = Self("target-same-as-host")
+      static let noAsan = Self("no_asan")
+      static let objcInterop = Self("objc_interop")
+      static let swiftParser = Self("swift_swift_parser")
+      static let autoDiff = Self("differentiable_programming")
+
+      static func feature(_ name: String) -> Self {
+        Self("swift_feature_\(name)")
+      }
     }
     var requirements: Set<TestCaseRequirement> = []
     if options.useGuardMalloc {
@@ -129,6 +137,9 @@ public struct Reproducer: Sendable {
     }
     if isForAutoDiff {
       requirements.insert(.autoDiff)
+    }
+    for feature in features {
+      requirements.insert(.feature(feature))
     }
     var result = requirements.map(\.rawValue).sorted().map {
       "// REQUIRES: \($0)"
@@ -207,6 +218,15 @@ public struct Reproducer: Sendable {
 
   var isForAutoDiff: Bool {
     buffers.contains(where: \.code.hasAutoDiffImport)
+  }
+
+  var features: [String] {
+    var features: [String] = []
+    for case let (lhs, .value(rhs)) in zip(options.extraArgs, options.extraArgs.dropFirst())
+          where lhs.value == "-enable-experimental-feature" {
+      features.append(rhs)
+    }
+    return features
   }
 
   var splits: [Int] {

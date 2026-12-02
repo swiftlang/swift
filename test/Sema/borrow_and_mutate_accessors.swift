@@ -33,7 +33,7 @@ struct Struct {
       return _k
     }
     borrowing mutate { // expected-error{{a 'mutate' accessor cannot be declared borrowing}}
-      return &_k // expected-error{{}}
+      return &_k // expected-error{{'&' may only be used to pass an argument to inout parameter}}
     }
   }
 }
@@ -70,7 +70,7 @@ protocol P {
 }
 
 public protocol Q {
-  var id: NonTrivial { borrow mutate } // expected-note{{protocol requires property 'id' with type 'NonTrivial'}} // expected-note{{}} // expected-note{{}} // expected-note{{}}
+  var id: NonTrivial { borrow mutate } // expected-note{{protocol requires property 'id' with type 'NonTrivial'}} // expected-note{{protocol requires property 'id' with type 'NonTrivial'}} // expected-note{{protocol requires property 'id' with type 'NonTrivial'}} // expected-note{{protocol requires property 'id' with type 'NonTrivial'}}
 
 }
 

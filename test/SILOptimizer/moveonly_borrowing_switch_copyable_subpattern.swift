@@ -18,7 +18,7 @@ func nibble(_: borrowing String) {}
 
 func test(borrowing foo: borrowing Foo) {
     switch foo {
-    case .nonCopyablePayload(let x): // expected-warning{{}}
+    case .nonCopyablePayload(let x): // expected-warning{{immutable value 'x' was never used; consider replacing with '_' or removing it}}
         break
 
     // OK to form a normal `let` binding when the payload is copyable.

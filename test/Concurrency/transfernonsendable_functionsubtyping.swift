@@ -16,12 +16,12 @@
 class NonSendableKlass {}
 
 protocol ProtocolWithSendingReqs {
-  func sendingResult() -> sending NonSendableKlass // expected-note {{}}
-  func nonSendingParam(_ x: NonSendableKlass) // expected-note {{}}
+  func sendingResult() -> sending NonSendableKlass // expected-note {{protocol requires function 'sendingResult()' with type '() -> sending NonSendableKlass'}}
+  func nonSendingParam(_ x: NonSendableKlass) // expected-note {{protocol requires function 'nonSendingParam' with type '(NonSendableKlass) -> ()'}}
 }
 
 protocol ProtocolWithMixedReqs {
-  func nonSendingParamAndSendingResult(_ x: NonSendableKlass) -> sending NonSendableKlass // expected-note 4{{}}
+  func nonSendingParamAndSendingResult(_ x: NonSendableKlass) -> sending NonSendableKlass // expected-note 4{{protocol requires function 'nonSendingParamAndSendingResult' with type '(NonSendableKlass) -> sending NonSendableKlass'}}
 }
 
 /////////////////////////////////

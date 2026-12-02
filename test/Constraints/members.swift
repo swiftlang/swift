@@ -217,8 +217,8 @@ extension ExtendedWithMutatingMethods {
 class ClassExtendedWithMutatingMethods: ExtendedWithMutatingMethods {}
 class SubclassExtendedWithMutatingMethods: ClassExtendedWithMutatingMethods {}
 
-func testClassExtendedWithMutatingMethods(_ c: ClassExtendedWithMutatingMethods, // expected-note* {{}}
-                                     sub: SubclassExtendedWithMutatingMethods) { // expected-note* {{}}
+func testClassExtendedWithMutatingMethods(_ c: ClassExtendedWithMutatingMethods,
+                                     sub: SubclassExtendedWithMutatingMethods) {
   c.mutatingMethod() // expected-error{{cannot use mutating member on immutable value: 'c' is a 'let' constant}}
   c.mutableProperty = Foo(foo: 0) // expected-error{{cannot assign to property}}
   c.mutableProperty.foo = 0 // expected-error{{cannot assign to property}}

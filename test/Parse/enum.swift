@@ -246,7 +246,7 @@ enum RawTypeWithPayload : Int { // expected-error {{'RawTypeWithPayload' declare
 }
 
 enum RawTypeMismatch : Int { // expected-error {{'RawTypeMismatch' declares raw type 'Int', but does not conform to RawRepresentable and conformance could not be synthesized}} expected-note {{add stubs for conformance}}
-  case Barbur = "foo" // expected-error {{}}
+  case Barbur = "foo" // expected-error {{cannot convert value of type 'String' to raw type 'Int'}}
 }
 
 enum DuplicateMembers1 {

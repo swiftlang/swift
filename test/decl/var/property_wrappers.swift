@@ -1586,7 +1586,7 @@ struct AllCompositionsStruct {
   @MutatingGetMutatingSetWrapper @MutatingGetMutatingSetWrapper
   var mgms_mgms: Int
 
-  func readonlyContext(x: Int) { // expected-note *{{}}
+  func readonlyContext(x: Int) { // expected-note *{{mark method 'mutating' to make 'self' mutable}}
     _ = ngxs_ngxs 
     // _ = ngxs_mgxs
     _ = ngxs_ngns
@@ -1594,11 +1594,11 @@ struct AllCompositionsStruct {
     _ = ngxs_ngms
     // _ = ngxs_mgms
 
-    _ = mgxs_ngxs // expected-error{{}}
+    _ = mgxs_ngxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // _ = mgxs_mgxs
-    _ = mgxs_ngns // expected-error{{}}
+    _ = mgxs_ngns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // _ = mgxs_mgns
-    _ = mgxs_ngms // expected-error{{}}
+    _ = mgxs_ngms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // _ = mgxs_mgms
 
     _ = ngns_ngxs
@@ -1608,72 +1608,72 @@ struct AllCompositionsStruct {
     _ = ngns_ngms
     _ = ngns_mgms
 
-    _ = mgns_ngxs // expected-error{{}}
-    _ = mgns_mgxs // expected-error{{}}
-    _ = mgns_ngns // expected-error{{}}
-    _ = mgns_mgns // expected-error{{}}
-    _ = mgns_ngms // expected-error{{}}
-    _ = mgns_mgms // expected-error{{}}
+    _ = mgns_ngxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgns_mgxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgns_ngns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgns_mgns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgns_ngms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgns_mgms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
 
     _ = ngms_ngxs
-    _ = ngms_mgxs // expected-error{{}}
+    _ = ngms_mgxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     _ = ngms_ngns
-    _ = ngms_mgns // expected-error{{}}
+    _ = ngms_mgns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     _ = ngms_ngms
-    _ = ngms_mgms // expected-error{{}}
+    _ = ngms_mgms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
 
-    _ = mgms_ngxs // expected-error{{}}
-    _ = mgms_mgxs // expected-error{{}}
-    _ = mgms_ngns // expected-error{{}}
-    _ = mgms_mgns // expected-error{{}}
-    _ = mgms_ngms // expected-error{{}}
-    _ = mgms_mgms // expected-error{{}}
+    _ = mgms_ngxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgms_mgxs // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgms_ngns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgms_mgns // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgms_ngms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    _ = mgms_mgms // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
 
     ////
 
-    ngxs_ngxs = x // expected-error{{}}
+    ngxs_ngxs = x // expected-error{{cannot assign to property: 'ngxs_ngxs' is a get-only property}}
     // ngxs_mgxs = x
     ngxs_ngns = x
     // ngxs_mgns = x
-    ngxs_ngms = x // expected-error{{}}
+    ngxs_ngms = x // expected-error{{cannot assign to property: 'ngxs_ngms' is a get-only property}}
     // ngxs_mgms = x
 
-    mgxs_ngxs = x // expected-error{{}}
+    mgxs_ngxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // mgxs_mgxs = x
-    mgxs_ngns = x // expected-error{{}}
+    mgxs_ngns = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // mgxs_mgns = x
-    mgxs_ngms = x // expected-error{{}}
+    mgxs_ngms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     // mgxs_mgms = x
 
-    ngns_ngxs = x // expected-error{{}}
-    ngns_mgxs = x // expected-error{{}}
+    ngns_ngxs = x // expected-error{{cannot assign to property: 'ngns_ngxs' is a get-only property}}
+    ngns_mgxs = x // expected-error{{cannot assign to property: 'ngns_mgxs' is a get-only property}}
     ngns_ngns = x
     ngns_mgns = x
     ngns_ngms = x
     ngns_mgms = x
 
-    mgns_ngxs = x // expected-error{{}}
-    mgns_mgxs = x // expected-error{{}}
-    mgns_ngns = x // expected-error{{}}
-    mgns_mgns = x // expected-error{{}}
-    mgns_ngms = x // expected-error{{}}
-    mgns_mgms = x // expected-error{{}}
+    mgns_ngxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgns_mgxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgns_ngns = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgns_mgns = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgns_ngms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgns_mgms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
 
-    ngms_ngxs = x // expected-error{{}}
-    ngms_mgxs = x // expected-error{{}}
+    ngms_ngxs = x // expected-error{{cannot assign to property: 'ngms_ngxs' is a get-only property}}
+    ngms_mgxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
     ngms_ngns = x
     // FIXME: This ought to be allowed because it's a pure set, so the mutating
     // get should not come into play.
     ngms_mgns = x // expected-error{{cannot use mutating getter}}
-    ngms_ngms = x // expected-error{{}}
-    ngms_mgms = x // expected-error{{}}
+    ngms_ngms = x // expected-error{{cannot assign to property: 'self' is immutable}}
+    ngms_mgms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
 
-    mgms_ngxs = x // expected-error{{}}
-    mgms_mgxs = x // expected-error{{}}
-    mgms_ngns = x // expected-error{{}}
-    mgms_mgns = x // expected-error{{}}
-    mgms_ngms = x // expected-error{{}}
-    mgms_mgms = x // expected-error{{}}
+    mgms_ngxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgms_mgxs = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgms_ngns = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgms_mgns = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgms_ngms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
+    mgms_mgms = x // expected-error{{cannot use mutating getter on immutable value: 'self' is immutable}}
   }
 
   mutating func mutatingContext(x: Int) {
@@ -1721,43 +1721,43 @@ struct AllCompositionsStruct {
 
     ////
 
-    ngxs_ngxs = x // expected-error{{}}
+    ngxs_ngxs = x // expected-error{{cannot assign to property: 'ngxs_ngxs' is a get-only property}}
     // ngxs_mgxs = x
     ngxs_ngns = x
     // ngxs_mgns = x
-    ngxs_ngms = x // expected-error{{}}
+    ngxs_ngms = x // expected-error{{cannot assign to property: 'ngxs_ngms' is a get-only property}}
     // ngxs_mgms = x
 
-    mgxs_ngxs = x // expected-error{{}}
+    mgxs_ngxs = x // expected-error{{cannot assign to property: 'mgxs_ngxs' is a get-only property}}
     // mgxs_mgxs = x
     mgxs_ngns = x
     // mgxs_mgns = x
-    mgxs_ngms = x // expected-error{{}}
+    mgxs_ngms = x // expected-error{{cannot assign to property: 'mgxs_ngms' is a get-only property}}
     // mgxs_mgms = x
 
-    ngns_ngxs = x // expected-error{{}}
-    ngns_mgxs = x // expected-error{{}}
+    ngns_ngxs = x // expected-error{{cannot assign to property: 'ngns_ngxs' is a get-only property}}
+    ngns_mgxs = x // expected-error{{cannot assign to property: 'ngns_mgxs' is a get-only property}}
     ngns_ngns = x
     ngns_mgns = x
     ngns_ngms = x
     ngns_mgms = x
 
-    mgns_ngxs = x // expected-error{{}}
-    mgns_mgxs = x // expected-error{{}}
+    mgns_ngxs = x // expected-error{{cannot assign to property: 'mgns_ngxs' is a get-only property}}
+    mgns_mgxs = x // expected-error{{cannot assign to property: 'mgns_mgxs' is a get-only property}}
     mgns_ngns = x
     mgns_mgns = x
     mgns_ngms = x
     mgns_mgms = x
 
-    ngms_ngxs = x // expected-error{{}}
-    ngms_mgxs = x // expected-error{{}}
+    ngms_ngxs = x // expected-error{{cannot assign to property: 'ngms_ngxs' is a get-only property}}
+    ngms_mgxs = x // expected-error{{cannot assign to property: 'ngms_mgxs' is a get-only property}}
     ngms_ngns = x
     ngms_mgns = x
     ngms_ngms = x
     ngms_mgms = x
 
-    mgms_ngxs = x // expected-error{{}}
-    mgms_mgxs = x // expected-error{{}}
+    mgms_ngxs = x // expected-error{{cannot assign to property: 'mgms_ngxs' is a get-only property}}
+    mgms_mgxs = x // expected-error{{cannot assign to property: 'mgms_mgxs' is a get-only property}}
     mgms_ngns = x
     mgms_mgns = x
     mgms_ngms = x

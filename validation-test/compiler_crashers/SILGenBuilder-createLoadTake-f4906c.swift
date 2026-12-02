@@ -1,5 +1,5 @@
-// {"extraArgs":["-module-name","main","-enable-experimental-feature","BuiltinModule","-parse-as-library"],"kind":"emit-silgen","signature":"swift::Lowering::SILGenBuilder::createLoadTake(swift::SILLocation, swift::Lowering::ManagedValue, swift::Lowering::TypeLowering const&)","signatureNext":"emitBuiltinEmplace"}
-// RUN: not --crash %target-swift-frontend -emit-silgen -module-name main -enable-experimental-feature BuiltinModule -parse-as-library %s
+// {"extraArgs":["-enable-experimental-feature","BuiltinModule"],"kind":"emit-silgen","signature":"swift::Lowering::SILGenBuilder::createLoadTake(swift::SILLocation, swift::Lowering::ManagedValue, swift::Lowering::TypeLowering const&)","signatureNext":"emitBuiltinEmplace"}
+// RUN: not --crash %target-swift-frontend -emit-silgen -enable-experimental-feature BuiltinModule %s
 // REQUIRES: OS=macosx
 // REQUIRES: swift_feature_BuiltinModule
 import Builtin

@@ -196,6 +196,13 @@ extension ProcessReproducers {
         .cleanupTrivia(includingWhitespace: false)
     }
 
+    // creduce can remove the code that needed some of the arguments.
+    if let reduced = try await reduceArgs(
+      of: crasher, matchingSignatures: signatures
+    ) {
+      crasher = reduced.input
+    }
+
     // Now that we've reduced, double check the crasher is still deterministic.
     var determResult: Crasher?
     if crasher.options.isDeterministic {
@@ -259,63 +266,62 @@ extension ProcessReproducers {
     return reproducers
   }
 
-  private func reduceExtraArgs(_ crasher: Crasher) async throws -> Crasher {
-    guard !crasher.input.options.extraArgs.isEmpty else { return crasher }
+  /// Removes the solver limits and the extra arguments that `input` doesn't
+  /// need to crash with one of `signatures` (any crash if `nil`).
+  ///
+  /// - Returns: The crash with the reduced arguments, or `nil` if no argument
+  ///   could be removed.
+  func reduceArgs(
+    of input: PotentialCrasher, matchingSignatures signatures: KnownSignatures?
+  ) async throws -> Crasher? {
+    var reduced: Crasher?
+    var current: PotentialCrasher { reduced?.input ?? input }
 
-    // First try without any extra args.
-    if let newCrasher = try await checkCrash(of: crasher.input.withExtraArgs([])) {
-      return newCrasher
+    // Check to see if we can drop the solver limits.
+    if current.options.withSolverLimits, let crasher = try await checkCrash(
+      of: current.withSolverLimits(false), matchingSignatures: signatures
+    ) {
+      reduced = crasher
     }
 
-    func removeExtraArgsStep(_ crasher: Crasher, n: Int) async throws -> Crasher {
-      var crasher = crasher
+    // First try without any extra args.
+    guard !current.options.extraArgs.isEmpty else { return reduced }
+    if let crasher = try await checkCrash(
+      of: current.withExtraArgs([]), matchingSignatures: signatures
+    ) {
+      return crasher
+    }
+
+    // Then try removing pairs of arguments, then singular args.
+    for n in [2, 1] {
       outer: while
-        case let extraArgs = crasher.input.options.extraArgs,
+        case let extraArgs = current.options.extraArgs,
         !extraArgs.isEmpty
       {
         for i in extraArgs.indices.dropLast(n - 1) {
           var newExtraArgs = extraArgs
-          newExtraArgs.replaceSubrange(i ..< i + n, with: [])
-          if let newCrasher = try await checkCrash(
-            of: crasher.input.withExtraArgs(newExtraArgs)
+          newExtraArgs.removeSubrange(i ..< i + n)
+          if let crasher = try await checkCrash(
+            of: current.withExtraArgs(newExtraArgs),
+            matchingSignatures: signatures
           ) {
-            crasher = newCrasher
+            reduced = crasher
             continue outer
           }
         }
         break
       }
-      return crasher
     }
-
-    // First try removing pairs of arguments, then singular args.
-    var crasher = crasher
-    crasher = try await removeExtraArgsStep(crasher, n: 2)
-    crasher = try await removeExtraArgsStep(crasher, n: 1)
-    return crasher
-  }
-
-  private func reduceCrasherArgs(_ crasher: Crasher) async throws -> Crasher {
-    var crasher = crasher
-
-    // Check to see if we can drop the solver limits.
-    if crasher.input.options.withSolverLimits {
-      if let newCrasher = try await checkCrash(
-        of: crasher.input.withSolverLimits(false)
-      ) {
-        crasher = newCrasher
-      }
-    }
-
-    // Check to see if can reduce the extra args.
-    return try await reduceExtraArgs(crasher)
+    return reduced
   }
 
   func reduce(_ crasher: Crasher) async throws -> [Reproducer] {
     var reproducers: [Reproducer] = []
 
     // Check to see if we reduce the args.
-    let crasher = try await reduceCrasherArgs(crasher)
+    let crasher = try await reduceArgs(
+      of: crasher.input, matchingSignatures: nil
+    ) ?? crasher
 
     let determCrasher = try await makeDeterministicIfNeeded(crasher)
     if determCrasher.input.options != crasher.input.options,

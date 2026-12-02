@@ -7,7 +7,7 @@
 // emit errors in the type checker before we run sns. This ensures that we know that
 // these cases can't happen when SNS is enabled.
 
-class NonSendableKlass { // expected-note 2{{}}
+class NonSendableKlass { // expected-note 2{{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
   var field: NonSendableKlass? = nil
   var boolean: Bool = false
 
@@ -39,11 +39,11 @@ actor MyActor {
   @MainActor func useKlassMainActor(_ x: NonSendableKlass) {}
 }
 
-struct SingleFieldKlassBox { // expected-complete-note 2{{consider making struct 'SingleFieldKlassBox' conform to the 'Sendable' protocol}}
+struct SingleFieldKlassBox {
   var k = NonSendableKlass()
 }
 
-struct TwoFieldKlassBox { // expected-note 2{{}}
+struct TwoFieldKlassBox { // expected-note 2{{consider making struct 'TwoFieldKlassBox' conform to the 'Sendable' protocol}}
   var k1 = NonSendableKlass()
   var k2 = NonSendableKlass()
 }
@@ -79,8 +79,6 @@ extension MyActor {
       print(x.0.klass) // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
     }
     await transferToMain(closure)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-    // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
   }
 }
 
@@ -88,24 +86,18 @@ func testSimpleLetClosureCaptureActorField() async {
   let a = MyActor()
   let closure = { print(a.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 func testSimpleLetClosureCaptureActorFieldThroughTuple() async {
   let a = (MyActor(), 0)
   let closure = { print(a.0.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 func testSimpleLetClosureCaptureActorFieldThroughOptional() async {
   let a: MyActor? = MyActor()
   let closure = { print(a!.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 func testSimpleVarClosureCaptureActorField() async {
@@ -113,8 +105,6 @@ func testSimpleVarClosureCaptureActorField() async {
   var closure = {}
   closure = { print(a.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 func testSimpleVarClosureCaptureActorFieldThroughTuple() async {
@@ -122,8 +112,6 @@ func testSimpleVarClosureCaptureActorFieldThroughTuple() async {
   var closure = {}
   closure = { print(a.0.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 func testSimpleVarClosureCaptureActorFieldThroughOptional() async {
@@ -131,8 +119,6 @@ func testSimpleVarClosureCaptureActorFieldThroughOptional() async {
   var closure = {}
   closure = { print(a!.klass) } // expected-error {{actor-isolated property 'klass' can not be referenced from a nonisolated context}}
   await transferToMain(closure)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type '() -> ()' into main actor-isolated context may introduce data races}}
-  // expected-complete-note @-2 {{a function type must be marked '@Sendable' to conform to 'Sendable'}}
 }
 
 actor ActorWithSetter {
@@ -150,7 +136,6 @@ actor ActorWithSetter {
     // expected-warning @-2 {{non-Sendable type '(NonSendableKlass, TwoFieldKlassBox)' of property 'twoFieldBoxInTuple' cannot exit actor-isolated context}}
 
     await transferToMain(x) // xpected-tns-warning {{call site passes `self` or a non-Sendable argument of this function to another thread, potentially yielding a race with the caller}}
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   }
 }
 
@@ -169,6 +154,5 @@ final actor FinalActorWithSetter {
     // expected-warning @-2 {{non-Sendable type '(NonSendableKlass, TwoFieldKlassBox)' of property 'twoFieldBoxInTuple' cannot exit actor-isolated context}}
 
     await transferToMain(x) // xpected-tns-warning {{call site passes `self` or a non-Sendable argument of this function to another thread, potentially yielding a race with the caller}}
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   }
 }

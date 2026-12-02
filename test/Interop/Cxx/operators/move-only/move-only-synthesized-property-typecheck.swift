@@ -61,14 +61,14 @@ func testNonCopyableHolderMutDerefPointee() {
 
 func testNonCopyableHolderMutDerefPointeeLet() {
 #if NO_CONSUME
-    let holder = NonCopyableHolderMutDeref(11) // expected-note {{}}
+    let holder = NonCopyableHolderMutDeref(11) // expected-note {{change 'let' to 'var' to make it mutable}}
     _ = borrowNC(holder.pointee) // expected-error {{cannot use mutating getter on immutable value: 'holder' is a 'let' constant}}
 #endif
 }
 
 func testNonCopyableHolderValueConstDerefPointeeLet() {
     let holder = NonCopyableHolderValueConstDeref(11)
-    let val = holder.pointee // expected-note {{}}
+    let val = holder.pointee // expected-note {{change 'let' to 'var' to make it mutable}}
     _ = borrowNC(val) // ok
 #if NO_CONSUME
     val.mutMethod(3) // expected-error {{cannot use mutating member on immutable value: 'val' is a 'let' constant}}
@@ -77,7 +77,7 @@ func testNonCopyableHolderValueConstDerefPointeeLet() {
 
 func testNonCopyableHolderValueMutDerefPointeeLet() {
     var holder = NonCopyableHolderValueMutDeref(11)
-    let val = holder.pointee // expected-note {{}}
+    let val = holder.pointee // expected-note {{change 'let' to 'var' to make it mutable}}
     _ = borrowNC(val) // ok
 #if NO_CONSUME
     val.mutMethod(3) // expected-error {{cannot use mutating member on immutable value: 'val' is a 'let' constant}}
