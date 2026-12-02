@@ -19,6 +19,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -4106,4 +4107,10 @@ bool swift::hasAttribute(const LangOptions &langOpts,
     return true;
 
   return false;
+}
+
+bool CArrayProjectionAttr::isVisible(const ASTContext &ctx) const {
+  auto *clangLoader = ctx.getClangModuleLoader();
+  return !clangLoader ||
+         clangLoader->getVisibleCArrayProjection() == getProjection();
 }
