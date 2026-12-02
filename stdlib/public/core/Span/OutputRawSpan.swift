@@ -588,3 +588,60 @@ extension OutputRawSpan: Iterable {
   }
 }
 #endif
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension OutputRawSpan: Equatable {}
+
+@available(SwiftStdlib 6.5, *)
+extension OutputRawSpan: Hashable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension OutputRawSpan {
+  /// Returns a Boolean value indicating whether two output raw spans contain
+  /// the same initialized bytes in the same order.
+  ///
+  /// `==` compares only the initialized bytes. Two output raw spans with the
+  /// same initialized bytes are equal even if their capacities differ. For
+  /// example, given a hypothetical `Packet` type whose `payload` property is
+  /// an output raw span over its uninitialized storage:
+  ///
+  ///     var small = Packet(capacity: 2)
+  ///     var large = Packet(capacity: 8)
+  ///     var payload1 = small.payload
+  ///     var payload2 = large.payload
+  ///     payload1 == OutputRawSpan() // true
+  ///     payload1.append(0xFF)
+  ///     payload2.append(0xFF)
+  ///     payload1 == payload2 // true
+  ///
+  /// Comparing bytes is not the same as comparing the values those bytes
+  /// represent. For example, the bytes of `0.0` and `-0.0` differ, though
+  /// the two values compare as equal. And if the bytes belong to values of a
+  /// type whose memory representation includes padding, any internal or
+  /// trailing padding takes part in the comparison.
+  ///
+  /// - Parameters:
+  ///   - lhs: An output raw span to compare.
+  ///   - rhs: Another output raw span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of initialized bytes in
+  ///   the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.bytes == rhs.bytes
+  }
+
+  /// Hashes the bytes of this output raw span by feeding them into the
+  /// given hasher.
+  ///
+  /// Only the initialized bytes and their count are hashed; capacity is not.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the bytes
+  ///   of this output raw span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.bytes.hash(into: &hasher)
+  }
+}
+#endif
