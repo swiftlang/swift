@@ -1,6 +1,3 @@
-// The `swift_createExecutors()` call that installs `DefaultExecutorFactory` is
-// only emitted with availability checking disabled, because the
-// `CustomGlobalExecutors` feature availability is still `FUTURE`.
 // RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking) | %FileCheck %s
 
 // REQUIRES: executable_test
@@ -11,6 +8,7 @@
 // The toolchain has the experimental io_uring backend of the platform executors
 // (`--enable-experimental-platform-executors-io-uring`).
 // REQUIRES: async_io_uring
+
 // The kernel lets this machine create an io_uring. Containers often don't.
 // REQUIRES: io_uring
 
@@ -57,12 +55,15 @@ func readFile(_ path: String) -> String {
       name: "pe-uring", poolSize: 2, ioBackend: .ioUring
     ) { executor in
       try await withTaskExecutorPreference(executor) {
-        let file = try await File.Writable.open(
-          path: path,
-          options: .newFile(replaceExisting: true)
+        let configuration = FileOpenConfiguration(
+          accessMode: .write,
+          existingFile: .truncate,
+          newFile: .init(),
+          followSymbolicLinks: true
         )
-        try await file.write(from: Array("hello io_uring".utf8).span.bytes, at: 0)
-        try await file.close()
+        let file = try await executor.open(path: path, configuration: configuration)
+        _ = try await executor.write(file: file, from: Array("hello io_uring".utf8).span.bytes, at: 0)
+        try await executor.close(file: file)
       }
     }
 

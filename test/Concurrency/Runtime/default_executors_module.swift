@@ -1,6 +1,3 @@
-// The `swift_createExecutors()` call that installs the executor factory is only
-// emitted with availability checking disabled, because the
-// `CustomGlobalExecutors` feature availability is still `FUTURE`.
 // RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking -Xfrontend -enable-implicit-default-executors-module-import) | %FileCheck %s --check-prefix=PLATFORM
 // RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking -Xfrontend -enable-implicit-default-executors-module-import -D IMPORT_PLATFORM_EXECUTORS) | %FileCheck %s --check-prefixes=PLATFORM,BOTH
 // RUN: %target-run-simple-swift(-parse-as-library -Xfrontend -disable-availability-checking) | %FileCheck %s --check-prefix=CONCURRENCY

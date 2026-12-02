@@ -21,6 +21,9 @@ set(_platform_executors_source_dir "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sourc
 file(GLOB_RECURSE _ASYNC_IO_SOURCES CONFIGURE_DEPENDS
   "${_platform_executors_source_dir}/AsyncIO/*.swift"
   "${_platform_executors_source_dir}/CPlatformExecutors/*.c")
+# The high level I/O types (`IO/HighLevel`: `File`, `TCPConnection`, ...) are not
+# built for now.
+list(FILTER _ASYNC_IO_SOURCES EXCLUDE REGEX "/Sources/AsyncIO/IO/HighLevel/")
 set(ASYNC_IO_SOURCES)
 foreach(source ${_ASYNC_IO_SOURCES})
   file(TO_CMAKE_PATH "${source}" source)

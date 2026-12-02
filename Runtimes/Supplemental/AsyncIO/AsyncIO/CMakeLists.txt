@@ -31,14 +31,6 @@ target_include_directories(swift_AsyncIOCShims PRIVATE
 
 add_library(swiftAsyncIO
   Exports.swift
-  IO/HighLevel/File.swift
-  IO/HighLevel/FilePermissions.swift
-  IO/HighLevel/TCPConnection.swift
-  IO/HighLevel/TCPListener.swift
-  IO/HighLevel/UDPConnection.swift
-  IO/HighLevel/UDPCore.swift
-  IO/HighLevel/UDPSocket.swift
-  IO/HighLevel/withOperationScheduler.swift
   Internal/AsyncTemporaryAllocation.swift
   Internal/AsyncUnsafePointer.swift
   Internal/TemporaryAllocation.swift
