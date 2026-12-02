@@ -5246,6 +5246,38 @@ bool CArrayProjectionVerifier::isNoMoreAvailable(ValueDecl *decl,
       AvailabilityContext::forDeclSignature(bound).getPlatformRange());
 }
 
+/// Removes the lifetime dependencies from every function type in \p type,
+/// appending them to \p deps.
+static Type
+stripLifetimeDependencies(Type type,
+                          SmallVectorImpl<LifetimeDependenceInfo> &deps) {
+  return type.transformRec([&](TypeBase *ty) -> std::optional<Type> {
+    auto *fnTy = dyn_cast<AnyFunctionType>(ty);
+    if (!fnTy)
+      return std::nullopt;
+
+    auto fnDeps = fnTy->getLifetimeDependencies();
+    deps.append(fnDeps.begin(), fnDeps.end());
+
+    SmallVector<AnyFunctionType::Param, 4> params;
+    for (auto param : fnTy->getParams())
+      params.push_back(param.withType(
+          stripLifetimeDependencies(param.getPlainType(), deps)));
+    auto result = stripLifetimeDependencies(fnTy->getResult(), deps);
+
+    std::optional<ASTExtInfo> extInfo;
+    if (fnTy->hasExtInfo())
+      extInfo = fnTy->getExtInfo().withLifetimeDependencies(
+          ArrayRef<LifetimeDependenceInfo>());
+
+    if (auto *genericFnTy = dyn_cast<GenericFunctionType>(fnTy))
+      return Type(GenericFunctionType::get(genericFnTy->getGenericSignature(),
+                                           params, fnTy->getYields(), result,
+                                           extInfo));
+    return Type(FunctionType::get(params, fnTy->getYields(), result, extInfo));
+  });
+}
+
 void CArrayProjectionVerifier::verifyCounterpartConsistency(
     ValueDecl *modern, ValueDecl *counterpart) {
   auto fail = [&](StringRef message) {
@@ -5354,10 +5386,21 @@ void CArrayProjectionVerifier::verifyCounterpartConsistency(
     if (!expected.getType())
       fail("a modern C array projection with a counterpart has no "
            "representation in the counterpart's projection");
-    if (expected.getType()->getCanonicalType() !=
-            counterpart->getInterfaceType()->getCanonicalType())
+
+    // computeLegacyCArrayType drops lifetime dependencies on Escapable targets,
+    // so compare types without dependencies, then compare the projections'
+    // dependencies directly.
+    SmallVector<LifetimeDependenceInfo, 2> modernDeps, counterpartDeps, unused;
+    stripLifetimeDependencies(modern->getInterfaceType(), modernDeps);
+    auto expectedTy = stripLifetimeDependencies(expected.getType(), unused);
+    auto counterpartTy = stripLifetimeDependencies(
+        counterpart->getInterfaceType(), counterpartDeps);
+    if (expectedTy->getCanonicalType() != counterpartTy->getCanonicalType())
       fail("C array projection counterparts have types that don't "
            "correspond");
+    if (modernDeps != counterpartDeps)
+      fail("C array projection counterparts have different lifetime "
+           "dependencies");
   }
 }
 #endif
