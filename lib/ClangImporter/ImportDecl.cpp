@@ -1409,43 +1409,59 @@ namespace {
     // found. Sugar is not preserved on the bound result.
     type = type->getDesugaredType();
 
-    llvm::DenseMap<GenericTypeParamType *, Type> bindings;
-    bool failed = false;
+    // Seed from the first parameter. Every parameter should resolve to the
+    // same nominal context: single inheritance admits no other source of
+    // foreign parameters in an Objective-C method signature.
+    GenericTypeParamType *seed = nullptr;
     type.findIf([&](Type t) -> bool {
-      auto *param = t->getAs<GenericTypeParamType>();
-      if (!param || bindings.count(param))
-        return false;
-      auto *paramDecl = param->getDecl();
-      auto *nominal =
-          paramDecl ? dyn_cast<NominalTypeDecl>(paramDecl->getDeclContext())
-                    : nullptr;
-      auto *env = nominal && nominal->hasClangNode()
-                      ? nominal->getGenericEnvironment()
-                      : nullptr;
-      auto *archetype =
-          env ? dyn_cast<ArchetypeType>(
-                      env->mapTypeIntoEnvironment(param).getPointer())
-              : nullptr;
-      if (!archetype) {
-        failed = true;
-        return false;
-      }
-      bindings[param] = archetype->getExistentialType();
-      return false;
+      seed = t->getAs<GenericTypeParamType>();
+      return seed != nullptr;
     });
-    if (failed)
+    if (!seed)
       return type;
 
-    auto bound = type.subst(
-        [&](SubstitutableType *t) -> Type {
-          if (auto *param = dyn_cast<GenericTypeParamType>(t)) {
-            auto it = bindings.find(param);
-            if (it != bindings.end())
-              return it->second;
-          }
-          return Type(t);
-        },
-        LookUpConformanceInModule());
+    auto *paramDecl = seed->getDecl();
+    auto *nominal =
+        paramDecl ? dyn_cast<NominalTypeDecl>(paramDecl->getDeclContext())
+                  : nullptr;
+    auto *env = nominal && nominal->hasClangNode()
+                    ? nominal->getGenericEnvironment()
+                    : nullptr;
+    auto sig = env ? nominal->getGenericSignature() : nullptr;
+    if (!sig)
+      return type;
+
+    // Bind every signature parameter in order to its existential type.
+    SmallVector<Type, 2> replacements;
+    llvm::DenseMap<GenericTypeParamType *, unsigned> indices;
+    for (auto *gp : sig.getGenericParams()) {
+      indices[gp] = replacements.size();
+      auto *archetype = dyn_cast<ArchetypeType>(
+          env->mapTypeIntoEnvironment(gp).getPointer());
+      if (!archetype)
+        return type;
+      replacements.push_back(archetype->getExistentialType());
+    }
+
+    // Conformances only matter when the base parameters are constrained;
+    // unconstrained signatures take an empty array.
+    SmallVector<ProtocolConformanceRef, 2> conformances;
+    for (auto &req : sig.getRequirements()) {
+      if (req.getKind() != RequirementKind::Conformance)
+        continue;
+      auto *gp = req.getFirstType()->getAs<GenericTypeParamType>();
+      auto it = gp ? indices.find(gp) : indices.end();
+      if (it == indices.end())
+        return type;
+      auto conformance = lookupExistentialConformance(replacements[it->second],
+                                                      req.getProtocolDecl());
+      if (conformance.isInvalid())
+        return type;
+      conformances.push_back(conformance);
+    }
+
+    auto bound =
+        type.subst(SubstitutionMap::get(sig, replacements, conformances));
     if (!bound || bound->hasTypeParameter())
       return type;
     return bound;
