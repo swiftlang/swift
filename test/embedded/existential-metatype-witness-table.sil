@@ -1,0 +1,95 @@
+// RUN: %target-sil-opt -enable-experimental-feature Embedded -module-name test %s -mandatory-performance-optimizations | %FileCheck %s
+
+// REQUIRES: swift_feature_Embedded
+
+// rdar://191626679
+// An `init_existential_metatype` with a specialized conformance of a generic
+// type must trigger specialization of the witness table. Otherwise IRGen falls
+// back to the generic witness table, whose (non-emitted) generic witnesses are
+// replaced by `swift_deletedMethodError`.
+
+sil_stage canonical
+
+import Builtin
+
+public protocol P {
+  static func f()
+}
+
+public struct Gen<L> : P {
+  public static func f()
+}
+
+public struct Unused<L> : P {
+  public static func f()
+}
+
+sil @Gen_f : $@convention(method) <L> (@thick Gen<L>.Type) -> () {
+bb0(%0 : $@thick Gen<L>.Type):
+  %1 = tuple ()
+  return %1
+}
+
+sil shared [transparent] [thunk] @Gen_f_witness : $@convention(witness_method: P) <L> (@thick Gen<L>.Type) -> () {
+bb0(%0 : $@thick Gen<L>.Type):
+  %1 = function_ref @Gen_f : $@convention(method) <L> (@thick Gen<L>.Type) -> ()
+  %2 = apply %1<L>(%0) : $@convention(method) <L> (@thick Gen<L>.Type) -> ()
+  %3 = tuple ()
+  return %3
+}
+
+sil @Unused_f : $@convention(method) <L> (@thick Unused<L>.Type) -> () {
+bb0(%0 : $@thick Unused<L>.Type):
+  %1 = tuple ()
+  return %1
+}
+
+sil shared [transparent] [thunk] @Unused_f_witness : $@convention(witness_method: P) <L> (@thick Unused<L>.Type) -> () {
+bb0(%0 : $@thick Unused<L>.Type):
+  %1 = function_ref @Unused_f : $@convention(method) <L> (@thick Unused<L>.Type) -> ()
+  %2 = apply %1<L>(%0) : $@convention(method) <L> (@thick Unused<L>.Type) -> ()
+  %3 = tuple ()
+  return %3
+}
+
+// The witness of the specialized witness table is specialized as well.
+// CHECK-LABEL: sil shared [transparent] [thunk] @$e13Gen_f_witnessBi64__Tg5 : $@convention(witness_method: P) (@thick Gen<Builtin.Int64>.Type) -> () {
+// CHECK:       } // end sil function '$e13Gen_f_witnessBi64__Tg5'
+
+// CHECK-LABEL: sil @test_existential_metatype :
+// CHECK:         [[M:%.*]] = metatype $@thick Gen<Builtin.Int64>.Type
+// CHECK:         [[E:%.*]] = init_existential_metatype [[M]]
+// CHECK:         return [[E]]
+// CHECK:       } // end sil function 'test_existential_metatype'
+sil @test_existential_metatype : $@convention(thin) () -> @thick any P.Type {
+bb0:
+  %0 = metatype $@thick Gen<Builtin.Int64>.Type
+  %1 = init_existential_metatype %0, $@thick any P.Type
+  return %1
+}
+
+// An unused `init_existential_metatype` is removed, and its witness table is not specialized.
+// CHECK-LABEL: sil @test_unused_existential_metatype :
+// CHECK-NOT:     init_existential_metatype
+// CHECK:       } // end sil function 'test_unused_existential_metatype'
+sil @test_unused_existential_metatype : $@convention(thin) () -> () {
+bb0:
+  %0 = metatype $@thick Unused<Builtin.Int64>.Type
+  %1 = init_existential_metatype %0, $@thick any P.Type
+  %2 = tuple ()
+  return %2
+}
+
+// CHECK-NOT:   sil_witness_table {{.*}}Unused<Builtin.Int64>
+// CHECK-LABEL: sil_witness_table shared [specialized] Gen<Builtin.Int64>: specialize <Builtin.Int64> (<L> Gen<L>: P module test) {
+// CHECK-NEXT:    method #P.f: {{.*}} : @$e13Gen_f_witnessBi64__Tg5
+// CHECK-NEXT:  }
+// CHECK-NOT:   sil_witness_table {{.*}}Unused<Builtin.Int64>
+
+sil_witness_table shared <L> Gen<L>: P module test {
+  method #P.f: <Self where Self : P> (Self.Type) -> () -> () : @Gen_f_witness
+}
+
+sil_witness_table shared <L> Unused<L>: P module test {
+  method #P.f: <Self where Self : P> (Self.Type) -> () -> () : @Unused_f_witness
+}

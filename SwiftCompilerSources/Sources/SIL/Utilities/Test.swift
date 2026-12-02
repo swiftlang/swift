@@ -261,3 +261,15 @@ let parseTestSpecificationTest = Test("test_specification_parsing") { function, 
     }
   }
 }
+
+/// Returns the value of the `-mutation-test` option (zero if not specified).
+///
+/// This is used by the mutation-tester utility in `utils/swift-dev-utils`, which instruments
+/// SwiftCompilerSources with conditional mutations like
+/// ```
+///   if (mutationTest() == 17 ? (!(x)) : (x)) {
+/// ```
+/// Don't use it for any other purpose.
+public func mutationTest() -> Int {
+  return getMutationTestValue()
+}
