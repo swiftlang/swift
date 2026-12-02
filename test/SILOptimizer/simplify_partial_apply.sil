@@ -556,3 +556,25 @@ bb0(%0 : @owned $NoncopyableKlass):
   %5 = tuple ()
   return %5 : $()
 }
+
+// Without ownership, combining the call of a closure moves its noncopyable
+// capture into the combined call, which requires deleting the closure, so the
+// same applies to a closure whose call doesn't consume it.
+//
+// CHECK-LABEL: sil @test_called_at_most_once_closure_with_debug_value_without_ownership
+// CHECK:         [[CLOSURE:%.*]] = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] {{%.*}}(%0)
+// CHECK:         debug_value [[CLOSURE]] : $@noescape @callable(once) @callee_guaranteed () -> (), let, name "f"
+// CHECK:         apply [[CLOSURE]]()
+// CHECK-NOT:     undef
+// CHECK:       } // end sil function 'test_called_at_most_once_closure_with_debug_value_without_ownership'
+sil @test_called_at_most_once_closure_with_debug_value_without_ownership : $@convention(thin) (@owned NoncopyableKlass) -> () {
+bb0(%0 : $NoncopyableKlass):
+  %1 = function_ref @consuming_capture_closure : $@convention(thin) (@owned NoncopyableKlass) -> ()
+  %2 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %1(%0) : $@convention(thin) (@owned NoncopyableKlass) -> ()
+  debug_value %2 : $@noescape @callable(once) @callee_guaranteed () -> (), let, name "f"
+  %4 = apply %2() : $@noescape @callable(once) @callee_guaranteed () -> ()
+  strong_release %2 : $@noescape @callable(once) @callee_guaranteed () -> ()
+  dealloc_stack %2 : $@noescape @callable(once) @callee_guaranteed () -> ()
+  %8 = tuple ()
+  return %8 : $()
+}
