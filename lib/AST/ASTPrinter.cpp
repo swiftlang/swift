@@ -1646,6 +1646,22 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
+  // A compiler without CoroutineAccessors can't spell a protocol requirement
+  // declared with `yielding borrow` instead of `get`.  The binary module's
+  // requirement has an old-ABI `read` accessor, so print `@_borrowed`, which
+  // makes such a compiler compute the same `read` requirement.
+  if (Options.SuppressCoroutineAccessors) {
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D)) {
+      if (isa<ProtocolDecl>(ASD->getDeclContext()) &&
+          ASD->getParsedAccessor(AccessorKind::YieldingBorrow) &&
+          !ASD->getParsedAccessor(AccessorKind::Get) &&
+          !attrs.hasAttribute<BorrowedAttr>()) {
+        Printer.printAttrName("@_borrowed");
+        Printer << " ";
+      }
+    }
+  }
+
   // If we are suppressing @implementation, also suppress @objc on extensions.
   if (auto ED = dyn_cast<ExtensionDecl>(D)) {
     if (ED->isObjCImplementation() &&
@@ -2941,8 +2957,26 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
       }
     }
 
+    // A requirement declared with `yielding borrow` instead of `get` (or
+    // `yielding mutate` instead of `set`) has a different witness table
+    // layout, so it must be printed as declared.  Older compilers get
+    // `get`/`set`; printAttributes() adds `@_borrowed` for a requirement
+    // declared with `yielding borrow`.  (Requirements can't
+    // use the legacy `_read`/`_modify` spelling, but abstractly printed
+    // concrete storage can.)
+    auto *yieldingBorrow = ASD->getParsedAccessor(AccessorKind::YieldingBorrow);
+    auto *yieldingMutate = ASD->getParsedAccessor(AccessorKind::YieldingMutate);
+    if (Options.SuppressCoroutineAccessors) {
+      yieldingBorrow = nullptr;
+      yieldingMutate = nullptr;
+    }
+
     if (ASD->getParsedAccessor(AccessorKind::Borrow)) {
       printWithSpace("borrow");
+    } else if (yieldingBorrow && !ASD->getParsedAccessor(AccessorKind::Get)) {
+      printWithSpace(yieldingBorrow->isSpelledWithLegacyCoroutineSyntax()
+                         ? getAccessorLabel(AccessorKind::Read)
+                         : StringRef("yielding borrow"));
     } else {
       printWithSpace("get");
     }
@@ -2960,6 +2994,10 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
 
       if (ASD->getParsedAccessor(AccessorKind::Mutate)) {
         printWithSpace("mutate");
+      } else if (yieldingMutate && !ASD->getParsedAccessor(AccessorKind::Set)) {
+        printWithSpace(yieldingMutate->isSpelledWithLegacyCoroutineSyntax()
+                           ? getAccessorLabel(AccessorKind::Modify)
+                           : StringRef("yielding mutate"));
       } else {
         printWithSpace("set");
       }
