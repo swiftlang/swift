@@ -191,7 +191,10 @@ void Parser::parseTopLevelItems(SmallVectorImpl<ASTNode> &items) {
     BraceItemListKind braceItemListKind;
     switch (SF.Kind) {
     case SourceFileKind::Main:
-      braceItemListKind = BraceItemListKind::TopLevelCode;
+      // A main file that declares an '@main' type is parsed like a library.
+      braceItemListKind = SF.isScriptMode()
+                              ? BraceItemListKind::TopLevelCode
+                              : BraceItemListKind::TopLevelLibrary;
       break;
 
     case SourceFileKind::Library:

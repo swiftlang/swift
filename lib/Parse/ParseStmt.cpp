@@ -459,7 +459,11 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
       }
       if (Status.isErrorOrHasCompletion())
         NeedParseErrorRecovery = true;
-      else if (!allowTopLevelCode()) {
+      else if (!allowTopLevelCode() &&
+               // For parity with ASTGen, don't diagnose inactive clauses in a main
+               // file whose top-levelcode was disabled by an '@main' type.
+               !(InInactiveClauseEnvironment &&
+                 SF.Kind == SourceFileKind::Main)) {
         diagnose(StartLoc, isa<Stmt *>(Result) ? diag::illegal_top_level_stmt
                                                : diag::illegal_top_level_expr);
       }
