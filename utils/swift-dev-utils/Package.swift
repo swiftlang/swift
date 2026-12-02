@@ -57,6 +57,7 @@ let package = Package(
 let useLocalDeps = ProcessInfo.processInfo.environment["SWIFTCI_USE_LOCAL_DEPS"] != nil
 
 // crash-reduce requires swift-subprocess, which isn't yet supported with local deps.
+// mutation-tester requires swift-syntax, which is only a dependency without local deps.
 if !useLocalDeps {
   package.targets += [
     // MARK: crash-reduce
@@ -86,6 +87,32 @@ if !useLocalDeps {
     .testTarget(
       name: "CrashReduceTests",
       dependencies: ["CrashReduce"]
+    ),
+
+    // MARK: mutation-tester
+    .target(
+      name: "MutationTester",
+      dependencies: [
+        .product(name: "SwiftSyntax", package: "swift-syntax"),
+        .product(name: "SwiftParser", package: "swift-syntax"),
+        .product(name: "SwiftParserDiagnostics", package: "swift-syntax"),
+        .product(name: "SwiftDiagnostics", package: "swift-syntax"),
+        .product(name: "SwiftOperators", package: "swift-syntax"),
+      ]
+    ),
+    .executableTarget(
+      name: "mutation-tester",
+      dependencies: [
+        "MutationTester",
+        .product(name: "ArgumentParser", package: "swift-argument-parser"),
+      ],
+      exclude: [
+        "README.md",
+      ]
+    ),
+    .testTarget(
+      name: "MutationTesterTests",
+      dependencies: ["MutationTester"]
     ),
   ]
 }
