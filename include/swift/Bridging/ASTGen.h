@@ -119,6 +119,9 @@ void swift_ASTGen_buildReplacementFunctionBody(
     BridgedDecl decl, BridgedDeclContext declContext,
     BridgedASTContext astContext, BridgedStringRef bodyText);
 
+bool swift_ASTGen_sourceFileHasMainTypeDecl(BridgedASTContext astContext,
+                                            void *_Nonnull sourceFile);
+
 BridgedFingerprint
 swift_ASTGen_getSourceFileFingerprint(void *_Nonnull sourceFile,
                                       BridgedASTContext astContext);

@@ -3020,6 +3020,14 @@ public:
         if (DC->isModuleScopeContext()) {
           switch (SF->Kind) {
           case SourceFileKind::Main:
+            // A main source file should diagnose missing initializers if
+            // script mode was disabled.
+            if (SF->isScriptMode()) {
+              return;
+            } else {
+              break;
+            }
+            break;
           case SourceFileKind::Interface:
           case SourceFileKind::SIL:
             return;

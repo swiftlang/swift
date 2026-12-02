@@ -756,21 +756,8 @@ public:
   }
 
   /// True if this is a "script mode" source file that admits top-level code.
-  bool isScriptMode() const {
-    switch (Kind) {
-    case SourceFileKind::Main:
-      return true;
-
-    case SourceFileKind::Library:
-    case SourceFileKind::Interface:
-    case SourceFileKind::SIL:
-    case SourceFileKind::MacroExpansion:
-    case SourceFileKind::DefaultArgument:
-    case SourceFileKind::SyntheticMacro:
-      return false;
-    }
-    llvm_unreachable("bad SourceFileKind");
-  }
+  /// True if this is a "script mode" source file that admits top-level code.
+  bool isScriptMode() const;
 
   ValueDecl *getMainDecl() const override { return MainDecl; }
   SourceLoc getMainDeclDiagLoc() const {
