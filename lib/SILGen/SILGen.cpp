@@ -495,6 +495,10 @@ FuncDecl *SILGenModule::getExit() {
     mostLikelyIdentifier = C.getIdentifier("SwiftEmscriptenLibc");
   } else if (triple.isWindowsMSVCEnvironment()) {
     mostLikelyIdentifier = C.getIdentifier("ucrt");
+  } else if (triple.isAndroid()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftAndroid");
+  } else if (triple.isMusl()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftMusl");
   } else {
     mostLikelyIdentifier = C.getIdentifier("SwiftGlibc");
   }
