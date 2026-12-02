@@ -137,4 +137,40 @@ suite.test("BitwiseCopyability")
   expectFalse(isBitwiseCopyable(MutableRef<Int>.self))
 }
 
+private struct NCInt: ~Copyable, Hashable {
+  var x: Int
+}
+
+suite.test("Ref Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let value1 = 1
+  let value2 = 1
+  let value3 = 2
+  let ref1 = Ref(value1)
+  let ref2 = Ref(value2)
+  let ref3 = Ref(value3)
+
+  checkEquatableHashable(expectedEqual: true, ref1, ref1)
+  checkEquatableHashable(expectedEqual: true, ref1, ref2)
+  checkEquatableHashable(expectedEqual: false, ref1, ref3)
+  expectEqual(ref1.hashValue, value1.hashValue)
+
+  let nan = Double.nan
+  let ref = Ref(nan)
+  expectFalse(ref == ref)
+}
+
+suite.test("Ref Equatable and Hashable with noncopyable values")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let value1 = NCInt(x: 1)
+  let value2 = NCInt(x: 1)
+  let value3 = NCInt(x: 2)
+  checkEquatableHashable(expectedEqual: true, Ref(value1), Ref(value2))
+  checkEquatableHashable(expectedEqual: false, Ref(value1), Ref(value3))
+}
+
 runAllTests()
