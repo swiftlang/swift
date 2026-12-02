@@ -77,12 +77,12 @@ func trivial() -> InlineArray<4, Int> {
 // CHECK-NEXT:    [[ELT_0_OFFSET:%.*]] = integer_literal $Builtin.Word, 0
 // CHECK-NEXT:    [[ELT_0_PTR:%.*]] = index_addr [projection] [[ELEMENT_PTR]], [[ELT_0_OFFSET]]
 // CHECK-NEXT:    [[ELT_0_LITERAL:%.*]] = string_literal utf8 "hello"
-// CHECK:         [[ELT_0:%.*]] = apply {{%.*}}([[ELT_0_LITERAL]], {{.*}}) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+// CHECK:         [[ELT_0:%.*]] = apply {{%.*}}([[ELT_0_LITERAL]], {{.*}}) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
 // CHECK-NEXT:    store [[ELT_0]] to [init] [[ELT_0_PTR]]
 // CHECK-NEXT:    [[ELT_1_OFFSET:%.*]] = integer_literal $Builtin.Word, 1
 // CHECK-NEXT:    [[ELT_1_PTR:%.*]] = index_addr [projection] [[ELEMENT_PTR]], [[ELT_1_OFFSET]]
 // CHECK-NEXT:    [[ELT_1_LITERAL:%.*]] = string_literal utf8 "world"
-// CHECK:         [[ELT_1:%.*]] = apply {{%.*}}([[ELT_1_LITERAL]], {{.*}}) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+// CHECK:         [[ELT_1:%.*]] = apply {{%.*}}([[ELT_1_LITERAL]], {{.*}}) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
 // CHECK-NEXT:    store [[ELT_1]] to [init] [[ELT_1_PTR]]
 // CHECK-NEXT:    [[SLAB:%.*]] = load [take] [[SLAB_ALLOC]]
 // CHECK-NEXT:    dealloc_stack [[SLAB_ALLOC]]

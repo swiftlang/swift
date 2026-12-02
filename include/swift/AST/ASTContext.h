@@ -1681,6 +1681,10 @@ public:
   /// standard library's String implementation.
   bool isASCIIString(StringRef s) const;
 
+  /// Check whether a given string is known to be in Normalization Form C.
+  /// `false` means "not proven NFC". ASCII is always NFC.
+  bool isNFCString(StringRef s) const;
+
   /// Retrieve the name of to be used for the entry point, either main or an
   /// alternative specified via the -entry-point-function-name frontend flag.
   std::string getEntryPointFunctionName() const;

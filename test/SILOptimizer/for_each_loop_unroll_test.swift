@@ -40,11 +40,11 @@ func unrollLetArrayLiteralWithNonTrivialElements() {
   let a = ["a", "aa"]
   a.forEach { print($0) }
   // CHECK: [[LIT1:%[0-9]+]] = string_literal utf8 "a"
-  // CHECK: [[STRING_INIT:%[0-9]+]] = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC
+  // CHECK: [[STRING_INIT:%[0-9]+]] = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC
   // CHECK: [[STRING1:%[0-9]+]] = apply [[STRING_INIT]]([[LIT1]],
   
   // CHECK: [[LIT2:%[0-9]+]] = string_literal utf8 "aa"
-  // CHECK: [[STRING_INIT2:%[0-9]+]] = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC
+  // CHECK: [[STRING_INIT2:%[0-9]+]] = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC
   // CHECK: [[STRING2:%[0-9]+]] = apply [[STRING_INIT2]]([[LIT2]],
 
   // CHECK-NOT: forEach

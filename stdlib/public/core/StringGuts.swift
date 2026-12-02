@@ -56,6 +56,14 @@ extension _StringGuts {
     unsafe self.init(_StringObject(immortal: bufPtr, isASCII: isASCII))
   }
 
+  @inlinable @inline(__always)
+  internal init(
+    _ bufPtr: UnsafeBufferPointer<UInt8>, isASCII: Bool, isNFC: Bool
+  ) {
+    unsafe self.init(
+      _StringObject(immortal: bufPtr, isASCII: isASCII, isNFC: isNFC))
+  }
+
   @inline(__always)
   internal init(_ storage: __StringStorage) {
     self.init(_StringObject(storage))

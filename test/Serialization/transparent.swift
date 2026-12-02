@@ -20,7 +20,7 @@ var raw = testTransparent(x: false)
 // SIL: [[TMP2:%.+]] = tuple_element_addr [[TMP]] : $*(Int32, String), 1
 // SIL: [[VALUE:%.+]] = integer_literal $Builtin.Int32, 300
 // SIL: [[INT:%.+]] = struct $Int32 ([[VALUE]] : $Builtin.Int32)
-// SIL: [[STR:%.*]] = apply %{{.*}} : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+// SIL: [[STR:%.*]] = apply %{{.*}} : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
 // SIL: store [[INT]] to [[TMP1]] : $*Int32
 // SIL: store [[STR]] to [[TMP2]] : $*String
 var tmp = testBuiltin()

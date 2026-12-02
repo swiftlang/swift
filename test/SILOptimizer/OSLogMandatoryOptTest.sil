@@ -1149,3 +1149,46 @@ bb0:
   %25 = tuple ()
   return %25 : $()
 }
+
+// String.init(_builtinStringLiteral:utf8CodeUnitCount:isASCII:isNFC:)
+sil [serialized] [heuristic_always_inline] [readonly] [_semantics "string.makeUTF8"] @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
+
+// The pass rebuilds a folded string with the initializer it found. When that is
+// the one that also takes `isNFC:`, the new call must have the extra argument,
+// the metatype must still come last, and the flags must claim nothing.
+// CHECK-LABEL: @testConstantFoldingWithNFCInit :
+// CHECK-DAG: [[STRINGUSE:%[0-9]+]] = function_ref @useFormatString
+// CHECK-DAG: {{%.*}} = apply [[STRINGUSE]]([[BORROW:%[0-9]+]])
+// CHECK-DAG: [[BORROW]] = begin_borrow [[STRINGCONST:%[0-9]+]]
+// CHECK-DAG: [[STRINGCONST]] = apply [[STRINGINIT:%[0-9]+]]([[LIT:%[0-9]+]], {{%.*}}, [[ASCII:%[0-9]+]], [[NFC:%[0-9]+]], [[META:%[0-9]+]]) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
+// CHECK-DAG: [[STRINGINIT]] = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC
+// CHECK-DAG: [[LIT]] = string_literal oslog "test message: %lld"
+// CHECK-DAG: [[ASCII]] = integer_literal $Builtin.Int1, 0
+// CHECK-DAG: [[NFC]] = integer_literal $Builtin.Int1, 0
+// CHECK-DAG: [[META]] = metatype $@thin String.Type
+// CHECK-DAG: destroy_value [[STRINGCONST]] : $String
+sil [ossa] @testConstantFoldingWithNFCInit : $@convention(thin) () -> () {
+bb0:
+  // Construct an OSLogMessageStub instance, with an initializer that has `isNFC:`.
+  %0 = string_literal utf8 "test message: %lld"
+  %1 = integer_literal $Builtin.Word, 18
+  %2 = integer_literal $Builtin.Int1, -1
+  %3 = integer_literal $Builtin.Int1, -1
+  %4 = metatype $@thin String.Type
+  // function_ref String.init(_builtinStringLiteral:utf8CodeUnitCount:isASCII:isNFC:)
+  %5 = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
+  %6 = apply %5(%0, %1, %2, %3, %4) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, Builtin.Int1, @thin String.Type) -> @owned String
+  %7 = function_ref @oslogMessageInit : $@convention(thin) (@owned String) -> @owned OSLogMessageStub
+  %8 = apply %7(%6) : $@convention(thin) (@owned String) -> @owned OSLogMessageStub
+
+  // Use the formatString property, which the pass folds.
+  %9 = begin_borrow %8 : $OSLogMessageStub
+  %10 = struct_extract %9 : $OSLogMessageStub, #OSLogMessageStub.interpolation
+  %11 = struct_extract %10 : $OSLogInterpolationStub, #OSLogInterpolationStub.formatString
+  %12 = function_ref @useFormatString : $@convention(thin) (@guaranteed String) -> ()
+  %13 = apply %12(%11) : $@convention(thin) (@guaranteed String) -> ()
+  end_borrow %9 : $OSLogMessageStub
+  destroy_value %8 : $OSLogMessageStub
+  %14 = tuple ()
+  return %14 : $()
+}

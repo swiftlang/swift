@@ -1938,7 +1938,8 @@ public:
 // TODO: move onto SGF directly and reuse in SILGenDistributed and other places
 static PreparedArguments emitStringLiteralArgs(SILGenFunction &SGF, SILLocation E,
                                            StringRef Str, SGFContext C,
-                                        StringLiteralExpr::Encoding encoding) {
+                                        StringLiteralExpr::Encoding encoding,
+                                        bool includeIsNFC = false) {
   uint64_t Length;
   bool isASCII = SGF.getASTContext().isASCIIString(Str);
   StringLiteralInst::Encoding instEncoding;
@@ -1974,30 +1975,25 @@ static PreparedArguments emitStringLiteralArgs(SILGenFunction &SGF, SILLocation 
   auto Int1Ty = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
   auto *isASCIIInst = SGF.B.createIntegerLiteral(E, Int1Ty, isASCII);
 
-  ManagedValue EltsArray[] = {
+  SmallVector<ManagedValue, 4> Elts = {
       ManagedValue::forObjectRValueWithoutOwnership(string),
       ManagedValue::forObjectRValueWithoutOwnership(lengthInst),
       ManagedValue::forObjectRValueWithoutOwnership(isASCIIInst)};
 
-  AnyFunctionType::Param TypeEltsArray[] = {
-    AnyFunctionType::Param::bodyAccess(EltsArray[0].getType().getASTType()),
-    AnyFunctionType::Param::bodyAccess(EltsArray[1].getType().getASTType()),
-    AnyFunctionType::Param::bodyAccess(EltsArray[2].getType().getASTType())
-  };
-
-  ArrayRef<ManagedValue> Elts;
-  ArrayRef<AnyFunctionType::Param> TypeElts;
-  switch (instEncoding) {
-  case StringLiteralInst::Encoding::UTF8:
-    Elts = EltsArray;
-    TypeElts = TypeEltsArray;
-    break;
-
-  case StringLiteralInst::Encoding::Bytes:
-  case StringLiteralInst::Encoding::UTF8_OSLOG:
-  case StringLiteralInst::Encoding::ObjCSelector:
-    llvm_unreachable("these cannot be formed here");
+  // The 'isnfc' bit, when used, is also an integer_literal.
+  if (includeIsNFC) {
+    bool isNFC = SGF.getASTContext().isNFCString(Str);
+    Elts.push_back(ManagedValue::forObjectRValueWithoutOwnership(
+        SGF.B.createIntegerLiteral(E, Int1Ty, isNFC)));
   }
+
+  SmallVector<AnyFunctionType::Param, 4> TypeElts;
+  for (const auto &elt : Elts)
+    TypeElts.push_back(
+        AnyFunctionType::Param::bodyAccess(elt.getType().getASTType()));
+
+  if (instEncoding != StringLiteralInst::Encoding::UTF8)
+    llvm_unreachable("these cannot be formed here");
 
   PreparedArguments args(TypeElts);
   for (unsigned i = 0, e = Elts.size(); i != e; ++i) {
@@ -2252,8 +2248,13 @@ static bool hasUnownedInnerPointerResult(CanSILFunctionType fnType) {
 static inline PreparedArguments
 buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
                         StringLiteralExpr *stringLiteral) {
+  // If the builtin initializer takes an 'isNFC' flag, provide it.
+  bool includeIsNFC = false;
+  if (auto init = stringLiteral->getBuiltinInitializer())
+    if (auto *ctor = dyn_cast<ConstructorDecl>(init.getDecl()))
+      includeIsNFC = ctor->getParameters()->size() == 4;
   return emitStringLiteralArgs(SGF, stringLiteral, stringLiteral->getValue(), C,
-                           stringLiteral->getEncoding());
+                           stringLiteral->getEncoding(), includeIsNFC);
 }
 
 static inline PreparedArguments

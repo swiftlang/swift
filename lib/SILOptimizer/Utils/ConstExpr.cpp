@@ -960,9 +960,13 @@ ConstExprFunctionState::computeWellKnownCallResult(ApplyInst *apply,
     // String.init(_builtinStringLiteral start: Builtin.RawPointer,
     //             utf8CodeUnitCount: Builtin.Word,
     //             isASCII: Builtin.Int1)
+    // or, with an additional trailing `isNFC: Builtin.Int1` parameter.
+    // (The parameter count includes the metatype.)
     assert(conventions.getNumDirectSILResults() == 1 &&
            conventions.getNumIndirectSILResults() == 0 &&
-           conventions.getNumParameters() == 4 && "unexpected signature");
+           (conventions.getNumParameters() == 4 ||
+            conventions.getNumParameters() == 5) &&
+           "unexpected signature");
     auto literal = getConstantValue(apply->getOperand(1));
     if (literal.getKind() != SymbolicValue::String) {
       return getUnknown(evaluator, apply, UnknownReason::InvalidOperandValue);

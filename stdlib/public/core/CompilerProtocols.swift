@@ -494,6 +494,30 @@ public protocol _ExpressibleByBuiltinStringLiteral
     _builtinStringLiteral start: Builtin.RawPointer,
     utf8CodeUnitCount: Builtin.Word,
     isASCII: Builtin.Int1)
+
+  @available(SwiftStdlib 6.5, *)
+  init(
+    _builtinStringLiteral start: Builtin.RawPointer,
+    utf8CodeUnitCount: Builtin.Word,
+    isASCII: Builtin.Int1,
+    isNFC: Builtin.Int1)
+}
+
+extension _ExpressibleByBuiltinStringLiteral {
+  // Default implementation for backward compatibility; ignores `isNFC`.
+  @_alwaysEmitIntoClient
+  @_transparent
+  public init(
+    _builtinStringLiteral start: Builtin.RawPointer,
+    utf8CodeUnitCount: Builtin.Word,
+    isASCII: Builtin.Int1,
+    isNFC: Builtin.Int1
+  ) {
+    self.init(
+      _builtinStringLiteral: start,
+      utf8CodeUnitCount: utf8CodeUnitCount,
+      isASCII: isASCII)
+  }
 }
 
 /// A type that can be initialized with a string literal.

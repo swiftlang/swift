@@ -158,7 +158,9 @@ public:
 
     this->stringInitIntrinsic = callee;
 
-    auto stringMetatype = inst->getOperand(4)->getType();
+    // The metatype is the last operand.
+    auto stringMetatype =
+        inst->getOperand(inst->getNumOperands() - 1)->getType();
     assert(stringMetatype.isMetatype());
     this->stringMetatype = stringMetatype;
   }
@@ -625,6 +627,12 @@ static SILValue emitCodeForSymbolicValue(SymbolicValue symVal,
     args.push_back(stringLitInst);
     args.push_back(sizeInst);
     args.push_back(isAscii);
+    if (stringInfo.getStringInitIntrinsic()
+            ->getLoweredFunctionType()
+            ->getNumParameters() == 5) {
+      args.push_back(builder.createIntegerLiteral(
+          loc, SILType::getBuiltinIntegerType(1, astContext), 0));
+    }
     args.push_back(metatypeInst);
 
     FunctionRefInst *stringInitRef =

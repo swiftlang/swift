@@ -726,6 +726,8 @@ extension _StringObject {
  b62: isNFC. set when the contents are in normal form C
    - Enables trivial lexicographical comparisons: just memcmp
    - `isASCII` always implies `isNFC`, but not vice versa
+   - Set for non-ASCII strings that are known to be NFC, such as string literals
+     that the compiler has checked.
 
  b61: isNativelyStored. set for native stored strings
    - `largeAddressBits` holds an instance of `_StringStorage`.
@@ -856,10 +858,14 @@ extension _StringObject.CountAndFlags {
   //
   @inlinable @inline(__always)
   internal init(immortalCount: Int, isASCII: Bool) {
+    self.init(immortalCount: immortalCount, isASCII: isASCII, isNFC: isASCII)
+  }
+  @inlinable @inline(__always)
+  internal init(immortalCount: Int, isASCII: Bool, isNFC: Bool) {
     self.init(
       count: immortalCount,
       isASCII: isASCII,
-      isNFC: isASCII,
+      isNFC: isNFC || isASCII,
       isNativelyStored: false,
       isTailAllocated: true)
   }
@@ -1244,8 +1250,15 @@ extension _StringObject {
 extension _StringObject {
   @inlinable @inline(__always)
   internal init(immortal bufPtr: UnsafeBufferPointer<UInt8>, isASCII: Bool) {
+    unsafe self.init(immortal: bufPtr, isASCII: isASCII, isNFC: isASCII)
+  }
+
+  @inlinable @inline(__always)
+  internal init(
+    immortal bufPtr: UnsafeBufferPointer<UInt8>, isASCII: Bool, isNFC: Bool
+  ) {
     let countAndFlags = CountAndFlags(
-      immortalCount: bufPtr.count, isASCII: isASCII)
+      immortalCount: bufPtr.count, isASCII: isASCII, isNFC: isNFC)
 #if _pointerBitWidth(_64)
     // We bias to align code paths for mortal and immortal strings
     let biasedAddress = unsafe UInt(

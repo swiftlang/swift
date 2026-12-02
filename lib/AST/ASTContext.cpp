@@ -70,6 +70,7 @@
 #include "swift/Basic/Feature.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
+#include "swift/Basic/Unicode.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
@@ -7853,6 +7854,10 @@ bool ASTContext::isASCIIString(StringRef s) const {
     }
   }
   return true;
+}
+
+bool ASTContext::isNFCString(StringRef s) const {
+  return isASCIIString(s) || unicode::isKnownNFC(s);
 }
 
 clang::DarwinSDKInfo *ASTContext::getDarwinSDKInfo() const {

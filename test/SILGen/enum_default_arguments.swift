@@ -20,8 +20,8 @@ enum NonTrivialDefaults<T: DefaultInitializable> {
   // CHECK:  [[LIT:%[0-9]+]] = string_literal utf8 "Hello"
   // CHECK:  [[LEN:%[0-9]+]] = integer_literal $Builtin.Word, 5
   // CHECK:  [[STRING:%[0-9]+]] = metatype $@thin String.Type
-  // CHECK:  [[LIT_FN:%.*]]  = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC
-  // CHECK:  [[LIT_VAL:%.*]] = apply [[LIT_FN]]([[LIT]], [[LEN]], {{[^,]+}}, [[STRING]])
+  // CHECK:  [[LIT_FN:%.*]]  = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCII0H3NFCSSBp_BwBi1_Bi1_tcfC
+  // CHECK:  [[LIT_VAL:%.*]] = apply [[LIT_FN]]([[LIT]], [[LEN]], {{[^,]+}}, {{[^,]+}}, [[STRING]])
   // CHECK:  return [[LIT_VAL]] : $String
   // CHECK: } // end sil function '$s17default_arguments18NonTrivialDefaultsO7defarg1yACyxGSi_SdSSxtcAEmAA20DefaultInitializableRzlFfA1_'
 

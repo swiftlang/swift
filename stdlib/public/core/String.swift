@@ -904,6 +904,7 @@ extension String: _ExpressibleByBuiltinExtendedGraphemeClusterLiteral {
   }
 }
 
+// Compiler-known initializers
 extension String: _ExpressibleByBuiltinStringLiteral {
   @inlinable @inline(__always)
   @_effects(readonly) @_semantics("string.makeUTF8")
@@ -920,6 +921,25 @@ extension String: _ExpressibleByBuiltinStringLiteral {
       return
     }
     unsafe self.init(_StringGuts(bufPtr, isASCII: Bool(isASCII)))
+  }
+
+  @_alwaysEmitIntoClient @inline(__always)
+  @_effects(readonly) @_semantics("string.makeUTF8")
+  public init(
+    _builtinStringLiteral start: Builtin.RawPointer,
+    utf8CodeUnitCount: Builtin.Word,
+    isASCII: Builtin.Int1,
+    isNFC: Builtin.Int1
+  ) {
+    let bufPtr = unsafe UnsafeBufferPointer(
+      start: UnsafeRawPointer(start).assumingMemoryBound(to: UInt8.self),
+      count: Int(utf8CodeUnitCount))
+    if let smol = unsafe _SmallString(bufPtr) {
+      self = String(_StringGuts(smol))
+      return
+    }
+    unsafe self.init(
+      _StringGuts(bufPtr, isASCII: Bool(isASCII), isNFC: Bool(isNFC)))
   }
 }
 

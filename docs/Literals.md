@@ -88,11 +88,18 @@ public protocol _ExpressibleByBuiltinStringLiteral
       _builtinStringLiteral start: Builtin.RawPointer,
       utf8CodeUnitCount: Builtin.Word,
       isASCII: Builtin.Int1)
+
+  @available(SwiftStdlib 6.5, *)
+  init(
+      _builtinStringLiteral start: Builtin.RawPointer,
+      utf8CodeUnitCount: Builtin.Word,
+      isASCII: Builtin.Int1,
+      isNFC: Builtin.Int1)
 }
 ```
 
 The use of builtin types makes it clear that this is *only* for use in the
-standard library. This is the actual primitive function that is used to
+standard library. These are the actual primitive functions that are used to
 construct types from string literals: the compiler knows how to emit raw
 data from the literal, and the arguments describe that raw data.
 
@@ -120,9 +127,9 @@ terms of constraints, but it's easiest to understand as a linear process.
 1. Filter the types provided by the context to only include those that are
    ExpressibleByStringLiteral.
 2. Using the associated StringLiteralType, find the appropriate
-   `_convertFromBuiltinStringLiteral`.
+   `init(_builtinStringLiteral:...)`.
 3. Using the type from step 1, find the appropriate
-   `convertFromStringLiteral`.
+   `init(stringLiteral:)`.
 4. Build an expression tree with the appropriate calls.
 
 How about cases where there is no context? ::
@@ -136,8 +143,8 @@ different standard libraries to set different default literal types, and allows
 a user to *override* the default type in their own source file.
 
 The real story is even more complicated because of implicit conversions:
-the type expected by `setTitle` might not actually be literal-convertible,
-but something else that *is* literal-convertible can then implicitly convert
+the type expected by `setTitle` might not actually be expressible-by-literal,
+but something else that *is* expressible-by-literal can then implicitly convert
 to the proper type. If this makes your head spin, don't worry about it.
 
 

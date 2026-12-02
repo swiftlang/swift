@@ -82,6 +82,8 @@ add_swift_host_library(swiftBasic STATIC
   TaskQueue.cpp
   ThreadSafeRefCounted.cpp
   Unicode.cpp
+  UnicodeNFC.cpp
+  ${SWIFT_SOURCE_DIR}/stdlib/public/stubs/Unicode/UnicodeData.cpp
   UUID.cpp
   Version.cpp
   BlockList.cpp
@@ -102,6 +104,7 @@ _swift_gyb_target_sources(swiftBasic PRIVATE
 
 target_include_directories(swiftBasic PRIVATE
   clangBasic
+  ${SWIFT_SOURCE_DIR}/stdlib/public/stubs/Unicode
   ${UUID_INCLUDE})
 
 target_link_libraries(swiftBasic PUBLIC

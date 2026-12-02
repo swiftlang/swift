@@ -30,7 +30,7 @@ func testSlowServer(slowServer: SlowServer) async throws {
   // CHECK: [[COPY:%.*]] = copy_value [[ARG]]
   // CHECK: destroy_addr [[CHECKED_CONT_SLOT]] : $*CheckedContinuation<Int, Never>
   // CHECK: dealloc_stack [[CHECKED_CONT]] : $*CheckedContinuation<Int, Never>
-  // CHECK: dealloc_stack %20 : $*@block_storage Any
+  // CHECK: dealloc_stack %21 : $*@block_storage Any
   // CHECK: destroy_value [[ARG]]
   // CHECK: await_async_continuation [[CONT]] {{.*}}, resume [[RESUME:bb[0-9]+]]
   // CHECK: [[RESUME]]:

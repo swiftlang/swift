@@ -2206,6 +2206,11 @@ namespace {
     /// \param brokenBuiltinProtocolDiag The diagnostic to emit if the builtin
     /// protocol is broken.
     ///
+    /// \param preferredBuiltinLiteralFuncName If set, the name of another
+    /// requirement in \c builtinProtocol to use in place of
+    /// \c builtinLiteralFuncName, when the builtin literal type has its own
+    /// implementation.
+    ///
     /// \returns the converted literal expression.
     Expr *convertLiteralInPlace(LiteralExpr *literal, Type type,
                                 ProtocolDecl *protocol, Identifier literalType,
@@ -2213,7 +2218,9 @@ namespace {
                                 ProtocolDecl *builtinProtocol,
                                 DeclName builtinLiteralFuncName,
                                 Diag<> brokenProtocolDiag,
-                                Diag<> brokenBuiltinProtocolDiag);
+                                Diag<> brokenBuiltinProtocolDiag,
+                                DeclName preferredBuiltinLiteralFuncName =
+                                    DeclName());
 
     /// Finish a function application by performing the appropriate
     /// conversions on the function and argument expressions and setting
@@ -3021,6 +3028,7 @@ namespace {
       Identifier literalType;
       DeclName literalFuncName;
       DeclName builtinLiteralFuncName;
+      DeclName preferredBuiltinLiteralFuncName;
       Diag<> brokenProtocolDiag;
       Diag<> brokenBuiltinProtocolDiag;
 
@@ -3038,6 +3046,15 @@ namespace {
                      {ctx.Id_builtinStringLiteral,
                       ctx.getIdentifier("utf8CodeUnitCount"),
                       ctx.getIdentifier("isASCII")});
+        // String literals can also use an initializer that includes an
+        // `isNFC` parameter. Not used for magic literals like `#file`.
+        if (stringLiteral)
+          preferredBuiltinLiteralFuncName =
+              DeclName(ctx, DeclBaseName::createConstructor(),
+                       {ctx.Id_builtinStringLiteral,
+                        ctx.getIdentifier("utf8CodeUnitCount"),
+                        ctx.getIdentifier("isASCII"),
+                        ctx.getIdentifier("isNFC")});
         if (stringLiteral)
           stringLiteral->setEncoding(StringLiteralExpr::UTF8);
         else
@@ -3092,7 +3109,8 @@ namespace {
                                    builtinProtocol,
                                    builtinLiteralFuncName,
                                    brokenProtocolDiag,
-                                   brokenBuiltinProtocolDiag);
+                                   brokenBuiltinProtocolDiag,
+                                   preferredBuiltinLiteralFuncName);
     }
     
     Expr *visitStringLiteralExpr(StringLiteralExpr *expr) {
@@ -8262,7 +8280,8 @@ Expr *ExprRewriter::convertLiteralInPlace(
     LiteralExpr *literal, Type type, ProtocolDecl *protocol,
     Identifier literalType, DeclName literalFuncName,
     ProtocolDecl *builtinProtocol, DeclName builtinLiteralFuncName,
-    Diag<> brokenProtocolDiag, Diag<> brokenBuiltinProtocolDiag) {
+    Diag<> brokenProtocolDiag, Diag<> brokenBuiltinProtocolDiag,
+    DeclName preferredBuiltinLiteralFuncName) {
   // Check whether this literal type conforms to the builtin protocol. If so,
   // initialize via the builtin protocol.
   if (builtinProtocol) {
@@ -8274,6 +8293,19 @@ Expr *ExprRewriter::convertLiteralInPlace(
           builtinLiteralFuncName);
       if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
         return nullptr;
+
+      // Use the preferred builtin literal function only when the type has
+      // a concrete implementation, and isn't being used in a generic context.
+      // In that case, the witness is from the protocol itself, and the call
+      // will go through a witness table that may not have the preferred symbol.
+      if (preferredBuiltinLiteralFuncName) {
+        auto preferredWitness = builtinConformance.getWitnessByName(
+            preferredBuiltinLiteralFuncName);
+        if (preferredWitness &&
+            isa<ConstructorDecl>(preferredWitness.getDecl()) &&
+            !isa<ProtocolDecl>(preferredWitness.getDecl()->getDeclContext()))
+          witness = preferredWitness;
+      }
 
       // Form a reference to the builtin conversion function.
 
@@ -8304,7 +8336,8 @@ Expr *ExprRewriter::convertLiteralInPlace(
     if (!convertLiteralInPlace(literal, builtinLiteralType, nullptr,
                                Identifier(), DeclName(), builtinProtocol,
                                builtinLiteralFuncName, brokenProtocolDiag,
-                               brokenBuiltinProtocolDiag))
+                               brokenBuiltinProtocolDiag,
+                               preferredBuiltinLiteralFuncName))
       return nullptr;
   }
 

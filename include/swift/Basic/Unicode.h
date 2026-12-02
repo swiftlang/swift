@@ -74,6 +74,29 @@ unsigned extractFirstUnicodeScalar(StringRef S);
 /// unit (Unicode scalar).
 bool isWellFormedUTF8(StringRef S);
 
+/// Returns true if \p Scalar is assigned in the version of Unicode that the
+/// compiler has data for: that is, its General_Category isn't `Cn`
+/// (unassigned, including noncharacters). Private-use and surrogate code points
+/// count as assigned, because their category never changes.
+///
+/// This uses the same data (and so the same Unicode version) as the
+/// normalization data behind \c isKnownNFC.
+bool isAssignedScalar(uint32_t Scalar);
+
+/// Returns true if \p S is known to be in Normalization Form C.
+///
+/// This is deliberately conservative: a `true` result is a guarantee, but
+/// `false` only means "not proven to be NFC". It runs the same NFC quick check
+/// as the standard library, treating a "maybe" answer as "no". Notably, that
+/// rejects combining marks that can compose with a preceding scalar, even where
+/// the string as a whole is in NFC.
+///
+/// Scalars that are unassigned (see \c isAssignedScalar) are never accepted. A
+/// later version of Unicode could give one normalization properties, and by the
+/// stability policy that can't change the normalization of scalars that are
+/// assigned now.
+bool isKnownNFC(StringRef S);
+
 /// Replaces any ill-formed subsequences with `u8"\ufffd"`.
 std::string sanitizeUTF8(StringRef Text);
 
