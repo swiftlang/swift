@@ -1436,11 +1436,10 @@ namespace {
     llvm::DenseMap<GenericTypeParamType *, unsigned> indices;
     for (auto *gp : sig.getGenericParams()) {
       indices[gp] = replacements.size();
-      auto *archetype = dyn_cast<ArchetypeType>(
-          env->mapTypeIntoEnvironment(gp).getPointer());
-      if (!archetype)
+      Type bound = importer::getExistentialBoundForParam(env, gp);
+      if (!bound)
         return type;
-      replacements.push_back(archetype->getExistentialType());
+      replacements.push_back(bound);
     }
 
     // Conformances only matter when the base parameters are constrained;

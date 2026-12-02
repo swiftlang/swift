@@ -2611,6 +2611,11 @@ bool isSpecialAppKitFunctionKeyProperty(const clang::NamedDecl *decl);
 bool hasSameUnderlyingType(const clang::Type *a,
                            const clang::TemplateTypeParmDecl *b);
 
+/// Map a generic parameter through its environment to the archetype and
+/// return the archetype's existential (upper-bound) type, or a null type
+/// if the parameter cannot be mapped.
+Type getExistentialBoundForParam(GenericEnvironment *env, Type param);
+
 /// Map a `clang::BuiltinType` to its Swift stdlib counterpart as listed in
 /// `BuiltinMappedTypes.def`, if there is one.
 [[nodiscard]] std::optional<StringRef>
