@@ -522,8 +522,9 @@ public:
       Context.Diags
           .diagnose(capture.getLoc(),
                     diag::non_transferable_capture_in_transferable_closure, var)
-          .limitBehaviorIf(isNonTransferableOnlyByPreconcurrency(type, CurDC),
-                           DiagnosticBehavior::Warning);
+          .limitBehaviorWithPreconcurrency(
+              DiagnosticBehavior::Warning,
+              isNonTransferableOnlyByPreconcurrency(type, CurDC));
     }
   }
 

@@ -3257,10 +3257,10 @@ namespace {
               capture.getLoc(), diag::non_transferable_isolated_capture, type,
               var->getName(),
               getActorIsolationOfContext(closure, getClosureActorIsolation))
-          .limitBehaviorIf(
+          .limitBehaviorWithPreconcurrency(
+              DiagnosticBehavior::Warning,
               preconcurrency ||
-                  isNonTransferableOnlyByPreconcurrency(type, getDeclContext()),
-              DiagnosticBehavior::Warning);
+                  isNonTransferableOnlyByPreconcurrency(type, getDeclContext()));
       return true;
     }
 
@@ -4711,7 +4711,8 @@ namespace {
           ctx.Diags
               .diagnose(loc, diag::non_transferable_crosses_isolation, isResult,
                         type, contextIsolation, calleeIsolation)
-              .limitBehaviorIf(preconcurrency, DiagnosticBehavior::Warning);
+              .limitBehaviorWithPreconcurrency(DiagnosticBehavior::Warning,
+                                               preconcurrency);
           return;
         }
 
@@ -4721,7 +4722,8 @@ namespace {
                         : (exits ? diag::non_transferable_arg_exits_actor
                                  : diag::non_transferable_arg_into_actor);
         ctx.Diags.diagnose(loc, diag, type, calleeDecl, isolation)
-            .limitBehaviorIf(preconcurrency, DiagnosticBehavior::Warning);
+            .limitBehaviorWithPreconcurrency(DiagnosticBehavior::Warning,
+                                             preconcurrency);
       };
 
       if (auto *selfApply = dyn_cast<SelfApplyExpr>(

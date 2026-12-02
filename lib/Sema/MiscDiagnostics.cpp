@@ -3399,9 +3399,9 @@ static void diagnoseNonTransferableCaptureListEntries(const Expr *E,
                   diag::
                       non_transferable_capture_list_entry_in_transferable_closure,
                   capture, captureType)
-              .limitBehaviorIf(
-                  isNonTransferableOnlyByPreconcurrency(captureType, DC),
-                  DiagnosticBehavior::Warning);
+              .limitBehaviorWithPreconcurrency(
+                  DiagnosticBehavior::Warning,
+                  isNonTransferableOnlyByPreconcurrency(captureType, DC));
       });
 }
 
