@@ -15,9 +15,11 @@
 #include "MoveOnlyDiagnostics.h"
 
 #include "swift/AST/Attr.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Stmt.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/DebugUtils.h"
@@ -25,6 +27,7 @@
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SILOptimizer/Utils/VariableNameUtils.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/Support/Debug.h"
 
 #include "MoveOnlyTypeUtils.h"
@@ -970,9 +973,16 @@ void DiagnosticEmitter::emitCannotPartiallyMutateError(
     }();
     diagnose(astContext, user, diagnostic, varName);
     registerDiagnosticEmitted(address);
-    auto deinitLoc =
-        error.getDeinitingNominal().getValueTypeDestructor()->getLoc(
-            /*SerializedOK=*/false);
+    auto &nominal = error.getDeinitingNominal();
+    SourceLoc deinitLoc;
+    if (auto *deinit = nominal.getValueTypeDestructor()) {
+      deinitLoc = deinit->getLoc(/*SerializedOK=*/false);
+    } else if (auto *record = dyn_cast_or_null<clang::CXXRecordDecl>(
+                   nominal.getClangDecl())) {
+      if (auto *destructor = importer::findNonTrivialDestructor(record))
+        deinitLoc = astContext.getClangModuleLoader()->importSourceLocation(
+            destructor->getLocation());
+    }
     if (!deinitLoc)
       return;
     astContext.Diags.diagnose(deinitLoc, diag::sil_movechecking_deinit_here);
