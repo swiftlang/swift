@@ -424,13 +424,3 @@ void RequirementMachine::computeRequirementDiagnostics(
                                                              inverse.loc));
   }
 }
-
-std::string RequirementMachine::getRuleAsStringForDiagnostics(
-    unsigned ruleID) const {
-  const auto &rule = System.getRule(ruleID);
-
-  std::string result;
-  llvm::raw_string_ostream out(result);
-  out << rule;
-  return out.str();
-}

@@ -87,13 +87,13 @@ public:
   /// Create a new environment for matching the given requirement within a
   /// particular conformance.
   ///
-  /// \param conformanceDC The \c DeclContext to which the protocol
-  /// conformance is ascribed, which provides additional constraints.
+  /// \param conformanceDC The \c DeclContext where this protocol
+  /// conformance is declared, which provides generic requirements.
   ///
-  /// \param reqSig The generic signature of the requirement for which we
-  /// are creating a generic environment.
+  /// \param reqSig The generic signature of the protocol requirement we are
+  /// checking against.
   ///
-  /// \param proto The protocol containing the requirement.
+  /// \param proto The protocol containing the protocol requirement.
   ///
   /// \param conformance The protocol conformance, or null if there is no
   /// conformance (because we're finding default implementations).
@@ -101,7 +101,8 @@ public:
                          GenericSignature reqSig,
                          ProtocolDecl *proto,
                          ClassDecl *covariantSelf,
-                         RootProtocolConformance *conformance);
+                         RootProtocolConformance *conformance,
+                         std::optional<CompletionError> *result);
 
   /// Retrieve the generic signature of the requirement.
   GenericSignature getRequirementSignature() const {

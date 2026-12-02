@@ -1105,7 +1105,11 @@ RequirementMatch swift::matchWitness(
 ///
 /// Note that this means RequirementEnvironmentCaches must not be shared across
 /// multiple protocols or conformances.
-static const RequirementEnvironment &getOrCreateRequirementEnvironment(
+///
+/// Returns nullptr if we failed to build the witness thunk signature, in
+/// which case we diagnosed an error, so the caller does not need to attempt
+/// a witness match.
+static const RequirementEnvironment *getOrCreateRequirementEnvironment(
     WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     DeclContext *dc, GenericSignature reqSig, ProtocolDecl *proto,
     ClassDecl *covariantSelf, RootProtocolConformance *conformance) {
@@ -1113,11 +1117,23 @@ static const RequirementEnvironment &getOrCreateRequirementEnvironment(
                                                           covariantSelf);
   auto cacheIter = reqEnvCache.find(cacheKey);
   if (cacheIter == reqEnvCache.end()) {
+    // We don't store the error inside RequirementEnvironment itself, since
+    // we want RequirementEnvironment to remain a POD type.
+    std::optional<CompletionError> result;
     RequirementEnvironment reqEnv(dc, reqSig, proto, covariantSelf,
-                                  conformance);
+                                  conformance, &result);
     cacheIter = reqEnvCache.insert({cacheKey, std::move(reqEnv)}).first;
+
+    if (result) {
+      auto loc = dc->getInnermostDeclarationDeclContext()->getLoc();
+      if (loc.isInvalid())
+        result->reportFatal();
+
+      auto &ctx = dc->getASTContext();
+      result->diagnose(ctx, CompletionError::WitnessMatching, loc);
+    }
   }
-  return cacheIter->getSecond();
+  return &cacheIter->getSecond();
 }
 
 static std::optional<RequirementMatch>
@@ -1319,16 +1335,22 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     }
   }
 
-  const RequirementEnvironment &reqEnvironment =
+  const RequirementEnvironment *reqEnvironment =
       getOrCreateRequirementEnvironment(reqEnvCache, dc, reqSig, proto,
                                         covariantSelf, conformance);
+  if (reqEnvironment == nullptr) {
+    // We already diagnosed something, so act as if the witness is invalid.
+    return RequirementMatch(witness, MatchKind::WitnessInvalid,
+                            witnessType, /*reqEnvironment=*/std::nullopt,
+                            /*optionalAdjustments*/ {});
 
-  auto reqSubMap = reqEnvironment.getRequirementToWitnessThunkSubs();
+  }
+  auto reqSubMap = reqEnvironment->getRequirementToWitnessThunkSubs();
 
   Type selfTy = proto->getSelfInterfaceType().subst(reqSubMap);
   if (selfTy->hasError()) {
     return RequirementMatch(witness, MatchKind::WitnessInvalid,
-                            witnessType, reqEnvironment,
+                            witnessType, *reqEnvironment,
                             /*optionalAdjustments*/ {});
   }
 
@@ -1437,7 +1459,7 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     if (solution && conformance && solution->Fixes.size()) {
       for (auto fix : solution->Fixes) {
         if (auto result = findMissingGenericRequirementForSolutionFix(
-                *solution, fix, witness, conformance, reqEnvironment))
+                *solution, fix, witness, conformance, *reqEnvironment))
           return *result;
       }
     }
@@ -1491,7 +1513,7 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     RequirementMatch result(witness,
                             matchKind,
                             witnessType,
-                            reqEnvironment,
+                            *reqEnvironment,
                             optionalAdjustments);
 
     // Compute the set of substitutions we'll need for the witness.
@@ -7943,7 +7965,8 @@ void TypeChecker::inferDefaultWitnesses(ProtocolDecl *proto) {
           if (subscriptDecl->hasGenericParamList())
             reqSig = subscriptDecl->getGenericSignature();
         }
-        RequirementEnvironment reqEnv(proto, reqSig, proto, nullptr, nullptr);
+        RequirementEnvironment reqEnv(proto, reqSig, proto,
+                                      nullptr, nullptr, nullptr);
         auto match =
             RequirementMatch(asd, MatchKind::ExactMatch, asdTy, reqEnv);
         match.WitnessSubstitutions = reqEnv.getRequirementToWitnessThunkSubs()

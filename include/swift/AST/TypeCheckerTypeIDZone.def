@@ -207,12 +207,12 @@ SWIFT_REQUEST(TypeChecker, HasImportsMatchingFlagRequest,
 SWIFT_REQUEST(TypeChecker, ModuleLibraryLevelRequest,
               LibraryLevel(ModuleDecl *), Cached, NoLocationInfo)
 SWIFT_REQUEST(TypeChecker, InferredGenericSignatureRequest,
-              GenericSignatureWithError (const GenericSignatureImpl *,
-                                         GenericParamList *,
-                                         WhereClauseOwner,
-                                         SmallVector<Requirement, 2>,
-                                         SmallVector<TypeBase *, 2>,
-                                         SourceLoc, ExtensionDecl *, DefaultRequirementOptions),
+              GenericSignature(const GenericSignatureImpl *,
+                               GenericParamList *,
+                               WhereClauseOwner,
+                               SmallVector<Requirement, 2>,
+                               SmallVector<TypeBase *, 2>,
+                               SourceLoc, ExtensionDecl *, DefaultRequirementOptions),
               Uncached, NoLocationInfo)
 SWIFT_REQUEST(TypeChecker, DistributedModuleIsAvailableRequest,
               bool(const ValueDecl *), Cached, NoLocationInfo)

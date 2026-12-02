@@ -578,7 +578,7 @@ swift::handleSILGenericParams(GenericParamList *genericParams, DeclContext *DC,
       /*forExtension=*/nullptr,
       options};
   return evaluateOrDefault(DC->getASTContext().evaluator, request,
-                           GenericSignatureWithError()).getPointer();
+                           GenericSignature());
 }
 
 void swift::typeCheckPatternBinding(PatternBindingDecl *PBD,
