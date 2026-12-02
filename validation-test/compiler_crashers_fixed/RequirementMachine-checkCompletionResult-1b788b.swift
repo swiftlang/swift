@@ -1,5 +1,5 @@
 // {"kind":"typecheck","original":"92adc9a7","signature":"swift::rewriting::RequirementMachine::checkCompletionResult(swift::rewriting::CompletionResult) const","signatureNext":"AbstractGenericSignatureRequest::evaluate"}
-// RUN: not --crash %target-swift-frontend -typecheck %s
+// RUN: not %target-swift-frontend -typecheck %s
 protocol a<b, c {
   associatedtype b: d
   associatedtype c

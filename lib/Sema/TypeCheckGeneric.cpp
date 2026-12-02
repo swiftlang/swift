@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -34,9 +34,15 @@
 
 using namespace swift;
 
-//
-// Generic functions
-//
+void CompletionError::diagnose(ASTContext &ctx,
+                               CompletionError::OwnerKind owner,
+                               SourceLoc loc) const {
+  ctx.Diags.diagnose(loc, diag::requirement_machine_completion_failed,
+                     unsigned(owner),
+                     unsigned(Kind));
+  ctx.Diags.diagnose(loc, diag::requirement_machine_completion_rule,
+                     FailedRule);
+}
 
 /// Get the opaque type representing the return type of a declaration, or
 /// create it if it does not yet exist.
@@ -181,9 +187,19 @@ OpaqueResultTypeRequest::evaluate(Evaluator &evaluator,
     requirements.emplace_back(kind, paramType, constraintType);
   }
 
-  GenericSignature interfaceSignature = buildGenericSignature(
+  // Build the opaque interface signature.
+  auto result = buildGenericSignatureWithError(
       ctx, outerGenericSignature, genericParamTypes, std::move(requirements),
       {ExpandDefaults, InferOutOfScopeImpliedInverses});
+  if (result.CompletionResult) {
+    result.CompletionResult->diagnose(
+        ctx, CompletionError::OpaqueReturnType, repr->getLoc());
+    repr->setInvalid();
+    return nullptr;
+  }
+
+  auto interfaceSignature = result.getGenericSignature();
+
   GenericParamList *genericParams = originatingGenericContext
       ? originatingGenericContext->getGenericParams()
       : nullptr;
@@ -450,6 +466,10 @@ void TypeChecker::checkProtocolSelfRequirements(ValueDecl *decl) {
                                       /*downgrade=*/true, nullptr);
   }
 }
+
+//
+// Generic functions
+//
 
 void TypeChecker::collectReferencedGenericParams(Type ty, SmallPtrSet<CanType, 4> &referenced) {
 
@@ -978,7 +998,7 @@ GenericSignatureRequest::evaluate(Evaluator &evaluator,
       /*forExtension=*/dyn_cast<ExtensionDecl>(GC),
       ExpandDefaults};
   return evaluateOrDefault(ctx.evaluator, request,
-                           GenericSignatureWithError()).getPointer();
+                           GenericSignature());
 }
 
 ///

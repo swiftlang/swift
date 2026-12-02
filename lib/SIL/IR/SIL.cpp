@@ -510,12 +510,12 @@ getKeyPathSupportingGenericSignature(Type ty, GenericSignature contextSig) {
   
   // If the resulting signature has conflicting requirements, then it is
   // impossible for the type to be copyable and equatable.
-  if (regularSignature.getInt()) {
+  if (regularSignature.Errors.contains(GenericSignatureErrorFlags::HasInvalidRequirements)) {
     return std::nullopt;
   }
   
   // Otherwise, we have the signature we're looking for.
-  return regularSignature.getPointer();
+  return regularSignature.getGenericSignature();
 }
 
 static std::optional<GenericSignature>
