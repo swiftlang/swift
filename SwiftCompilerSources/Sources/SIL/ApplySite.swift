@@ -461,7 +461,7 @@ extension Instruction {
   /// the regular `as FullApplySite` casts can be used instead.
   public var isFullApplySite: Bool {
     switch self {
-    case is ApplyInst, is TryApplyInst, is BeginApplyInst:
+    case is ApplyInst, is TryApplyInst, is BeginApplyInst, is TryBeginApplyInst:
       return true
     default:
       return false

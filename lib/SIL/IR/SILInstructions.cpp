@@ -970,6 +970,16 @@ static void getCoroutineApplyResultTypes(
   }
 }
 
+void TryBeginApplyInst::getNormalBlockArgumentTypes(
+    SILFunction &parentFunction, CanSILFunctionType substCalleeType,
+    SmallVectorImpl<SILType> &types,
+    SmallVectorImpl<ValueOwnershipKind> &ownerships) {
+  SILFunctionConventions conv(
+      substCalleeType, SILAddressConventions::forFunction(parentFunction));
+  getCoroutineApplyResultTypes(parentFunction, substCalleeType, conv, types,
+                               ownerships);
+}
+
 BeginApplyInst *BeginApplyInst::create(
     SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
     ArrayRef<SILValue> args, ApplyOptions options,
@@ -1175,6 +1185,61 @@ TryApplyInst::create(SILDebugLocation loc, SILValue callee,
       loc, callee, substCalleeTy, subs, args, typeDependentOperands, argLocs,
       normalBB, errorBB, options, specializationInfo, isolationCrossing,
       normalCount, errorCount);
+}
+
+TryBeginApplyInst::TryBeginApplyInst(
+    SILDebugLocation loc, SILValue callee, SILType substCalleeTy,
+    SubstitutionMap subs, ArrayRef<SILValue> args,
+    ArrayRef<SILValue> typeDependentOperands,
+    std::optional<ArrayRef<SILLocation>> argLocs, SILBasicBlock *normalBB,
+    SILBasicBlock *errorBB, ApplyOptions options,
+    const GenericSpecializationInformation *specializationInfo,
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    ProfileCounter normalCount, ProfileCounter errorCount)
+    : InstructionBase(isolationCrossing, loc, callee, substCalleeTy, subs, args,
+                      typeDependentOperands, argLocs, specializationInfo,
+                      normalBB, errorBB, normalCount, errorCount) {
+  setApplyOptions(options);
+}
+
+TryBeginApplyInst *TryBeginApplyInst::create(
+    SILDebugLocation loc, SILValue callee, SubstitutionMap subs,
+    ArrayRef<SILValue> args, SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+    ApplyOptions options, SILFunction &parentFunction,
+    const GenericSpecializationInformation *specializationInfo,
+    std::optional<ApplyIsolationCrossing> isolationCrossing,
+    ProfileCounter normalCount, ProfileCounter errorCount,
+    std::optional<ArrayRef<SILLocation>> argLocs) {
+  SILType substCalleeTy = callee->getType().substGenericArgs(
+      parentFunction.getModule(), subs,
+      parentFunction.getTypeExpansionContext());
+
+  SmallVector<SILValue, 32> typeDependentOperands;
+  collectTypeDependentOperands(typeDependentOperands, parentFunction,
+                               substCalleeTy.getASTType(), subs);
+  bool reserveArgLocs = argLocs.has_value() && !argLocs->empty();
+  void *buffer = allocateTrailingInst<TryBeginApplyInst, Operand, SILLocation>(
+      parentFunction, getNumAllOperands(args, typeDependentOperands),
+      reserveArgLocs ? args.size() : 0);
+  return ::new (buffer) TryBeginApplyInst(
+      loc, callee, substCalleeTy, subs, args, typeDependentOperands, argLocs,
+      normalBB, errorBB, options, specializationInfo, isolationCrossing,
+      normalCount, errorCount);
+}
+
+ArrayRef<SILArgument *> TryBeginApplyInst::getYieldedValues() const {
+  return getNormalBB()->getArguments().take_front(getNumYields());
+}
+
+SILArgument *TryBeginApplyInst::getTokenArgument() const {
+  ASSERT(getNormalBB()->getNumArguments() > getNumYields());
+  return const_cast<SILArgument *>(getNormalBB()->getArgument(getNumYields()));
+}
+
+SILArgument *TryBeginApplyInst::getCalleeAllocationArgument() const {
+  ASSERT(getNormalBB()->getNumArguments() > getNumYields() + 1);
+  return const_cast<SILArgument *>(
+      getNormalBB()->getArgument(getNumYields() + 1));
 }
 
 SILType DifferentiableFunctionInst::getDifferentiableFunctionType(
@@ -2171,6 +2236,7 @@ bool TermInst::isFunctionExiting() const {
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::UnreachableInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
     return false;
   case TermKind::ReturnInst:
@@ -2201,6 +2267,7 @@ bool TermInst::isProgramTerminating() const {
   case TermKind::ThrowAddrInst:
   case TermKind::UnwindInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
     return false;
   case TermKind::UnreachableInst:
@@ -2228,6 +2295,7 @@ const Operand *TermInst::forwardedOperand() const {
   case TermKind::ThrowAddrInst:
   case TermKind::YieldInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::CondBranchInst:
   case TermKind::BranchInst:
   case TermKind::SwitchEnumAddrInst:

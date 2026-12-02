@@ -2819,8 +2819,38 @@ been finalized, in which case the `end_apply` and `abort_apply` instructions are
 either absent or not in their final positions. This is only possible in raw SIL
 emitted from SILGen prior to lifetime resolution.
 
-When throwing coroutines are supported, there will need to be a
-`try_begin_apply` instruction.
+### try_begin_apply
+
+```
+sil-terminator ::= 'try_begin_apply' sil-value
+                     sil-apply-substitution-list?
+                     '(' (sil-value (',' sil-value)*)? ')'
+                     ':' sil-type
+                     ',' 'normal' sil-identifier
+                     ',' 'error' sil-identifier
+
+try_begin_apply %0(%1) : $@yield_once_2 (@guaranteed C) -> (@yields @guaranteed D, @error any Error), normal bb1, error bb2
+bb1(%yield : @guaranteed $D, %token : @guaranteed $Builtin.SILToken, %allocation : $*Builtin.SILToken):
+  // ...
+  end_apply %token as $()
+  dealloc_stack %allocation : $*Builtin.SILToken
+bb2(%error : @owned $any Error):
+  // ...
+```
+
+Transfers control to the `yield_once_2` coroutine `%0`, which may throw
+before it yields. The rules follow those for `begin_apply`, except:
+
+-   if the coroutine yields, control transfers to the normal block, whose
+    arguments are the yielded values, the token, and the callee allocation, and
+-   if the coroutine throws, control transfers to the error block, whose
+    single argument is the error.
+
+A coroutine with an error result throws only before it yields. The callee
+allocation is live from the start of the normal block until its
+`dealloc_stack`.
+
+The normal block must have the `try_begin_apply` as its only predecessor.
 
 ### abort_apply
 

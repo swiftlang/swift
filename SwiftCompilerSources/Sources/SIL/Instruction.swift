@@ -2628,6 +2628,34 @@ final public class TryApplyInst : TermInst, FullApplySite {
   public override var mayCallFunction: Bool { true }
 }
 
+final public class TryBeginApplyInst : TermInst, FullApplySite {
+  public var numArguments: Int { bridged.TryBeginApplyInst_numArguments() }
+  public var isCalleeAllocated: Bool { true }
+
+  public var normalBlock: BasicBlock { successors[0] }
+  public var errorBlock: BasicBlock { successors[1] }
+
+  public var singleDirectResult: Value? { nil }
+  public var singleDirectErrorResult: Value? { errorBlock.arguments[0] }
+
+  private var numYields: Int { normalBlock.arguments.count - 2 }
+
+  public var token: Value { normalBlock.arguments[numYields] }
+
+  public var calleeAllocation: Value? { normalBlock.arguments[numYields + 1] }
+
+  public var yieldedValues: Slice<ArgumentArray> { normalBlock.arguments[0..<numYields] }
+
+  public override var mayCallFunction: Bool { true }
+}
+
+/// The scope begins in the normal block. There is no scope on the error edge.
+extension TryBeginApplyInst : ScopedInstruction {
+  public var scopeEndingOperands: LazyFilterSequence<UseList> {
+    return token.uses.lazy.filter { $0.isScopeEndingUse }
+  }
+}
+
 final public class BranchInst : TermInst {
   public var targetBlock: BasicBlock { bridged.BranchInst_getTargetBlock().block }
 

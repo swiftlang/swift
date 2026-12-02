@@ -540,6 +540,24 @@ public:
         errorCount, argLocs));
   }
 
+  TryBeginApplyInst *createTryBeginApply(
+      SILLocation loc, SILValue callee, SubstitutionMap subs,
+      ArrayRef<SILValue> args, SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+      ApplyOptions options = ApplyOptions(),
+      const GenericSpecializationInformation *specializationInfo = nullptr,
+      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
+      ProfileCounter normalCount = ProfileCounter(),
+      ProfileCounter errorCount = ProfileCounter(),
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createTryBeginApply argLocs, when supplied, must be parallel to "
+           "args");
+    return insertTerminator(TryBeginApplyInst::create(
+        getSILDebugLocation(loc), callee, subs, args, normalBB, errorBB,
+        options, *F, specializationInfo, isolationCrossing, normalCount,
+        errorCount, argLocs));
+  }
+
   PartialApplyInst *createPartialApply(
       SILLocation Loc, SILValue Fn, SubstitutionMap Subs,
       ArrayRef<SILValue> Args, ParameterConvention CalleeConvention,

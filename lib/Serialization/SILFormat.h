@@ -568,7 +568,8 @@ namespace sil_block {
     SIL_PARTIAL_APPLY,
     SIL_BUILTIN,
     SIL_TRY_APPLY,
-    SIL_BEGIN_APPLY
+    SIL_BEGIN_APPLY,
+    SIL_TRY_BEGIN_APPLY
   };
 
   using SILInstApplyLayout = BCRecordLayout<

@@ -1,0 +1,119 @@
+// RUN: %empty-directory(%t)
+// RUN: %target-sil-opt %s -emit-sorted-sil | %FileCheck %s
+// RUN: %target-sil-opt %s -emit-sib -o %t/tmp.sib -module-name try_begin_apply
+// RUN: %target-sil-opt %t/tmp.sib -module-name try_begin_apply -emit-sorted-sil | %FileCheck %s
+
+sil_stage canonical
+
+import Builtin
+
+protocol Error {}
+
+class K {}
+
+sil @yield_class : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error)
+sil @yield_address : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+sil @yield_two : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64, @error any Error)
+sil @use : $@convention(thin) (@guaranteed K) -> ()
+sil @use_address : $@convention(thin) <T> (@in_guaranteed T) -> ()
+
+// CHECK-LABEL: sil [ossa] @address_yield : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}<T>({{%[0-9]+}}) : $@yield_once_2 @convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> (@yields @in_guaranteed τ_0_0, @error any Error), normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK-DAG:   [[NORMAL]]({{%[0-9]+}} : $*T, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, [[ALLOC:%[0-9]+]] : $*Builtin.SILToken):
+// CHECK-DAG:     end_apply [[TOKEN]] as $()
+// CHECK-DAG:     dealloc_stack [[ALLOC]]
+// CHECK-DAG:   [[ERROR]]({{%[0-9]+}} : @owned $any Error):
+// CHECK-LABEL: } // end sil function 'address_yield'
+sil [ossa] @address_yield : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error {
+bb0(%0 : $*T):
+  %coro = function_ref @yield_address : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+  try_begin_apply %coro<T>(%0) : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*T, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %use = function_ref @use_address : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  %r = apply %use<T>(%yield) : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: sil [ossa] @guaranteed_yield : $@convention(thin) (@guaranteed K) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}({{%[0-9]+}}) : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error), normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK-DAG:   [[NORMAL]]([[YIELD:%[0-9]+]] : @guaranteed $K, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, [[ALLOC:%[0-9]+]] : $*Builtin.SILToken):
+// CHECK-DAG:     apply {{%[0-9]+}}([[YIELD]])
+// CHECK-DAG:     end_apply [[TOKEN]] as $()
+// CHECK-DAG:     dealloc_stack [[ALLOC]]
+// CHECK-DAG:   [[ERROR]]({{%[0-9]+}} : @owned $any Error):
+// CHECK-LABEL: } // end sil function 'guaranteed_yield'
+sil [ossa] @guaranteed_yield : $@convention(thin) (@guaranteed K) -> @error any Error {
+bb0(%0 : @guaranteed $K):
+  %coro = function_ref @yield_class : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error)
+  try_begin_apply %coro(%0) : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error), normal bb1, error bb2
+
+bb1(%yield : @guaranteed $K, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %use = function_ref @use : $@convention(thin) (@guaranteed K) -> ()
+  %r = apply %use(%yield) : $@convention(thin) (@guaranteed K) -> ()
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// The allocation is live only on the normal edge, so stack allocations made
+// before the try_begin_apply are deallocated after it there, and directly on
+// the error edge.
+// CHECK-LABEL: sil [ossa] @nested_stack : $@convention(thin) (@guaranteed K) -> @error any Error {
+// CHECK:         [[STACK:%[0-9]+]] = alloc_stack $Builtin.Int64
+// CHECK:         try_begin_apply {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK-DAG:   [[NORMAL]]({{%[0-9]+}} : @guaranteed $K, {{%[0-9]+}} : @guaranteed $Builtin.SILToken, [[ALLOC:%[0-9]+]] : $*Builtin.SILToken):
+// CHECK-DAG:     dealloc_stack [[ALLOC]]{{.*}}
+// CHECK-DAG:     dealloc_stack [[STACK]]{{.*}}
+// CHECK-DAG:   [[ERROR]]({{%[0-9]+}} : @owned $any Error):
+// CHECK-LABEL: } // end sil function 'nested_stack'
+sil [ossa] @nested_stack : $@convention(thin) (@guaranteed K) -> @error any Error {
+bb0(%0 : @guaranteed $K):
+  %stack = alloc_stack $Builtin.Int64
+  %coro = function_ref @yield_class : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error)
+  try_begin_apply %coro(%0) : $@yield_once_2 @convention(thin) (@guaranteed K) -> (@yields @guaranteed K, @error any Error), normal bb1, error bb2
+
+bb1(%yield : @guaranteed $K, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  dealloc_stack %stack : $*Builtin.Int64
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  dealloc_stack %stack : $*Builtin.Int64
+  throw %error : $any Error
+}
+
+// Without ownership, the token has no ownership either.
+// CHECK-LABEL: sil @unqualified_ownership : $@convention(thin) () -> (Builtin.Int64, @error any Error) {
+// CHECK:         try_begin_apply {{%[0-9]+}}() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64, @error any Error), normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+// CHECK-DAG:   [[NORMAL]]([[FIRST:%[0-9]+]] : $Builtin.Int64, {{%[0-9]+}} : $Builtin.Int64, [[TOKEN:%[0-9]+]] : $Builtin.SILToken, {{%[0-9]+}} : $*Builtin.SILToken):
+// CHECK-DAG:     end_apply [[TOKEN]] as $()
+// CHECK-DAG:     return [[FIRST]]
+// CHECK-DAG:   [[ERROR]]([[E:%[0-9]+]] : $any Error):
+// CHECK-DAG:     throw [[E]]
+// CHECK-LABEL: } // end sil function 'unqualified_ownership'
+sil @unqualified_ownership : $@convention(thin) () -> (Builtin.Int64, @error any Error) {
+bb0:
+  %coro = function_ref @yield_two : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64, @error any Error)
+  try_begin_apply %coro() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%first : $Builtin.Int64, %second : $Builtin.Int64, %token : $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  return %first : $Builtin.Int64
+
+bb2(%error : $any Error):
+  throw %error : $any Error
+}

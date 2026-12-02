@@ -1,0 +1,55 @@
+// RUN: %target-sil-opt -sil-verify-all=false -enable-sil-verify-all=false -emit-sorted-sil -verify-continue-on-failure -o /dev/null %s 2>&1 | %FileCheck '--implicit-check-not=Begin Error' %s
+
+// REQUIRES: asserts
+
+sil_stage canonical
+
+import Builtin
+
+protocol Error {}
+
+// CHECK-LABEL: Begin Error in function yield_once_callee
+// CHECK:       SIL verification failed: first operand of try_begin_apply must be a yield_once_2 coroutine
+// CHECK-LABEL: End Error in function yield_once_callee
+sil [ossa] @yield_once_callee : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: Begin Error in function wrong_yield_type
+// CHECK:       SIL verification failed: callee yield type does not match try_begin_apply normal argument type
+// CHECK-LABEL: End Error in function wrong_yield_type
+sil [ossa] @wrong_yield_type : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// CHECK-LABEL: Begin Error in function begin_apply_of_throwing_coroutine
+// CHECK:       SIL verification failed: begin_apply instruction cannot call function with error result
+// CHECK-LABEL: End Error in function begin_apply_of_throwing_coroutine
+sil [ossa] @begin_apply_of_throwing_coroutine : $@convention(thin) () -> () {
+bb0:
+  (%yield, %token, %alloc) = begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error)
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %t = tuple ()
+  return %t : $()
+}

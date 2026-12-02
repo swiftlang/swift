@@ -1969,6 +1969,10 @@ SwiftInt BridgedInstruction::TryApplyInst_numArguments() const {
   return getAs<swift::TryApplyInst>()->getNumArguments();
 }
 
+SwiftInt BridgedInstruction::TryBeginApplyInst_numArguments() const {
+  return getAs<swift::TryBeginApplyInst>()->getNumArguments();
+}
+
 BridgedArgumentConvention BridgedInstruction::YieldInst_getConvention(BridgedOperand forOperand) const {
   return castToArgumentConvention(getAs<swift::YieldInst>()->getArgumentConventionForOperand(*forOperand.op));
 }
@@ -3356,6 +3360,24 @@ BridgedInstruction BridgedBuilder::createBeginApply(
       regularLoc(), function.getSILValue(), subMap.unbridged(), args, applyOpts,
       specInfo.data,
       /*isolationCrossing=*/std::nullopt,
+      getBridgedArgLocsFrom(argLocsFrom, (unsigned)args.size()))};
+}
+
+BridgedInstruction BridgedBuilder::createTryBeginApply(
+    BridgedValue function, BridgedSubstitutionMap subMap,
+    BridgedValueArray arguments, BridgedBasicBlock normalBB,
+    BridgedBasicBlock errorBB,
+    BridgedGenericSpecializationInformation specInfo,
+    OptionalBridgedInstruction argLocsFrom) const {
+  llvm::SmallVector<swift::SILValue, 16> argValues;
+  llvm::ArrayRef<swift::SILValue> args = arguments.getValues(argValues);
+  return {unbridged().createTryBeginApply(
+      regularLoc(), function.getSILValue(), subMap.unbridged(), args,
+      normalBB.unbridged(), errorBB.unbridged(), swift::ApplyOptions(),
+      specInfo.data,
+      /*isolationCrossing=*/std::nullopt,
+      /*normalCount=*/swift::ProfileCounter(),
+      /*errorCount=*/swift::ProfileCounter(),
       getBridgedArgLocsFrom(argLocsFrom, (unsigned)args.size()))};
 }
 
