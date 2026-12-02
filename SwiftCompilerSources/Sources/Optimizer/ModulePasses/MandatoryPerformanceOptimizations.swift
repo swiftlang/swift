@@ -208,6 +208,17 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
     specializeDeinitsOfMetadata(for: type.loweredType(in: function))
   }
 
+  // In embedded Swift there is no runtime which can instantiate witness tables. Therefore the
+  // witness tables of the conformances of an existential must be specialized.
+  func specializeWitnessTables(of initExistential: some InitExistentialInstruction) {
+    for c in initExistential.conformances where c.isConcrete && !c.protocol.isMarkerProtocol {
+      if specializeWitnessTable(for: c, errorLocation: initExistential.location,
+                                history: &specializationHistory, moduleContext) {
+        worklist.addWitnessMethods(of: c, moduleContext)
+      }
+    }
+  }
+
   var changed = true
   while changed {
     changed = runSimplification(on: function, context, preserveDebugInfo: true) { instruction, simplifyCtxt in
@@ -271,23 +282,13 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
       case let initExRef as InitExistentialRefInst:
         if context.options.enableEmbeddedSwift {
           specializeDeinitsOfMetadata(for: initExRef.instance.type)
-          for c in initExRef.conformances where c.isConcrete {
-            if specializeWitnessTable(for: c, errorLocation: initExRef.location,
-                                      history: &specializationHistory, moduleContext) {
-              worklist.addWitnessMethods(of: c, moduleContext)
-            }
-          }
+          specializeWitnessTables(of: initExRef)
         }
 
       case let initExAddr as InitExistentialAddrInst:
         if context.options.enableEmbeddedSwift {
           specializeDeinitsOfMetadata(for: initExAddr.formalConcreteType.loweredType(in: function))
-          for c in initExAddr.conformances where c.isConcrete && !c.protocol.isMarkerProtocol {
-            if specializeWitnessTable(for: c, errorLocation: initExAddr.location,
-                                      history: &specializationHistory, moduleContext) {
-              worklist.addWitnessMethods(of: c, moduleContext)
-            }
-          }
+          specializeWitnessTables(of: initExAddr)
         }
 
       case let allocBox as AllocBoxInst:
@@ -324,6 +325,8 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
       case let iem as InitExistentialMetatypeInst:
         if iem.uses.ignoreDebugUses.isEmpty {
           context.erase(instruction: iem)
+        } else if context.options.enableEmbeddedSwift {
+          specializeWitnessTables(of: iem)
         }
 
       case let fri as FunctionRefInst:
