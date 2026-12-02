@@ -229,6 +229,7 @@
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FrozenMultiMap.h"
 #include "swift/Basic/SmallBitVector.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
@@ -256,6 +257,7 @@
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
 #include "swift/SILOptimizer/Utils/OSSACanonicalizeOwned.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -2017,6 +2019,23 @@ static bool hasExplicitFixedLayoutAnnotation(NominalTypeDecl *nominal) {
          nominal->getAttrs().hasAttribute<FrozenAttr>();
 }
 
+/// Whether destroying a value of this type does more than destroy its stored
+/// properties, i.e., it has a `deinit` or is an imported C++ record with a
+/// non-trivial destructor.
+static bool hasNonMemberwiseDestruction(NominalTypeDecl *nominal) {
+  if (nominal->hasValueTypeDestructor())
+    return true;
+
+  // Only address-only C++ records have their destructor called by IRGen.
+  auto *structDecl = dyn_cast<StructDecl>(nominal);
+  if (!structDecl || !structDecl->isCxxNonTrivial())
+    return false;
+
+  auto *record =
+      dyn_cast_or_null<clang::CXXRecordDecl>(structDecl->getClangDecl());
+  return record && importer::findNonTrivialDestructor(record);
+}
+
 static std::optional<PartialMutationError>
 shouldEmitPartialMutationErrorForType(SILType ty, NominalTypeDecl *nominal,
                                       SILFunction *fn) {
@@ -2119,7 +2138,7 @@ shouldEmitPartialMutationError(UseState &useState, PartialMutation::Kind kind,
           (kind == PartialMutation::Kind::Consume) && useState.sawDropDeinit &&
           (nom ==
            useState.address->getType().getNominalDecl());
-      if (nom->hasValueTypeDestructor() && !isAllowedPartialConsume) {
+      if (hasNonMemberwiseDestruction(nom) && !isAllowedPartialConsume) {
         // If we find one, emit an error since we are going to have to extract
         // through the deinit. Emit a nice error saying what it is. Since we
         // are emitting an error, we do a bit more work and construct the
