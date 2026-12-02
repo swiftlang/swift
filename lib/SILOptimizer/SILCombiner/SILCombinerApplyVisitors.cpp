@@ -1157,6 +1157,39 @@ static bool canReplaceCopiedArg(FullApplySite Apply, SILValue Arg,
     if (isDestroy(use)) {
       if (!DT->properlyDominates(AI, user))
         return false;
+    } else if (auto *open = dyn_cast<OpenExistentialAddrInst>(user)) {
+      // The concrete value can also be destroyed or moved out through the
+      // opened address, e.g. by
+      //   copy_addr [take] %opened to [init] %temp
+      // before the call. Then the existential's memory no longer holds the
+      // value, and copying it for the call would copy a dead value.
+      for (auto *openUse : open->getUses()) {
+        SILInstruction *openUser = openUse->getUser();
+        // The call itself consuming the opened value is fine: the copy is
+        // made before the call. So is anything after the call.
+        if (openUser == AI || DT->properlyDominates(AI, openUser))
+          continue;
+        if (openUse->isTypeDependent() || openUser->isDebugInstruction())
+          continue;
+        // Otherwise, only allow uses that are known to leave the value in
+        // place.
+        if (auto *copy = dyn_cast<CopyAddrInst>(openUser)) {
+          if (copy->getSrc() == openUse->get() && !copy->isTakeOfSrc())
+            continue;
+        } else if (auto *load = dyn_cast<LoadInst>(openUser)) {
+          if (load->getOwnershipQualifier() != LoadOwnershipQualifier::Take)
+            continue;
+        } else if (isa<LoadBorrowInst>(openUser)) {
+          continue;
+        } else if (auto apply = FullApplySite::isa(openUser)) {
+          if (apply.isArgumentOperand(*openUse) &&
+              !apply.getArgumentConvention(*openUse)
+                   .isOwnedConventionInCaller() &&
+              !apply.getArgumentConvention(*openUse).isInoutConvention())
+            continue;
+        }
+        return false;
+      }
     } else {
       // The caller has to guarantee that there are no other instructions which
       // use the address. This is done in findInitExistential called from
