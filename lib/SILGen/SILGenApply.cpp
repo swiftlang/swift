@@ -2336,6 +2336,18 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
   if (!result)
     return nullptr;
 
+  // If we're borrowing a noncopyable value yielded borrowed or inout by a
+  // single-yield call, use it in place while the coroutine is suspended.
+  if (auto *apply = dyn_cast<ApplyExpr>(result.getStorageRef())) {
+    if (kind == StorageReferenceOperationKind::Borrow &&
+        StorageRefResult::yieldsNoncopyableLValue(apply)) {
+      if (forceUnwrap) {
+        return forceUnwrap;
+      }
+      return result.getTransitiveRoot();
+    }
+  }
+
   // We want to perform a borrow/consume if the first piece of storage being
   // referenced is a move-only type.
 
@@ -4626,18 +4638,27 @@ RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
   return applyNormalCall(C);
 }
 
-RValue CallEmission::applySingleYieldCall() {
-  auto loc = callSite->Loc;
-
+AbstractionPattern CallEmission::getOrigSingleYieldType() const {
   // The yield is in the type of the function that `self` is applied to.
   auto origFormalType = callee.getOrigFormalType();
-  auto substFormalType = callee.getSubstFormalType();
   if (selfArg) {
     origFormalType = origFormalType.getFunctionResultType();
+  }
+  return origFormalType.getFunctionYieldType(0);
+}
+
+CanType CallEmission::getSubstSingleYieldType() const {
+  auto substFormalType = callee.getSubstFormalType();
+  if (selfArg) {
     substFormalType = cast<FunctionType>(substFormalType.getResult());
   }
-  auto origYieldType = origFormalType.getFunctionYieldType(0);
-  auto substYieldType = substFormalType.getYields()[0].getType();
+  return substFormalType.getYields()[0].getType();
+}
+
+RValue CallEmission::applySingleYieldCall() {
+  auto loc = callSite->Loc;
+  auto origYieldType = getOrigSingleYieldType();
+  auto substYieldType = getSubstSingleYieldType();
 
   SmallVector<ManagedValue, 1> yields;
   auto endApply = applyCoroutine(yields);

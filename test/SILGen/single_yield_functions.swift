@@ -152,6 +152,38 @@ func testOwnedArgument(_ c: Counter) {
   consumeString(c.ownedText())
 }
 
+struct Row: ~Copyable {
+  var count: Int
+}
+
+struct Table: ~Copyable {
+  var row: Row
+
+  borrowing func borrowedRow() -> yield borrow Row {
+    yield row
+  }
+}
+
+func useRow(_ r: borrowing Row) {}
+
+// A noncopyable borrowed value stays borrowed across the call.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy21testNoncopyableBorrowyyAA5TableVF : $@convention(thin) (@guaranteed Table) -> () {
+// CHECK:         ([[ROW:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply {{%.*}}({{%.*}}) : $@yield_once_2 @convention(method) (@guaranteed Table) -> @yields @guaranteed Row
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[ROW]]
+// CHECK-NEXT:    [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
+// CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[MARK]]
+// CHECK-NEXT:    // function_ref
+// CHECK-NEXT:    [[USE:%.*]] = function_ref @$s2sy6useRowyyAA0C0VF
+// CHECK-NEXT:    apply [[USE]]([[BORROW]])
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy21testNoncopyableBorrowyyAA5TableVF'
+func testNoncopyableBorrow(_ t: borrowing Table) {
+  useRow(t.borrowedRow())
+}
+
 // CHECK-LABEL: sil hidden [ossa] @$s2sy11testGenericyySSF : $@convention(thin) (@guaranteed String) -> () {
 // CHECK:         [[FN:%.*]] = function_ref @$s2sy12ownedGenericyyxnXyxlF
 // CHECK-NEXT:    ([[ADDR:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[FN]]<String>({{%.*}})
@@ -227,14 +259,28 @@ struct VStore {
 
 struct VNCStore: ~Copyable {
   var nc = VNC()
+  var optNC: VNC? = VNC()
   borrowing func borrowNC() -> yield borrow VNC { yield nc }
+  borrowing func borrowOptNC() -> yield borrow VNC? { yield optNC }
   mutating func inoutNC() -> yield inout VNC { yield &nc }
+}
+
+@available(SwiftStdlib 6.2, *)
+struct VNCArray: ~Copyable {
+  var elements: [2 of VNC] = [VNC(), VNC()]
+  borrowing func borrowElements() -> yield borrow [2 of VNC] { yield elements }
 }
 
 struct VBox<T> {
   var t: T
   func ownedT() -> yield T { yield t }
   func borrowT() -> yield borrow T { yield t }
+  mutating func inoutT() -> yield inout T { yield &t }
+}
+
+struct VNCBox<T: ~Copyable>: ~Copyable {
+  var t: T
+  borrowing func borrowT() -> yield borrow T { yield t }
   mutating func inoutT() -> yield inout T { yield &t }
 }
 
@@ -255,12 +301,14 @@ struct VOuter {
 }
 
 func vPassInout(_ x: inout Int) -> yield inout Int { yield &x }
+func vPassBorrowNC(_ x: borrowing VNC) -> yield borrow VNC { yield x }
 func vPassInoutInt(_ x: inout Int, _ y: Int) -> yield inout Int { yield &x }
 func vPassConsumeNC(_ x: consuming VNC, _ y: Int) -> yield VNC { yield x }
 func vMakeNC() -> yield VNC { yield VNC() }
 
 func vMakeK() -> VKlass { VKlass() }
 func vMakeStore() -> VStore { VStore() }
+func vMakeNCValue() -> VNC { VNC() }
 func vOther() -> Int { 0 }
 func vOther2() -> Int { 1 }
 func vUseK(_ k: VKlass) {}
@@ -270,6 +318,7 @@ func vConsumeNC(_ x: consuming VNC) {}
 func vInout(_ x: inout Int, _ y: Int) {}
 func vInoutK(_ x: inout VKlass) {}
 func vUseT<T>(_ t: T) {}
+func vBorrowT<T: ~Copyable>(_ t: borrowing T) {}
 
 // Owned yields.
 // CHECK-LABEL: sil hidden [ossa] @$s2sy12vOwnedRValueyyAA6VStoreVF : $@convention(thin) (@guaranteed VStore) -> () {
@@ -366,6 +415,20 @@ func vBorrowArg(_ s: VStore) { vBorrowK(s.borrowK(), vOther()) }
 // CHECK-LABEL: } // end sil function '$s2sy13vBorrowMemberySiAA6VStoreVF'
 func vBorrowMember(_ s: VStore) -> Int { s.borrowPair().n }
 
+// CHECK-LABEL: sil hidden [ossa] @$s2sy12vBorrowNCArgyyAA8VNCStoreVF : $@convention(thin) (@guaranteed VNCStore) -> () {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCStore):
+// CHECK:         [[COPY:%.*]] = copy_value [[ARG0]]
+// CHECK:         [[VOTHER:%.*]] = function_ref @$s2sy6vOtherSiyF :
+// CHECK:         [[VOTHER_RESULT:%.*]] = apply [[VOTHER]]()
+// CHECK:         [[BORROWNC:%.*]] = function_ref @$s2sy8VNCStoreV8borrowNCyAA3VNCVXyyF :
+// CHECK:         ([[BORROWNC_YIELD:%.*]], [[BORROWNC_TOKEN:%.*]], [[BORROWNC_ALLOC:%.*]]) = begin_apply [[BORROWNC]]({{%[0-9]+}})
+// CHECK:         [[COPY2:%.*]] = copy_value [[BORROWNC_YIELD]]
+// CHECK:         [[VBORROWNC:%.*]] = function_ref @$s2sy9vBorrowNCyyAA3VNCV_SitF :
+// CHECK:         [[VBORROWNC_RESULT:%.*]] = apply [[VBORROWNC]]({{%[0-9]+}}, [[VOTHER_RESULT]])
+// CHECK:         end_apply [[BORROWNC_TOKEN]]
+// CHECK-LABEL: } // end sil function '$s2sy12vBorrowNCArgyyAA8VNCStoreVF'
+func vBorrowNCArg(_ t: borrowing VNCStore) { vBorrowNC(t.borrowNC(), vOther()) }
+
 // CHECK-LABEL: sil hidden [ossa] @$s2sy15vBorrowNCMemberySiAA8VNCStoreVF : $@convention(thin) (@guaranteed VNCStore) -> Int {
 // CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCStore):
 // CHECK:         [[COPY:%.*]] = copy_value [[ARG0]]
@@ -375,6 +438,68 @@ func vBorrowMember(_ s: VStore) -> Int { s.borrowPair().n }
 // CHECK:         end_apply [[BORROWNC_TOKEN]]
 // CHECK-LABEL: } // end sil function '$s2sy15vBorrowNCMemberySiAA8VNCStoreVF'
 func vBorrowNCMember(_ t: borrowing VNCStore) -> Int { t.borrowNC().x }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy20vBorrowNCForceUnwrapyyAA8VNCStoreVF : $@convention(thin) (@guaranteed VNCStore) -> () {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCStore):
+// CHECK:         [[VOTHER:%.*]] = function_ref @$s2sy6vOtherSiyF :
+// CHECK-NEXT:    [[VOTHER_RESULT:%.*]] = apply [[VOTHER]]()
+// CHECK-NEXT:    // function_ref VNCStore.borrowOptNC(_:)
+// CHECK-NEXT:    [[BORROWOPTNC:%.*]] = function_ref @$s2sy8VNCStoreV11borrowOptNCyAA3VNCVSgXyyF :
+// CHECK-NEXT:    ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[BORROWOPTNC]]({{%[0-9]+}})
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[YIELD]]
+// CHECK-NEXT:    [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
+// CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[MARK]]
+// CHECK-NEXT:    switch_enum [[BORROW]], case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: {{bb[0-9]+}}
+// CHECK:       [[SOME]]([[NC:%.*]] : @guaranteed $VNC):
+// CHECK-NEXT:    // function_ref vBorrowNC(_:_:)
+// CHECK-NEXT:    [[VBORROWNC:%.*]] = function_ref @$s2sy9vBorrowNCyyAA3VNCV_SitF :
+// CHECK-NEXT:    apply [[VBORROWNC]]([[NC]], [[VOTHER_RESULT]])
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-LABEL: } // end sil function '$s2sy20vBorrowNCForceUnwrapyyAA8VNCStoreVF'
+func vBorrowNCForceUnwrap(_ t: borrowing VNCStore) { vBorrowNC(t.borrowOptNC()!, vOther()) }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy8VNCOuterV9forwardNCyAA3VNCVXyyF : $@yield_once_2 @convention(method) (@guaranteed VNCOuter) -> @yields @guaranteed VNC {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCOuter):
+// CHECK:         [[BORROWNC:%.*]] = function_ref @$s2sy8VNCStoreV8borrowNCyAA3VNCVXyyF :
+// CHECK-NEXT:    ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[BORROWNC]]({{%[0-9]+}})
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[YIELD]]
+// CHECK-NEXT:    [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
+// CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[MARK]]
+// CHECK-NEXT:    yield [[BORROW]], resume [[RESUME:bb[0-9]+]], unwind [[UNWIND:bb[0-9]+]]
+// CHECK:       [[RESUME]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK:       [[UNWIND]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function '$s2sy8VNCOuterV9forwardNCyAA3VNCVXyyF'
+struct VNCOuter: ~Copyable {
+  var store = VNCStore()
+  borrowing func forwardNC() -> yield borrow VNC { yield store.borrowNC() }
+}
+
+// CHECK-LABEL: sil hidden {{.*}}[ossa] @$s2sy14vBorrowNCForInyyAA8VNCArrayVF : $@convention(thin) (@guaranteed VNCArray) -> () {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCArray):
+// CHECK:         [[BORROWELEMENTS:%.*]] = function_ref @$s2sy8VNCArrayV14borrowElementsys11InlineArrayVy$1_AA3VNCVGXyyF :
+// CHECK-NEXT:    ([[YIELD:%.*]], [[TOKEN:%.*]], [[ALLOC:%.*]]) = begin_apply [[BORROWELEMENTS]]({{%[0-9]+}})
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[YIELD]]
+// CHECK-NEXT:    [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
+// CHECK-NEXT:    [[BORROW:%.*]] = begin_borrow [[MARK]]
+// CHECK-NEXT:    [[SEQUENCE:%.*]] = begin_borrow [var_decl] [[BORROW]]
+// CHECK:         end_borrow [[SEQUENCE]]
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[MARK]]
+// CHECK-NEXT:    end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function '$s2sy14vBorrowNCForInyyAA8VNCArrayVF'
+@available(SwiftStdlib 6.4, *)
+func vBorrowNCForIn(_ a: borrowing VNCArray) {
+  for e in a.borrowElements() { vBorrowNC(e, vOther()) }
+}
 
 // Generic and noncopyable generic yields.
 // CHECK-LABEL: sil hidden [ossa] @$s2sy8vGenericyyAA4VBoxVyxGz_xtlF : $@convention(thin) <T> (@inout VBox<T>, @in_guaranteed T) -> () {
@@ -398,6 +523,16 @@ func vGeneric<T>(_ b: inout VBox<T>, _ t: T) {
   vUseT(b.ownedT())
   vUseT(b.borrowT())
 }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy10vGenericNCyyAA6VNCBoxVyxGRi_zlF : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed VNCBox<T>) -> () {
+// CHECK:       bb0([[ARG0:%.*]] : $*VNCBox<T>):
+// CHECK:         [[BORROWT:%.*]] = function_ref @$s2sy6VNCBoxVAARi_zrlE7borrowTyxXyyF :
+// CHECK:         ([[BORROWT_YIELD:%.*]], [[BORROWT_TOKEN:%.*]], [[BORROWT_ALLOC:%.*]]) = begin_apply [[BORROWT]]<T>({{%[0-9]+}})
+// CHECK:         [[VBORROWT:%.*]] = function_ref @$s2sy8vBorrowTyyxRi_zlF :
+// CHECK:         [[VBORROWT_RESULT:%.*]] = apply [[VBORROWT]]<T>({{%[0-9]+}})
+// CHECK:         end_apply [[BORROWT_TOKEN]]
+// CHECK-LABEL: } // end sil function '$s2sy10vGenericNCyyAA6VNCBoxVyxGRi_zlF'
+func vGenericNC<T: ~Copyable>(_ b: borrowing VNCBox<T>) { vBorrowT(b.borrowT()) }
 
 // The owned yield of a generic T is @in. Also as the base of a member access,
 // it is moved out of the coroutine before the coroutine resumes.
@@ -499,7 +634,25 @@ func vFinalClass(_ c: VFinal) {
 }
 
 // Nesting at the call site.
-// A consumed noncopyable argument's access begins with the call.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy15vNestedBorrowNCyyAA8VNCStoreVF : $@convention(thin) (@guaranteed VNCStore) -> () {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCStore):
+// CHECK:         [[COPY:%.*]] = copy_value [[ARG0]]
+// CHECK:         [[VOTHER:%.*]] = function_ref @$s2sy6vOtherSiyF :
+// CHECK:         [[VOTHER_RESULT:%.*]] = apply [[VOTHER]]()
+// CHECK:         [[BORROWNC:%.*]] = function_ref @$s2sy8VNCStoreV8borrowNCyAA3VNCVXyyF :
+// CHECK:         ([[BORROWNC_YIELD:%.*]], [[BORROWNC_TOKEN:%.*]], [[BORROWNC_ALLOC:%.*]]) = begin_apply [[BORROWNC]]({{%[0-9]+}})
+// CHECK:         [[COPY2:%.*]] = copy_value [[BORROWNC_YIELD]]
+// CHECK:         [[VPASSBORROWNC:%.*]] = function_ref @$s2sy13vPassBorrowNCyyAA3VNCVXyADF :
+// CHECK:         ([[VPASSBORROWNC_YIELD:%.*]], [[VPASSBORROWNC_TOKEN:%.*]], [[VPASSBORROWNC_ALLOC:%.*]]) = begin_apply [[VPASSBORROWNC]]({{%[0-9]+}})
+// CHECK:         [[COPY3:%.*]] = copy_value [[VPASSBORROWNC_YIELD]]
+// CHECK:         [[VBORROWNC:%.*]] = function_ref @$s2sy9vBorrowNCyyAA3VNCV_SitF :
+// CHECK:         [[VBORROWNC_RESULT:%.*]] = apply [[VBORROWNC]]({{%[0-9]+}}, [[VOTHER_RESULT]])
+// CHECK:         end_apply [[VPASSBORROWNC_TOKEN]]
+// CHECK:         end_apply [[BORROWNC_TOKEN]]
+// CHECK-LABEL: } // end sil function '$s2sy15vNestedBorrowNCyyAA8VNCStoreVF'
+func vNestedBorrowNC(_ t: borrowing VNCStore) { vBorrowNC(vPassBorrowNC(t.borrowNC()), vOther()) }
+
+// A consumed noncopyable argument's access also begins with the call.
 // CHECK-LABEL: sil hidden [ossa] @$s2sy14vNestedConsumeyyF : $@convention(thin) () -> () {
 // CHECK:       bb0:
 // CHECK:         [[INIT:%.*]] = function_ref @$s2sy7VNCPairVACycfC :
@@ -523,6 +676,20 @@ func vNestedConsume() {
 }
 
 // Nesting in the callee: yield another single-yield function's yield.
+// CHECK-LABEL: sil hidden [ossa] @$s2sy16vYieldBorrowNCOfyyAA3VNCVXyAA8VNCStoreVF : $@yield_once_2 @convention(thin) (@guaranteed VNCStore) -> @yields @guaranteed VNC {
+// CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VNCStore):
+// CHECK:         [[COPY:%.*]] = copy_value [[ARG0]]
+// CHECK:         [[BORROWNC:%.*]] = function_ref @$s2sy8VNCStoreV8borrowNCyAA3VNCVXyyF :
+// CHECK:         ([[BORROWNC_YIELD:%.*]], [[BORROWNC_TOKEN:%.*]], [[BORROWNC_ALLOC:%.*]]) = begin_apply [[BORROWNC]]({{%[0-9]+}})
+// CHECK:         [[COPY2:%.*]] = copy_value [[BORROWNC_YIELD]]
+// CHECK:         yield {{%[0-9]+}}, resume bb1, unwind bb2
+// CHECK:       bb1:
+// CHECK:         end_apply [[BORROWNC_TOKEN]]
+// CHECK:       bb2:
+// CHECK:         end_apply [[BORROWNC_TOKEN]]
+// CHECK-LABEL: } // end sil function '$s2sy16vYieldBorrowNCOfyyAA3VNCVXyAA8VNCStoreVF'
+func vYieldBorrowNCOf(_ t: borrowing VNCStore) -> yield borrow VNC { yield t.borrowNC() }
+
 // CHECK-LABEL: sil hidden [ossa] @$s2sy13vYieldOwnedOfyyAA6VKlassCnXyAA6VStoreVF : $@yield_once_2 @convention(thin) (@guaranteed VStore) -> @yields @owned VKlass {
 // CHECK:       bb0([[ARG0:%.*]] : @guaranteed $VStore):
 // CHECK:         [[OWNEDK:%.*]] = function_ref @$s2sy6VStoreV6ownedKyAA6VKlassCnXyyF :
@@ -547,6 +714,21 @@ func vYieldOwnedOf(_ s: VStore) -> yield VKlass { yield s.ownedK() }
 // CHECK:         [[VUSEK_RESULT:%.*]] = apply [[VUSEK]]([[COPY]])
 // CHECK-LABEL: } // end sil function '$s2sy9vTempBaseyyF'
 func vTempBase() { vUseK(vMakeStore().borrowK()) }
+
+// CHECK-LABEL: sil hidden [ossa] @$s2sy8vTempArgyyF : $@convention(thin) () -> () {
+// CHECK:       bb0:
+// CHECK:         [[VMAKENCVALUE:%.*]] = function_ref @$s2sy12vMakeNCValueAA3VNCVyF :
+// CHECK:         [[VMAKENCVALUE_RESULT:%.*]] = apply [[VMAKENCVALUE]]()
+// CHECK:         [[VOTHER:%.*]] = function_ref @$s2sy6vOtherSiyF :
+// CHECK:         [[VOTHER_RESULT:%.*]] = apply [[VOTHER]]()
+// CHECK:         [[VPASSBORROWNC:%.*]] = function_ref @$s2sy13vPassBorrowNCyyAA3VNCVXyADF :
+// CHECK:         ([[VPASSBORROWNC_YIELD:%.*]], [[VPASSBORROWNC_TOKEN:%.*]], [[VPASSBORROWNC_ALLOC:%.*]]) = begin_apply [[VPASSBORROWNC]]({{%[0-9]+}})
+// CHECK:         [[COPY:%.*]] = copy_value [[VPASSBORROWNC_YIELD]]
+// CHECK:         [[VBORROWNC:%.*]] = function_ref @$s2sy9vBorrowNCyyAA3VNCV_SitF :
+// CHECK:         [[VBORROWNC_RESULT:%.*]] = apply [[VBORROWNC]]({{%[0-9]+}}, [[VOTHER_RESULT]])
+// CHECK:         end_apply [[VPASSBORROWNC_TOKEN]]
+// CHECK-LABEL: } // end sil function '$s2sy8vTempArgyyF'
+func vTempArg() { vBorrowNC(vPassBorrowNC(vMakeNCValue()), vOther()) }
 
 // CHECK-LABEL: sil hidden [ossa] @$s2sy10vYieldTempyAA6VKlassCXyyF : $@yield_once_2 @convention(thin) () -> @yields @guaranteed VKlass {
 // CHECK:       bb0:
