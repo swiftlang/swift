@@ -369,6 +369,17 @@ extern uintptr_t __COMPATIBILITY_LIBRARIES_CANNOT_CHECK_THE_IS_SWIFT_BIT_DIRECTL
 #define __ptrauth_swift_accessible_function_record                             \
   __ptrauth(ptrauth_key_process_independent_data, 1,                           \
             SpecialPointerAuthDiscriminators::AccessibleFunctionRecord)
+// The bounds of the metadata sections the runtime scans. These are kept in
+// process-local heap, so they use the process-dependent data key.
+#define __ptrauth_swift_conformance_section                                    \
+  __ptrauth(ptrauth_key_process_dependent_data, 1,                             \
+            SpecialPointerAuthDiscriminators::ConformanceSection)
+#define __ptrauth_swift_type_metadata_section                                  \
+  __ptrauth(ptrauth_key_process_dependent_data, 1,                             \
+            SpecialPointerAuthDiscriminators::TypeMetadataSection)
+#define __ptrauth_swift_protocol_section                                       \
+  __ptrauth(ptrauth_key_process_dependent_data, 1,                             \
+            SpecialPointerAuthDiscriminators::ProtocolSection)
 #define __ptrauth_swift_objc_superclass                                        \
   __ptrauth(ptrauth_key_process_independent_data, 1,                           \
             swift::SpecialPointerAuthDiscriminators::ObjCSuperclass)
@@ -451,6 +462,9 @@ extern uintptr_t __COMPATIBILITY_LIBRARIES_CANNOT_CHECK_THE_IS_SWIFT_BIT_DIRECTL
 #define __ptrauth_swift_escalation_notification_function
 #define __ptrauth_swift_dispatch_invoke_function
 #define __ptrauth_swift_accessible_function_record
+#define __ptrauth_swift_conformance_section
+#define __ptrauth_swift_type_metadata_section
+#define __ptrauth_swift_protocol_section
 #define __ptrauth_swift_objc_superclass
 #define __ptrauth_swift_heap_object_metadata
 #define __ptrauth_swift_runtime_function_entry
