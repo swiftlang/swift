@@ -264,9 +264,10 @@ def generate_swift_sdk(swift_run, source_dir, build_dir, triple, sysroot,
         sdk_name: optional artifact ID for this SDK inside the bundle's
             ``info.json``. When omitted (the default), swift-sdk-generator
             computes its own per-triple ``defaultArtifactID``
-            (``<swift_version>_wasm``, ``<swift_version>_wasm-threads``,
-            ``<swift_version>_wasm-emscripten``), which is sufficient to
-            keep the artifact keys distinct in a shared bundle.
+            (``<swift_version>_wasm`` for every WASI triple without
+            threads, ``<swift_version>_wasm-threads``,
+            ``<swift_version>_wasm-emscripten``). A second non-threads WASI
+            triple in the same bundle needs its own ``sdk_name``.
     """
     run_args = [
         swift_run,

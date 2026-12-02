@@ -11,6 +11,7 @@
 # ----------------------------------------------------------------------------
 
 import os
+import shlex
 import sys
 
 from . import cmake_product
@@ -40,8 +41,6 @@ class WASISysroot(product.Product):
         return False
 
     def should_build(self, host_target):
-        # WASI sysroot should always be built if standard library is being
-        # built for WebAssembly.
         return self.args.build_wasistdlib
 
     def should_test(self, host_target):
@@ -51,6 +50,8 @@ class WASISysroot(product.Product):
         return False
 
     def build(self, host_target):
+        # Fails before the wasip1 builds when a tool is missing.
+        component_tools = self.component_tool_paths(self.args)
         self._build_target(
             host_target,
             enable_wasi_threads=False,
@@ -61,6 +62,44 @@ class WASISysroot(product.Product):
             enable_wasi_threads=True,
             compiler_rt_os_dir='wasip1',
             target_triple='wasm32-wasip1-threads')
+        if component_tools:
+            self._build_target(
+                host_target,
+                enable_wasi_threads=False,
+                compiler_rt_os_dir='wasip3',
+                target_triple='wasm32-wasip3',
+                component_tools=component_tools)
+
+    @staticmethod
+    def _find_component_tool(tools_dir, *names):
+        # Not shutil.which or build_swift.shell.which: both split path= on os.pathsep.
+        for name in names:
+            candidate = os.path.join(tools_dir, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    @classmethod
+    def component_tool_paths(cls, args):
+        tools_dir = args.wasm_component_tools_path
+        if not tools_dir:
+            return None
+        wasm_tools = cls._find_component_tool(
+            tools_dir, 'wasmkit', 'wasm-tools')
+        component_ld = cls._find_component_tool(
+            tools_dir, 'wasm-component-ld', 'wasmkit-component-ld')
+        if wasm_tools and component_ld:
+            return wasm_tools, component_ld
+        if args.dry_run:
+            # A dry-run can precede the tools being built; do not fail.
+            return (wasm_tools or os.path.join(tools_dir, 'wasmkit'),
+                    component_ld
+                    or os.path.join(tools_dir, 'wasm-component-ld'))
+        print(f'error: --wasm-component-tools-path={tools_dir} must '
+              'contain executable component tools (wasmkit or wasm-tools, '
+              'and wasm-component-ld or wasmkit-component-ld); check they '
+              'exist and are executable', file=sys.stderr)
+        sys.exit(1)
 
     def _toolchain_paths(self, host_target):
         if self.args.build_runtime_with_host_compiler:
@@ -90,7 +129,8 @@ class WASISysroot(product.Product):
 
         return cc_path, cxx_path, ar_path, nm_path, ranlib_path
 
-    def _build_target(self, host_target, enable_wasi_threads, compiler_rt_os_dir, target_triple):
+    def _build_target(self, host_target, enable_wasi_threads, compiler_rt_os_dir,
+                      target_triple, component_tools=None):
         build_root = os.path.dirname(self.build_dir)
         target_build_dir = os.path.join(self.build_dir, target_triple)
         wasi_libc_build_dir = os.path.join(target_build_dir, 'wasi-libc')
@@ -149,7 +189,8 @@ class WASISysroot(product.Product):
             ar_path=ar_path,
             nm_path=nm_path,
             ranlib_path=ranlib_path,
-            builtins_lib_path=builtins_lib_path)
+            builtins_lib_path=builtins_lib_path,
+            component_tools=component_tools)
 
         self._build_compiler_rt(
             compiler_rt_build_dir=compiler_rt_build_dir,
@@ -178,7 +219,8 @@ class WASISysroot(product.Product):
             cxx_flags=cxx_flags_str)
 
     def _build_wasi_libc(self, wasi_libc_build_dir, target_triple, build_root,
-                         cc_path, ar_path, nm_path, ranlib_path, builtins_lib_path):
+                         cc_path, ar_path, nm_path, ranlib_path, builtins_lib_path,
+                         component_tools=None):
         cmake = cmake_product.CMakeProduct(
             args=self.args,
             toolchain=self.toolchain,
@@ -203,11 +245,32 @@ class WASISysroot(product.Product):
         cmake.cmake_options.define('TARGET_TRIPLE:STRING', target_triple)
         cmake.cmake_options.define('BUILTINS_LIB:FILEPATH', builtins_lib_path)
 
-        cmake.build_with_cmake([], cmake.args.build_variant, [],
-                               prefer_native_toolchain=not self.args.build_runtime_with_host_compiler,
-                               ignore_extra_cmake_options=True)
-        sysroot_install_path = WASISysroot.sysroot_install_path(build_root, target_triple)
-        cmake.install_with_cmake(['install'], sysroot_install_path)
+        saved_path = os.environ.get('PATH')
+        if component_tools:
+            wasm_tools_path, component_ld_path = component_tools
+            cmake.cmake_options.define('WASM_TOOLS_EXECUTABLE:FILEPATH',
+                                       wasm_tools_path)
+            # Skips wasi-libc's `--version` probe of the link driver. It rejects
+            # wasmkit-component-ld and downloads wasm-component-ld in its place.
+            cmake.cmake_options.define('USE_WASM_COMPONENT_LD:BOOL', 'FALSE')
+            cmake.cmake_options.define(
+                'CMAKE_SHARED_LINKER_FLAGS:STRING',
+                '-fuse-ld=' + shlex.quote(component_ld_path))
+            # clang passes --wasm-ld-path only to a link driver named
+            # wasm-component-ld; others look up wasm-ld on PATH.
+            os.environ['PATH'] = os.pathsep.join(
+                p for p in (os.path.dirname(ar_path), saved_path) if p)
+        try:
+            cmake.build_with_cmake([], cmake.args.build_variant, [],
+                                   prefer_native_toolchain=not self.args.build_runtime_with_host_compiler,
+                                   ignore_extra_cmake_options=True)
+            sysroot_install_path = WASISysroot.sysroot_install_path(build_root, target_triple)
+            cmake.install_with_cmake(['install'], sysroot_install_path)
+        finally:
+            if saved_path is None:
+                os.environ.pop('PATH', None)
+            else:
+                os.environ['PATH'] = saved_path
 
     @classmethod
     def sysroot_build_path(cls, build_root, host_target, target_triple):

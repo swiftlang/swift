@@ -480,6 +480,27 @@ static void swift::enumerateUnsafeArgv(const F& body) {
 #include <wasi/api.h>
 #include <wasi/libc.h>
 
+#if defined(__wasip3__)
+#include <string.h>
+
+static char **swift::getUnsafeArgvArgc(int *outArgLen) {
+  wasip3_list_string_t args;
+  environment_get_arguments(&args);
+
+  size_t argc = args.len;
+  char **argv = static_cast<char **>(calloc(argc + 1, sizeof(char *)));
+  for (size_t i = 0; i < argc; ++i) {
+    size_t len = args.ptr[i].len;
+    argv[i] = static_cast<char *>(malloc(len + 1));
+    memcpy(argv[i], args.ptr[i].ptr, len);
+    argv[i][len] = '\0';
+  }
+  wasip3_list_string_free(&args);
+
+  *outArgLen = static_cast<int>(argc);
+  return argv;
+}
+#else
 static char **swift::getUnsafeArgvArgc(int *outArgLen) {
   __wasi_errno_t err;
 
@@ -508,6 +529,7 @@ static char **swift::getUnsafeArgvArgc(int *outArgLen) {
 
   return argv;
 }
+#endif
 
 template <typename F>
 static void swift::enumerateUnsafeArgv(const F& body) { }
