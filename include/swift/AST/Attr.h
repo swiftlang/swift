@@ -4048,6 +4048,9 @@ public:
     return counterpart;
   }
 
+  /// Whether this projection is the one visible in the current compilation.
+  bool isVisible(const ASTContext &ctx) const;
+
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::CArrayProjection;
   }

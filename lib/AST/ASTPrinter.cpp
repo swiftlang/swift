@@ -2652,13 +2652,9 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
   }
 
   if (Options.SkipHiddenCArrayProjections) {
-    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-      auto clangLoader = D->getASTContext().getClangModuleLoader();
-      auto visibleProjection = clangLoader->getVisibleCArrayProjection();
-      
-      if (visibleProjection != cArrayAttr->getProjection())
+    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>())
+      if (!cArrayAttr->isVisible(D->getASTContext()))
         return false;
-    }
   }
 
   if (Options.SkipPrivateSystemDecls &&
