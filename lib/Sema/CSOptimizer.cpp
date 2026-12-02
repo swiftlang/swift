@@ -1174,6 +1174,41 @@ scoreCandidateMatch(ConstraintSystem &cs, GenericSignature genericSig,
   return 0;
 }
 
+/// Favor the '@oneway' overloads of the callee of a 'send', or the overloads
+/// which are not '@oneway' of the callee of an 'await', if the overloads mix
+/// both. Favored choices form the first partition of the disjunction, so if
+/// any of them leads to a solution the others are never attempted.
+static std::optional<DisjunctionInfo>
+favorChoicesForApplicationKind(Constraint *disjunction,
+                               Constraint *applicableFn) {
+  auto applicationKind = applicableFn->getApplicationKind();
+  if (applicationKind == ApplicationKind::Ordinary)
+    return std::nullopt;
+
+  bool preferOneway = applicationKind == ApplicationKind::Send;
+  SmallVector<Constraint *, 2> favoredChoices;
+  bool hasOtherChoices = false;
+  for (auto *choice : disjunction->getNestedConstraints()) {
+    if (choice->isDisabled())
+      continue;
+
+    auto *decl = getOverloadChoiceDecl(choice);
+    if (!decl)
+      continue;
+
+    auto *func = dyn_cast<FuncDecl>(decl);
+    if ((func && func->isOneway()) == preferOneway)
+      favoredChoices.push_back(choice);
+    else
+      hasOtherChoices = true;
+  }
+
+  if (favoredChoices.empty() || !hasOtherChoices)
+    return std::nullopt;
+
+  return DisjunctionInfoBuilder(/*score=*/100, favoredChoices).build();
+}
+
 static DisjunctionInfo computeDisjunctionInfo(
     ConstraintSystem &cs,
     SmallVectorImpl<Constraint *> &disjunctions, unsigned index,
@@ -1250,6 +1285,12 @@ static DisjunctionInfo computeDisjunctionInfo(
         return DisjunctionInfo();
     }
   }
+
+  // 'send actor.hello()' prefers an '@oneway func hello()', and
+  // 'await actor.hello()' prefers a 'hello()' which is not '@oneway'. This
+  // takes precedence over the favoring below.
+  if (auto info = favorChoicesForApplicationKind(disjunction, applicableFn))
+    return info.value();
 
   // This maintains an "old hack" behavior where overloads
   // of `OverloadedDeclRef` calls were favored purely

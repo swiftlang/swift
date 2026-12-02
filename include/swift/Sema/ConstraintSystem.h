@@ -2166,7 +2166,8 @@ public:
   void addApplicationConstraint(
       FunctionType *appliedFn, Type calleeType,
       std::optional<TrailingClosureMatching> trailingClosureMatching,
-      DeclContext *useDC, ConstraintLocatorBuilder locator);
+      DeclContext *useDC, ConstraintLocatorBuilder locator,
+      ApplicationKind applicationKind = ApplicationKind::Ordinary);
 
   /// Add the appropriate constraint for a contextual conversion.
   void addContextualConversionConstraint(Expr *expr, Type conversionType,
@@ -3539,7 +3540,7 @@ private:
   SolutionKind simplifyApplicableFnConstraint(
       FunctionType *appliedFn, Type calleeTy,
       std::optional<TrailingClosureMatching> trailingClosureMatching,
-      DeclContext *useDC,
+      ApplicationKind applicationKind, DeclContext *useDC,
       TypeMatchOptions flags, ConstraintLocatorBuilder locator);
 
   /// Attempt to simplify the DynamicCallableApplicableFunction constraint.
