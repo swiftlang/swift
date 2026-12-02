@@ -596,3 +596,58 @@ extension OutputSpan: Iterable where Element: ~Copyable {
   }
 }
 #endif
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.5, *)
+extension OutputSpan: Equatable where Element: Equatable & ~Copyable {}
+
+@available(SwiftStdlib 6.5, *)
+extension OutputSpan: Hashable where Element: Hashable & ~Copyable {}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension OutputSpan where Element: Equatable & ~Copyable {
+  /// Returns a Boolean value indicating whether two output spans contain
+  /// the same initialized elements in the same order.
+  ///
+  /// `==` compares only the initialized elements. Two output spans with the
+  /// same initialized elements are equal even if their capacities differ. For
+  /// example, given a hypothetical `Buffer` type whose `output` property is
+  /// an output span over its uninitialized storage:
+  ///
+  ///     var small = Buffer<Int>(capacity: 2)
+  ///     var large = Buffer<Int>(capacity: 8)
+  ///     var output1 = small.output
+  ///     var output2 = large.output
+  ///     output1 == OutputSpan<Int>() // true
+  ///     output1.append(1)
+  ///     output2.append(1)
+  ///     output1 == output2 // true
+  ///
+  /// - Parameters:
+  ///   - lhs: An output span to compare.
+  ///   - rhs: Another output span to compare.
+  ///
+  /// - Complexity: O(*n*), where *n* is the number of initialized elements
+  ///   in the spans.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.span == rhs.span
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension OutputSpan where Element: Hashable & ~Copyable {
+  /// Hashes the elements of this output span by feeding them into the
+  /// given hasher.
+  ///
+  /// Only the initialized elements and their count are hashed; capacity
+  /// is not.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the elements
+  ///   of this output span.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.span.hash(into: &hasher)
+  }
+}
+#endif
