@@ -420,8 +420,9 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) override;
 
-  ConcreteDeclRef getCXXFunctionTemplateSpecialization(
-          SubstitutionMap subst, ValueDecl *decl) override;
+  ConcreteDeclRef getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
+                                                       ValueDecl *decl,
+                                                       SourceLoc loc) override;
 
   /// Returns the operator that was synthesized from \p decl , or \c nullptr if
   /// there is none. \p decl is not an operator itself; it is the regular
@@ -766,7 +767,7 @@ public:
   clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) override;
+                                 SubstitutionMap subst, SourceLoc loc) override;
 
   bool isSynthesizedAndVisibleFromAllModules(const clang::Decl *decl);
 

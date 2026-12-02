@@ -12,14 +12,16 @@ func satisfied(_ d: Derived, _ w: WithNested, _ dr: DerivedRef) {
   let _ = constrainedRef(dr)
 }
 
-// TODO: The errors are reported in the header; we should emit them at the
-// call site.
+// The errors are reported at the call. The notes in the header point to the
+// template and explain which constraint failed.
 func violated(_ u: Unrelated, _ ur: UnrelatedRef) {
-  let _ = constrained(u)
-  let _ = trailing(u)
-  let _ = typeConstraint(u)
-  let _ = needsNested(u)
-  let _ = Checker().check(u)
-  let _ = BaseHolder().get(u)
-  let _ = constrainedRef(ur)
+  let _ = constrained(u) // expected-error {{constraints not satisfied for C++ function template 'constrained' [with T = Unrelated]}}
+  let _ = trailing(u) // expected-error {{constraints not satisfied for C++ function template 'trailing' [with T = Unrelated]}}
+  let _ = typeConstraint(u) // expected-error {{constraints not satisfied for C++ function template 'typeConstraint' [with T = Unrelated]}}
+  let _ = needsNested(u) // expected-error {{constraints not satisfied for C++ function template 'needsNested' [with T = Unrelated]}}
+  // These errors spell the member templates with qualified names; the notes in
+  // the header identify which template failed.
+  let _ = Checker().check(u) // expected-error {{constraints not satisfied for C++ function template}}
+  let _ = BaseHolder().get(u) // expected-error {{constraints not satisfied for C++ function template}}
+  let _ = constrainedRef(ur) // expected-error {{constraints not satisfied for C++ function template 'constrainedRef' [with T = UnrelatedRef *]}}
 }

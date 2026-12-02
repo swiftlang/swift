@@ -17,15 +17,13 @@ concept DerivedFrom = __is_base_of(U, T); // expected-note * {{evaluated to fals
 // requires-clause in the template head.
 template <class T>
   requires DerivedFrom<T, Base> // expected-note {{evaluated to false}}
-// expected-error@+1 {{constraints not satisfied for function template 'constrained' [with T = Unrelated]}}
-int constrained(T x) {
+int constrained(T x) { // expected-note {{C++ function template 'constrained' declared here}}
   return x.value;
 }
 
 // Trailing requires-clause.
 template <class T>
-// expected-error@+1 {{constraints not satisfied for function template 'trailing' [with T = Unrelated]}}
-int trailing(T x)
+int trailing(T x) // expected-note {{C++ function template 'trailing' declared here}}
   requires DerivedFrom<T, Base> // expected-note {{evaluated to false}}
 {
   return x.value;
@@ -36,16 +34,14 @@ template <class T>
 concept HasBase = DerivedFrom<T, Base>; // expected-note {{evaluated to false}}
 
 template <HasBase T> // expected-note {{does not satisfy 'HasBase'}}
-// expected-error@+1 {{constraints not satisfied for function template 'typeConstraint' [with T = Unrelated]}}
-int typeConstraint(T x) {
+int typeConstraint(T x) { // expected-note {{C++ function template 'typeConstraint' declared here}}
   return x.value;
 }
 
 // Constraint that would be ill-formed to substitute is just unsatisfied.
 template <class T>
   requires requires { typename T::Nested; } // expected-note {{would be invalid}}
-// expected-error@+1 {{constraints not satisfied for function template 'needsNested' [with T = Unrelated]}}
-int needsNested(T x) {
+int needsNested(T x) { // expected-note {{C++ function template 'needsNested' declared here}}
   return 0;
 }
 
@@ -57,8 +53,7 @@ struct WithNested {
 struct Checker {
   template <class T>
     requires DerivedFrom<T, Base> // expected-note {{evaluated to false}}
-  // expected-error@+1 {{constraints not satisfied for function template 'check' [with T = Unrelated]}}
-  int check(T x) const {
+  int check(T x) const { // expected-note {{C++ function template 'check' declared here}}
     return x.value;
   }
 };
@@ -69,8 +64,7 @@ template <class T>
 struct Holder {
   template <class U>
     requires DerivedFrom<U, T> // expected-note {{evaluated to false}}
-  // expected-error@+1 {{constraints not satisfied for function template 'get' [with U = Unrelated]}}
-  int get(U x) const {
+  int get(U x) const { // expected-note {{C++ function template 'get' declared here}}
     return x.value;
   }
 };
@@ -101,7 +95,6 @@ struct IMMORTAL_REF UnrelatedRef {
 
 template <class T>
   requires DerivedFrom<typename RemovePointer<T>::type, BaseRef> // expected-note {{evaluated to false}}
-// expected-error@+1 {{constraints not satisfied for function template 'constrainedRef' [with T = UnrelatedRef *]}}
-int constrainedRef(T x) {
+int constrainedRef(T x) { // expected-note {{C++ function template 'constrainedRef' declared here}}
   return x->value;
 }
