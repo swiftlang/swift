@@ -768,6 +768,8 @@ class BuildScriptInvocation(object):
                             is_enabled=self.args.build_playgroundsupport)
         builder.add_product(products.SourceKitLSP,
                             is_enabled=self.args.build_sourcekitlsp)
+        builder.add_product(products.ToolchainCASPlugin,
+                            is_enabled=self.args.build_toolchain_cas_plugin)
         builder.add_product(products.Benchmarks,
                             is_enabled=self.args.build_toolchainbenchmarks)
         builder.add_product(products.SwiftInspect,

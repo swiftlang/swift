@@ -234,6 +234,7 @@ def _apply_default_arguments(args):
         args.test_sourcekitlsp = False
         args.test_skstresstester = False
         args.test_swiftformat = False
+        args.test_toolchain_cas_plugin = False
         args.test_toolchainbenchmarks = False
         args.test_swiftdocc = False
 
@@ -894,6 +895,13 @@ def create_argument_parser():
            toggle_true('build_swift_inspect'),
            help='build SwiftInspect using swiftpm against the just built '
                 'toolchain')
+    option(['--toolchain-cas-plugin'],
+           toggle_true('build_toolchain_cas_plugin'),
+           help='build the toolchain CAS plugin library')
+    option(['--install-toolchain-cas-plugin'],
+           toggle_true('install_toolchain_cas_plugin'),
+           help='install the toolchain CAS plugin library into '
+                'usr/lib/swift/host')
     option(['--build-minimal-stdlib'], toggle_true('build_minimalstdlib'),
            help='build the \'minimal\' freestanding stdlib variant into a '
                 'separate build directory ')
@@ -1528,6 +1536,9 @@ def create_argument_parser():
     option('--skip-test-swift-inspect',
            toggle_false('test_swift_inspect'),
            help='skip testing swift_inspect')
+    option('--skip-test-toolchain-cas-plugin',
+           toggle_false('test_toolchain_cas_plugin'),
+           help='skip testing the toolchain CAS plugin')
     option('--skip-test-swiftdocc', toggle_false('test_swiftdocc'),
            help='skip testing swift-docc')
     option('--skip-test-wasi-stdlib', toggle_false('test_wasistdlib'),
