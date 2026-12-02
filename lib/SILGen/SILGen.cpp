@@ -471,8 +471,13 @@ static FuncDecl *lookupCExit(ASTContext &C, ModuleDecl *module) {
       /*default=*/nullptr);
   // The caller uses the foreign entry point of exit(). A Swift function named
   // exit() is therefore not usable.
-  if (exitFunction && !exitFunction->hasClangNode())
+  if (!exitFunction || !exitFunction->hasClangNode())
     return nullptr;
+  auto *params = exitFunction->getParameters();
+  ASSERT(params->size() == 1 &&
+         params->get(0)->getInterfaceType()->isEqual(C.getInt32Type()) &&
+         exitFunction->getResultInterfaceType()->isNever() &&
+         "exit() must have type (Int32) -> Never");
   return exitFunction;
 }
 
