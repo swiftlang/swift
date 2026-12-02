@@ -581,14 +581,14 @@ public:
 
     auto boxType = SGF.SGM.Types.getContextBoxTypeForCapture(
         decl, instanceType, SGF.F.getGenericEnvironment(),
-        /*mutable=*/ isCopyable || !decl->isLet());
+        /*mutable=*/isCopyable || !decl->isImmutable());
 
     // The variable may have its lifetime extended by a closure, heap-allocate
     // it using a box.
 
     std::optional<SILDebugVariable> DbgVar;
     if (generateDebugInfo)
-      DbgVar = SILDebugVariable(decl->isLet(), ArgNo);
+      DbgVar = SILDebugVariable(decl->isImmutable(), ArgNo);
     Box = SGF.B.createAllocBox(
         decl, boxType, DbgVar, DoesNotHaveDynamicLifetime,
         /*reflection*/ false, DoesNotUseMoveableValueDebugInfo,
@@ -1095,7 +1095,8 @@ public:
   void bindVariable(SILLocation loc, VarDecl *var, ManagedValue value,
                     CanType formalValueType, SILGenFunction &SGF) {
     // Initialize the variable value.
-    InitializationPtr init = SGF.emitInitializationForVarDecl(var, var->isLet());
+    InitializationPtr init =
+        SGF.emitInitializationForVarDecl(var, var->isImmutable());
     RValue(SGF, loc, formalValueType, value).forwardInto(SGF, loc, init.get());
   }
 };
@@ -1851,8 +1852,8 @@ struct InitializationForPattern
           new BorrowBindingInitialization(P, P->getDecl()));
     }
 
-    return SGF.emitInitializationForVarDecl(P->getDecl(), P->getDecl()->isLet(),
-                                            generateDebugInfo);
+    return SGF.emitInitializationForVarDecl(
+        P->getDecl(), P->getDecl()->isImmutable(), generateDebugInfo);
   }
 
   // Bind a tuple pattern by aggregating the component variables into a

@@ -61,14 +61,12 @@ func testNoEscapeConversionThroughThunk(_ f: @escaping (Big) -> Void, _ big: Big
 }
 
 // CHECK-LABEL: sil hidden [ossa] @$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEn_ADtF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Big) -> (), Big) -> () {
-// CHECK: [[F_PROJ:%.*]] = project_box {{.*}} : ${ var @noescape @callable(once) @callee_owned (Big) -> () }, 0
-// CHECK: [[F_ACCESS:%.*]] = begin_access [deinit] [unknown] [[F_PROJ]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
-// CHECK: [[F_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_ACCESS]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
+// CHECK: [[F_PROJ:%.*]] = project_box {{.*}} : ${ let @noescape @callable(once) @callee_owned (Big) -> () }, 0
+// CHECK: [[F_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[F_PROJ]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
 // CHECK: [[F_VALUE:%.*]] = load [copy] [[F_ADDR]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
 // CHECK: [[THUNK:%.*]] = function_ref @$s24callable_once_attr_thunk3BigVIOoxy_ACIeOoxn_TR
 // CHECK: partial_apply [called_at_most_once] [[THUNK]]([[F_VALUE]]) : $@convention(thin) (@in_guaranteed Big, @owned @noescape @callable(once) @callee_owned (Big) -> ()) -> ()
 // CHECK: function_ref @$s24callable_once_attr_thunk29acceptGenericCalledAtMostOnceyyyxXEn_xtlF
-// CHECK: end_access [[F_ACCESS]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
 // CHECK: } // end sil function '$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEn_ADtF'
 func testGenericCalledAtMostOnceParameter(_ f: @callable(once) (Big) -> Void, _ big: Big) {
   acceptGenericCalledAtMostOnce(f, big)

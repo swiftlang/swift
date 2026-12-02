@@ -414,12 +414,12 @@ static FunctionTest GetAccessBaseTest("get_access_base",
 static bool isLetForBase(SILValue base) {
   // Is this an address of a "let" class member?
   if (auto *rea = dyn_cast<RefElementAddrInst>(base))
-    return rea->getField()->isLet();
+    return rea->getField()->isImmutable();
 
   // Is this an address of a global "let"?
   if (auto *gai = dyn_cast<GlobalAddrInst>(base)) {
     auto *globalDecl = gai->getReferencedGlobal()->getDecl();
-    return globalDecl && globalDecl->isLet();
+    return globalDecl && globalDecl->isImmutable();
   }
   return false;
 }
@@ -982,7 +982,7 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
     // Box access is a "let" if it's root is from a "let" VarDecl.
     if (getKind() == AccessBase::Box) {
       if (auto *decl = dyn_cast_or_null<VarDecl>(getDecl())) {
-        setLetAccess(decl->isLet());
+        setLetAccess(decl->isImmutable());
       }
     }
     return;
@@ -997,7 +997,7 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
   }
   value = base;
   if (auto *decl = dyn_cast_or_null<VarDecl>(getDecl())) {
-    setLetAccess(decl->isLet());
+    setLetAccess(decl->isImmutable());
   }
 }
 

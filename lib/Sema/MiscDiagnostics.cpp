@@ -4877,9 +4877,10 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
     }
 
     // If this is a mutable 'var', and it was never written to, suggest
-    // upgrading to 'let'.
-    if (var->getIntroducer() == VarDecl::Introducer::Var
-        && (access & RK_Written) == 0 &&
+    // upgrading to 'let'. A 'var' that holds a non-escaping function is
+    // already diagnosed, with the same fix-it.
+    if (var->getIntroducer() == VarDecl::Introducer::Var &&
+        (access & RK_Written) == 0 && !var->isNonEscapingFunction() &&
         // Don't warn if we have something like "let (x,y) = ..." and 'y' was
         // never mutated, but 'x' was.
         !isVarDeclPartOfPBDThatHadSomeMutation(var)) {

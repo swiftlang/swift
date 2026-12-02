@@ -126,20 +126,17 @@ final class Box {
   var value = 0
 }
 
-// Once inlined, the autoclosure is stored into the stack slot of the consuming
-// parameter, and it's only called on one path.
+// The parameter is immutable, so once inlined, the autoclosure is never stored
+// to memory, and its call is inlined on the one path that calls it.
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtF : $@convention(thin) (Bool, @guaranteed Box) -> Bool {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once]
-// CHECK:   [[DEP:%.*]] = mark_dependence [[PA]] on
-// CHECK:   [[SLOT:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @callable(once) @callee_owned () -> Bool
-// CHECK:   store [[DEP]] to [[SLOT]]
+// CHECK-NOT: partial_apply
+// CHECK-NOT: alloc_stack
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtFSbyXEfu_
 // CHECK:   cond_br {{%.*}}, [[CALL:bb[0-9]+]], [[SKIP:bb[0-9]+]]
 // CHECK: [[CALL]]:
-// CHECK:   apply
+// CHECK:   apply [[CLOSURE]]
 // CHECK: [[SKIP]]:
-// CHECK:   destroy_addr [[SLOT]]
-// CHECK:   dealloc_stack [[SLOT]]
-// CHECK:   dealloc_stack [[PA]]
+// CHECK-NOT: apply
 // CHECK: } // end sil function '$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtF'
 func testInlinedAutoclosure(_ flag: Bool, _ box: Box) -> Bool {
   transparentAnd(flag, box.value > 0)
@@ -151,12 +148,11 @@ func transparentDiscard(_ fn: @callable(once) () -> Int) -> Int {
   return 0
 }
 
-// Once inlined, the closure is moved out of the stack slot of the parameter
-// and destroyed without being called.
+// Once inlined, the closure is destroyed without being called, so it's never
+// formed at all.
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion18testInlinedDiscardyS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once]
+// CHECK-NOT: partial_apply
 // CHECK-NOT: apply
-// CHECK:   dealloc_stack [[PA]]
 // CHECK: } // end sil function '$s42callable_once_attr_closure_stack_promotion18testInlinedDiscardyS2iF'
 func testInlinedDiscard(_ x: Int) -> Int {
   transparentDiscard { x }

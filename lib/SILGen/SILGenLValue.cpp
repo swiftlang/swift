@@ -3174,7 +3174,7 @@ static ManagedValue visitRecNonInOutBase(SILGenLValue &SGL, Expr *e,
       // All let values are guaranteed to be held alive across their lifetime,
       // and won't change once initialized.  Any loaded value is good for the
       // duration of this expression evaluation.
-      if (VD->isLet()) {
+      if (VD->isImmutable()) {
         ctx = SGFContext::AllowGuaranteedPlusZero;
       }
     }
@@ -4043,7 +4043,7 @@ RValue SILGenFunction::emitRValueForNonMemberVarDecl(SILLocation loc,
     // i.e. ones whose lifetime is assured for the duration of the evaluation.
     // Therefore, if the variable is a constant, the value is guaranteed
     // valid as well.
-    if (var->isLet())
+    if (var->isImmutable())
       guaranteedValid = true;
 
     // Protect the lvalue read with access markers. The !is<LValueType> assert
