@@ -1433,34 +1433,15 @@ namespace {
 
     // Bind every signature parameter in order to its existential type.
     SmallVector<Type, 2> replacements;
-    llvm::DenseMap<GenericTypeParamType *, unsigned> indices;
     for (auto *gp : sig.getGenericParams()) {
-      indices[gp] = replacements.size();
       Type bound = importer::getExistentialBoundForParam(env, gp);
       if (!bound)
         return type;
       replacements.push_back(bound);
     }
 
-    // Conformances only matter when the base parameters are constrained;
-    // unconstrained signatures take an empty array.
-    SmallVector<ProtocolConformanceRef, 2> conformances;
-    for (auto &req : sig.getRequirements()) {
-      if (req.getKind() != RequirementKind::Conformance)
-        continue;
-      auto *gp = req.getFirstType()->getAs<GenericTypeParamType>();
-      auto it = gp ? indices.find(gp) : indices.end();
-      if (it == indices.end())
-        return type;
-      auto conformance = lookupExistentialConformance(replacements[it->second],
-                                                      req.getProtocolDecl());
-      if (conformance.isInvalid())
-        return type;
-      conformances.push_back(conformance);
-    }
-
-    auto bound =
-        type.subst(SubstitutionMap::get(sig, replacements, conformances));
+    auto bound = type.subst(SubstitutionMap::get(
+        sig, replacements, LookUpConformanceInModule()));
     if (!bound || bound->hasTypeParameter())
       return type;
     return bound;
@@ -1780,15 +1761,14 @@ namespace {
       if (result && !dc->getGenericEnvironmentOfContext()) {
         auto boundType =
             bindObjCGenericParamsFromOutsideContext(result.getType(), dc);
-        if (boundType.getPointer() != result.getType().getPointer())
+        if (!boundType->isEqual(result.getType()))
           result = ImportedType(boundType, result.isImplicitlyUnwrapped());
         if (bodyParams && *bodyParams) {
           for (auto *param : **bodyParams) {
             auto boundParamType = bindObjCGenericParamsFromOutsideContext(
                 param->getInterfaceType(), dc);
             if (boundParamType &&
-                boundParamType.getPointer() !=
-                    param->getInterfaceType().getPointer())
+                !boundParamType->isEqual(param->getInterfaceType()))
               param->setInterfaceType(boundParamType);
           }
         }

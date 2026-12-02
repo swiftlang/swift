@@ -4251,8 +4251,8 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
 
 Type importer::getExistentialBoundForParam(GenericEnvironment *env,
                                               Type param) {
-  auto *archetype = dyn_cast<ArchetypeType>(
-      env->mapTypeIntoEnvironment(param).getPointer());
+  auto *archetype =
+      env->mapTypeIntoEnvironment(param)->getAs<ArchetypeType>();
   return archetype ? archetype->getExistentialType() : Type();
 }
 
