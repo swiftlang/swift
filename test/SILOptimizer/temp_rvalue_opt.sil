@@ -716,9 +716,9 @@ bb0(%0 : $*Builtin.NativeObject):
 
 // CHECK-LABEL: sil @takeWithLoadRelease : $@convention(thin) (@in Builtin.NativeObject) -> () {
 // CHECK: bb0(%0 : $*Builtin.NativeObject):
-// CHECK:   [[STK:%.*]] = alloc_stack $Builtin.NativeObject
-// CHECK:   copy_addr [take] %0 to [init] [[STK]] : $*Builtin.NativeObject
-// CHECK:   [[VAL:%.*]] = load [[STK]] : $*Builtin.NativeObject
+// CHECK-NOT: alloc_stack
+// CHECK-NOT: copy_addr
+// CHECK:   [[VAL:%.*]] = load %0 : $*Builtin.NativeObject
 // CHECK:   apply %{{.*}}([[VAL]]) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
 // CHECK:   release_value [[VAL]] : $Builtin.NativeObject
 // CHECK-LABEL: } // end sil function 'takeWithLoadRelease'

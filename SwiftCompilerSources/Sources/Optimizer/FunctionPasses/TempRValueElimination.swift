@@ -78,6 +78,10 @@ private func tryEliminate(copy: CopyLikeInstruction, keepDebugInfo: Bool, _ cont
     return
   }
 
+  if tryForwardTakenArgument(copy: copy, to: allocStack, context) {
+    return
+  }
+
   var allocStackUses = UseCollector(copy: copy, context)
   defer { allocStackUses.deinitialize() }
 
@@ -143,6 +147,59 @@ private func tryEliminate(copy: CopyLikeInstruction, keepDebugInfo: Bool, _ cont
   // The store of the load must not be salvaged, as its effect does not disappear.
   context.erase(instructionIncludingAllUsers: copy.loadingInstruction, salvageDebugInfo: false)
   context.erase(instructionIncludingAllUsers: allocStack)
+}
+
+/// Replaces an `alloc_stack` that is initialized by taking an `@in` function
+/// argument, which is otherwise unused, with the argument itself:
+/// ```
+///   bb0(%arg : $*T):
+///     %temp = alloc_stack $T
+///     copy_addr [take] %arg to [init] %temp
+///     ... arbitrary uses of %temp ...
+///     dealloc_stack %temp
+/// ```
+/// ->
+/// ```
+///   bb0(%arg : $*T):
+///     ... arbitrary uses of %arg ...
+/// ```
+/// The callee owns the memory of an `@in` argument for the whole function,
+/// so once the value is taken out of the argument, the argument's memory is
+/// unused and the temporary can live in it.
+private func tryForwardTakenArgument(copy: CopyLikeInstruction, to allocStack: AllocStackInst,
+                                     _ context: FunctionPassContext) -> Bool {
+  guard let copyAddr = copy as? CopyAddrInst,
+        copyAddr.isTakeOfSource,
+        let arg = copyAddr.source as? FunctionArgument,
+        arg.convention == .indirectIn,
+        arg.uses.ignoreDebugUses.isSingleUse,
+        !allocStack.hasDynamicLifetime
+  else {
+    return false
+  }
+
+  // The copy must dominate all uses of the temporary. Otherwise a use before
+  // the copy would observe or clobber the argument's original value.
+  let domTree = context.dominatorTree
+  for use in allocStack.uses where use.instruction != copyAddr {
+    if use.instruction is DeallocStackInst {
+      continue
+    }
+    if !copyAddr.dominates(use.instruction, domTree) {
+      return false
+    }
+  }
+
+  allocStack.uses.ignore(usersOfType: DeallocStackInst.self)
+    .ignore(user: copyAddr)
+    .replaceAll(with: arg, context)
+  if let debugVar = allocStack.debugVariable {
+    let builder = Builder(after: copyAddr, location: allocStack.location, context)
+    builder.createDebugValue(value: arg, debugVariable: debugVar)
+  }
+  context.erase(instruction: copyAddr)
+  context.erase(instructionIncludingAllUsers: allocStack)
+  return true
 }
 
 private func removeDestroys(users: Stack<Instruction>, _ context: FunctionPassContext) {

@@ -1,6 +1,7 @@
 // RUN: %target-swift-emit-irgen -O                          \
 // RUN:     -parse-sil                                       \
 // RUN:     -disable-type-layout                             \
+// RUN:     -Xllvm -sil-disable-pass=temp-rvalue-elimination \
 // RUN:     %s                                               \
 // RUN:     -enable-experimental-feature RawLayout           \
 // RUN: |                                                    \
