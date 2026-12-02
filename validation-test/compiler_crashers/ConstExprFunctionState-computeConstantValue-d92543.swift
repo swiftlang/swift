@@ -5,7 +5,7 @@ struct a: StringInterpolationProtocol {
   }
   @_semantics("constant_evaluable")
   mutating func appendLiteral(_ b: String) {
-    UInt32(b)
+    _ = b.isEmpty
   }
   func appendInterpolation() {
   }
