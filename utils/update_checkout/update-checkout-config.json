@@ -30,6 +30,8 @@
             "remote": { "id": "apple/swift-log" } },
         "swift-numerics": {
             "remote": { "id": "apple/swift-numerics" } },
+        "swift-toolchain-cas-plugin": {
+            "remote": { "id": "swiftlang/swift-toolchain-cas-plugin" } },
         "swift-toolchain-sarif": {
             "remote": { "id": "swiftlang/swift-toolchain-sarif" } },
         "swift-toolchain-sqlite": {
@@ -152,6 +154,7 @@
                 "cmark": "gfm",
                 "llbuild": "main",
                 "swift-build": "main",
+                "swift-toolchain-cas-plugin": "0.1",
                 "swift-toolchain-sarif": "main",
                 "swift-toolchain-sqlite": "1.0.13",
                 "swift-tools-protocols": "main",
@@ -1067,6 +1070,7 @@
                 "cmark": "gfm",
                 "llbuild": "main",
                 "swift-build": "main",
+                "swift-toolchain-cas-plugin": "0.1",
                 "swift-toolchain-sarif": "main",
                 "swift-toolchain-sqlite": "1.0.13",
                 "swift-tools-protocols": "main",
@@ -1130,6 +1134,7 @@
                 "cmark": "gfm",
                 "llbuild": "main",
                 "swift-build": "main",
+                "swift-toolchain-cas-plugin": "0.1",
                 "swift-toolchain-sarif": "main",
                 "swift-toolchain-sqlite": "1.0.13",
                 "swift-tools-protocols": "main",
