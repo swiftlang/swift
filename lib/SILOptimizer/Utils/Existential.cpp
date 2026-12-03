@@ -435,7 +435,11 @@ ConcreteExistentialInfo::ConcreteExistentialInfo(SILValue existential,
   // There is no ConcreteValue in this case.
 
   /// Determine the ExistentialConformances and SubstitutionMap.
-  ExistentialType = Protocol->getDeclaredInterfaceType()->getCanonicalType();
+  ///
+  /// The only conformance is to Protocol, so the existential must not imply
+  /// Copyable or Escapable if Protocol suppresses them.
+  ExistentialType =
+      Protocol->getDeclaredExistentialTypeWithoutDefaults()->getCanonicalType();
   initializeSubstitutionMap(ProtocolConformanceRef(ConcreteConformance), M);
 }
 

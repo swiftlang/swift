@@ -8358,6 +8358,12 @@ bool ProtocolDecl::inheritsFrom(const ProtocolDecl *super) const {
   return (llvm::find(allInherited, super) != allInherited.end());
 }
 
+Type ProtocolDecl::getDeclaredExistentialTypeWithoutDefaults() const {
+  return ExistentialType::get(ProtocolCompositionType::get(
+      getASTContext(), {getDeclaredInterfaceType()},
+      InvertibleProtocolSet::allKnown(), /*HasExplicitAnyObject=*/false));
+}
+
 bool ProtocolDecl::requiresClass() const {
   return evaluateOrDefault(getASTContext().evaluator,
     ProtocolRequiresClassRequest{const_cast<ProtocolDecl *>(this)}, false);
