@@ -5954,6 +5954,227 @@ bb3:
   %r = tuple ()
   return %r
 }
+
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    destructure_struct %0
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use'
+sil [ossa] @copy_at_consuming_use : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_struct %1
+  destroy_value %3
+  destroy_value %4
+  br bb3
+
+bb2:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use_after_merge :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb3:
+// CHECK-NEXT:    destructure_struct %0
+// CHECK-NEXT:    br bb6
+// CHECK:       bb5:
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use_after_merge'
+sil [ossa] @copy_at_consuming_use_after_merge : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  cond_br undef, bb3, bb4
+
+bb2:
+  br bb5
+
+bb3:
+  (%3, %4) = destructure_struct %1
+  destroy_value %3
+  destroy_value %4
+  br bb6
+
+bb4:
+  br bb5
+
+bb5:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb6
+
+bb6:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @copy_forwarded_value_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    ([[O1:%.*]], [[O2:%.*]]) = destructure_struct %0
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = copy_value [[O1]]
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'copy_forwarded_value_at_consuming_use'
+sil [ossa] @copy_forwarded_value_at_consuming_use : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  (%2, %3) = destructure_struct %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  destroy_value %3
+  br bb3
+
+bb2:
+  %7 = function_ref @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %8 = apply %7(%2) : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  destroy_value %3
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_with_consuming_uses_on_all_paths :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_with_consuming_uses_on_all_paths'
+sil [ossa] @dont_remove_copy_with_consuming_uses_on_all_paths : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  %2 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = apply %2(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb2:
+  %6 = apply %2(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_value_with_consuming_use :
+// CHECK:       bb0(%0 : @owned $NativeObjectPair):
+// CHECK-NEXT:    copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_value_with_consuming_use'
+sil [ossa] @dont_remove_copy_of_owned_value_with_consuming_use : $@convention(thin) (@owned NativeObjectPair) -> () {
+bb0(%0 : @owned $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  br bb3
+
+bb2:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// The new copy must be inside the extended borrow scope.
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use_extend_borrow_scope :
+// CHECK:       bb0(%0 : $*Builtin.NativeObject):
+// CHECK-NEXT:    [[L:%.*]] = load_borrow %0
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[E:%.*]] = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.some!enumelt, [[L]]
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[E]]
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK-NEXT:    br bb3([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use_extend_borrow_scope'
+sil [ossa] @copy_at_consuming_use_extend_borrow_scope : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> @owned FakeOptional<Builtin.NativeObject> {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  %5 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+  br bb3(%5)
+
+bb2:
+  %7 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.some!enumelt, %2
+  br bb3(%7)
+
+bb3(%9 : @owned $FakeOptional<Builtin.NativeObject>):
+  return %9
+}
+
+// The reborrow in bb3 is enclosed by the owned phi. A new copy at the branch would not enclose it.
+// CHECK-LABEL: sil [ossa] @dont_copy_at_consuming_phi_with_reborrow :
+// CHECK:         copy_value
+// CHECK:         begin_borrow
+// CHECK-NOT:     copy_value
+// CHECK:       } // end sil function 'dont_copy_at_consuming_phi_with_reborrow'
+sil [ossa] @dont_copy_at_consuming_phi_with_reborrow : $@convention(thin) (@in_guaranteed NativeObjectPair) -> () {
+bb0(%0 : $*NativeObjectPair):
+  %1 = load_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  %4 = begin_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %4
+  destroy_value %2
+  br bb4
+
+bb2:
+  br bb3(%2, %4)
+
+bb3(%8 : @owned $NativeObjectPair, %9 : @reborrow $NativeObjectPair):
+  %10 = borrowed %9 from (%8)
+  %11 = struct_extract %10, #NativeObjectPair.obj1
+  %12 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %13 = apply %12(%11) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %10
+  destroy_value %8
+  br bb4
+
+bb4:
+  %r = tuple ()
+  return %r
+}
+
 struct PointerNE: ~Escapable {
   var x: Builtin.RawPointer
 

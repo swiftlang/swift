@@ -64,6 +64,26 @@ import SIL
 ///     to stack locations which can be converted to `store_borrow`.
 /// * The (forward-extended) lifetime of the load or copy ends with `destroy_value`(s).
 ///
+/// For a `copy_value` of a guaranteed value, the (forward-extended) copy may also have consuming uses
+/// which don't support guaranteed ownership. Then a new copy is inserted at each such use. This avoids
+/// the copy on paths where it is only destroyed:
+/// ```
+///   %1 = copy_value %0   // %0 = a guaranteed value
+///   cond_br %c, bb1, bb2
+///   bb1:
+///     destroy_value %1
+///   bb2:
+///     apply %consume(%1)
+/// ```
+/// ->
+/// ```
+///   cond_br %c, bb1, bb2
+///   bb1:
+///   bb2:
+///     %2 = copy_value %0
+///     apply %consume(%2)
+/// ```
+///
 /// As an additional related optimization, "dead" `copy_value` instructions are removed:
 /// ```
 ///   %2 = copy_value %1
@@ -651,7 +671,10 @@ private func optimize(load: LoadInst, _ context: FunctionPassContext) -> Bool {
 private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bool {
   var collectedUses = Uses(context)
   defer { collectedUses.deinitialize() }
-  if !collectedUses.collectUses(of: copy) {
+  if !collectedUses.collectUses(of: copy, allowConsumingUses: copy.fromValue.ownership == .guaranteed) {
+    return false
+  }
+  if !collectedUses.consumingUses.isEmpty && !collectedUses.isBeneficialToCopyAtConsumingUses {
     return false
   }
 
@@ -660,6 +683,7 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
   // or borrow scope must cover them, too. Those are included in `ends`.
   var liverange = InstructionRange(begin: copy, ends: collectedUses.ends, context)
   defer { liverange.deinitialize() }
+  liverange.insert(contentsOf: collectedUses.consumingUses.lazy.map { $0.instruction })
 
   switch copy.fromValue.ownership {
   case .owned:
@@ -681,6 +705,7 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
   }
 
   remove(copy: copy, collectedUses: collectedUses, liverange: liverange)
+  collectedUses.insertCopiesAtConsumingUses()
   return true
 }
 
@@ -797,18 +822,23 @@ private struct Uses {
   // E.g. the none-case of a switch_enum of an Optional.
   private(set) var ends: IterableInstructionSet
 
+  // Lifetime ending uses which cannot be converted to guaranteed ownership, e.g. an owned argument
+  // of an apply. Only collected if `collectUses` is called with `allowConsumingUses`.
+  private(set) var consumingUses: StackWithCount<Operand>
+
   init(_ context: FunctionPassContext) {
     self.context = context
     self.forwardingUses = Stack(context)
     self.ends = IterableInstructionSet(context)
+    self.consumingUses = StackWithCount(context)
   }
 
-  mutating func collectUses(of initialValue: SingleValueInstruction) -> Bool {
+  /// If `allowConsumingUses` is true, lifetime ending uses which cannot be converted to guaranteed
+  /// ownership are collected in `consumingUses` instead of failing.
+  mutating func collectUses(of initialValue: SingleValueInstruction, allowConsumingUses: Bool = false) -> Bool {
     var worklist = ValueWorklist(context)
     defer { worklist.deinitialize() }
 
-    // If the load/copy_value is immediately followed by a single `move_value`, use the moved value.
-    // Note that `move_value` is _not_ a forwarding instruction.
     worklist.pushIfNotVisited(initialValue)
 
     while let value = worklist.pop() {
@@ -823,18 +853,37 @@ private struct Uses {
           findNonDestroyingLiverangeExits(of: forwardingInst)
           worklist.pushIfNotVisited(contentsOf: forwardingInst.forwardedResults.lazy.filter { $0.ownership == .owned})
 
-        case let store as StoreInst:
+        case let store as StoreInst where canConvertToStoreBorrow(store: store, allowLoads: true, ends: &ends, context):
           assert(use == store.sourceOperand)
-          guard canConvertToStoreBorrow(store: store, allowLoads: true, ends: &ends, context) else {
-            return false
-          }
           forwardingUses.append(use)
         default:
-          return false
+          if !allowConsumingUses || isEnclosingValueOfOtherPhi(use) {
+            return false
+          }
+          consumingUses.append(use)
         }
       }
     }
     return true
+  }
+
+  /// Returns true if `use` is an incoming operand of an owned phi which is the enclosing value of a
+  /// reborrow or guaranteed phi, e.g.
+  /// ```
+  ///   %1 = copy_value %0
+  ///   %2 = begin_borrow %1
+  ///   br bb1(%1, %2)
+  /// bb1(%3 : @owned $T, %4 : @reborrow $T):
+  ///   %5 = borrowed %4 from (%3)
+  /// ```
+  /// The reborrow's (or guaranteed phi's) incoming value is derived from the original copy and not from
+  /// the new copy which would be inserted at the branch. Therefore, it would not be enclosed by the
+  /// new copy and its lifetime would extend beyond the source value's borrow scope.
+  private func isEnclosingValueOfOtherPhi(_ use: Operand) -> Bool {
+    guard let phi = Phi(using: use) else {
+      return false
+    }
+    return phi.value.uses.contains { $0.instruction is BorrowedFromInst && $0.index != 0 }
   }
 
   /// Returns true if owned values which are forwarded from the load/copy_value inside `liverange` are not
@@ -896,6 +945,39 @@ private struct Uses {
     }
   }
 
+  /// Removing a copy - which has consuming uses - is beneficial if the number of new copies (at the
+  /// consuming uses) doesn't exceed the number of removed `destroy_value`s (not counting destroys
+  /// in dead-end blocks).
+  /// Note that the destroys can be on the same paths as the consuming uses, e.g. a destroy of another
+  /// field of a destructured struct. Then the new copy only copies a part of the original value.
+  /// Also, a consuming use is executed at most once per execution of the original copy.
+  /// Therefore this never increases the number of executed copies.
+  var isBeneficialToCopyAtConsumingUses: Bool {
+    var numDestroys = 0
+    for use in forwardingUses where use.instruction is DestroyValueInst {
+      if !context.deadEndBlocks.isDeadEnd(use.instruction.parentBlock) {
+        numDestroys += 1
+      }
+    }
+    // Don't increase code size: each new copy should replace at least one destroy.
+    return numDestroys >= consumingUses.count
+  }
+
+  /// Copies the (now guaranteed) operand values of the `consumingUses`.
+  func insertCopiesAtConsumingUses() {
+    for use in consumingUses {
+      // The consuming instructions are ends of the liverange. Therefore, extending a borrow scope
+      // to overlap the liverange inserts `end_borrow`s right before the consuming instructions.
+      // The copies must be inserted before those `end_borrow`s to be inside the borrow scopes.
+      var insertionPoint = use.instruction
+      while let prev = insertionPoint.previous, prev is EndBorrowInst {
+        insertionPoint = prev
+      }
+      let copy = Builder(before: insertionPoint, context).createCopyValue(operand: use.value)
+      use.set(to: copy, context)
+    }
+  }
+
   private mutating func findNonDestroyingLiverangeExits(of forwardingInst: ForwardingInstruction) {
     if let termInst = forwardingInst as? TermInst {
       // A terminator instruction can implicitly end the lifetime of its operand in a success block,
@@ -914,6 +996,7 @@ private struct Uses {
   mutating func deinitialize() {
     forwardingUses.deinitialize()
     ends.deinitialize()
+    consumingUses.deinitialize()
   }
 }
 
