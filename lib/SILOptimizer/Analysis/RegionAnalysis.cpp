@@ -2378,6 +2378,8 @@ class PartitionOpTranslator {
       return;
 
     ApplySite callSite(pai);
+    SmallVector<TrackableValue, 4> capturedValues;
+    SmallVector<SILValue, 4> calleeArgs;
     for (auto &op : pai->getArgumentOperands()) {
       auto trackedValue = tryToTrackValue(op.get());
       if (!trackedValue)
@@ -2391,8 +2393,16 @@ class PartitionOpTranslator {
       if (!SILIsolationInfo::isInferredSendingClosureCapture(calleeArg))
         continue;
 
-      if (!calleeInfo.wasValueEverSent(calleeArg))
-        builder.addUndoSend(trackedValue->value,
+      capturedValues.push_back(trackedValue->value);
+      calleeArgs.push_back(calleeArg);
+    }
+    if (calleeArgs.empty())
+      return;
+
+    auto sentArgs = calleeInfo.wereValuesEverSent(calleeArgs);
+    for (auto [index, value] : llvm::enumerate(capturedValues)) {
+      if (!sentArgs.test(index))
+        builder.addUndoSend(value,
                             calledAtMostOnceSemanticsArgument->getUser());
     }
   }
@@ -5103,7 +5113,7 @@ bool RegionAnalysisFunctionInfo::isClosureCaptured(SILValue value,
 namespace {
 
 /// A minimal evaluator used only to answer whole-function summary queries
-/// like RegionAnalysisFunctionInfo::wasValueEverSent. It mirrors the real
+/// like RegionAnalysisFunctionInfo::wereValuesEverSent. It mirrors the real
 /// isolation/closure-capture callbacks used by SendNonSendable's
 /// DiagnosticEvaluator (so "sent" here matches what diagnostics would
 /// report, including elision), but never emits errors.
@@ -5160,20 +5170,42 @@ struct SendQueryEvaluator final
 
 } // end anonymous namespace
 
-bool RegionAnalysisFunctionInfo::wasValueEverSent(SILValue value) {
+llvm::SmallBitVector
+RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
   assert(supportedFunction && "Unsupported Function?!");
+  llvm::SmallBitVector result(values.size());
 
-  // First, check if the answer is already known for this value.
-  if (auto iter = sentValuesCache.find(value); iter != sentValuesCache.end())
-    return iter->second;
+  // First, use the answers that are already known, and find the elements of
+  // the values that need to be checked.
+  SmallVector<std::pair<unsigned, Element>, 4> pending;
+  for (auto [index, value] : llvm::enumerate(values)) {
+    if (auto iter = sentValuesCache.find(value);
+        iter != sentValuesCache.end()) {
+      result[index] = iter->second;
+      continue;
+    }
 
-  auto trackableValue = getValueMap().getTrackableValue(value);
-  if (trackableValue.value.isSendable())
-    return false;
+    auto trackableValue = getValueMap().getTrackableValue(value);
+    if (trackableValue.value.isSendable()) {
+      sentValuesCache[value] = false;
+      continue;
+    }
+    pending.push_back({unsigned(index), trackableValue.value.getID()});
+  }
+  if (pending.empty())
+    return result;
 
-  Element elt = trackableValue.value.getID();
+  unsigned numUnsent = pending.size();
+  auto markSent = [&](unsigned index) {
+    if (!result.test(index)) {
+      result.set(index);
+      --numUnsent;
+    }
+  };
 
   for (const auto &[block, blockState] : getRange()) {
+    if (!numUnsent)
+      break;
     if (!blockState.getLiveness())
       continue;
 
@@ -5183,13 +5215,16 @@ bool RegionAnalysisFunctionInfo::wasValueEverSent(SILValue value) {
 
     for (auto &partitionOp : blockState.getPartitionOps()) {
       eval.apply(partitionOp);
-      if (workingPartition.isSent(elt)) {
-        return sentValuesCache[value] = true;
+      for (auto [index, elt] : pending) {
+        if (workingPartition.isSent(elt))
+          markSent(index);
       }
     }
   }
 
-  return sentValuesCache[value] = false;
+  for (auto [index, elt] : pending)
+    sentValuesCache[values[index]] = result.test(index);
+  return result;
 }
 
 void RegionAnalysisFunctionInfo::runDataflow() {
