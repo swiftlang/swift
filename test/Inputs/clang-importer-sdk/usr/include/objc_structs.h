@@ -8,7 +8,7 @@ struct StructOfBlocks {
   void (^__unsafe_unretained _Nonnull block)(void);
 };
 
-struct StrongsInAStruct { // expected-note {{record 'StrongsInAStruct' contains strong references and cannot be imported without enabling experimental feature ImportCStructsWithArcFields}}
+struct StrongsInAStruct { // expected-note {{record 'StrongsInAStruct' contains strong references and cannot be imported without enabling upcoming feature ImportCStructsWithArcFields}}
   __strong NSString *nsstr;
 };
 

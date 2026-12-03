@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -I %S/Inputs -emit-silgen -cxx-interoperability-mode=default -Xcc -fignore-exceptions -enable-experimental-feature ImportCStructsWithArcFields %s | %FileCheck %s
+// RUN: %target-swift-frontend -I %S/Inputs -emit-silgen -cxx-interoperability-mode=default -Xcc -fignore-exceptions -enable-upcoming-feature ImportCStructsWithArcFields %s | %FileCheck %s
 
 // REQUIRES: objc_interop
 // REQUIRES: swift_feature_ImportCStructsWithArcFields
