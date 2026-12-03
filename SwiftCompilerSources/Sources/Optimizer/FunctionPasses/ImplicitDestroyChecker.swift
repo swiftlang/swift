@@ -262,7 +262,10 @@ private extension Value {
     if let arg = self as? FunctionArgument {
       return arg.findVarDecl() != nil
     }
-    return definingInstruction is DebugVariableInstruction
+    if definingInstruction is DebugVariableInstruction {
+      return true
+    }
+    return uses.contains { $0.instruction is DebugValueInst }
   }
 }
 

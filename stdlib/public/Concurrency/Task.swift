@@ -880,11 +880,11 @@ public func withUnsafeCurrentTask<T>(body: (UnsafeCurrentTask?) throws -> T) ret
 @export(implementation)
 @abi(
   nonisolated(nonsending) func withUnsafeCurrentTaskNonsendingExportedImpl<T>(
-    body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+    body: nonisolated(nonsending) @once (UnsafeCurrentTask?) async throws -> T
   ) async rethrows -> T
 )
 public nonisolated(nonsending) func withUnsafeCurrentTask<T>(
-  body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+  body: nonisolated(nonsending) @once (UnsafeCurrentTask?) async throws -> T
 ) async rethrows -> T {
   // This is a backdeployment workaround!
   // We cannot use the UnsafeCurrentTask initializer since it can't be used from a backdeployed function.

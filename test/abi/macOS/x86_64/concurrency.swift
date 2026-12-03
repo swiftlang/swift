@@ -602,3 +602,10 @@ Added: _swift_continuation_resumeOnExecutors
 // shared by its inlinable overloads.
 Added: _$sScC20_resumeSynchronously8throwing__yq_n_BeBetF
 Added: _$sScC20_resumeSynchronously9returning__yxn_BeBetF
+
+// withDeadline: `operation` is now exactly-once. The previous entry point,
+// which no OS has shipped yet, is preserved.
+// Swift.withDeadline<A, B, C where B: Swift.Error, C: Swift.Identifiable, C: Swift.Clock, A: ~Swift.Copyable>(_: C.Swift.Clock.Instant, tolerance: C.Swift.Clock.Duration?, clock: C, operation: __owned nonisolated(nonsending) () async throws(B) -> A) async throws(B) -> A
+Added: _$ss12withDeadline_9tolerance5clock9operationx7Instants5ClockPQy0__8DurationAGQy0_Sgq0_xyYaq_YKYCXEntYaq_YKs5ErrorR_s12IdentifiableR0_sAFR0_Ri_zr1_lF
+// async function pointer to Swift.withDeadline<A, B, C where B: Swift.Error, C: Swift.Identifiable, C: Swift.Clock, A: ~Swift.Copyable>(_: C.Swift.Clock.Instant, tolerance: C.Swift.Clock.Duration?, clock: C, operation: __owned nonisolated(nonsending) () async throws(B) -> A) async throws(B) -> A
+Added: _$ss12withDeadline_9tolerance5clock9operationx7Instants5ClockPQy0__8DurationAGQy0_Sgq0_xyYaq_YKYCXEntYaq_YKs5ErrorR_s12IdentifiableR0_sAFR0_Ri_zr1_lFTu

@@ -572,8 +572,6 @@ EnumElement Optional.some has declared type change from <τ_0_0> (τ_0_0?.Type) 
 EnumElement Result.failure has declared type change from <τ_0_0, τ_0_1 where τ_0_1 : Swift.Error> (Swift.Result<τ_0_0, τ_0_1>.Type) -> (τ_0_1) -> Swift.Result<τ_0_0, τ_0_1> to <τ_0_0, τ_0_1 where τ_0_1 : Swift.Error, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (Swift.Result<τ_0_0, τ_0_1>.Type) -> (τ_0_1) -> Swift.Result<τ_0_0, τ_0_1>
 EnumElement Result.success has declared type change from <τ_0_0, τ_0_1 where τ_0_1 : Swift.Error> (Swift.Result<τ_0_0, τ_0_1>.Type) -> (τ_0_0) -> Swift.Result<τ_0_0, τ_0_1> to <τ_0_0, τ_0_1 where τ_0_1 : Swift.Error, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (Swift.Result<τ_0_0, τ_0_1>.Type) -> (τ_0_0) -> Swift.Result<τ_0_0, τ_0_1>
 Func ??(_:_:) has been removed
-Func ManagedBuffer.create(minimumCapacity:makingHeaderWith:) has generic signature change from <Header, Element> to <Header, Element where Element : ~Copyable>
-Func ManagedBuffer.create(minimumCapacity:makingHeaderWith:) is now with @_preInverseGenerics
 Func ManagedBuffer.withUnsafeMutablePointerToElements(_:) has been removed
 Func ManagedBuffer.withUnsafeMutablePointerToHeader(_:) has been removed
 Func ManagedBuffer.withUnsafeMutablePointers(_:) has been removed
@@ -884,5 +882,49 @@ Func Hasher.combine(_:) is now with @_preInverseGenerics
 Func _hashValue(for:) has generic signature change from <H where H : Swift.Hashable> to <H where H : Swift.Hashable, H : ~Copyable, H : ~Escapable>
 Func _hashValue(for:) has parameter 0 changing from Default to Shared
 Func _hashValue(for:) is now with @_preInverseGenerics
+
+
+// Once functions: these closure parameters are now exactly-once or at-most-once.
+// The new entry points are emitted into clients, and `@abi` shims preserve the
+// previous ones.
+Constructor ManagedBufferPointer.init(bufferClass:minimumCapacity:makingHeaderWith:) has parameter 2 changing from Default to Owned
+Func Array._withUnsafeMutableBufferPointerIfSupported(_:) has been removed
+Func Array.withContiguousMutableStorageIfAvailable(_:) has been removed
+Func Array.withContiguousStorageIfAvailable(_:) has been removed
+Func Array.withUnsafeBytes(_:) has been removed
+Func Array.withUnsafeMutableBytes(_:) has been removed
+Func ArraySlice._withUnsafeMutableBufferPointerIfSupported(_:) has been removed
+Func ArraySlice.withContiguousMutableStorageIfAvailable(_:) has been removed
+Func ArraySlice.withContiguousStorageIfAvailable(_:) has been removed
+Func ArraySlice.withUnsafeBytes(_:) has been removed
+Func ArraySlice.withUnsafeMutableBytes(_:) has been removed
+Func Bool.&&(_:_:) has been removed
+Func Bool.||(_:_:) has been removed
+Func ContiguousArray._withUnsafeMutableBufferPointerIfSupported(_:) has been removed
+Func ContiguousArray.withContiguousMutableStorageIfAvailable(_:) has been removed
+Func ContiguousArray.withContiguousStorageIfAvailable(_:) has been removed
+Func ContiguousArray.withUnsafeBytes(_:) has been removed
+Func ContiguousArray.withUnsafeMutableBytes(_:) has been removed
+Func ManagedBuffer.create(minimumCapacity:makingHeaderWith:) has been removed
+Func StaticString.withUTF8Buffer(_:) has been removed
+Func String.UTF8View.withContiguousStorageIfAvailable(_:) has been removed
+Func Unicode.UTF32.encode(_:into:) has been removed
+Func Unmanaged._withUnsafeGuaranteedRef(_:) has been removed
+Func UnsafeBufferPointer.withContiguousStorageIfAvailable(_:) has been removed
+Func UnsafeMutableBufferPointer._withUnsafeMutableBufferPointerIfSupported(_:) has been removed
+Func UnsafeMutableBufferPointer.withContiguousMutableStorageIfAvailable(_:) has been removed
+Func UnsafeMutableBufferPointer.withContiguousStorageIfAvailable(_:) has been removed
+Func _debugPrecondition(_:_:file:line:) has been removed
+Func _internalInvariant(_:_:file:line:) has been removed
+Func _precondition(_:_:file:line:) has been removed
+Func _undefined(_:file:line:) has been removed
+Func _withVaList(_:_:) has been removed
+Func assert(_:_:file:line:) has been removed
+Func assertionFailure(_:file:line:) has been removed
+Func fatalError(_:file:line:) has been removed
+Func precondition(_:_:file:line:) has been removed
+Func preconditionFailure(_:file:line:) has been removed
+Func withVaList(_:_:) has been removed
+Subscript Dictionary.subscript(_:default:) has been removed
 
 // *** DO NOT DISABLE OR XFAIL THIS TEST. *** (See comment above.)
