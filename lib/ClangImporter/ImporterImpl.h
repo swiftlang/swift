@@ -939,6 +939,15 @@ public:
   llvm::ArrayRef<ValueDecl *>
   lookupAndImportSynthesizedFactories(ClassDecl *Record);
 
+  /// Attempt to synthesize and import the initializer of a std::function that
+  /// takes a Swift closure.
+  ///
+  /// Returns null unless \a Struct is imported from a std::function.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportClosureInit(StructDecl *Struct);
+
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
   ///
@@ -1121,6 +1130,9 @@ public:
     /// The initializers synthesized for the record that are not imported from
     /// a C++ constructor.
     LazyFixedArray<ValueDecl> synthesizedInits;
+
+    /// The initializer of a std::function that takes a Swift closure.
+    LazyMember<ConstructorDecl> closureInit;
 
     RefCountedPtrInfo refCountedPtr;
   };

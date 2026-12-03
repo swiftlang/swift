@@ -3956,14 +3956,8 @@ namespace {
 
       validatePrivateFileIDAttributes(decl);
 
-      if (auto *nominalResult = dyn_cast<NominalTypeDecl>(result)) {
+      if (auto *nominalResult = dyn_cast<NominalTypeDecl>(result))
         deriveAutomaticCxxConformances(Impl, nominalResult, decl);
-
-        if (ClangImporter::Implementation::needsClosureConstructor(decl)) {
-          if (auto *ctor = synthesizer.makeClosureConstructor(nominalResult))
-            nominalResult->addMember(ctor);
-        }
-      }
       return result;
     }
 
@@ -12399,6 +12393,8 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportAsReference(swiftDecl);
     if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
       (void)Impl.lookupAndImportSynthesizedFactories(classDecl);
+    else if (auto *structDecl = dyn_cast<StructDecl>(swiftDecl))
+      (void)Impl.lookupAndImportClosureInit(structDecl);
   }
 }
 } // namespace
