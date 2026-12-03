@@ -463,7 +463,7 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   }
 
   if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
-    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
+    for (auto *factory : Impl.lookupAndImportFRTFactories(classDecl))
       collector.add(factory);
   } else if (auto *structDecl = dyn_cast<StructDecl>(recordDecl)) {
     if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
@@ -670,13 +670,13 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
 }
 
 /// Synthesize static factories for a C++ foreign reference type, one for each
-/// eligible constructor, appending them to \a factories.
-static void synthesizeFRTFactories(
-    ClangImporter::Implementation &Impl, const clang::CXXRecordDecl *record,
-    llvm::SmallVectorImpl<clang::CXXMethodDecl *> &factories) {
-
+/// eligible constructor.
+static SmallVector<clang::CXXMethodDecl *, 4>
+synthesizeFRTFactories(ClangImporter::Implementation &Impl,
+                       const clang::CXXRecordDecl *record) {
+  SmallVector<clang::CXXMethodDecl *, 4> factories;
   if (!canSynthesizeFRTFactories(Impl, record))
-    return;
+    return factories;
 
   clang::ASTContext &clangCtx = record->getASTContext();
   clang::Sema &clangSema = Impl.getClangSema();
@@ -704,6 +704,7 @@ static void synthesizeFRTFactories(
       factories.push_back(factory);
     }
   }
+  return factories;
 }
 
 ClangImporter::Implementation::ClangRecordInfo &
@@ -727,8 +728,7 @@ void ClangImporter::Implementation::resetRecordInfo(
 }
 
 llvm::ArrayRef<ValueDecl *>
-ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
-    ClassDecl *Record) {
+ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
   // C foreign reference types don't have any constructors or operator new to
   // synthesize factories from.
   const auto *CXXRecord =
@@ -748,11 +748,8 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
   if (!CXXRecord)
     return {};
 
-  llvm::SmallVector<clang::CXXMethodDecl *, 4> methods;
-  synthesizeFRTFactories(*this, CXXRecord, methods);
-
   llvm::SmallVector<ValueDecl *, 4> factories;
-  for (const auto *method : methods) {
+  for (const auto *method : synthesizeFRTFactories(*this, CXXRecord)) {
     auto *factory = cast_or_null<ValueDecl>(importDecl(method, CurrentVersion));
     if (!factory)
       continue;
