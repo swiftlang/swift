@@ -211,6 +211,26 @@ struct FunctionPassContext : MutatingContext {
     String(taking: bridgedPassContext.mangleWithChangedRepresentation(original.bridged))
   }
 
+  var parentSourceFileOfAssociatedContext: SourceFile? {
+    SourceFile(bridged: bridgedPassContext.getParentSourceFileOfAssociatedContext())
+  }
+
+  func getOrCreateSynthesizedFileContext(for sourceFile: SourceFile) -> DeclContext {
+    UnknownDeclContext(bridged: BridgedPassContext.getOrCreateSynthesizedFileContext(sourceFile))
+  }
+
+  func lookupValue(_ name: String) -> [ValueDecl] {
+    var results = [ValueDecl]()
+    name._withBridgedStringRef { name in
+      withUnsafeMutablePointer(to: &results) { resultsPtr in
+        bridgedPassContext.lookupValue(name, resultsPtr) { ptr, decl in
+          ptr.assumingMemoryBound(to: [ValueDecl].self).pointee.append(decl.getAs(ValueDecl.self))
+        }
+      }
+    }
+    return results
+  }
+
   /// Makes sure that the lifetime of `value` ends at all control flow paths, even in dead-end blocks.
   /// Inserts destroys in dead-end blocks if those are missing.
   func completeLifetime(of value: Value) {

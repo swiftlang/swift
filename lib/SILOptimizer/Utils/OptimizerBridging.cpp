@@ -15,6 +15,8 @@
 #include "../../IRGen/IRGenModule.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/SemanticAttrs.h"
+#include "swift/AST/SourceFile.h"
+#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/SIL/DynamicCasts.h"
@@ -564,6 +566,30 @@ void BridgedPassContext::fixStackNesting(BridgedFunction function) const {
 
 bool BridgedPassContext::enableMandatoryVerification(BridgedFunction function) const {
   return SILPassManager::isMandatoryVerificationEnabled(function.getFunction());
+}
+
+BridgedNullableSourceFile
+BridgedPassContext::getParentSourceFileOfAssociatedContext() const {
+  return invocation->getPassManager()
+      ->getModule()
+      ->getAssociatedContext()
+      ->getParentSourceFile();
+}
+
+void BridgedPassContext::lookupValue(BridgedStringRef name, void *context,
+                                     void (*append)(void *,
+                                                    BridgedDeclObj)) const {
+  auto *module = invocation->getPassManager()->getModule()->getSwiftModule();
+  SmallVector<ValueDecl *, 1> results;
+  module->lookupValue(module->getASTContext().getIdentifier(name.unbridged()),
+                      NLKind::QualifiedLookup, results);
+  for (auto *decl : results)
+    append(context, {decl});
+}
+
+BridgedDeclContext BridgedPassContext::getOrCreateSynthesizedFileContext(
+    BridgedSourceFile sourceFile) {
+  return &sourceFile.unbridged()->getOrCreateSynthesizedFile();
 }
 
 bool BridgedPassContext::enableSimplificationFor(BridgedInstruction inst) const {

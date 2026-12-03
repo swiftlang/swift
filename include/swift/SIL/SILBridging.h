@@ -1802,7 +1802,9 @@ struct BridgedCloner {
   swift::BridgedClonerImpl * _Nonnull cloner;
 
   BridgedCloner(BridgedGlobalVar var, BridgedContext context);
-  BridgedCloner(BridgedInstruction inst, BridgedLocation loc, BridgedContext context);
+  BridgedCloner(BridgedInstruction inst, BridgedLocation loc,
+                BridgedContext context,
+                BridgedSubstitutionMap substitutions = {});
   BridgedCloner(BridgedFunction emptyFunction, BridgedContext context);
   /// Clones instructions one at a time within `function`, remapping only the
   /// local archetypes registered via `registerLocalArchetypeRemapping`.

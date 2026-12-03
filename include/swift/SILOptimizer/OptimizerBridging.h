@@ -195,6 +195,13 @@ struct BridgedPassContext {
   BridgedDiagnosticEngine getDiagnosticEngine() const;
   BRIDGED_INLINE bool isWholeModule() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj getModuleDecl() const;
+  SWIFT_IMPORT_UNSAFE BridgedNullableSourceFile
+  getParentSourceFileOfAssociatedContext() const;
+  void lookupValue(BridgedStringRef name, void *_Nonnull context,
+                   void (*_Nonnull append)(void *_Nonnull,
+                                           BridgedDeclObj)) const;
+  SWIFT_IMPORT_UNSAFE static BridgedDeclContext
+  getOrCreateSynthesizedFileContext(BridgedSourceFile sourceFile);
 
   // SIL modifications
 
