@@ -10,3 +10,11 @@ public func getRed() -> OuterNS.Color { OuterNS.red }
 public func getX(point: OuterNS.MyPoint) -> Double { point.x }
 // expected-error@-1{{function cannot be declared public because its parameter uses an internal type}}
 // expected-note@-2{{enum 'OuterNS' is imported by this file as 'internal' from bridging header}}
+
+@inlinable public func useRed() {
+  _ = OuterNS.red
+  // expected-error@-1{{enum 'OuterNS' is internal and cannot be referenced from an '@inlinable' function}}
+  // expected-error@-2{{static property 'red' is internal and cannot be referenced from an '@inlinable' function}}
+  // expected-note@<unknown>{{enum 'OuterNS' imported as 'internal' from bridging header}}
+  // expected-note@<unknown>{{static property 'red' imported as 'internal' from bridging header}}
+}

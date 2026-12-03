@@ -165,6 +165,12 @@ bool TypeChecker::diagnoseInlinableDeclRefAccess(SourceLoc loc,
       !Context.isLanguageModeAtLeast(LanguageMode::v6))
     downgradeToWarning = DowngradeToWarning::Yes;
 
+  if (shouldDowngradeImportAccessDiagnostic(D, DC) &&
+      D->getFormalAccessScope(DC, /*treatUsableFromInlineAsPublic=*/true,
+                              /*ignoreImportAccessLevel=*/true)
+          .isPublic())
+    downgradeToWarning = DowngradeToWarning::Yes;
+
   auto diagID = diag::resilience_decl_unavailable;
   if (downgradeToWarning == DowngradeToWarning::Yes)
     diagID = diag::resilience_decl_unavailable_warn;

@@ -157,6 +157,26 @@ AccessControlCheckerBase::getImportAccessForDecl(const ValueDecl *decl,
   return complainImport;
 }
 
+/// Whether \p type and \p typeRepr are accessible in \p contextAccessScope
+/// when the import restrictions that \c shouldDowngradeImportAccessDiagnostic
+/// holds for are ignored.
+static bool isAccessibleIgnoringDowngradedImportAccess(
+    Type type, TypeRepr *typeRepr, AccessScope contextAccessScope,
+    const DeclContext *useDC, bool treatUsableFromInlineAsPublic) {
+  auto isAccessible = [&](std::optional<AccessScope> scope) {
+    return !scope || contextAccessScope.hasEqualDeclContextWith(*scope) ||
+           contextAccessScope.isChildOf(*scope);
+  };
+  return (!type || isAccessible(TypeAccessScopeChecker::getAccessScope(
+                       type, useDC, treatUsableFromInlineAsPublic,
+                       /*ignoreImportAccessLevel=*/false,
+                       /*ignoreDowngradedImportAccess=*/true))) &&
+         (!typeRepr || isAccessible(TypeAccessScopeChecker::getAccessScope(
+                           typeRepr, useDC, treatUsableFromInlineAsPublic,
+                           /*ignoreImportAccessLevel=*/false,
+                           /*ignoreDowngradedImportAccess=*/true)));
+}
+
 /// Searches the given type representation for a `DeclRefTypeRepr` that is
 /// bound to a type declaration with the given access scope. The type
 /// representation is searched in source order. For example, nodes in
@@ -331,6 +351,11 @@ void AccessControlCheckerBase::checkTypeAccessImpl(
       }
     }
   }
+
+  if (!ignoreImportAccessLevel &&
+      isAccessibleIgnoringDowngradedImportAccess(
+          type, typeRepr, contextAccessScope, useDC, checkUsableFromInline))
+    downgradeToWarning = DowngradeToWarning::Yes;
 
   const DeclRefTypeRepr *complainRepr = findTypeDeclWithAccessScope(
       typeRepr, problematicAccessScope, useDC, checkUsableFromInline);
@@ -2051,6 +2076,22 @@ static bool isImportedOutsideBridgingHeader(const ModuleDecl *M,
   return false;
 }
 
+bool swift::shouldDowngradeImportAccessDiagnostic(const Decl *decl,
+                                                  const DeclContext *useDC) {
+  auto *headerModule = decl->getModuleContext();
+  if (decl->getModuleContextForImportAccess() == headerModule ||
+      useDC->getParentModule()->isResilient())
+    return false;
+
+  auto *SF = useDC->getParentSourceFile();
+  if (!SF)
+    return false;
+
+  // An internal bridging header restricts the header module itself.
+  auto headerImport = SF->getImportAccessLevel(headerModule);
+  return !headerImport || headerImport->accessLevel == AccessLevel::Public;
+}
+
 /// Returns the kind of origin, implementation-only import or SPI declaration,
 /// that restricts exporting \p decl from the given file and context.
 ///
@@ -2060,12 +2101,15 @@ swift::getDisallowedOriginKind(const Decl *decl,
                                const ExportContext &where,
                                DowngradeToWarning &downgradeToWarning) {
   downgradeToWarning = DowngradeToWarning::No;
-  ModuleDecl *M = decl->getModuleContext();
+  ModuleDecl *M = decl->getModuleContextForImportAccess();
   auto *SF = where.getDeclContext()->getParentSourceFile();
   auto &Context = M->getASTContext();
 
   RestrictedImportKind howImported = SF->getRestrictedImportKind(M);
   if (howImported != RestrictedImportKind::None) {
+    if (shouldDowngradeImportAccessDiagnostic(decl, where.getDeclContext()))
+      downgradeToWarning = DowngradeToWarning::Yes;
+
     // Temporarily downgrade implementation-only exportability in SPI to
     // a warning.
     if (!Context.LangOpts.hasFeature(Feature::StrictAccessControl) &&
@@ -2199,6 +2243,9 @@ swift::getDisallowedOriginKind(const Decl *decl,
   auto importSource = decl->getImportAccessFrom(where.getDeclContext());
   if (importSource.has_value() &&
       importSource->accessLevel < AccessLevel::Public) {
+    if (shouldDowngradeImportAccessDiagnostic(decl, where.getDeclContext()))
+      downgradeToWarning = DowngradeToWarning::Yes;
+
     if (!importSource->module.importedModule
              ->isClangBridgingHeaderImportModule())
       return DisallowedOriginKind::NonPublicImport;
@@ -2659,7 +2706,7 @@ void swift::recordRequiredImportAccessLevelForDecl(
   while (auto *enclosing = sf->getEnclosingSourceFile())
     sf = enclosing;
 
-  auto definingModule = decl->getModuleContext();
+  auto definingModule = decl->getModuleContextForImportAccess();
   if (definingModule == dc->getParentModule())
     return;
 

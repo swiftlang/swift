@@ -22,6 +22,7 @@
 namespace swift {
 
 class Decl;
+class DeclContext;
 class ExportContext;
 class SourceFile;
 
@@ -73,6 +74,16 @@ DisallowedOriginKind getDisallowedOriginKind(const Decl *decl,
 DisallowedOriginKind getDisallowedOriginKind(const Decl *decl,
                                              const ExportContext &where,
                                              DowngradeToWarning &downgradeToWarning);
+
+/// Whether diagnostics about how the module of \p decl is imported should be
+/// warnings when \p decl is referenced from \p useDC.
+///
+/// For source compatibility, this holds for members of Cxx namespaces whose
+/// header module is not restricted by an import, except in library-evolution
+/// modules, where the module interface would otherwise reference a module
+/// that it doesn't import.
+bool shouldDowngradeImportAccessDiagnostic(const Decl *decl,
+                                           const DeclContext *useDC);
 
 } // end namespace swift
 

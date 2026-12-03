@@ -1,6 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
-// RUN: %target-swift-frontend %t/use-templates.swift -module-name UseTemplates -typecheck -verify -emit-clang-header-path %t/UseTemplates.h -I %t -cxx-interoperability-mode=default -clang-header-expose-decls=all-public -Xcc -std=c++17
+// RUN: %target-swift-frontend %t/use-templates.swift -module-name UseTemplates -typecheck -verify -suppress-notes -emit-clang-header-path %t/UseTemplates.h -I %t -cxx-interoperability-mode=default -clang-header-expose-decls=all-public -Xcc -std=c++17
 // RUN: %FileCheck %s --input-file %t/UseTemplates.h
 // RUN: %target-interop-build-clangxx -fsyntax-only -x c++-header -std=c++17 -include %t/templates.h %t/UseTemplates.h
 // RUN: %target-interop-build-clangxx -fsyntax-only -x c++-header -std=c++20 -include %t/templates.h %t/UseTemplates.h
@@ -31,9 +31,10 @@ public func variantAlias(_ value: Variant) -> Variant { value }
 public func tupleAlias(_ value: Tuple) -> Tuple { value }
 
 // Infer these types from functions returning specializations without aliases.
+// These types are declared in CxxStdlib, which this file doesn't import.
 public struct Direct {
-  public let variant = makeVariant()
-  public let tuple = makeTuple()
+  public let variant = makeVariant() // expected-warning {{cannot use struct 'variant<CDouble, CInt>' in a property declaration marked public or in a '@frozen' or '@usableFromInline' context}}
+  public let tuple = makeTuple() // expected-warning {{cannot use struct 'tuple<CDouble, CInt>' in a property declaration marked public or in a '@frozen' or '@usableFromInline' context}}
 }
 
 // CHECK: SWIFT_INLINE_THUNK std::{{(__[A-Za-z0-9_]+::)?}}tuple<int, double> tupleAlias(const std::{{(__[A-Za-z0-9_]+::)?}}tuple<int, double>& value)

@@ -1068,6 +1068,14 @@ public:
   void
   getModuleContextsForNameLookup(SmallVectorImpl<ModuleDecl *> &modules) const;
 
+  /// Retrieve the module whose import governs access to this declaration.
+  ///
+  /// Members of a Cxx `namespace` reside in the Clang header module, but are
+  /// governed by the import of the Clang module that declares them. A Cxx
+  /// `namespace` can span several Clang modules, so no single import governs
+  /// it, and the result for it is `getModuleContext()`.
+  ModuleDecl *getModuleContextForImportAccess() const;
+
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
