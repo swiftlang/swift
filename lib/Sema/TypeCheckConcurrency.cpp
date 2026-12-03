@@ -9588,6 +9588,12 @@ namespace {
     // or will be lazy loaded from the 'fromDC' context otherwise.
     mutable std::optional<ActorIsolation> isolation;
 
+    // In a nonisolated(nonsending) context, the isolation of the first isolated
+    // conformance we encounter. The function runs on its caller's isolation, so
+    // all of the isolated conformances it uses have to agree on one global
+    // actor, even though we cannot know which one that is.
+    std::optional<ActorIsolation> nonsendingConformanceIsolation;
+
   public:
     MismatchedIsolatedConformances(const DeclContext *fromDC,
                                    HandleConformanceIsolationFn handleBad)
@@ -9616,6 +9622,17 @@ namespace {
 
     explicit operator bool() const { return !badIsolatedConformances.empty(); }
 
+    /// Visit one conformance, recording it if it is isolated differently
+    /// from the context.
+    ///
+    /// This always returns false, because 'forEachConformance' stops walking
+    /// as soon as its callback returns true. We have to keep going past a
+    /// conformance even when it is fine, for two reasons:
+    ///   * a later generic argument can have a mismatched isolated conformance
+    ///     (e.g., 'f(MainActorType(), OtherActorType())'), and
+    ///   * the conformance can itself depend on isolated conformances, via
+    ///     its own substitution map (e.g., 'Array<T>: Decodable' is a
+    ///     nonisolated conformance that depends on 'T: Decodable').
     bool operator()(ProtocolConformanceRef conformance) {
       if (conformance.isAbstract() || conformance.isPack())
         return false;
@@ -9629,14 +9646,27 @@ namespace {
       auto conformanceIsolation = concrete->getIsolation();
       if (!conformanceIsolation.isGlobalActor() ||
           conformanceIsolation == getIsolation())
-        return true;
+        return false;
 
-      // In a nonisolated(nonsending) context the conformance is valid because
-      // effectively always is on the caller's isolation.
-      if (getIsolation().isNonisolatedNonsending())
-        return true;
+      // In a nonisolated(nonsending) context an isolated conformance is
+      // valid because the function effectively always runs on the caller's
+      // isolation. That only holds for a single global actor, so the first
+      // isolated conformance picks the actor and any conformance isolated to
+      // a different one is a mismatch.
+      if (getIsolation().isNonisolatedNonsending()) {
+        if (!nonsendingConformanceIsolation) {
+          nonsendingConformanceIsolation = conformanceIsolation;
+          return false;
+        }
 
-      badIsolatedConformances.push_back(concrete);
+        if (*nonsendingConformanceIsolation == conformanceIsolation)
+          return false;
+      }
+
+      // The same conformance can be reached more than once when several
+      // conformances or substitution maps are checked with this one object.
+      if (!llvm::is_contained(badIsolatedConformances, concrete))
+        badIsolatedConformances.push_back(concrete);
       return false;
     }
 
@@ -9657,14 +9687,23 @@ namespace {
       }
 
       ASTContext &ctx = fromDC->getASTContext();
-      auto firstConformance = badIsolatedConformances.front();
-      ctx.Diags
-          .diagnose(
-              loc, diag::isolated_conformance_wrong_domain,
-              firstConformance->getIsolation(), firstConformance->getType(),
-              firstConformance->getProtocol()->getName(),
-              getIsolation())
-          .warnUntilLanguageMode(LanguageMode::v6);
+
+      // In a nonisolated(nonsending) context, the conformances are measured
+      // against the global actor that the first isolated conformance chose.
+      ActorIsolation targetDomain =
+          nonsendingConformanceIsolation.value_or(getIsolation());
+
+      // Diagnose every mismatched conformance, not just the first one, so
+      // that fixing one doesn't just reveal the next.
+      for (auto *conformance : badIsolatedConformances) {
+        ctx.Diags
+            .diagnose(
+                loc, diag::isolated_conformance_wrong_domain,
+                conformance->getIsolation(), conformance->getType(),
+                conformance->getProtocol()->getName(),
+                targetDomain)
+            .warnUntilLanguageMode(LanguageMode::v6);
+      }
       return true;
     }
   };
