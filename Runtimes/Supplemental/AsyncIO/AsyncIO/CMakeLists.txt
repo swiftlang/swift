@@ -1,6 +1,6 @@
-# The I/O implementations of the platform executors: the `OperationScheduler`
-# implementations and the I/O of the `pthread` executors. It re-exports
-# `_AsyncIOCore`.
+# The I/O interfaces of the platform executors (the protocols and vocabulary
+# types such as `FileOperationScheduler`), and their implementations: the
+# `OperationScheduler` implementations and the I/O of the `pthread` executors.
 #
 # Resync.cmake copies the sources from the `AsyncIO` and `CPlatformExecutors`
 # targets of the swift-platform-executors checkout. The sources guard the code
@@ -30,7 +30,17 @@ target_include_directories(swift_AsyncIOCShims PRIVATE
   "${_platform_executors_c_include_dir}")
 
 add_library(swiftAsyncIO
-  Exports.swift
+  IO/LowLevel/FileOperationScheduler.swift
+  IO/LowLevel/IOError.swift
+  IO/LowLevel/IPv4Address.swift
+  IO/LowLevel/IPv6Address.swift
+  IO/LowLevel/LeasedBuffer.swift
+  IO/LowLevel/OperationScheduler.swift
+  IO/LowLevel/ReceivedDatagram.swift
+  IO/LowLevel/SocketAddress.swift
+  IO/LowLevel/SocketShutdownDirection.swift
+  IO/LowLevel/TCPSocketOperationScheduler.swift
+  IO/LowLevel/UDPSocketOperationScheduler.swift
   Internal/AsyncTemporaryAllocation.swift
   Internal/AsyncUnsafePointer.swift
   Internal/TemporaryAllocation.swift
@@ -70,7 +80,7 @@ set_target_properties(swiftAsyncIO PROPERTIES
 # `BuiltinModule` is for `Builtin.stackAlloc`, and
 # `AllowRuntimeSymbolDeclarations` for the `@_silgen_name` declarations of
 # runtime functions. The sources rely on the implicit import of `_Concurrency`
-# for `async`, so it's imported explicitly, like for `_AsyncIOCore`.
+# for `async`, so it's imported explicitly.
 target_compile_options(swiftAsyncIO PRIVATE
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_LIBRARY_EVOLUTION}>,$<COMPILE_LANGUAGE:Swift>>:-enable-library-evolution>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-package-name swift-platform-executors>"
@@ -85,6 +95,38 @@ target_compile_options(swiftAsyncIO PRIVATE
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -import-module -Xfrontend _Concurrency>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-module-alias CPlatformExecutors=_PlatformExecutorsCShims>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -fmodule-map-file=${_platform_executors_c_module_dir}/module.modulemap>")
+# The declarations use the `SwiftPlatformExecutors` availability macros, keyed
+# by the version of swift-platform-executors. Define each of them with the
+# availability of the `SwiftStdlib` macro that
+# utils/platform-executors-availability-macros.def maps it to.
+set(_platform_executors_availability_file
+  "${${PROJECT_NAME}_SWIFTC_SOURCE_DIR}/utils/platform-executors-availability-macros.def")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${_platform_executors_availability_file}")
+file(STRINGS "${_platform_executors_availability_file}"
+  _platform_executors_availability REGEX "^SwiftPlatformExecutors ")
+file(STRINGS "${${PROJECT_NAME}_SWIFTC_SOURCE_DIR}/utils/availability-macros.def"
+  _platform_executors_stdlib_availability REGEX "^SwiftStdlib ")
+foreach(mapping ${_platform_executors_availability})
+  # For example `SwiftPlatformExecutors 0.1.0:SwiftStdlib 6.5`.
+  string(REGEX MATCH "^([^:]+):[ \t]*(.*[^ \t])[ \t]*$" _ "${mapping}")
+  set(macro "${CMAKE_MATCH_1}")
+  set(stdlib_macro "${CMAKE_MATCH_2}:")
+  string(LENGTH "${stdlib_macro}" stdlib_macro_length)
+  set(definition)
+  foreach(stdlib_definition ${_platform_executors_stdlib_availability})
+    string(FIND "${stdlib_definition}" "${stdlib_macro}" position)
+    if(position EQUAL 0)
+      string(SUBSTRING "${stdlib_definition}" ${stdlib_macro_length} -1 availability)
+      set(definition "${macro}:${availability}")
+    endif()
+  endforeach()
+  if(NOT definition)
+    message(FATAL_ERROR "'${mapping}' in ${_platform_executors_availability_file} refers to a macro that is not in utils/availability-macros.def")
+  endif()
+  target_compile_options(swiftAsyncIO PRIVATE
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -define-availability -Xfrontend \"${definition}\">")
+endforeach()
 if(NOT BUILD_SHARED_LIBS)
   # Explicitly autolink the private collections module, because it is only
   # imported with `internal import`.
@@ -115,7 +157,6 @@ endif()
 target_link_libraries(swiftAsyncIO PRIVATE
   swift_AsyncIOCShims
   swiftPlatformExecutors
-  swift_AsyncIOCore
   swift_PlatformExecutorsCollections
   swiftSynchronization
   swiftCore

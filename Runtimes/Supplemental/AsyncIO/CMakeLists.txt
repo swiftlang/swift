@@ -59,7 +59,6 @@ set(${PROJECT_NAME}_VENDOR_MODULE_DIR "${CMAKE_SOURCE_DIR}/../cmake/modules/vend
 find_package(SwiftCore REQUIRED)
 find_package(SwiftOverlay REQUIRED)
 find_package(SwiftSynchronization REQUIRED)
-find_package(SwiftAsyncIOCore REQUIRED)
 find_package(SwiftPlatformExecutors REQUIRED)
 
 include(GNUInstallDirs)

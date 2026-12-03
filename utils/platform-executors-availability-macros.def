@@ -1,7 +1,7 @@
 # This file maps the `SwiftPlatformExecutors` availability macros of the
-# `_AsyncIOCore` module to the `SwiftStdlib` macros of availability-macros.def.
+# `AsyncIO` module to the `SwiftStdlib` macros of availability-macros.def.
 #
-# The sources of those modules are in the swift-platform-executors repository,
+# The sources of that module are in the swift-platform-executors repository,
 # which keys the macros by the package version that first includes a
 # declaration:
 #
@@ -15,7 +15,7 @@
 #
 # When update-checkout picks up a version of swift-platform-executors that uses
 # a new `SwiftPlatformExecutors` version, add a line for it. Otherwise the build
-# of `_AsyncIOCore` fails with "reference to undefined version".
+# of `AsyncIO` fails with "reference to undefined version".
 
 SwiftPlatformExecutors 0.1.0:SwiftStdlib 6.5
 SwiftPlatformExecutors 0.2.0:SwiftStdlib 6.5

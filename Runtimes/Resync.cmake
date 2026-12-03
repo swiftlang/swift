@@ -129,9 +129,6 @@ copy_files("" "Supplemental/Volatile" FILES "Info.plist.in")
 message(STATUS "plist[${StdlibSources}/Info.plist.in] -> Supplemental/Runtime/Info.plist.in")
 copy_files("" "Supplemental/Runtime" FILES "Info.plist.in")
 
-message(STATUS "plist[${StdlibSources}/Info.plist.in] -> Supplemental/_AsyncIOCore/Info.plist.in")
-copy_files("" "Supplemental/_AsyncIOCore" FILES "Info.plist.in")
-
 # Platform Overlays
 
 # Copy the shared static standard library linker argument template.
@@ -275,8 +272,6 @@ copy_library_sources(RegexBuilder "Sources" "Supplemental/StringProcessing"
 # The swift-platform-executors checkout is optional, and only versions that
 # have the `AsyncIO` target can be copied.
 if(IS_DIRECTORY "${PlatformExecutors_ROOT_DIR}/swift-platform-executors/Sources/AsyncIO")
-  copy_library_sources("" "Sources/_AsyncIOCore" "Supplemental/_AsyncIOCore"
-    ROOT "${PlatformExecutors_ROOT_DIR}/swift-platform-executors")
   copy_library_sources(PlatformExecutors "Sources" "Supplemental/PlatformExecutors"
     ROOT "${PlatformExecutors_ROOT_DIR}/swift-platform-executors")
   copy_library_sources(CPlatformExecutors "Sources" "Supplemental/PlatformExecutors"

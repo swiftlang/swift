@@ -137,19 +137,6 @@ if(SwiftRuntime_ENABLE_runtime)
       ${COMMON_OPTIONS})
 endif()
 
-# AsyncIOCore
-if(SwiftRuntime_ENABLE_asynciocore)
-  ExternalProject_Add(AsyncIOCore
-    PREFIX "AsyncIOCore"
-    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/_AsyncIOCore"
-    INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
-    INSTALL_COMMAND ""
-    # To ensure incremental builds work as expected
-    BUILD_ALWAYS 1
-    CMAKE_ARGS
-      ${COMMON_OPTIONS})
-endif()
-
 # PlatformExecutors
 if(SwiftRuntime_ENABLE_platformexecutors)
   # It uses `Synchronization`, from the tree of its build.
@@ -181,18 +168,15 @@ endif()
 
 # AsyncIO
 if(SwiftRuntime_ENABLE_asyncio)
-  # It uses `Synchronization`, `PlatformExecutors` and `_AsyncIOCore`, from the
-  # trees of their builds.
-  if(NOT SwiftRuntime_ENABLE_synchronization OR NOT SwiftRuntime_ENABLE_platformexecutors
-     OR NOT SwiftRuntime_ENABLE_asynciocore)
-    message(FATAL_ERROR "AsyncIO requires Synchronization, PlatformExecutors and AsyncIOCore")
+  # It uses `Synchronization` and `PlatformExecutors`, from the trees of their
+  # builds.
+  if(NOT SwiftRuntime_ENABLE_synchronization OR NOT SwiftRuntime_ENABLE_platformexecutors)
+    message(FATAL_ERROR "AsyncIO requires Synchronization and PlatformExecutors")
   endif()
   ExternalProject_Get_Property(Synchronization BINARY_DIR)
   set(_synchronization_binary_dir "${BINARY_DIR}")
   ExternalProject_Get_Property(PlatformExecutors BINARY_DIR)
   set(_platform_executors_binary_dir "${BINARY_DIR}")
-  ExternalProject_Get_Property(AsyncIOCore BINARY_DIR)
-  set(_async_io_core_binary_dir "${BINARY_DIR}")
   set(_async_io_options)
   foreach(option ENABLE_IO_URING SWIFT_SYSTEM_SOURCE_DIR)
     if(DEFINED SwiftAsyncIO_${option})
@@ -203,7 +187,7 @@ if(SwiftRuntime_ENABLE_asyncio)
   ExternalProject_Add(AsyncIO
     PREFIX "AsyncIO"
     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AsyncIO"
-    DEPENDS Synchronization PlatformExecutors AsyncIOCore
+    DEPENDS Synchronization PlatformExecutors
     INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
     INSTALL_COMMAND ""
     # To ensure incremental builds work as expected
@@ -212,6 +196,5 @@ if(SwiftRuntime_ENABLE_asyncio)
       ${COMMON_OPTIONS}
       -DSwiftSynchronization_DIR=${_synchronization_binary_dir}/cmake/SwiftSynchronization
       -DSwiftPlatformExecutors_DIR=${_platform_executors_binary_dir}/cmake/SwiftPlatformExecutors
-      -DSwiftAsyncIOCore_DIR=${_async_io_core_binary_dir}/cmake/SwiftAsyncIOCore
       ${_async_io_options})
 endif()

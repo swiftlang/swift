@@ -10,9 +10,10 @@
 #
 #===------------------------------------------------------------------------===#
 
-# The I/O implementations of the platform executors: the `OperationScheduler`
-# implementations and the I/O of the `pthread` executors. It re-exports
-# `_AsyncIOCore`. It's only built with the experimental I/O
+# The I/O interfaces of the platform executors (the protocols and vocabulary
+# types such as `FileOperationScheduler`), and their implementations: the
+# `OperationScheduler` implementations and the I/O of the `pthread` executors.
+# It's only built with the experimental I/O
 # (SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO), on the platforms that have
 # `PlatformExecutors`.
 #
@@ -91,14 +92,14 @@ endif()
 add_swift_target_library(swiftAsyncIO ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   ${ASYNC_IO_SOURCES}
 
-  SWIFT_MODULE_DEPENDS PlatformExecutors _AsyncIOCore _PlatformExecutorsCollections _Concurrency Synchronization
+  SWIFT_MODULE_DEPENDS PlatformExecutors _PlatformExecutorsCollections _Concurrency Synchronization
   SWIFT_MODULE_DEPENDS_ANDROID Android
   SWIFT_MODULE_DEPENDS_LINUX Glibc ${swift_async_io_linux_module_depends}
   SWIFT_MODULE_DEPENDS_LINUX_STATIC Musl
   SWIFT_MODULE_DEPENDS_FREEBSD Glibc
   SWIFT_MODULE_DEPENDS_WINDOWS CRT WinSDK
 
-  LINK_LIBRARIES swiftCore swiftPlatformExecutors swift_AsyncIOCore swift_PlatformExecutorsCollections
+  LINK_LIBRARIES swiftCore swiftPlatformExecutors swift_PlatformExecutorsCollections
 
   C_COMPILE_FLAGS
     -D_GNU_SOURCE

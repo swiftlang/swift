@@ -1192,7 +1192,6 @@ enum Project {
   DynamicRuntimeModule
   DynamicStringProcessing
   DynamicSynchronization
-  DynamicAsyncIOCore
   DynamicPlatformExecutors
   DynamicAsyncIO
   DynamicDistributed
@@ -1207,7 +1206,6 @@ enum Project {
   StaticRuntimeModule
   StaticStringProcessing
   StaticSynchronization
-  StaticAsyncIOCore
   StaticPlatformExecutors
   StaticAsyncIO
   StaticDistributed
@@ -4611,7 +4609,6 @@ function Repair-WindowsSDKAssemblyManifests([Hashtable] $Platform, [string] $Run
 $SDKSupplementalRuntimes = @(
   "StringProcessing",
   "Synchronization",
-  "AsyncIOCore",
   "PlatformExecutors",
   "AsyncIO",
   "Distributed",
@@ -4790,32 +4787,6 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
     # has the `AsyncIO` target, like in the CMake build of the
     # standard library. Resync.cmake copies the sources only in that case.
     $PlatformExecutorsAvailable = Test-Path "$SourceCache\swift-platform-executors\Sources\AsyncIO"
-    if ($SupplementalRuntimes -contains "AsyncIOCore" -and $PlatformExecutorsAvailable) {
-      Record-OperationTime $Platform "Build-${Variant}AsyncIOCore" {
-        Build-CMakeProject `
-          -Src $SourceCache\swift\Runtimes\Supplemental\_AsyncIOCore `
-          -Bin (Get-ProjectBinaryCache $Platform ([Project]"${Variant}AsyncIOCore")) `
-          -InstallTo "$SDKRoot\usr" `
-          -Platform $Platform `
-          -CCompiler $Compilers.GNUC `
-          -SwiftCompiler $Compilers.Swift `
-          -SwiftSDK $null `
-          -Defines ($SDKInstallDefines + @{
-            BUILD_SHARED_LIBS = $BUILD_SHARED_LIBS;
-            CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
-            SWIFT_ASSEMBLY_VERSION = "$ProductVersion";
-            SWIFT_PUBLIC_KEY_TOKEN = "$WindowsSxSAssemblyPublicKeyToken";
-
-            SwiftCore_DIR    = "$RuntimeBinaryCache\cmake\SwiftCore";
-            SwiftOverlay_DIR = "$OverlayBinaryCache\cmake\SwiftOverlay";
-
-            # FIXME(compnerd) this currently causes a build failure on Windows, but
-            # this should be enabled when building the dynamic runtime.
-            SwiftAsyncIOCore_ENABLE_LIBRARY_EVOLUTION = "NO";
-          })
-      }
-    }
-
     if ($SupplementalRuntimes -contains "PlatformExecutors" -and $PlatformExecutorsAvailable -and
         (Test-Path "$SourceCache\swift-collections\Sources\BasicContainers")) {
       Record-OperationTime $Platform "Build-${Variant}PlatformExecutors" {
@@ -4867,7 +4838,6 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
             SwiftOverlay_DIR           = "$OverlayBinaryCache\cmake\SwiftOverlay";
             SwiftSynchronization_DIR   = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}Synchronization"))\cmake\SwiftSynchronization";
             SwiftPlatformExecutors_DIR = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}PlatformExecutors"))\cmake\SwiftPlatformExecutors";
-            SwiftAsyncIOCore_DIR       = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}AsyncIOCore"))\cmake\SwiftAsyncIOCore";
 
             # FIXME(compnerd) this currently causes a build failure on Windows, but
             # this should be enabled when building the dynamic runtime.

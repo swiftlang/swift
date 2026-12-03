@@ -839,9 +839,9 @@ option(SWIFT_ENABLE_PLATFORM_EXECUTORS
 #   swift-collections checkout as the private module
 #   `_PlatformExecutorsCollections`.
 # - With SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO, the experimental I/O:
-#   `_AsyncIOCore`, the protocols and vocabulary types of the executor I/O
-#   interfaces, for all platforms, and `AsyncIO`, the I/O implementations, for
-#   the platforms that have `PlatformExecutors`.
+#   `AsyncIO`, the protocols and vocabulary types of the executor I/O
+#   interfaces and their implementations, for the platforms that have
+#   `PlatformExecutors`. Nothing I/O-related is built for the Apple platforms.
 #
 # Only the versions of swift-platform-executors that can be built in the
 # toolchain have `Sources/AsyncIO`, so the modules are built only when it
@@ -889,8 +889,6 @@ if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO AND
     "the platform executors modules aren't built")
   set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO FALSE)
 endif()
-# `_AsyncIOCore` only has the experimental I/O.
-set(SWIFT_ENABLE_ASYNC_IO_CORE ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO})
 
 # The experimental io_uring backend of `AsyncIO` on Linux, the
 # `ExperimentalIOUring` trait of swift-platform-executors. It uses swift-system,
@@ -1594,7 +1592,10 @@ if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
   set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE TRUE)
 endif()
 
-# `AsyncIO` has the I/O implementations, so it is only built with them.
+# `AsyncIO` has the I/O interfaces and implementations, so it is only built with
+# the platform executors implementations. It is not built for the Apple
+# platforms, so with the experimental I/O switch nothing I/O-related is built
+# there.
 set(SWIFT_ENABLE_ASYNC_IO ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO})
 if(SWIFT_ENABLE_ASYNC_IO AND
    (NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR
@@ -1730,7 +1731,6 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Platform Executors:                 ${SWIFT_ENABLE_PLATFORM_EXECUTORS}")
   message(STATUS "Platform Executors (non-Apple):     ${SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS}")
   message(STATUS "Default Executors (non-Apple):      ${SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE}")
-  message(STATUS "Async I/O Core:                     ${SWIFT_ENABLE_ASYNC_IO_CORE}")
   message(STATUS "Async I/O (non-Apple):              ${SWIFT_ENABLE_ASYNC_IO}")
   message(STATUS "Async I/O (io_uring):               ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
@@ -2047,9 +2047,6 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
       set(runtimes_to_enable StringProcessing|Synchronization|Distributed|Observation)
       set(platform_executors_options)
       if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
-        if(SWIFT_ENABLE_ASYNC_IO_CORE)
-          string(APPEND runtimes_to_enable |AsyncIOCore)
-        endif()
         set(_platform_executors_sdks ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
         if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
            sdk IN_LIST _platform_executors_sdks)

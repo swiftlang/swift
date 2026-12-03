@@ -1685,8 +1685,8 @@ def create_argument_parser():
     option('--enable-experimental-platform-executors-io', toggle_true,
            default=False,
            help='Enable the experimental I/O of the platform executors: '
-                'the _AsyncIOCore module and the AsyncIO module with the '
-                'I/O implementations. Its declarations are not '
+                'the AsyncIO module, with the I/O interfaces and their '
+                'implementations. Its declarations are not '
                 'available on any OS yet.')
 
     option('--enable-experimental-platform-executors-io-uring', toggle_true,

@@ -173,8 +173,6 @@ if "@SWIFT_ENABLE_VOLATILE@" == "TRUE":
     config.available_features.add('volatile')
 if "@SWIFT_ENABLE_SYNCHRONIZATION@" == "TRUE":
     config.available_features.add('synchronization')
-if "@SWIFT_ENABLE_ASYNC_IO_CORE@" == "TRUE":
-    config.available_features.add('async_io_core')
 if "@SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS@" == "TRUE":
     config.available_features.add('platform_executors')
 if "@SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE@" == "TRUE":

@@ -81,7 +81,7 @@ set_target_properties(swiftPlatformExecutors PROPERTIES
 # `BuiltinModule` is for `Builtin.stackAlloc`, and
 # `AllowRuntimeSymbolDeclarations` for the `@_silgen_name` declarations of
 # runtime functions. The sources rely on the implicit import of `_Concurrency`
-# for `async`, so it's imported explicitly, like for `_AsyncIOCore`.
+# for `async`, so it's imported explicitly.
 target_compile_options(swiftPlatformExecutors PRIVATE
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_LIBRARY_EVOLUTION}>,$<COMPILE_LANGUAGE:Swift>>:-enable-library-evolution>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-package-name swift-platform-executors>"
