@@ -96,6 +96,28 @@ import SIL
 /// Splitting the load and store doesn't work for enums where projecting the payload address is
 /// destructive. Such cases are handled by `lateCopyToBorrowOptimization`.
 ///
+/// 4. replaces a `store [init]` of an owned value to a stack location, which is only read and
+///    finally destroyed, with a `store_borrow`:
+///
+/// ```
+///   store %0 to [init] %1             // %1 = alloc_stack
+///   apply %f(%1)                      // @in_guaranteed
+///   destroy_addr %1
+/// ```
+/// ->
+/// ```
+///   %2 = store_borrow %0 to %1
+///   apply %f(%2)
+///   end_borrow %2
+///   destroy_value %0
+/// ```
+/// This avoids re-loading the value from memory for destroying it.
+/// The optimization is not done if the stack location is read by a `load` (also through projections).
+/// dead-object-elimination and redundant-load-elimination can completely remove such an `alloc_stack`,
+/// which is better than converting the `store` to a `store_borrow`.
+/// This optimization is also not done in raw SIL, because it would prevent LifetimeResolution from
+/// turning copies out of the stack location into takes.
+///
 let copyToBorrowOptimization = FunctionPass(name: "copy-to-borrow-optimization") {
   (function: Function, context: FunctionPassContext) in
 
@@ -133,6 +155,13 @@ let copyToBorrowOptimization = FunctionPass(name: "copy-to-borrow-optimization")
           break
         }
         if removeDead(copy: copy, context) {
+          changedInIteration = true
+        }
+      case let store as StoreInst:
+        if !context.continueWithNextSubpassRun(for: store) {
+          return
+        }
+        if optimize(store: store, context) {
           changedInIteration = true
         }
       default:
@@ -655,6 +684,31 @@ private func optimize(copy: CopyValueInst, _ context: FunctionPassContext) -> Bo
   return true
 }
 
+private func optimize(store: StoreInst, _ context: FunctionPassContext) -> Bool {
+  guard store.source.ownership == .owned,
+        // In raw SIL, LifetimeResolution can turn copies out of the stack location into takes.
+        // This doesn't work anymore if the stack location is initialized by a `store_borrow`.
+        context.stageFloor != .raw
+  else {
+    return false
+  }
+  var ends = IterableInstructionSet(context)
+  defer { ends.deinitialize() }
+  // Don't interfere with dead-object-elimination and redundant-load-elimination, which can completely
+  // remove an `alloc_stack` which is accessed by loads.
+  guard canConvertToStoreBorrow(store: store, allowLoads: false, ends: &ends, context) else {
+    return false
+  }
+  let storeBorrow = changeStoreToStoreBorrow(store: store, outerScopes: [], context)
+
+  // The stored value is not consumed by the `store_borrow`. Destroy it after the borrow scope, i.e.
+  // at the places of the original `destroy_addr`s.
+  for endBorrow in storeBorrow.endBorrows {
+    Builder(after: endBorrow, context).createDestroyValue(operand: storeBorrow.source)
+  }
+  return true
+}
+
 /// Moves `destroy_value`s of the owned `value` which are inside the `liverange` of its copy to the
 /// end of the `liverange`, if the `liverange` also ends in their (dead-end) blocks:
 /// ```
@@ -771,7 +825,7 @@ private struct Uses {
 
         case let store as StoreInst:
           assert(use == store.sourceOperand)
-          guard canConvertToStoreBorrow(store: store, ends: &ends, context) else {
+          guard canConvertToStoreBorrow(store: store, allowLoads: true, ends: &ends, context) else {
             return false
           }
           forwardingUses.append(use)
@@ -833,47 +887,13 @@ private struct Uses {
     for forwardingUse in forwardingUses where liverange.inclusiveRangeContains(forwardingUse.instruction) {
       switch forwardingUse.instruction {
       case let store as StoreInst:
-        changeStoreToStoreBorrow(store: store, outerScopes: outerScopes)
+        changeStoreToStoreBorrow(store: store, outerScopes: outerScopes, context)
       case let destroy as DestroyValueInst:
         context.erase(instruction: destroy)
       default:
         forwardingUse.changeOwnership(from: .owned, to: .guaranteed, context)
       }
     }
-  }
-
-  private func changeStoreToStoreBorrow(store: StoreInst, outerScopes: [BeginBorrowValue]) {
-    let allocStack = store.destination
-    let builder = Builder(before: store, context)
-    let storeBorrow = builder.createStoreBorrow(source: store.source, destination: allocStack)
-
-    for use in allocStack.uses {
-      switch use.instruction {
-      case storeBorrow, is DeallocStackInst:
-        break
-      case let destroy as DestroyAddrInst:
-        // If we already inserted new `end_borrow`s for outer scopes (and their enclosing scopes) we need
-        // to make sure that the `end_borrow`s for the `store_borrow` (= an inner scope) are inserted
-        // before the `end_borrow`s of the outer scopes.
-        var insertionPoint: Instruction = destroy
-        while let prev = insertionPoint.previous,
-              outerScopes.contains(where: { prev.isEndBorrow(ofScope: $0) })
-        {
-          insertionPoint = prev
-        }
-        Builder(before: insertionPoint, context).createEndBorrow(of: storeBorrow)
-        context.erase(instruction: destroy)
-      case let debugValue as DebugValueInst:
-        if debugValue.parentBlock != storeBorrow.parentBlock || !storeBorrow.strictlyDominatesInBlock(debugValue) {
-          debugValue.move(before: storeBorrow.next!, context)
-        }
-        fallthrough
-      default:
-        use.set(to: storeBorrow, context)
-      }
-    }
-    context.erase(instruction: store)
-
   }
 
   private mutating func findNonDestroyingLiverangeExits(of forwardingInst: ForwardingInstruction) {
@@ -897,9 +917,50 @@ private struct Uses {
   }
 }
 
+/// Replaces the `store` with a `store_borrow` and its `destroy_addr`s with `end_borrow`s.
+/// Note that the stored value is not destroyed: this is the responsibility of the caller.
+@discardableResult
+private func changeStoreToStoreBorrow(store: StoreInst, outerScopes: [BeginBorrowValue],
+                                      _ context: FunctionPassContext) -> StoreBorrowInst {
+  let allocStack = store.destination
+  let builder = Builder(before: store, context)
+  let storeBorrow = builder.createStoreBorrow(source: store.source, destination: allocStack)
+
+  for use in allocStack.uses {
+    switch use.instruction {
+    case storeBorrow, is DeallocStackInst:
+      break
+    case let destroy as DestroyAddrInst:
+      // If we already inserted new `end_borrow`s for outer scopes (and their enclosing scopes) we need
+      // to make sure that the `end_borrow`s for the `store_borrow` (= an inner scope) are inserted
+      // before the `end_borrow`s of the outer scopes.
+      var insertionPoint: Instruction = destroy
+      while let prev = insertionPoint.previous,
+            outerScopes.contains(where: { prev.isEndBorrow(ofScope: $0) })
+      {
+        insertionPoint = prev
+      }
+      Builder(before: insertionPoint, context).createEndBorrow(of: storeBorrow)
+      context.erase(instruction: destroy)
+    case let debugValue as DebugValueInst:
+      if debugValue.parentBlock != storeBorrow.parentBlock || !storeBorrow.strictlyDominatesInBlock(debugValue) {
+        debugValue.move(before: storeBorrow.next!, context)
+      }
+      fallthrough
+    default:
+      use.set(to: storeBorrow, context)
+    }
+  }
+  context.erase(instruction: store)
+  return storeBorrow
+}
+
 /// Checks if the `store` stores to an `alloc_stack` and that no other instructions (beside `destroy_addr`)
 /// modify the stack location.
+/// If `allowLoads` is false, the stack location must not be read by any `load`, also not through
+/// projections.
 private func canConvertToStoreBorrow(store: StoreInst,
+                                     allowLoads: Bool,
                                      ends: inout IterableInstructionSet,
                                      _ context: FunctionPassContext) -> Bool
 {
@@ -909,7 +970,7 @@ private func canConvertToStoreBorrow(store: StoreInst,
     return false
   }
 
-  var walker = AllocStackUsesWalker(initialStore: store, context)
+  var walker = AllocStackUsesWalker(initialStore: store, allowLoads: allowLoads, context)
   defer { walker.deinitialize() }
   if walker.walkDownUses(ofAddress: allocStack, path: UnusedWalkingPath()) == .abortWalk {
     return false
@@ -939,10 +1000,12 @@ private func isDestroyedOnAllPaths(allocStack: AllocStackInst,
 private struct AllocStackUsesWalker : AddressDefUseWalker {
   let context: FunctionPassContext
   let initialStore: StoreInst
+  let allowLoads: Bool
   var destroys: Stack<Instruction>
 
-  init(initialStore: StoreInst, _ context: FunctionPassContext) {
+  init(initialStore: StoreInst, allowLoads: Bool, _ context: FunctionPassContext) {
     self.initialStore = initialStore
+    self.allowLoads = allowLoads
     self.context = context
     self.destroys = Stack(context)
   }
@@ -954,7 +1017,7 @@ private struct AllocStackUsesWalker : AddressDefUseWalker {
   mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
     switch address.instruction {
     case let load as LoadInst:
-      if load.loadOwnership == .take {
+      if !allowLoads || load.loadOwnership == .take {
         return .abortWalk
       }
       return .continueWalk
