@@ -1444,7 +1444,12 @@ AbstractionPattern::getFunctionThrownErrorType(
                           (*substErrorType)->getCanonicalType());
   }
 
-  if (!substErrorType) {
+  // An existential error pattern erases the substituted error type.
+  if (!optOrigErrorType->isTypeParameterOrOpaqueArchetype() &&
+      !optOrigErrorType->isTuple() &&
+      optOrigErrorType->getType()->isExistentialType()) {
+    substErrorType = optOrigErrorType->getType();
+  } else if (!substErrorType) {
     substErrorType = optOrigErrorType->getEffectiveThrownErrorType();
   }
 
