@@ -12162,6 +12162,9 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportOperatorBool(swiftDecl);
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
+  }
+
+  if (!storage && !inheritance) {
     if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
       (void)Impl.lookupAndImportFRTFactories(classDecl);
     else if (auto *structDecl = dyn_cast<StructDecl>(swiftDecl))
