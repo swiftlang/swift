@@ -110,7 +110,12 @@ public:
   /// Rules for escalating warnings to errors
   llvm::SmallVector<WarningGroupBehaviorRule, 4> WarningGroupControlRules;
 
-  /// Unknown warning group names specified via -Werror or -Wwarning.
+  /// Rules for enabling or disabling auditing of warning groups
+  /// (`-Waudit <group>`, `-Wno-audit <group>`)
+  llvm::SmallVector<WarningGroupAuditRule, 4> WarningGroupAuditRules;
+
+  /// Unknown warning group names specified via -Werror, -Wwarning, -Waudit or
+  /// -Wno-audit.
   /// These will be diagnosed when the DiagnosticEngine is configured.
   llvm::SmallVector<std::string, 1> UnknownWarningGroups;
 

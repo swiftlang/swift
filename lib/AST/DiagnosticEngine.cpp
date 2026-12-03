@@ -179,6 +179,29 @@ DiagnosticState::DiagnosticState() {
   compilerIgnoredDiagnostics.resize(NumDiagIDs);
 }
 
+template <typename ValueType, typename ApplyFn>
+void DiagnosticState::setWarningGroupRules(
+    const llvm::SmallVector<WarningGroupRule<ValueType>, 4> &rules,
+    ApplyFn apply) {
+  for (const auto &rule : rules) {
+    if (rule.hasGroup()) {
+      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst(
+          [&](const DiagGroupInfo &group) { apply(group, rule); });
+    } else {
+      // A global rule applies to all groups.
+      for (const auto &groupInfo : diagnosticGroupsInfo)
+        apply(groupInfo, rule);
+    }
+  }
+}
+
+void DiagnosticState::setWarningGroupAuditRules(
+    const llvm::SmallVector<WarningGroupAuditRule, 4> &rules) {
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    addWarningGroupAudit(group.id, rule.getValue());
+  });
+}
+
 bool DiagnosticState::isIgnoredDiagnosticGroupTree(DiagGroupID id) const {
   bool anyEnabled = false;
   getDiagGroupInfoByID(id).traverseDepthFirst([&](auto group) {
@@ -641,24 +664,17 @@ bool DiagnosticEngine::isDiagnosticGroupEnabled(SourceFile *sf, DiagGroupID grou
 
 void DiagnosticState::setWarningGroupControlRules(
     const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
-  for (const auto &rule : rules) {
-    if (rule.hasGroup()) {
-      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst([&](auto group) {
-        addWarningGroupControl(group.id, rule.getValue());
-      });
-    } else {
-      // A global override for all groups of `-warnings-as-errors` or
-      // `-no-warnings-as-errors`.
-      for (const auto &groupInfo : diagnosticGroupsInfo) {
-        // Does not apply to warnings which are default ignored
-        if (warningGroupBehaviorMap.getValue(groupInfo.id) ==
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    // A global override for all groups of `-warnings-as-errors` or
+    // `-no-warnings-as-errors` does not apply to warnings which are default
+    // ignored. Rules targeting a specific group always apply.
+    if (!rule.hasGroup() &&
+        warningGroupBehaviorMap.getValue(group.id) ==
             WarningGroupBehavior::Ignored)
-          continue;
+      return;
 
-        addWarningGroupControl(groupInfo.id, rule.getValue());
-      }
-    }
-  }
+    addWarningGroupControl(group.id, rule.getValue());
+  });
 }
 
 /// Skip forward to one of the given delimiters.
