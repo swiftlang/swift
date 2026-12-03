@@ -17,13 +17,11 @@ ProtectedSpecialMemberTestSuite.test("class that inherits protected destructor")
   d.inDerived = 123
   expectEqual(123, d.inDerived)
 
-  // FIXME: accessing fromBase should be fine, but doesn't work because we rely on
-  // importing the base class to access its members.
-  // d.fromBase = 456
-  // expectEqual(456, d.fromBase)
+  d.fromBase = 456
+  expectEqual(456, d.fromBase)
 
   // Make sure inherited protected destructor is called:
-  // CHECK: ~ProtectedDtor(fromBase = 111)
+  // CHECK: ~ProtectedDtor(fromBase = 456)
 }
 
 ProtectedSpecialMemberTestSuite.test("class that privately inherits protected destructor") {
@@ -103,6 +101,13 @@ ProtectedSpecialMemberTestSuite.test("class that inherits public move and protec
   let c4 = c3
   expectEqual(66, c3.getFromBase())
   expectEqual(67, c4.getFromBase())
+}
+
+ProtectedSpecialMemberTestSuite.test("trivial class that inherits trivial protected destructor") {
+  let id1 = TaggedIdentifier(42)
+  let id2 = id1
+  expectEqual(42, id1.toInt())
+  expectEqual(42, id2.toInt())
 }
 
 runAllTests()
