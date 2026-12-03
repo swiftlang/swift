@@ -724,6 +724,40 @@ bb3:
  return %9 : $()
 }
 
+// The dynamic pack index is computed after decrementing the counter in a
+// reverse dynamic pack loop.
+//
+// CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @unroll_reverse_pack_loop : $@convention(thin) () -> () {
+// CHECK-NOT:     apply {{%[0-9]+}}<C>()
+// CHECK:         apply {{%[0-9]+}}<A>()
+// CHECK:         apply {{%[0-9]+}}<B>()
+// CHECK-NOT:     apply
+// CHECK-LABEL: } // end sil function 'unroll_reverse_pack_loop'
+sil [no_locks] [ossa] @unroll_reverse_pack_loop : $@convention(thin) () -> () {
+bb0:
+ %0 = integer_literal $Builtin.Word, 0
+ %1 = integer_literal $Builtin.Word, 1
+ %2 = integer_literal $Builtin.Word, 2
+ %3 = integer_literal $Builtin.Int1, 1
+ br bb1(%2 : $Builtin.Word)
+
+bb1(%4 : $Builtin.Word):
+  %5 = builtin "sub_Word"(%4 : $Builtin.Word, %1 : $Builtin.Word) : $Builtin.Word
+  %dpi = dynamic_pack_index %5 of $Pack{B, A, C}
+  %ope = open_pack_element %dpi of <each U> at <Pack{B, A, C}>, shape $each U, id 15
+  %foo = function_ref @foo : $@convention(thin) <T> () -> ()
+  apply %foo<@pack_element(15) each U>() : $@convention(thin) <T> () -> ()
+  %7 = builtin "cmp_eq_Word"(%5 : $Builtin.Word, %0 : $Builtin.Word) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%5 : $Builtin.Word)
+
+bb3:
+ %9 = tuple()
+ return %9 : $()
+}
+
 // CHECK-LABEL: sil [no_locks] [perf_constraint] [ossa] @remove_metatype_arg :
 // CHECK:         [[F:%.*]] = function_ref @$s12metatype_argTf4ndn_n : $@convention(thin) (Int, @owned Builtin.NativeObject) -> @owned Builtin.NativeObject
 // CHECK:         [[A:%.*]] = apply [[F]](%0, %1) : $@convention(thin) (Int, @owned Builtin.NativeObject) -> @owned Builtin.NativeObject

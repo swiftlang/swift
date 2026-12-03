@@ -144,6 +144,29 @@ public func throwInPackExpansion<each T: BinaryInteger>(s: repeat each T) throws
   _ = try (repeat throwIfSixteenBits(each s))
 }
 
+// Issue #89581
+struct Values<each Value> {
+  var values: (repeat each Value)
+}
+
+final class Wrapper<T> {
+  var inner: T
+  init(_ value: T) {
+    inner = value
+  }
+  func getInner() -> T {
+    inner
+  }
+}
+
+struct WrappedValues<each Value> {
+  var values: (repeat Wrapper<each Value>)
+  init(_ param: repeat each Value) {
+    values = (repeat Wrapper(each param))
+  }
+}
+
+
 @main
 struct Main {
   static func main() {
@@ -278,5 +301,21 @@ struct Main {
     } catch {
       print("caught")
     }
+
+    let values = Values(values: (true, "Hello!", 0))
+    // CHECK: true
+    // CHECK-NEXT: Hello!
+    // CHECK-NEXT: 0
+    print(values.values.0)
+    print(values.values.1)
+    print(values.values.2)
+
+    let wrappedValues = WrappedValues(true, "Hello!", 0)
+    // CHECK: true
+    // CHECK-NEXT: Hello!
+    // CHECK-NEXT: 0
+    print(wrappedValues.values.0.getInner())
+    print(wrappedValues.values.1.getInner())
+    print(wrappedValues.values.2.getInner())
   }
 }
