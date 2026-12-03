@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-silgen -enable-experimental-feature ImportCStructsWithArcFields %s | %FileCheck %s
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-silgen -enable-upcoming-feature ImportCStructsWithArcFields %s | %FileCheck %s
 
 // REQUIRES: objc_interop
 // REQUIRES: swift_feature_ImportCStructsWithArcFields
