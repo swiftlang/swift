@@ -5860,11 +5860,13 @@ static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
   SILValue iaVal;
 
   // If the inline array is naturally address-only, then we can adopt the stack
-  // slot as the value directly.
-  if (loweredIAType.isAddressOnly(SGF.F)) {
+  // slot as the value directly. That needs addresses to be lowered: with opaque
+  // values its lowered type is an object type, which is not a valid result for
+  // an unchecked_addr_cast.
+  if (!loweredIAType.isLoadableOrOpaque(SGF.F)) {
     iaVal = SGF.B.createUncheckedAddrCast(E, alloc, loweredIAType);
   } else {
-    // Otherwise, this inline array is loadable. Load it.
+    // Otherwise, this inline array is loadable or an opaque value. Load it.
     iaVal = SGF.B.createTrivialLoadOr(E, alloc, LoadOwnershipQualifier::Take);
   }
 
