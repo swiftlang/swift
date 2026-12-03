@@ -377,6 +377,13 @@ bool swift::canDuplicateRegionInstruction(
       isa<GetAsyncContinuationAddrInst>(I) || isa<GetAsyncContinuationInst>(I))
     return false;
 
+  // An await_async_continuation must directly use the getSplitContinuationAddr
+  // builtin that it awaits (no phis).
+  if (auto *bi = dyn_cast<BuiltinInst>(I)) {
+    if (bi->getBuiltinKind() == BuiltinValueKind::GetSplitContinuationAddr)
+      return false;
+  }
+
   // Bail if there are any begin-borrow instructions which have no corresponding
   // end-borrow uses. This is the case if the control flow ends in a dead-end block.
   // After duplicating such a block, the re-borrow flags cannot be recomputed
