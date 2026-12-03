@@ -388,6 +388,11 @@ struct AliasAnalysis {
       if type.isNonTrivialOnlyBecauseNonEscapable(in: endBorrow.parentFunction) {
         // Ending a borrow of a non-Escapable type that is otherwise trivial can
         // be considered to have no effects.
+        // Except for the address result of a borrow or mutate accessor, which is only valid within the
+        // borrow scope of the accessor's `self`.
+        if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+          return .worstEffects
+        }
         return .noEffects
       }
       switch endBorrow.borrow {
@@ -450,6 +455,11 @@ struct AliasAnalysis {
       if type.isNonTrivialOnlyBecauseNonEscapable(in: destroy.parentFunction) {
         // If the type is only non-trivial because it is ~Escapable,
         // destroy_value is still a no-op.
+        // Except for the address result of a borrow or mutate accessor, which is only valid within the
+        // lifetime of the accessor's `self`.
+        if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+          return .worstEffects
+        }
         return .noEffects
       }
       return defaultEffects(of: destroy, on: memLoc)
@@ -744,6 +754,19 @@ private enum MemoryLocation {
   }
 
   var accessBase: AccessBase { accessPath.base }
+
+  /// True if the address is (projected from) the address result of a borrow or mutate accessor which
+  /// has a `self` object - in contrast to an address `self`.
+  /// Such an address is only valid within the lifetime or borrow scope of `self`.
+  var isAddressResultOfBorrowMutateAccessorWithObjectSelf: Bool {
+    if case .borrowMutateAccessor(let apply) = accessBase,
+       let selfValue = apply.selfOfBorrowMutateAccessorAddressResult,
+       !selfValue.type.isAddress
+    {
+      return true
+    }
+    return false
+  }
 
   var walkingDirection: EscapeUtilityTypes.WalkingDirection {
     switch self {
