@@ -432,6 +432,59 @@ void ClangImporter::Implementation::declareImplicitConstructors(
   }
 }
 
+/// Look up the C++ constructors and static member functions of
+/// \a cxxRecordDecl, a value type, that are imported as its initializers,
+/// adding them to \a collector.
+static void lookupCXXConstructors(ClangImporter::Implementation &Impl,
+                                  const clang::CXXRecordDecl *cxxRecordDecl,
+                                  bool skipIfNonPublic,
+                                  CollectLookupResults &collector) {
+  Impl.declareImplicitConstructors(cxxRecordDecl);
+
+  for (const auto *member : cxxRecordDecl->decls()) {
+    if (isa<clang::FriendDecl>(member))
+      // SWIFT_NAME("init(...)") on a friend function is not supported
+      continue;
+
+    const auto *asWritten = member;
+    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
+      // Look through member function template at the underlying function decl
+      asWritten = ftd->getTemplatedDecl();
+
+    // Only a member function can be imported as an initializer: either a C++
+    // constructor or a static member function renamed to 'init(...)'
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
+    if (!method)
+      continue;
+
+    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
+      if (ctor->isCopyOrMoveConstructor())
+        // Copy and move constructors are reflected in the value witness table
+        // rather than imported as initializers
+        continue;
+    } else if (!method->isStatic()) {
+      continue;
+    }
+
+    // Check that this member really is imported as an initializer
+    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
+    if (!importedName.getDeclName().getBaseName().isConstructor())
+      continue;
+
+    auto nonPublic = method->getAccess() == clang::AS_private ||
+                     method->getAccess() == clang::AS_protected;
+    if (skipIfNonPublic && nonPublic)
+      continue;
+
+    if (method->isInvalidDecl())
+      continue;
+
+    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
+            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
+      collector.add(imported);
+  }
+}
+
 /// Look up the static member functions of \a cxxRecordDecl, a foreign reference
 /// type, that are imported as its initializers, adding them to \a collector.
 ///
@@ -489,73 +542,24 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   CollectLookupResults collector(DeclBaseName::createConstructor(), result,
                                  Impl);
 
-  auto *cxxRecordDecl =
-      dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl());
-  if (!cxxRecordDecl)
-    // C records don't have constructors; Swift initializers are synthesized and
-    // added eagerly
-    return result;
-
-  cxxRecordDecl = cxxRecordDecl->getDefinition();
-  if (!cxxRecordDecl)
-    return result;
+  if (auto *cxxRecordDecl =
+          dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl())) {
+    if (auto *definition = cxxRecordDecl->getDefinition()) {
+      if (isa<ClassDecl>(recordDecl))
+        lookupUserProvidedFRTFactories(Impl, definition, skipIfNonPublic,
+                                       collector);
+      else
+        lookupCXXConstructors(Impl, definition, skipIfNonPublic, collector);
+    }
+  }
 
   if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
-    lookupUserProvidedFRTFactories(Impl, cxxRecordDecl, skipIfNonPublic,
-                                   collector);
     for (auto *factory : Impl.lookupAndImportFRTFactories(classDecl))
       collector.add(factory);
-    return result;
-  }
-
-  Impl.declareImplicitConstructors(cxxRecordDecl);
-
-  for (const auto *member : cxxRecordDecl->decls()) {
-    if (isa<clang::FriendDecl>(member))
-      // SWIFT_NAME("init(...)") on a friend function is not supported
-      continue;
-
-    const auto *asWritten = member;
-    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
-      // Look through member function template at the underlying function decl
-      asWritten = ftd->getTemplatedDecl();
-
-    // Only a member function can be imported as an initializer: either a C++
-    // constructor or a static member function renamed to 'init(...)'
-    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
-    if (!method)
-      continue;
-
-    if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
-      if (ctor->isCopyOrMoveConstructor())
-        // Copy and move constructors are reflected in the value witness table
-        // rather than imported as initializers
-        continue;
-    } else if (!method->isStatic()) {
-      continue;
-    }
-
-    // Check that this member really is imported as an initializer
-    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
-    if (!importedName.getDeclName().getBaseName().isConstructor())
-      continue;
-
-    auto nonPublic = method->getAccess() == clang::AS_private ||
-                     method->getAccess() == clang::AS_protected;
-    if (skipIfNonPublic && nonPublic)
-      continue;
-
-    if (method->isInvalidDecl())
-      continue;
-
-    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
-            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
-      collector.add(imported);
-  }
-
-  if (auto *structDecl = dyn_cast<StructDecl>(recordDecl))
+  } else if (auto *structDecl = dyn_cast<StructDecl>(recordDecl)) {
     if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
       collector.add(closureInit);
+  }
 
   return result;
 }
