@@ -2637,6 +2637,26 @@ public struct ClosureCallerMacro: ExpressionMacro {
     }
 }
 
+/// Expands to a closure whose body is attributed by `#sourceLocation` to the
+/// line of the expansion, in the file named by the argument or, by default,
+/// in the file identified by the expansion's `#fileID`.
+public struct SourceLocationDirectiveMacro: ExpressionMacro {
+    public static func expansion(
+      of node: some FreestandingMacroExpansionSyntax,
+      in context: some MacroExpansionContext
+    ) -> ExprSyntax {
+        let location = context.location(of: node)!
+        let file = node.arguments.first?.expression ?? location.file
+        return """
+        {
+            #sourceLocation(file: \(file), line: \(location.line))
+            let unused = 1
+            #sourceLocation()
+        }()
+        """
+    }
+}
+
 public struct PrependHelloToShadowedMacro: ExpressionMacro {
     public static func expansion(
       of node: some FreestandingMacroExpansionSyntax,

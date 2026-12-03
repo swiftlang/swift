@@ -429,3 +429,25 @@ func freeVirtualFiles(
   buffer.deinitialize()
   buffer.deallocate()
 }
+
+/// Rename the virtual files of a source file, as `swift_ASTGen_virtualFiles`
+/// lists them, to `names`.
+@_cdecl("swift_ASTGen_renameVirtualFiles")
+func renameVirtualFiles(
+  sourceFilePtr: UnsafeMutableRawPointer,
+  namesPtr: UnsafePointer<BridgedStringRef>,
+  numNames: Int
+) {
+  let sourceFilePtr = sourceFilePtr.assumingMemoryBound(to: ExportedSourceFile.self)
+  let converter = sourceFilePtr.pointee.sourceLocationConverter
+  let names = UnsafeBufferPointer(start: namesPtr, count: numNames)
+  precondition(names.count == converter.lineTable.virtualFiles.count)
+
+  var namesByStart: [AbsolutePosition: String] = [:]
+  for (virtualFile, name) in zip(converter.lineTable.virtualFiles, names) {
+    namesByStart[virtualFile.startPosition] = String(bridged: name)
+  }
+  sourceFilePtr.pointee.sourceLocationConverter = converter.renamingVirtualFiles {
+    namesByStart[$0.startPosition] ?? $0.fileName
+  }
+}
