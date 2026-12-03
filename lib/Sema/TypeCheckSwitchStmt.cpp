@@ -1225,7 +1225,7 @@ namespace {
           hasEmittedUnnecessaryDefaultDiagnostic = true;
           DE.diagnose(startLoc,
                       diag::exhaustive_switch_replace_default_with_unknown,
-                      subjectType, shouldIncludeFutureVersionComment)
+                      subjectType)
               .fixItInsert(defaultCase->getStartLoc(), "@unknown ")
               .warnUntilLanguageMode(languageModeForError());
         } else {
