@@ -502,7 +502,7 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
     lookupUserProvidedFRTFactories(Impl, cxxRecordDecl, skipIfNonPublic,
                                    collector);
-    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
+    for (auto *factory : Impl.lookupAndImportFRTFactories(classDecl))
       collector.add(factory);
     return result;
   }
@@ -759,14 +759,14 @@ static bool buildFRTFactoryBody(ClangImporter::Implementation &Impl,
 }
 
 /// Synthesize static factories for a C++ foreign reference type, one for each
-/// eligible constructor, appending them to \a clangFactories.
-static void synthesizeFRTFactories(
-    ClangImporter::Implementation &Impl, const clang::CXXRecordDecl *record,
-    llvm::SmallVectorImpl<clang::CXXMethodDecl *> &clangFactories) {
-
+/// eligible constructor.
+static SmallVector<clang::CXXMethodDecl *, 4>
+synthesizeFRTFactories(ClangImporter::Implementation &Impl,
+                       const clang::CXXRecordDecl *record) {
+  SmallVector<clang::CXXMethodDecl *, 4> clangFactories;
   auto candidates = getFRTFactoryCandidates(Impl, record);
   if (candidates.empty())
-    return;
+    return clangFactories;
 
   clang::ASTContext &clangCtx = record->getASTContext();
   clang::Sema &clangSema = Impl.getClangSema();
@@ -791,6 +791,7 @@ static void synthesizeFRTFactories(
       clangFactories.push_back(factory);
     }
   }
+  return clangFactories;
 }
 
 ClangImporter::Implementation::ClangRecordInfo &
@@ -814,8 +815,7 @@ void ClangImporter::Implementation::resetRecordInfo(
 }
 
 llvm::ArrayRef<ValueDecl *>
-ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
-    ClassDecl *Record) {
+ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
   // C foreign reference types don't have any constructors or operator new to
   // synthesize factories from.
   const auto *CXXRecord =
@@ -835,11 +835,8 @@ ClangImporter::Implementation::lookupAndImportSynthesizedFactories(
   if (!CXXRecord)
     return {};
 
-  llvm::SmallVector<clang::CXXMethodDecl *, 4> clangFactories;
-  synthesizeFRTFactories(*this, CXXRecord, clangFactories);
-
   llvm::SmallVector<ValueDecl *, 4> factories;
-  for (const auto *clangFactory : clangFactories) {
+  for (const auto *clangFactory : synthesizeFRTFactories(*this, CXXRecord)) {
     auto *factory =
         cast_or_null<ValueDecl>(importDecl(clangFactory, CurrentVersion));
     if (!factory)

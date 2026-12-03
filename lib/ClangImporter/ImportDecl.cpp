@@ -12372,7 +12372,7 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
     if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
-      (void)Impl.lookupAndImportSynthesizedFactories(classDecl);
+      (void)Impl.lookupAndImportFRTFactories(classDecl);
   }
 }
 } // namespace

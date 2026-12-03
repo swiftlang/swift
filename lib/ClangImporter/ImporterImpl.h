@@ -937,8 +937,7 @@ public:
   ///
   /// This function is idempotent, and if successful, ensures the synthesized
   /// factories that it returns are members of \a Record.
-  llvm::ArrayRef<ValueDecl *>
-  lookupAndImportSynthesizedFactories(ClassDecl *Record);
+  llvm::ArrayRef<ValueDecl *> lookupAndImportFRTFactories(ClassDecl *Record);
 
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
