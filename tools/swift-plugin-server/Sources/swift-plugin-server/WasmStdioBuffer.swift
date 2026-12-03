@@ -22,10 +22,14 @@ final class WasmStdioBuffer: WasmStdioStream {
   }
 
   let accessMode: FileAccessMode
+  /// The most unread bytes guest writes may leave in storage, at most `WASIAbi.Size.max`.
+  /// `write(vectored:)` totals one call's bytes in a `WASIAbi.Size`, and overflowing it traps.
+  let writeLimit: Int
   private let state = Mutex(State())
 
-  init(accessMode: FileAccessMode) {
+  init(accessMode: FileAccessMode, writeLimit: Int = .max) {
     self.accessMode = accessMode
+    self.writeLimit = min(writeLimit, Int(clamping: WASIAbi.Size.max))
   }
 
   /// The number of bytes in storage, including ones already read.
@@ -35,6 +39,24 @@ final class WasmStdioBuffer: WasmStdioStream {
 
   func append(_ newBytes: some Sequence<UInt8>) {
     state.withLock { $0.bytes.append(contentsOf: newBytes) }
+  }
+
+  func appendWritten(_ newBytes: UnsafeRawBufferPointer) throws {
+    try state.withLock { state in
+      guard newBytes.count <= writeLimit - (state.bytes.count - state.readOffset) else {
+        throw WasmEngineError(message: "Wasm plugin output exceeds \(writeLimit) bytes")
+      }
+      state.bytes.append(contentsOf: newBytes)
+    }
+  }
+
+  /// Discards the unread bytes and returns how many there were.
+  func discardUnread() -> Int {
+    state.withLock { state in
+      let count = state.bytes.count - state.readOffset
+      state = State()
+      return count
+    }
   }
 
   /// Moves up to `buffer.count` of the oldest bytes into `buffer` and returns how many moved.
@@ -73,7 +95,7 @@ final class WasmStdioBuffer: WasmStdioStream {
     for index in 0..<buffers.count {
       total += WASIAbi.Size(
         try buffers.withHostBuffer(at: index) { buffer in
-          append(UnsafeRawBufferPointer(buffer))
+          try appendWritten(UnsafeRawBufferPointer(buffer))
           return buffer.count
         })
     }
