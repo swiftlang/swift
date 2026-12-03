@@ -49,10 +49,44 @@ extension ConstCell where Value: ~Copyable {
   }
 }
 
+extension ConstCell where Value: ~Copyable {
+  /// Unsafely accesses the value within the cell through a borrow.
+  ///
+  /// This is unsafe because the value may be mutated outside of Swift while
+  /// borrows are outstanding, which is formally disallowed under the Law of
+  /// Exclusivity.
+  @unsafe
+  @export(implementation)
+  public var unsafeBorrow: Value {
+    @_transparent
+    @_unsafeSelfDependentResult
+    borrow {
+      unsafe _address.pointee
+    }
+  }
+}
+
 extension ConstCell where Value: Copyable {
   @export(implementation)
   @_transparent
   public var value: Value {
     unsafe _address.pointee
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span where Element: ~Copyable {
+  /// Views the elements of this span as constant cells.
+  ///
+  /// This is safe because Swift still cannot write to the elements through
+  /// `ConstCell`. The resulting span only acknowledges that code outside of
+  /// Swift may alias and modify the underlying memory.
+  @export(implementation)
+  @_lifetime(copy self)
+  public func constCells() -> Span<ConstCell<Element>> {
+    let span = unsafe Span<ConstCell<Element>>(
+      _unchecked: _pointer, count: _count
+    )
+    return unsafe _overrideLifetime(span, copying: self)
   }
 }

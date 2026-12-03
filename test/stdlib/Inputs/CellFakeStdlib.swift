@@ -6,6 +6,7 @@ public protocol Copyable {}
 public struct Cell<Value: ~Copyable>: ~Copyable {
   init() {}
 }
+public typealias MutableCell<Element: ~Copyable> = Cell<Element>
 public struct ConstCell<Value: ~Copyable>: ~Copyable {
   init() {}
 }
@@ -16,3 +17,4 @@ public struct Int {}
 // of feature flag settings.
 public func referenceCell(x: borrowing Cell<Int>) {}
 public func referenceConstCell(x: borrowing ConstCell<Int>) {}
+public func referenceMutableCell(x: borrowing MutableCell<Int>) {}
