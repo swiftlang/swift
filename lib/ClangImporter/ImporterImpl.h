@@ -948,6 +948,18 @@ public:
   /// initializer that it returns is a member of \a Struct.
   ConstructorDecl *lookupAndImportClosureInit(StructDecl *Struct);
 
+  /// Synthesize the initializers of \a Struct, imported from a union, that
+  /// each initialize one of its fields, and add them to \a Struct's members.
+  void synthesizeUnionFieldInits(StructDecl *Struct);
+
+  /// Synthesize the init() of \a Struct that zero-initializes its storage, if
+  /// it needs one, and add it to \a Struct's members.
+  void synthesizeZeroInit(StructDecl *Struct);
+
+  /// Synthesize the memberwise initializer of \a Struct, if it gets one, and
+  /// add it to \a Struct's members.
+  void synthesizeMemberwiseInits(StructDecl *Struct);
+
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
   ///
@@ -1135,6 +1147,9 @@ public:
     LazyMember<ConstructorDecl> closureInit;
 
     RefCountedPtrInfo refCountedPtr;
+
+    bool hasMemberwiseInitializer = false;
+    bool hasZeroInitializableStorage = false;
   };
   static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
                 "ClangRecordInfo is allocated in the ASTContext");
@@ -2954,6 +2969,10 @@ Identifier getOperatorName(ASTContext &ctx, Identifier op);
 /// which does not load (and hence deserialize) extensions of \p decl.
 TinyPtrVector<ValueDecl *> lookupDirectWithoutExtensions(NominalTypeDecl *decl,
                                                          DeclName name);
+
+/// Whether Clang can declare the implicit special members of \a record.
+/// Requires that \a record is complete and not dependent.
+bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record);
 
 bool hasSwiftAttribute(const clang::Decl *decl, ArrayRef<StringRef> attrs);
 bool hasOwnedValueAttr(const clang::RecordDecl *decl);

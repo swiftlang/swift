@@ -1008,21 +1008,8 @@ static bool areRecordFieldsComplete(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
-/// Whether Clang can declare the special members of \a record (see
-/// CanDeclareSpecialMemberFunction in SemaLookup.cpp).
-static bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
+bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
   return !record->isDependentContext() && areRecordFieldsComplete(record);
-}
-
-/// Whether \a record's C++ default constructor is imported, including an
-/// implicit one that is not declared yet (see declareImplicitConstructors()).
-static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
-  if (!record->hasDefaultConstructor())
-    return false;
-  if (!record->ctors().empty())
-    return true;
-  return record->needsImplicitDefaultConstructor() &&
-         canDeclareSpecialMembers(record);
 }
 
 void ClangImporter::Implementation::declareImplicitConstructors(
@@ -2972,24 +2959,6 @@ namespace {
           .isReference();
     }
 
-    // Cache an immortal lifetime dependence for the non-escapable result of
-    // `fd`. This also prevents the implicit single-parameter
-    // lifetime-dependence inference from running for it.
-    void cacheImmortalLifetime(AbstractFunctionDecl *fd) {
-      SmallVector<LifetimeDependenceInfo, 1> lifetimeDependencies;
-      lifetimeDependencies.push_back(LifetimeDependenceInfo::getImmortal(
-          fd->getLifetimeDependenceResultIndex(),
-          LifetimeFlags().withAnnotated()));
-      Impl.SwiftContext.evaluator.cacheOutput(
-          LifetimeDependenceInfoRequest{fd},
-          Impl.SwiftContext.AllocateCopy(lifetimeDependencies));
-    }
-
-    void markReturnsUnsafeNonescapable(AbstractFunctionDecl *fd) {
-      fd->addAttribute(new (Impl.SwiftContext) UnsafeAttr(/*Implicit=*/true));
-      cacheImmortalLifetime(fd);
-    }
-
     void addSuppressedProtocol(TypeDecl *D, KnownProtocolKind kind) const {
       auto inheritedTypes = D->getInherited();
       SmallVector<InheritedEntry> entries(inheritedTypes.getEntries());
@@ -3409,10 +3378,6 @@ namespace {
         }
 
         auto *vd = cast<VarDecl>(member);
-        // Static data members are not initialized by the record's initializers
-        if (vd->isStatic())
-          continue;
-
         auto getFieldDecl =
             [](const clang::NamedDecl *decl) -> const clang::FieldDecl * {
           if (const clang::FieldDecl *fd = dyn_cast<clang::FieldDecl>(decl))
@@ -3440,70 +3405,14 @@ namespace {
         members.push_back(vd);
       }
 
-      SmallVector<VarDecl *, 4> legacyMembers;
-      bool needsLegacyMemberwiseCtor = false;
-      bool hasModernOnlyMember = false;
-
-      bool hasReferenceableFields = !members.empty();
       for (auto member : members) {
-        auto cArrayAttr = member->getAttrs()
-                              .getAttribute<CArrayProjectionAttr>();
-
-        // Indirect fields don't affect the signature of a memberwise init.
-        bool isIndirectField =
-            isa<clang::IndirectFieldDecl>(member->getClangDecl());
-
-        if (!cArrayAttr) {
-          legacyMembers.push_back(member);
-        } else if (auto *legacyMember = importer::getDeclForCArrayProjection(
-                       member, CArrayProjection::Legacy)) {
-          legacyMembers.push_back(legacyMember);
-          if (!isIndirectField)
-            needsLegacyMemberwiseCtor = true;
-        } else if (!isIndirectField) {
-          // No legacy projection, so we can't make a parameter for this member.
-          // We'll have to zero-initialize it instead.
-          hasModernOnlyMember = true;
-        }
-
-        auto nd = cast<clang::NamedDecl>(member->getClangDecl());
         // Bitfields are imported as computed properties, so we can't represent
         // this struct completely in SIL anymore, but we're still able to define
         // a memberwise initializer.
-        auto *field = dyn_cast<clang::FieldDecl>(nd);
-        bool isBitField = field && field->isBitField();
-        if (isBitField)
+        auto *field = dyn_cast<clang::FieldDecl>(member->getClangDecl());
+        if (field && field->isBitField())
           hasUnreferenceableStorage = true;
 
-        if (!isa<clang::IndirectFieldDecl>(nd) && decl->isUnion() &&
-                !isBitField) {
-          // Create labeled initializers for unions that take one of the
-          // fields, which only initializes the data for that field.
-          auto valueCtor = Impl.forEachCArrayProjection(
-              cArrayAttr != nullptr,
-              [&](CArrayProjection projection) -> ConstructorDecl * {
-            auto correctMember = getDeclForCArrayProjection(member, projection);
-            if (!correctMember || projection == CArrayProjection::HiddenStorage)
-              return nullptr;
-
-            auto valueCtor = synthesizer.createValueConstructor(
-                result, correctMember,
-                {ValueConstructorFlags::WantParamNames,
-                 ValueConstructorFlags::WantBody},
-                Impl.getMaxAccessLevel(projection, cArrayAttr != nullptr));
-
-            if (isNonEscapable)
-              markReturnsUnsafeNonescapable(valueCtor);
-
-            // Synthesized initializers only apply to imported structs, not FRTs
-            if (isa<StructDecl>(result))
-              result->addMember(valueCtor);
-
-            return valueCtor;
-          });
-
-          Impl.applyAvailabilityFloor(valueCtor);
-        }
         // TODO: we have a problem lazily looking up members of an unnamed
         // record, so we add them here. To fix this `translateContext` needs to
         // somehow translate unnamed contexts so that `SwiftLookupTable::lookup`
@@ -3533,121 +3442,17 @@ namespace {
         }
       }
 
-      bool needsEmptyInitializer = true;
-      if (cxxRecordDecl && Impl.SwiftContext.LangOpts.EnableCXXInterop) {
-        needsEmptyInitializer = cxxRecordDecl->isCompleteDefinition() &&
-                                !cxxRecordDecl->isAbstract() &&
-                                !hasImportedDefaultConstructor(cxxRecordDecl);
-      }
-
-      // TODO: builtin "zeroInitializer" does not work with non-escapable
-      // types yet. Don't generate an initializer.
-      if (hasZeroInitializableStorage && needsEmptyInitializer &&
-          !isNonEscapable) {
-        // Add default constructor for the struct if compiling in C mode.
-        // If we're compiling for C++:
-        // 1. If a default constructor is declared, don't synthesize one.
-        // 2. If a default constructor is deleted, don't try to synthesize one.
-        // 3. If there is no default constructor, synthesize a C-like default
-        //    constructor that zero-initializes the backing memory of the
-        //    struct. This is important to maintain source compatibility when a
-        //    client enables C++ interop in an existing project that uses C
-        //    interop and might rely on the fact that C structs have a default
-        //    constructor available in Swift.
-        ConstructorDecl *defaultCtor =
-            synthesizer.createDefaultConstructor(result);
-        if (cxxRecordDecl) {
-          auto attr = AvailableAttr::createUniversallyDeprecated(
-              defaultCtor->getASTContext(),
-              "This zero-initializes the backing memory of the struct, which "
-              "is unsafe for some C++ structs. Consider adding an explicit "
-              "default initializer for this C++ struct.",
-              "");
-          defaultCtor->addAttribute(attr);
-          defaultCtor->addAttribute(new (Impl.SwiftContext)
-                                        UnsafeAttr(/*implicit=*/true));
-        }
-        // Only structs get Swift-synthesized initializers; see above.
-        if (isa<StructDecl>(result))
-          result->addMember(defaultCtor);
-      }
-
-      bool forceMemberwiseInitializer = false;
-      if (cxxRecordDecl && cxxRecordDecl->isInStdNamespace() &&
-          cxxRecordDecl->getIdentifier() &&
-          cxxRecordDecl->getName() == "pair") {
-        forceMemberwiseInitializer = true;
-      }
-      // If this is the type that wraps around a Swift closure for the purpose
-      // of std::function support, force a memberwise initializer. It will be
-      // called by the synthesized std::function initializer.
-      if (cxxRecordDecl &&
-          ClangImporter::Implementation::isSwiftFunctionWrapper(cxxRecordDecl))
-        forceMemberwiseInitializer = true;
-
-      // We can assume that it is possible to correctly construct the object by
-      // simply initializing its member variables to arbitrary supplied values
-      // only when the same is possible in C++. While we could check for that
-      // exactly, checking whether the C++ class is an aggregate
-      // (C++ [dcl.init.aggr]) has the same effect.
-      bool isAggregate = decl->isCompleteDefinition() &&
-          (!cxxRecordDecl || cxxRecordDecl->isAggregate());
-      if ((hasReferenceableFields && hasMemberwiseInitializer && isAggregate) ||
-          forceMemberwiseInitializer) {
-        // The default zero initializer suppresses the implicit value
-        // constructor that would normally be formed, so we have to add that
-        // explicitly as well.
-        //
-        // If we can completely represent the struct in SIL, leave the body
-        // implicit, otherwise synthesize one to call property setters.
-
-        bool hasInlineArrayMember = needsLegacyMemberwiseCtor
-                                      || hasModernOnlyMember;
-        auto valueCtor = Impl.forEachCArrayProjection(
-            hasInlineArrayMember,
-            [&](CArrayProjection projection) -> ConstructorDecl * {
-          if (projection != CArrayProjection::Modern
-                  && !needsLegacyMemberwiseCtor)
-            return nullptr;
-
-          ValueConstructorOptions valueCtorOptions =
-              ValueConstructorFlags::WantParamNames;
-
-          if (hasUnreferenceableStorage)
-            valueCtorOptions |= ValueConstructorFlags::WantBody;
-
-          if (projection != CArrayProjection::Modern && hasModernOnlyMember)
-            valueCtorOptions |=
-                {ValueConstructorFlags::WantBody,
-                 ValueConstructorFlags::WantZeroInitPrologue};
-
-          auto valueCtor = synthesizer.createValueConstructor(
-              result,
-              projection == CArrayProjection::Modern ? members : legacyMembers,
-              valueCtorOptions,
-              Impl.getMaxAccessLevel(projection, hasInlineArrayMember));
-
-          if (!valueCtorOptions.contains(ValueConstructorFlags::WantBody))
-            valueCtor->setIsMemberwiseInitializer(MemberwiseInitKind::Regular);
-
-          if (isNonEscapable)
-            markReturnsUnsafeNonescapable(valueCtor);
-
-          // Only structs get Swift-synthesized initializers; see above.
-          if (isa<StructDecl>(result))
-            result->addMember(valueCtor);
-
-          return valueCtor;
-        });
-
-        Impl.applyAvailabilityFloor(valueCtor);
-      }
-
       if (auto structResult = dyn_cast<StructDecl>(result)) {
         structResult->setHasUnreferenceableStorage(hasUnreferenceableStorage);
         if (isNonTrivialPtrAuth) {
           structResult->setHasNonTrivialPtrAuth(true);
         }
+
+        recordInfo.hasMemberwiseInitializer = hasMemberwiseInitializer;
+        recordInfo.hasZeroInitializableStorage = hasZeroInitializableStorage;
+        Impl.synthesizeUnionFieldInits(structResult);
+        Impl.synthesizeZeroInit(structResult);
+        Impl.synthesizeMemberwiseInits(structResult);
       }
 
       if (cxxRecordDecl) {
