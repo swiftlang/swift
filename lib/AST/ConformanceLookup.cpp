@@ -542,19 +542,51 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         // Borrow is Sendable[Metatype] if its element type is.
         // FIXME: If the type arguments contain type variables, this should set
         // up a proper conditional conformance.
-        if (lookupConformance(bba->getReferentType(), protocol)) {
-          return ProtocolConformanceRef(
-            ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+        if (*kp == KnownProtocolKind::Sendable ||
+            *kp == KnownProtocolKind::SendableMetatype) {
+          if (lookupConformance(bba->getReferentType(), protocol)) {
+            return ProtocolConformanceRef(
+              ctx.getBuiltinConformance(type, protocol,
+                                        BuiltinConformanceKind::Synthesized));
+          }
+          break;
         }
       }
-    
-      // All other builtin types are Sendable, SendableMetatype, Copyable, and
-      // Escapable.
+
+      // Builtins should only be Sendable by a conscious decision, since many of
+      // our builtins are used for shared mutable state. Standard library types
+      // that use them in safe ways should really be an @unchecked Sendable.
+      if (*kp == KnownProtocolKind::Sendable) {
+        // Vectors are Sendable if their element type is.
+        if (auto bvt = dyn_cast<BuiltinVectorType>(builtinType)) {
+          if (lookupConformance(bvt->getElementType(), protocol)) {
+            return ProtocolConformanceRef(
+              ctx.getBuiltinConformance(type, protocol,
+                                        BuiltinConformanceKind::Synthesized));
+          }
+
+          break;
+        }
+
+        // Plain values are Sendable, as are references to actors, executors,
+        // and continuations, which the runtime synchronizes and which exist to
+        // be shared across isolation domains.
+        if (!isa<AnyBuiltinIntegerType>(builtinType) &&
+            !isa<BuiltinFloatType>(builtinType) &&
+            !isa<BuiltinPackIndexType>(builtinType) &&
+            !isa<BuiltinImplicitActorType>(builtinType) &&
+            !isa<BuiltinExecutorType>(builtinType) &&
+            !isa<BuiltinRawUnsafeContinuationType>(builtinType)) {
+          break;
+        }
+      }
+
+      // All other builtin types are SendableMetatype, Copyable, and Escapable.
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
                                   BuiltinConformanceKind::Synthesized));
     }
+
     // Some builtin types are BitwiseCopyable.
     case KnownProtocolKind::BitwiseCopyable: {
       if (builtinType->isBitwiseCopyable()) {
@@ -564,6 +596,7 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
       }
       break;
     }
+
     default:
       break;
     }
