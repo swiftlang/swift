@@ -563,6 +563,8 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
       collector.add(init);
     if (auto *zeroInit = Impl.lookupAndImportZeroInit(structDecl))
       collector.add(zeroInit);
+    if (auto *memberwiseInit = Impl.lookupAndImportMemberwiseInit(structDecl))
+      collector.add(memberwiseInit);
   }
 
   return result;
@@ -1023,9 +1025,17 @@ ClangImporter::Implementation::lookupAndImportZeroInit(StructDecl *Struct) {
   return defaultCtor;
 }
 
-void ClangImporter::Implementation::synthesizeMemberwiseInits(
+ConstructorDecl *ClangImporter::Implementation::lookupAndImportMemberwiseInit(
     StructDecl *Struct) {
   auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.memberwiseInit.isLoaded())
+    return info.memberwiseInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.memberwiseInit.set(nullptr);
+
   auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
 
   bool forceMemberwiseInitializer = false;
@@ -1045,14 +1055,13 @@ void ClangImporter::Implementation::synthesizeMemberwiseInits(
   // (C++ [dcl.init.aggr]) has the same effect.
   bool isAggregate = record->isCompleteDefinition() &&
                      (!cxxRecord || cxxRecord->isAggregate());
-  bool canInitMembers =
-      getRecordInfo(record).hasMemberwiseInitializer && isAggregate;
+  bool canInitMembers = info.hasMemberwiseInitializer && isAggregate;
   if (!canInitMembers && !forceMemberwiseInitializer)
-    return;
+    return nullptr;
 
   auto members = getFieldProperties(*this, Struct);
   if (members.empty() && !forceMemberwiseInitializer)
-    return;
+    return nullptr;
 
   SmallVector<VarDecl *, 4> legacyMembers;
   bool needsLegacyMemberwiseCtor = false;
@@ -1110,6 +1119,8 @@ void ClangImporter::Implementation::synthesizeMemberwiseInits(
       });
 
   applyAvailabilityFloor(valueCtor);
+  info.memberwiseInit.set(valueCtor);
+  return valueCtor;
 }
 
 TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
