@@ -388,12 +388,19 @@ ValueDecl *RequirementFailure::getDeclRef() const {
     }
   }
 
-  // If this is a key path to function conversion, the requirements come
-  // from a key path type implicitly formed by the solver.
+  // The requirements of a key path literal come from a key path class that is
+  // either implicitly formed by the solver for a key path to function
+  // conversion, or composed with Sendable as `any KeyPath<...> & Sendable`.
   if (isExpr<KeyPathExpr>(getRawAnchor()) &&
-      getLocator()->isFirstElement<LocatorPathElt::KeyPathType>() &&
-      getOwnerType()->is<FunctionType>()) {
-    return getASTContext().getKeyPathDecl();
+      getLocator()->isFirstElement<LocatorPathElt::KeyPathType>()) {
+    auto ownerTy = getOwnerType();
+    if (ownerTy->is<FunctionType>())
+      return getASTContext().getKeyPathDecl();
+
+    if (ownerTy->isExistentialType()) {
+      if (auto superclassTy = ownerTy->getSuperclass())
+        return getAffectedDeclFromType(superclassTy);
+    }
   }
 
   return getAffectedDeclFromType(getOwnerType());
