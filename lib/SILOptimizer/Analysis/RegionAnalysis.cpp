@@ -2359,8 +2359,15 @@ class PartitionOpTranslator {
   /// if it's a closure, attempt to undo send of it's implicitly
   /// sending captures if the values weren't actually sent in the
   /// body of the closure.
+  ///
+  /// The body can tie those captures to each other, to a parameter of the
+  /// closure, or to its result. So, like the captures of any other closure,
+  /// they are merged with each other and with the other non-sending arguments
+  /// and results of the call, \p nonSendingOperands and \p nonSendingResults.
   void tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(
-      Operand *calledAtMostOnceSemanticsArgument) {
+      Operand *calledAtMostOnceSemanticsArgument,
+      ArrayRef<Operand *> nonSendingOperands,
+      ArrayRef<SILValue> nonSendingResults) {
     // Dig up partial_apply that represents the closure.
     auto *pai =
         getUnderlyingPartialApply(calledAtMostOnceSemanticsArgument->get());
@@ -2378,7 +2385,7 @@ class PartitionOpTranslator {
       return;
 
     ApplySite callSite(pai);
-    SmallVector<TrackableValue, 4> capturedValues;
+    SmallVector<std::pair<Operand *, TrackableValue>, 4> captures;
     SmallVector<SILValue, 4> calleeArgs;
     for (auto &op : pai->getArgumentOperands()) {
       auto trackedValue = tryToTrackValue(op.get());
@@ -2393,18 +2400,53 @@ class PartitionOpTranslator {
       if (!SILIsolationInfo::isInferredSendingClosureCapture(calleeArg))
         continue;
 
-      capturedValues.push_back(trackedValue->value);
+      captures.push_back({&op, trackedValue->value});
       calleeArgs.push_back(calleeArg);
     }
     if (calleeArgs.empty())
       return;
 
     auto sentArgs = calleeInfo.wereValuesEverSent(calleeArgs);
-    for (auto [index, value] : llvm::enumerate(capturedValues)) {
-      if (!sentArgs.test(index))
-        builder.addUndoSend(value,
-                            calledAtMostOnceSemanticsArgument->getUser());
+    SmallVector<Operand *, 4> unsentCaptures;
+    for (auto [index, capture] : llvm::enumerate(captures)) {
+      if (sentArgs.test(index))
+        continue;
+      builder.addUndoSend(capture.second,
+                          calledAtMostOnceSemanticsArgument->getUser());
+      if (capture.second.isNonSendable())
+        unsentCaptures.push_back(capture.first);
     }
+    if (unsentCaptures.empty())
+      return;
+
+    // The other non-sending arguments and results of the call are already in
+    // the closure's region, so merge into any one of them. If there are none,
+    // don't merge into the closure's region, which can be actor-isolated.
+    auto isNonSendable = [&](SILValue value) {
+      auto trackedValue = tryToTrackValue(value);
+      return trackedValue && trackedValue->value.isNonSendable();
+    };
+    SILValue dest;
+    for (Operand *op : nonSendingOperands) {
+      if (op != calledAtMostOnceSemanticsArgument && isNonSendable(op->get())) {
+        dest = op->get();
+        break;
+      }
+    }
+    for (SILValue result : nonSendingResults) {
+      if (dest)
+        break;
+      if (isNonSendable(result))
+        dest = result;
+    }
+
+    auto capturesToMerge = ArrayRef(unsentCaptures);
+    if (!dest) {
+      dest = capturesToMerge.front()->get();
+      capturesToMerge = capturesToMerge.drop_front();
+    }
+    translateSILMerge(dest, capturesToMerge, /*requireOperands=*/false,
+                      RegionMergeReason::NonisolatedFunction);
   }
 
 public:
@@ -3078,6 +3120,12 @@ public:
       }
     }
 
+    SmallVector<SILValue, 8> applyResults;
+    getApplyResults(*fas, applyResults);
+
+    auto type = fas.getSubstCalleeSILType().castTo<SILFunctionType>();
+    auto isolationInfo = SILIsolationInfo::get(*fas);
+
     SWIFT_DEFER {
       for (auto &op : fas->getAllOperands()) {
         if (!fas.isInOutSending(op))
@@ -3089,16 +3137,14 @@ public:
 
       // Attempt to undo send of captures that weren't sent in the body of
       // a non-escaping at-most-once closure.
+      ArrayRef<SILValue> nonSendingResults;
+      if (!type->hasSendingResult())
+        nonSendingResults = applyResults;
       for (Operand *op : nonescapingCalledAtMostOnceArguments) {
-        tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(op);
+        tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(
+            op, nonSendingParameters, nonSendingResults);
       }
     };
-
-    SmallVector<SILValue, 8> applyResults;
-    getApplyResults(*fas, applyResults);
-
-    auto type = fas.getSubstCalleeSILType().castTo<SILFunctionType>();
-    auto isolationInfo = SILIsolationInfo::get(*fas);
 
     // If our result is not a 'sending' result, just do the normal multi-assign.
     if (!type->hasSendingResult()) {

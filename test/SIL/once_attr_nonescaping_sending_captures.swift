@@ -89,7 +89,9 @@ func testIndependentCapturesDoNotEntangle() async {
 
   useValue(ns1) // expected-note {{access can happen concurrently}}
   useValue(ns2) // Ok
+}
 
+func testCapturesMergedInBodyAreEntangled() {
   func merge<T>(_: T, _: T) {}
   func send(_: sending NS) {}
 
@@ -100,9 +102,10 @@ func testIndependentCapturesDoNotEntangle() async {
     merge(ns3, ns4)
   }
 
-  // FIXME: The following code shouldn't be valid. `ns3` and `ns4` are merged together in the closure and shouldn't be allowed to be sent separately later.
-  send(ns3)
-  send(ns4)
+  // `ns3` and `ns4` are merged together in the closure, so they can't be sent
+  // separately later.
+  send(ns3) // expected-error {{sending 'ns3' risks causing data races}} expected-note {{'ns3' used after being passed as a 'sending' parameter; Later uses could race}}
+  send(ns4) // expected-note {{access can happen concurrently}}
 }
 
 actor A {
@@ -452,4 +455,55 @@ func testCaptureHandedBackWithoutSending() {
   handBackNonSendingInOut { $0 = ns }
   handBackNonSendingResult { ns }
   useValue(ns)
+}
+
+// Like the captures of any other closure, a capture that isn't sent is merged
+// with the other arguments of the call that the closure is passed to.
+
+func runWithValue(_ x: NS, _ f: @once () -> Void) { f() }
+
+func testUnsentCaptureMergedWithOtherArguments() {
+  func send(_: sending NS) {}
+
+  let x = NS()
+  let y = NS()
+  runWithValue(x) { useValue(y) }
+  send(x) // expected-error {{sending 'x' risks causing data races}} expected-note {{'x' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(y) // expected-note {{access can happen concurrently}}
+}
+
+// Likewise, the captures that an isolated closure doesn't send are merged with
+// each other and with the other non-sending arguments and results of the call.
+
+func testUnsentCapturesOfIsolatedClosureAreEntangled() async {
+  func sendWrapper(_: sending Wrapper) {}
+
+  let wrapper = Wrapper()
+  let ns = NS()
+  await runOnMainActor { wrapper.value = ns }
+  sendValue(ns) // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  sendWrapper(wrapper) // expected-note {{access can happen concurrently}}
+}
+
+func runOnMainActorWithValue(_ x: NS, _ f: @MainActor @once () -> Void) async {
+  await f()
+}
+
+func testUnsentCaptureOfIsolatedClosureMergedWithOtherArguments() async {
+  let x = NS()
+  let y = NS()
+  await runOnMainActorWithValue(x) { print(y) }
+  sendValue(x) // expected-error {{sending 'x' risks causing data races}} expected-note {{'x' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(y) // expected-note {{access can happen concurrently}}
+}
+
+func storeResult(_ wrapper: Wrapper, _ f: @once () -> NS) {
+  wrapper.value = f()
+}
+
+@MainActor func testUnsentCaptureOfIsolatedClosureMergedWithResult() {
+  let wrapper = Wrapper()
+  let ns = NS()
+  storeResult(wrapper) { ns }
+  sendValue(ns) // expected-error {{sending 'ns' risks causing data races}} expected-note {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
 }
