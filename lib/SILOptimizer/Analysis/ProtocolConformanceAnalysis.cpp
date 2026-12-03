@@ -85,7 +85,7 @@ void ProtocolConformanceAnalysis::populateConformanceCacheIfNecessary() {
   SmallVector<Decl *, 32> Decls;
 
   // Find all top level declarations.
-  M->getSwiftModule()->getTopLevelDecls(Decls);
+  M->getSwiftModule()->getTopLevelDeclsWithAuxiliaryDecls(Decls);
 
   /// This operation is quadratic and should only be performed
   /// in whole module compilation!
