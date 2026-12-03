@@ -2936,9 +2936,53 @@ private:
   struct OriginallyDefinedInFinder : public TypeWalker {
     bool visitedOriginallyDefinedIn = false;
 
+    bool walkInner(Type Sub) {
+      if (!Sub)
+        return false;
+      OriginallyDefinedInFinder Inner;
+      Sub.walk(Inner);
+      if (Inner.visitedOriginallyDefinedIn)
+        visitedOriginallyDefinedIn = true;
+      return visitedOriginallyDefinedIn;
+    }
+
     TypeWalker::Action walkToTypePre(Type T) override {
       if (visitedOriginallyDefinedIn)
         return TypeWalker::Action::Stop;
+
+      // TypeWalker visits only the substitutions of a SIL function or box
+      // type, but the mangling also includes the unsubstituted parameters,
+      // results and box fields.
+      if (auto *FnTy = llvm::dyn_cast<SILFunctionType>(T.getPointer())) {
+        for (auto &Param : FnTy->getParameters())
+          if (walkInner(Param.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        for (auto &Yield : FnTy->getYields())
+          if (walkInner(Yield.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        for (auto &Result : FnTy->getResults())
+          if (walkInner(Result.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        if (auto Error = FnTy->getOptionalErrorResult())
+          if (walkInner(Error->getInterfaceType()))
+            return TypeWalker::Action::Stop;
+      }
+      if (auto *BoxTy = llvm::dyn_cast<SILBoxType>(T.getPointer())) {
+        for (auto &Field : BoxTy->getLayout()->getFields())
+          if (walkInner(Field.getLoweredType()))
+            return TypeWalker::Action::Stop;
+      }
+      // A dependent member type is mangled with its associated type's
+      // protocol.
+      if (auto *DMT = llvm::dyn_cast<DependentMemberType>(T.getPointer())) {
+        if (auto *Assoc = DMT->getAssocType()) {
+          if (Assoc->getProtocol()->getAttrs()
+                  .hasAttribute<OriginallyDefinedInAttr>()) {
+            visitedOriginallyDefinedIn = true;
+            return TypeWalker::Action::Stop;
+          }
+        }
+      }
 
       DeclContext *D = nullptr;
       if (auto *TAT = llvm::dyn_cast<TypeAliasType>(T.getPointer()))
