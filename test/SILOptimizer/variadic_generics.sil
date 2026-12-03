@@ -497,3 +497,26 @@ bb0:
   %result = tuple ()
   return %result
 }
+
+// Eliminating %ope1 clones %ope2, whose substitutions reference %ope1's
+// element archetype. Cloning %ope2 opens a new environment, so the users of
+// %ope2's original environment must be cloned too, or they keep referring to
+// the erased %ope2.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+// CHECK:         [[DPI:%[0-9]+]] = dynamic_pack_index %0 of $Pack{Int, Float}
+// CHECK:         open_pack_element [[DPI]] of <each U> at <Pack{Int, Float}>, shape $each U, id [[ID:[0-9]+]]
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $@pack_element([[ID]]) each U
+// CHECK:         dealloc_stack [[SLOT]] : $*@pack_element([[ID]]) each U
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element'
+sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 20
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(20) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(20) each T, Float}>, shape $each U, id 21
+  %slot = alloc_stack $@pack_element(21) each U
+  dealloc_stack %slot : $*@pack_element(21) each U
+  %result = tuple ()
+  return %result
+}
