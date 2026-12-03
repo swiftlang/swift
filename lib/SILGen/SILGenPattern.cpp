@@ -3416,9 +3416,12 @@ static void emitDiagnoseOfUnexpectedEnumCaseValue(SILGenFunction &SGF,
       },
       LookUpConformanceInModule());
 
-  SGF.emitApplyOfLibraryIntrinsic(
-      loc, diagnoseFailure, subs,
-      {ueci.metatype, ueci.rawValue.materialize(SGF, loc)}, SGFContext());
+  ManagedValue rawValueArg = ueci.rawValue;
+  if (SGF.useLoweredAddresses()) {
+    rawValueArg = ueci.rawValue.materialize(SGF, loc);
+  }
+  SGF.emitApplyOfLibraryIntrinsic(loc, diagnoseFailure, subs,
+                                  {ueci.metatype, rawValueArg}, SGFContext());
 }
 
 static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,

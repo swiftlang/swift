@@ -1,5 +1,5 @@
-// FIXME: crashes under opaque values
-// RUN: not --crash %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types %s
+// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -Xllvm -sil-print-types %s | %FileCheck %s --check-prefix=CHECK-OPAQUE
+// RUN: %target-swift-emit-sil(mock-sdk: %clang-importer-sdk) -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types %s
 
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk) -Xllvm -sil-print-types %s | %FileCheck %s
 
@@ -47,6 +47,21 @@ case second
 // CHECK:   apply [[DIAGNOSE_FUNC]]<ObjCEnum, UInt8>([[METATYPE]], [[STACK_SLOT]])
 // CHECK:   unreachable
 // CHECK: } // end sil function '$s11switch_objc44checkObjCEnumUnhandledCaseDiagnosticEmission1xyAA0dE0O_tF'
+//
+// With opaque values the raw value is passed to the intrinsic as a value, not
+// through a stack slot.
+// CHECK-OPAQUE-LABEL: sil hidden [ossa] [opaque] @$s11switch_objc44checkObjCEnumUnhandledCaseDiagnosticEmission1xyAA0dE0O_tF : $@convention(thin) (ObjCEnum) -> () {
+// CHECK-OPAQUE: bb0([[ARG:%.*]] :
+// CHECK-OPAQUE:   [[METATYPE:%.*]] = metatype $@thick ObjCEnum.Type
+// CHECK-OPAQUE:   [[ARG_INT_REPR:%.*]] = unchecked_trivial_bit_cast [[ARG]]
+// CHECK-OPAQUE:   switch_enum [[ARG]] : $ObjCEnum, {{.*}}, default [[DEFAULT_BB:bb[0-9]+]]
+//
+// CHECK-OPAQUE: [[DEFAULT_BB]](
+// CHECK-OPAQUE-NOT: alloc_stack
+// CHECK-OPAQUE:   [[DIAGNOSE_FUNC:%.*]] = function_ref @$ss32_diagnoseUnexpectedEnumCaseValue4type03rawE0s5NeverOxm_q_tr0_lF : $@convention(thin) <τ_0_0, τ_0_1> (@thick τ_0_0.Type, @in_guaranteed τ_0_1) -> Never
+// CHECK-OPAQUE:   apply [[DIAGNOSE_FUNC]]<ObjCEnum, UInt8>([[METATYPE]], [[ARG_INT_REPR]])
+// CHECK-OPAQUE:   unreachable
+// CHECK-OPAQUE: } // end sil function '$s11switch_objc44checkObjCEnumUnhandledCaseDiagnosticEmission1xyAA0dE0O_tF'
 func checkObjCEnumUnhandledCaseDiagnosticEmission(x: ObjCEnum) {
   switch x {
   case .first:

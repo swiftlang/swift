@@ -820,8 +820,27 @@ ManagedValue Transform::transform(ManagedValue v,
   }
 
   // Should have handled the conversion in one of the cases above.
-  v.dump();
-  llvm_unreachable("Unhandled transform?");
+  ABORT([&](llvm::raw_ostream &out) {
+    out << "Unhandled SILGen transform: no case handles converting this "
+           "value between the given abstraction patterns and types.\n";
+    out << "Function: " << SGF.F.getName() << "\n";
+    out << "Location: ";
+    Loc.print(out, SGF.getSourceManager());
+    out << "\nValue: ";
+    v.print(out);
+    out << "Expected lowered result type: ";
+    loweredResultTy.print(out);
+    out << "\nInput is optional: " << inputIsOptional
+        << ", output is optional: " << outputIsOptional << "\n";
+    out << "Input orig type: ";
+    inputOrigType.print(out);
+    out << "\nInput subst type:\n";
+    inputSubstType->dump(out);
+    out << "Output orig type: ";
+    outputOrigType.print(out);
+    out << "\nOutput subst type:\n";
+    outputSubstType->dump(out);
+  });
 }
 
 ManagedValue Transform::transformMetatype(ManagedValue meta,
