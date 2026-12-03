@@ -706,7 +706,7 @@ private struct MultiDefResolver {
       copyAddr.set(isInitializationOfDestination: initialization, context)
     case let tupleAddrConstructor as TupleAddrConstructorInst:
       tupleAddrConstructor.set(isInitializationOfDestination: initialization, context)
-    case is FullApplySite:
+    case is FullApplySite, is InjectEnumAddrInst:
       return initialization
     case let builtin as BuiltinInst where builtin.id == .PrepareInitialization:
       return initialization
@@ -1029,6 +1029,8 @@ private struct MultiDefResolver {
       case let srcDestInst as SourceDestAddrInstruction where srcDestInst.destinationOperand == operand:
         addUse(.def(operand), range(of: operand))
       case let builtin as BuiltinInst where builtin.id == .PrepareInitialization:
+        addUse(.def(operand), range(of: operand))
+      case let inject as InjectEnumAddrInst where !inject.element.hasAssociatedValues:
         addUse(.def(operand), range(of: operand))
       case is DestroyAddrInst:
         addUse(.end(operand), range(of: operand))
