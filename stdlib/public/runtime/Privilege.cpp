@@ -59,23 +59,38 @@ bool swift::runtime::_swift_isPrivilegedProcess() {
   HANDLE hToken = NULL;
 
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
-    TOKEN_ELEVATION elevation;
-    DWORD dwSize;
+    TOKEN_ELEVATION elevation = {};
+    TOKEN_ELEVATION_TYPE elevationType = TokenElevationTypeDefault;
+    DWORD dwSize = 0;
 
     // if in doubt, return true, protect by default
     BOOL isElevated = true;
+    const char *reason = "default (query failed)";
 
     if (GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &dwSize)) {
       isElevated = elevation.TokenIsElevated;
+      reason = "TokenIsElevated";
     } else {
-      fprintf(stderr,"\nFailed to get token info when checking privilege: %d.\n",GetLastError());
+      fprintf(stderr,"\nFailed to get token info when checking privilege: %lu.\n",GetLastError());
     }
+
+    // 1 = Default (UAC off or service/SYSTEM), 2 = Full (elevated), 3 = Limited
+    GetTokenInformation(hToken, TokenElevationType, &elevationType,
+                        sizeof(elevationType), &dwSize);
+
+    fprintf(stderr,
+            "[swift-privilege-debug] pid=%lu isElevated=%d reason=%s "
+            "TokenIsElevated=%lu elevationType=%d\n",
+            GetCurrentProcessId(), (int)isElevated, reason,
+            (unsigned long)elevation.TokenIsElevated, (int)elevationType);
 
     CloseHandle(hToken);
 
     return isElevated;
   } else {
-    fprintf(stderr,"\nFailed to get process token when checking privilege: %d.\n",GetLastError());
+    fprintf(stderr,"\nFailed to get process token when checking privilege: %lu.\n",GetLastError());
+    fprintf(stderr, "[swift-privilege-debug] pid=%lu isElevated=1 "
+                    "reason=OpenProcessToken failed\n", GetCurrentProcessId());
     // if in doubt, return true, protect by default
     return true;
   }
