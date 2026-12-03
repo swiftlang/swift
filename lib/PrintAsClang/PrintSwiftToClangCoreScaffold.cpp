@@ -380,9 +380,11 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
   os << "    const " << cls << " &other) noexcept\n";
-  os << "    : Storage(other), _type(other._type) {\n";
+  os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"copying a ~Copyable existential; Tags contain NonCopyable\");\n";
+  os << "  // _type lives in the payload base; set it before VWT use.\n";
+  os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, const_cast<void **>(other._buffer), _type);\n";
   os << "}\n\n";
@@ -392,9 +394,11 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
   os << "    " << cls << " &&other) noexcept\n";
-  os << "    : Storage(other), _type(other._type) {\n";
+  os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
+  os << "  // _type lives in the payload base; set it before VWT use.\n";
+  os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, other._buffer, _type);\n";
   os << "}\n\n";

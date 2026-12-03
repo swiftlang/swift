@@ -372,20 +372,30 @@ FnTy _loadWitness(const void *_Nonnull wt) {
   return s->fn;
 }
 
-// --- Combined conversion/storage base ---
+// --- Payload base: buffer and type metadata ---
 //
-// One base for both jobs: the conversion operator lives only in the
-// <Derived, true, N> specialization (a partial specialization keeps
-// -Wclass-conversion quiet), and the trailing storage comes from
-// WitnessTableStorage. A single base keeps witness-less wrappers to one
-// empty base, which every ABI leaves at zero size.
+// The buffer and type lead the object, matching Swift's
+// TargetOpaqueExistentialContainer ([value buffer: 3 words][type metadata]
+// with witness tables trailing). They live in a base so the trailing
+// WitnessTableStorage base stays last (bases precede members); the empty
+// 0-table storage then still vanishes, keeping witness-less wrappers exact.
+// The conversion operator lives only in the <Derived, true, N>
+// specialization (a partial specialization keeps -Wclass-conversion quiet).
 template <typename... Tags> class SwiftExistentialType;
 
 template <typename Derived, bool Enable, size_t N>
-struct SwiftExistentialBase : WitnessTableStorage<N> {};
+struct SwiftExistentialBase {
+protected:
+  void *_Nonnull _buffer[3];
+  void *_Nonnull _type;
+};
 template <typename Derived, size_t N>
-struct SwiftExistentialBase<Derived, true, N> : WitnessTableStorage<N> {
+struct SwiftExistentialBase<Derived, true, N> {
   SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
+
+protected:
+  void *_Nonnull _buffer[3];
+  void *_Nonnull _type;
 };
 
 // --- Opaque existential container ---
@@ -399,12 +409,12 @@ class SwiftExistentialType : public SwiftExistentialBase<
                                      ExistentialTagTraits<Tags...>::
                                          IsCopyable),
                                  ExistentialTagTraits<Tags...>::
+                                     NumWitnessTables>,
+                             protected WitnessTableStorage<
+                                 ExistentialTagTraits<Tags...>::
                                      NumWitnessTables> {
   using Traits = ExistentialTagTraits<Tags...>;
-  using Storage = SwiftExistentialBase<
-      SwiftExistentialType<Tags...>,
-      (sizeof...(Tags) > 0 && Traits::IsCopyable),
-      Traits::NumWitnessTables>;
+  using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
   static_assert((... && IsValidExistentialTag<Tags>::value),
       "SwiftExistentialType tags must be protocol tags (with a WitnessTable "
       "typedef), marker tags (with an IsMarker member), or NonCopyable. See "
@@ -459,8 +469,16 @@ protected:
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _projectValue() const noexcept;
 
-  void *_Nonnull _buffer[3];
-  void *_Nonnull _type;
+  // Payload members live in the dependent base; name them here so
+  // out-of-line definitions see them without this->.
+  using SwiftExistentialBase<
+      SwiftExistentialType<Tags...>,
+      (sizeof...(Tags) > 0 && Traits::IsCopyable),
+      Traits::NumWitnessTables>::_buffer;
+  using SwiftExistentialBase<
+      SwiftExistentialType<Tags...>,
+      (sizeof...(Tags) > 0 && Traits::IsCopyable),
+      Traits::NumWitnessTables>::_type;
 };
 
 static_assert(sizeof(SwiftExistentialType<>) == 4 * sizeof(void *),
@@ -468,11 +486,23 @@ static_assert(sizeof(SwiftExistentialType<>) == 4 * sizeof(void *),
 
 // --- Class-bound existential container ---
 
+// --- Class payload base: the object pointer ---
+//
+// The pointer leads the object, matching Swift's ClassExistentialContainer
+// ([class pointer] with witness tables trailing). It lives in a base so the
+// trailing WitnessTableStorage base stays last; the empty 0-table storage
+// then still vanishes, keeping witness-less wrappers pointer-sized.
+struct SwiftClassPayload {
+protected:
+  void *_Nullable _value;
+};
+
 /// C++ wrapper for a Swift class-bound existential container.
 /// Layout: [class pointer][witness tables...]
 template <typename... Tags>
 class SwiftClassExistentialType
-    : private WitnessTableStorage<
+    : protected SwiftClassPayload,
+      protected WitnessTableStorage<
           ExistentialTagTraits<Tags...>::NumWitnessTables> {
   using Traits = ExistentialTagTraits<Tags...>;
   using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
@@ -484,12 +514,12 @@ class SwiftClassExistentialType
 public:
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       const SwiftClassExistentialType &other) noexcept
-      : Storage(other), _value(other._value) {
+      : SwiftClassPayload(other), Storage(other) {
     _retainClassValue(_value);
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       SwiftClassExistentialType &&other) noexcept
-      : Storage(other), _value(other._value) {
+      : SwiftClassPayload(other), Storage(other) {
     other._value = nullptr;
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType &
@@ -522,8 +552,9 @@ public:
 
 protected:
   struct uninit_t {};
-  SWIFT_INLINE_THUNK SwiftClassExistentialType(uninit_t) noexcept
-      : _value(nullptr) {}
+  SWIFT_INLINE_THUNK SwiftClassExistentialType(uninit_t) noexcept {
+    _value = nullptr;
+  }
 
   SWIFT_INLINE_PRIVATE_HELPER void
   _initializeWithCopy(const SwiftClassExistentialType &src) noexcept {
@@ -542,8 +573,6 @@ protected:
     return swift_getObjectType(
         reinterpret_cast<void *_Nonnull>(_value));
   }
-
-  void *_Nullable _value;
 };
 
 static_assert(sizeof(SwiftClassExistentialType<>) == sizeof(void *),
