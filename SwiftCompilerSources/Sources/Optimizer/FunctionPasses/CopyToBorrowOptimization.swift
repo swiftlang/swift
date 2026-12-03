@@ -1194,7 +1194,7 @@ private func interiorUsesDontOverlapExits(of load: LoadInst,
                                           liverange: InstructionRange,
                                           _ context: FunctionPassContext
 ) -> Bool {
-  var walker = InteriorUseWalker(definingValue: load, ignoreEscape: false, visitInnerUses: true, context) {
+  var walker = InteriorUseWalker(definingValue: load, ignoreEscape: true, visitInnerUses: true, context) {
       (operand: Operand) -> WalkResult in
     if operand.value == load {
       // We can always split the top-level "owned" liverange by inserting `copy_value`s at exit blocks.
@@ -1218,7 +1218,75 @@ private func interiorUsesDontOverlapExits(of load: LoadInst,
   }
   defer { walker.deinitialize() }
 
-  return walker.visitUses() == .continueWalk
+  guard walker.visitUses() == .continueWalk else {
+    return false
+  }
+  switch walker.pointerStatus {
+  case .nonescaping:
+    return true
+  case .escaping(let operands):
+    return operands.allSatisfy { isNonEscapingClosureConversion($0, within: liverange, context) }
+  case .unknown:
+    return false
+  }
+}
+
+/// Returns true if `operand` is the operand of a `convert_escape_to_noescape` and the resulting
+/// non-escaping closure - including all values which are derived from it - is only used within `liverange`.
+///
+/// `convert_escape_to_noescape` has "pointer escape" operand ownership. But the non-escaping closure can
+/// only be used as long as the original closure is alive, e.g.
+/// ```
+///   %1 = load [copy] %addr                // -> load_borrow
+///   %2 = convert_escape_to_noescape %1
+///   apply %2()
+///   destroy_value %2
+///   destroy_value %1                      // -> end_borrow
+/// ```
+/// Only known uses are accepted. Any other use - e.g. a `store` of the closure to memory, like it's done
+/// when bridging the closure to an Objective-C block - is treated as an escape.
+private func isNonEscapingClosureConversion(_ operand: Operand,
+                                            within liverange: InstructionRange,
+                                            _ context: FunctionPassContext
+) -> Bool {
+  guard let conversion = operand.instruction as? ConvertEscapeToNoEscapeInst else {
+    return false
+  }
+  var worklist = ValueWorklist(context)
+  defer { worklist.deinitialize() }
+  worklist.pushIfNotVisited(conversion)
+
+  while let value = worklist.pop() {
+    for use in value.uses.ignoreDebugUses {
+      let user = use.instruction
+      guard liverange.inclusiveRangeContains(user) else {
+        return false
+      }
+      switch user {
+      case is DestroyValueInst, is EndBorrowInst, is FixLifetimeInst:
+        break
+      case is ApplyInst, is TryApplyInst:
+        // A non-escaping closure cannot escape through a call - neither as callee nor as argument.
+        // Therefore the results of the call are not derived from the closure.
+        break
+      case let beginApply as BeginApplyInst:
+        // The closure may be used until the end of the coroutine.
+        guard beginApply.endInstructions.allSatisfy({ liverange.inclusiveRangeContains($0) }) else {
+          return false
+        }
+      case is CopyValueInst, is BeginBorrowInst, is MoveValueInst:
+        worklist.pushIfNotVisited(contentsOf: user.results)
+      case let partialApply as PartialApplyInst where partialApply.isOnStack:
+        worklist.pushIfNotVisited(partialApply)
+      case let forwardingInst as ForwardingInstruction where !(forwardingInst is TermInst):
+        // E.g. `convert_function`, `mark_dependence` or `enum`.
+        worklist.pushIfNotVisited(contentsOf: forwardingInst.results)
+      default:
+        return false
+      }
+    }
+  }
+  return true
 }
 
 private func splitLiverange(of load: LoadInst,

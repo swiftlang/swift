@@ -5787,6 +5787,173 @@ bb3:
   %r = tuple ()
   return %r
 }
+
+struct ClosureStruct {
+  var f: () -> ()
+}
+
+sil @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+
+// The non-escaping closure is only used within the liverange of the loaded value.
+// CHECK-LABEL: sil [ossa] @load_copy_with_noescape_conversion :
+// CHECK:         [[L:%.*]] = load_borrow
+// CHECK:         [[C:%.*]] = convert_escape_to_noescape [[L]]
+// CHECK:         fix_lifetime [[C]]
+// CHECK:         destroy_value [[C]]
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_copy_with_noescape_conversion'
+sil [ossa] @load_copy_with_noescape_conversion : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  fix_lifetime %3
+  destroy_value %3
+  destroy_value %2
+  %r = tuple ()
+  return %r
+}
+
+// The liverange must be split at the memory write, but the non-escaping closure is used after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_noescape_conversion :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_noescape_conversion'
+sil [ossa] @dont_split_liverange_with_noescape_conversion : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  %7 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %8 = apply %7(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  fix_lifetime %3
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+sil @noescape_closure_user : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+sil @int_user : $@convention(thin) (Int) -> ()
+sil @noescape_closure_coroutine : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+
+// The result of an apply is not derived from the non-escaping closure argument. It can be used after the write.
+// CHECK-LABEL: sil [ossa] @split_liverange_with_noescape_conversion_and_apply_result :
+// CHECK:         [[L:%.*]] = load_borrow
+// CHECK:         [[C:%.*]] = convert_escape_to_noescape [[L]]
+// CHECK:         [[R:%.*]] = apply {{%.*}}([[C]])
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[CP:%.*]] = copy_value [[L]]
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:         apply {{%.*}}([[R]])
+// CHECK:         destroy_value [[CP]]
+// CHECK:       } // end sil function 'split_liverange_with_noescape_conversion_and_apply_result'
+sil [ossa] @split_liverange_with_noescape_conversion_and_apply_result : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  %4 = function_ref @noescape_closure_user : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+  destroy_value %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  %11 = function_ref @int_user : $@convention(thin) (Int) -> ()
+  %12 = apply %11(%5) : $@convention(thin) (Int) -> ()
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// The non-escaping closure is stored to memory and loaded again after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_stored_noescape_closure :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_stored_noescape_closure'
+sil [ossa] @dont_split_liverange_with_stored_noescape_closure : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = alloc_stack $@noescape @callee_guaranteed () -> ()
+  %2 = struct_element_addr %0, #ClosureStruct.f
+  %3 = load [copy] %2
+  %4 = convert_escape_to_noescape %3 to $@noescape @callee_guaranteed () -> ()
+  store %4 to [init] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_addr %1
+  destroy_value %3
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  %11 = load [take] %1
+  %12 = apply %11() : $@noescape @callee_guaranteed () -> ()
+  destroy_value %11
+  destroy_value %3
+  br bb3
+
+bb3:
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// The non-escaping closure is used by a coroutine which ends after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_noescape_closure_in_coroutine :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_noescape_closure_in_coroutine'
+sil [ossa] @dont_split_liverange_with_noescape_closure_in_coroutine : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  %4 = function_ref @noescape_closure_coroutine : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+  (%5, %6) = begin_apply %4(%3) : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_apply %6 as $()
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  end_apply %6 as $()
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
 struct PointerNE: ~Escapable {
   var x: Builtin.RawPointer
 
