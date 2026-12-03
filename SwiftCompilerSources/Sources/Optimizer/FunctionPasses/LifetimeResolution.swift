@@ -1106,12 +1106,26 @@ private struct MultiDefResolver {
     }
 
     mutating func escapingAddressUse(of operand: Operand) -> WalkResult {
-      if operand.instruction is MarkDependenceInstruction {
+      if let markDep = operand.instruction as? MarkDependenceInst,
+         isAutoreleasingWriteback(markDep, into: operand.value) {
+        addLiveness(operand)
+      } else if operand.instruction is MarkDependenceInstruction {
         addFunctionExits(range(of: operand))
       } else {
         addLiveness(operand)
       }
       return .continueWalk
+    }
+
+    // The writeback of an `AutoreleasingUnsafeMutablePointer` argument stores a freshly retained reference into
+    // the memory it depends on. That dependence only orders the retain before the destroy of the old value; the
+    // reference itself never needs the memory to stay initialized.
+    private func isAutoreleasingWriteback(_ markDep: MarkDependenceInst, into address: Value) -> Bool {
+      guard let copy = markDep.value as? CopyValueInst, copy.fromValue is UnmanagedToRefInst,
+            let use = markDep.uses.singleUse, let store = use.instruction as? StoringInstruction else {
+        return false
+      }
+      return use == store.sourceOperand && store.destination == address
     }
 
     mutating func scopeEndingAddressUse(of operand: Operand) -> WalkResult {
