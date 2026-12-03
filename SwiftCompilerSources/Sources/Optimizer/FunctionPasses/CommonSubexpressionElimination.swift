@@ -795,9 +795,6 @@ struct InstructionReference: Hashable {
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
-    if let lv = lhs.inst as? TypeValueInst, let rv = rhs.inst as? TypeValueInst {
-      return lv.type == rv.type && lv.paramType == rv.paramType
-    }
     // `isIdenticalTo` requires exactly equal result types, but two
     // `open_existential_ref`s of the same existential always define
     // distinct opened archetypes as their result type.
