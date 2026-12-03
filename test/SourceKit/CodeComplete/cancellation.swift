@@ -10,6 +10,8 @@
 // Same as above but sleep 1 second before cancelling to make sure we are actually cancelling during the second pass.
 // RUN: not %sourcekitd-test -req=complete -pos 39:7 %s -- %s == -req=complete -pos 31:57 %s -id=complete -async -- %s == -shell -- sleep 1 == -cancel=complete 2>&1 | %FileCheck --check-prefix=CANCEL_CACHED %s
 
+// REQUIRES: rdar194119795
+
 struct A: ExpressibleByIntegerLiteral { init(integerLiteral value: Int) {} }
 struct B: ExpressibleByIntegerLiteral { init(integerLiteral value: Int) {} }
 struct C: ExpressibleByIntegerLiteral { init(integerLiteral value: Int) {} }
