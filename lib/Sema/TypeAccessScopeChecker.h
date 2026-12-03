@@ -13,7 +13,6 @@
 #ifndef SWIFT_SEMA_TYPEACCESSSCOPECHECKER_H
 #define SWIFT_SEMA_TYPEACCESSSCOPECHECKER_H
 
-#include "TypeCheckAccess.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclContext.h"
 #include "swift/AST/SourceFile.h"
@@ -31,29 +30,22 @@ class TypeAccessScopeChecker {
   const SourceFile *File;
   bool TreatUsableFromInlineAsPublic;
   bool IgnoreImportAccessLevel;
-  bool IgnoreDowngradedImportAccess;
 
   std::optional<AccessScope> Scope = AccessScope::getPublic();
 
   TypeAccessScopeChecker(const DeclContext *useDC,
                          bool treatUsableFromInlineAsPublic,
-                         bool ignoreImportAccessLevel,
-                         bool ignoreDowngradedImportAccess)
+                         bool ignoreImportAccessLevel)
       : File(useDC->getParentSourceFile()),
         TreatUsableFromInlineAsPublic(treatUsableFromInlineAsPublic),
-        IgnoreImportAccessLevel(ignoreImportAccessLevel),
-        IgnoreDowngradedImportAccess(ignoreDowngradedImportAccess) {}
+        IgnoreImportAccessLevel(ignoreImportAccessLevel) {}
 
   bool visitDecl(const ValueDecl *VD) {
     if (isa<GenericTypeParamDecl>(VD))
       return true;
 
-    bool ignoreImportAccessLevel =
-        IgnoreImportAccessLevel ||
-        (IgnoreDowngradedImportAccess && File &&
-         shouldDowngradeImportAccessDiagnostic(VD, File));
     auto AS = VD->getFormalAccessScope(File, TreatUsableFromInlineAsPublic,
-                                       ignoreImportAccessLevel);
+                                       IgnoreImportAccessLevel);
     Scope = Scope->intersectWith(AS);
     return Scope.has_value();
   }
@@ -62,11 +54,9 @@ public:
   static std::optional<AccessScope>
   getAccessScope(TypeRepr *TR, const DeclContext *useDC,
                  bool treatUsableFromInlineAsPublic = false,
-                 bool ignoreImportAccessLevel = false,
-                 bool ignoreDowngradedImportAccess = false) {
+                 bool ignoreImportAccessLevel = false) {
     TypeAccessScopeChecker checker(useDC, treatUsableFromInlineAsPublic,
-                                   ignoreImportAccessLevel,
-                                   ignoreDowngradedImportAccess);
+                                   ignoreImportAccessLevel);
     TR->walk(DeclRefTypeReprFinder([&](const DeclRefTypeRepr *typeRepr) {
       return checker.visitDecl(typeRepr->getBoundDecl());
     }));
@@ -76,11 +66,9 @@ public:
   static std::optional<AccessScope>
   getAccessScope(Type T, const DeclContext *useDC,
                  bool treatUsableFromInlineAsPublic = false,
-                 bool ignoreImportAccessLevel = false,
-                 bool ignoreDowngradedImportAccess = false) {
+                 bool ignoreImportAccessLevel = false) {
     TypeAccessScopeChecker checker(useDC, treatUsableFromInlineAsPublic,
-                                   ignoreImportAccessLevel,
-                                   ignoreDowngradedImportAccess);
+                                   ignoreImportAccessLevel);
     T.walk(SimpleTypeDeclFinder([&](const ValueDecl *VD) {
       if (checker.visitDecl(VD))
         return TypeWalker::Action::Continue;
