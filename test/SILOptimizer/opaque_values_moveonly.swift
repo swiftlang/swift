@@ -156,3 +156,13 @@ func consumeVarInClosure<T: ~Copyable>(_ a: consuming T, _ make: () -> T) {
   }
   _ = checkGeneric(x)
 }
+
+// This is the standard library's `swap`. It consumes `temp` out of one `inout`
+// parameter and reinitializes both parameters, and it must compile with opaque
+// values.
+
+func swapThroughTemporary<T: ~Copyable>(_ a: inout T, _ b: inout T) {
+  let temp = consume a
+  a = consume b
+  b = consume temp
+}
