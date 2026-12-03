@@ -386,31 +386,14 @@ void ClangImporter::Implementation::defineConstructorIfNeeded(
   }
 }
 
-/// Look up the initializers of \a recordDecl, i.e., the members that are
-/// imported under the base name 'init', including constructors of value types
-/// and static factory functions of foreign reference types.
-///
-/// Note that this lookup does not need to look at \a recordDecl's bases because
-/// constructors are not implicitly inherited. Inherited static factories
-/// functions are not supported.
-static TinyPtrVector<ValueDecl *>
-lookupClangConstructors(ClangImporter::Implementation &Impl,
-                        NominalTypeDecl *recordDecl, bool skipIfNonPublic) {
-  TinyPtrVector<ValueDecl *> result;
-  CollectLookupResults collector(DeclBaseName::createConstructor(), result,
-                                 Impl);
-
-  auto *cxxRecordDecl =
-      dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl());
-  if (!cxxRecordDecl)
-    // C records don't have constructors; Swift initializers are synthesized and
-    // added eagerly
-    return result;
-
-  cxxRecordDecl = cxxRecordDecl->getDefinition();
-  if (!cxxRecordDecl)
-    return result;
-
+/// Look up the C++ constructors and static member functions of \a cxxRecordDecl
+/// that are imported as initializers of \a recordDecl, adding them to
+/// \a collector.
+static void lookupCXXConstructors(ClangImporter::Implementation &Impl,
+                                  NominalTypeDecl *recordDecl,
+                                  const clang::CXXRecordDecl *cxxRecordDecl,
+                                  bool skipIfNonPublic,
+                                  CollectLookupResults &collector) {
   Impl.declareImplicitConstructors(cxxRecordDecl);
 
   bool isForeignReference = isa<ClassDecl>(recordDecl);
@@ -461,6 +444,27 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
             cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
       collector.add(imported);
   }
+}
+
+/// Look up the initializers of \a recordDecl, i.e., the members that are
+/// imported under the base name 'init', including constructors of value types
+/// and static factory functions of foreign reference types.
+///
+/// Note that this lookup does not need to look at \a recordDecl's bases because
+/// constructors are not implicitly inherited. Inherited static factories
+/// functions are not supported.
+static TinyPtrVector<ValueDecl *>
+lookupClangConstructors(ClangImporter::Implementation &Impl,
+                        NominalTypeDecl *recordDecl, bool skipIfNonPublic) {
+  TinyPtrVector<ValueDecl *> result;
+  CollectLookupResults collector(DeclBaseName::createConstructor(), result,
+                                 Impl);
+
+  if (auto *cxxRecordDecl =
+          dyn_cast<clang::CXXRecordDecl>(recordDecl->getClangDecl()))
+    if (auto *definition = cxxRecordDecl->getDefinition())
+      lookupCXXConstructors(Impl, recordDecl, definition, skipIfNonPublic,
+                            collector);
 
   if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
     for (auto *factory : Impl.lookupAndImportFRTFactories(classDecl))
