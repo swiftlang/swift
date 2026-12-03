@@ -2957,6 +2957,36 @@ static void emitMemCpy(IRGenFunction &IGF, Address dest, Address src,
                        byteSrcAddr, llvm::MaybeAlign(src.getAlignment()), size);
 }
 
+bool EnumTypeLayoutEntry::singlePayloadTagBytesDifferFromRuntime(
+    IRGenModule &IGM) const {
+  ASSERT(cases.size() == 1);
+  return fixedTypeInfo &&
+         getEnumImplStrategy(IGM, ty).hasNonRuntimeExtraTagByteCount();
+}
+
+llvm::Value *EnumTypeLayoutEntry::getSinglePayloadEnumTag(IRGenFunction &IGF,
+                                                          Address addr) const {
+  ASSERT(cases.size() == 1);
+  auto &IGM = IGF.IGM;
+  if (singlePayloadTagBytesDifferFromRuntime(IGM))
+    return getEnumImplStrategy(IGM, ty).emitFixedGetEnumTag(IGF, ty, addr);
+  return cases[0]->getEnumTagSinglePayload(IGF, IGM.getInt32(numEmptyCases),
+                                           addr);
+}
+
+void EnumTypeLayoutEntry::storeSinglePayloadEnumTag(IRGenFunction &IGF,
+                                                    llvm::Value *tag,
+                                                    Address addr) const {
+  ASSERT(cases.size() == 1);
+  auto &IGM = IGF.IGM;
+  if (singlePayloadTagBytesDifferFromRuntime(IGM)) {
+    getEnumImplStrategy(IGM, ty).emitStoreTag(IGF, ty, addr, tag);
+    return;
+  }
+  cases[0]->storeEnumTagSinglePayload(IGF, tag, IGM.getInt32(numEmptyCases),
+                                      addr);
+}
+
 llvm::BasicBlock *
 EnumTypeLayoutEntry::testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
                                                           Address addr) const {
@@ -2964,8 +2994,7 @@ EnumTypeLayoutEntry::testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
   auto &Builder = IGF.Builder;
   auto &IGM = IGF.IGM;
 
-  auto emptyCases = IGM.getInt32(numEmptyCases);
-  auto tag = cases[0]->getEnumTagSinglePayload(IGF, emptyCases, addr);
+  auto tag = getSinglePayloadEnumTag(IGF, addr);
   auto payloadBB = IGF.createBasicBlock("payloadBlock");
   auto noPayloadBB = IGF.createBasicBlock("noPayloadBlock");
   auto hasPayload = Builder.CreateICmpEQ(tag, IGM.getInt32(0));
@@ -2997,8 +3026,7 @@ void EnumTypeLayoutEntry::initializeSinglePayloadEnum(IRGenFunction &IGF,
     // with it, and set the extra tag if any to zero.
     payload->initialize(IGF, destData, srcData, isTake);
     // Potentially initialize extra tag bytes.
-    payload->storeEnumTagSinglePayload(IGF, IGM.getInt32(0),
-                                       IGM.getInt32(numEmptyCases), dest);
+    storeSinglePayloadEnumTag(IGF, IGM.getInt32(0), dest);
     break;
   }
   case Normal: {
@@ -3014,8 +3042,7 @@ void EnumTypeLayoutEntry::initializeSinglePayloadEnum(IRGenFunction &IGF,
       // with it, and set the extra tag if any to zero.
       payload->initialize(IGF, destData, srcData, isTake);
       // Potentially initialize extra tag bytes.
-      payload->storeEnumTagSinglePayload(IGF, IGM.getInt32(0),
-                                         IGM.getInt32(numEmptyCases), dest);
+      storeSinglePayloadEnumTag(IGF, IGM.getInt32(0), dest);
       Builder.CreateBr(endBB);
     }
 
@@ -3100,8 +3127,7 @@ void EnumTypeLayoutEntry::assignSinglePayloadEnum(IRGenFunction &IGF,
         // primitive-store the zero extra tag (if any).
         payload->initialize(IGF, destData, srcData, isTake);
         // Potentially initialize extra tag bytes.
-        payload->storeEnumTagSinglePayload(IGF, IGM.getInt32(0),
-                                           IGM.getInt32(numEmptyCases), dest);
+        storeSinglePayloadEnumTag(IGF, IGM.getInt32(0), dest);
         Builder.CreateBr(endBB);
       }
 
@@ -3627,10 +3653,7 @@ llvm::Value *EnumTypeLayoutEntry::getEnumTag(IRGenFunction &IGF,
     return IGF.IGM.getInt32(0);
   } else if (cases.size() == 1) {
     // Single payload enum.
-    auto &IGM = IGF.IGM;
-    auto payload = cases[0];
-    auto emptyCases = IGM.getInt32(numEmptyCases);
-    return payload->getEnumTagSinglePayload(IGF, emptyCases, enumAddr);
+    return getSinglePayloadEnumTag(IGF, enumAddr);
   }
 
   return getEnumTagMultipayload(IGF, enumAddr);
@@ -3733,9 +3756,7 @@ void EnumTypeLayoutEntry::destructiveInjectEnumTag(IRGenFunction &IGF,
     // No tag, nothing to do
     return;
   } else if (cases.size() == 1) {
-    auto payload = cases[0];
-    auto emptyCases = IGF.IGM.getInt32(numEmptyCases);
-    payload->storeEnumTagSinglePayload(IGF, tag, emptyCases, enumAddr);
+    storeSinglePayloadEnumTag(IGF, tag, enumAddr);
     return;
   }
 

@@ -655,6 +655,17 @@ private:
   std::optional<unsigned>
   fixedMultiPayloadTagByteCount(IRGenModule &IGM) const;
 
+  /// Whether this fixed-layout single-payload enum has a different number of
+  /// extra tag bytes from what the runtime computes for its payload and number
+  /// of empty cases. See EnumImplStrategy::hasNonRuntimeExtraTagByteCount.
+  bool singlePayloadTagBytesDifferFromRuntime(IRGenModule &IGM) const;
+
+  /// Get or store the tag of a single-payload enum: 0 for the payload case,
+  /// followed by the empty cases.
+  llvm::Value *getSinglePayloadEnumTag(IRGenFunction &IGF, Address addr) const;
+  void storeSinglePayloadEnumTag(IRGenFunction &IGF, llvm::Value *tag,
+                                 Address addr) const;
+
   llvm::BasicBlock *testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
                                                          Address addr) const;
 
