@@ -948,9 +948,13 @@ public:
   /// initializer that it returns is a member of \a Struct.
   ConstructorDecl *lookupAndImportClosureInit(StructDecl *Struct);
 
-  /// Synthesize the initializers of \a Struct, imported from a union, that
-  /// each initialize one of its fields, and add them to \a Struct's members.
-  void synthesizeUnionFieldInits(StructDecl *Struct);
+  /// Attempt to synthesize and import the initializers of \a Struct, imported
+  /// from a union, that each initialize one of its fields.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializers that it returns are members of \a Struct.
+  llvm::ArrayRef<ValueDecl *>
+  lookupAndImportUnionFieldInits(StructDecl *Struct);
 
   /// Synthesize the init() of \a Struct that zero-initializes its storage, if
   /// it needs one, and add it to \a Struct's members.
@@ -1139,8 +1143,9 @@ public:
     LazyMember<VarDecl> asReference;
     LazyFixedArray<SubscriptDecl> subscripts;
 
-    /// The initializers synthesized for the record that are not imported from
-    /// a C++ constructor.
+    /// The synthesized initializers that come one per C++ constructor (static
+    /// factories of a ClassDecl) or one per field (initializers of a StructDecl
+    /// imported from a union).
     LazyFixedArray<ValueDecl> synthesizedInits;
 
     /// The initializer of a std::function that takes a Swift closure.
