@@ -834,8 +834,8 @@ public:
   llvm::DenseMap<const clang::CXXMethodDecl *, const clang::CXXConstructorDecl *>
       foreignReferenceFactoryToOriginalConstructor;
 
-  /// Accessors and operator functions synthesized around an imported function,
-  /// mapped back to it.
+  /// Accessors, operator functions and function template specialization thunks
+  /// synthesized around an imported function, mapped back to it.
   llvm::DenseMap<const ValueDecl *, ValueDecl *> forwardingSources;
 
   /// The C++ methods built by
@@ -1060,8 +1060,8 @@ public:
     forwardingSources[decl] = source;
   }
   /// The declaration \p decl was synthesized around, whether it is a clone of
-  /// a base class member or an accessor or operator built on an imported
-  /// function.
+  /// a base class member, an accessor or operator built on an imported
+  /// function, or a thunk around a function template specialization.
   ValueDecl *getForwardingSource(const ValueDecl *decl) {
     if (auto *source = forwardingSources.lookup(decl))
       return source;

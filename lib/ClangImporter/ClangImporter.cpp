@@ -9138,18 +9138,28 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
     newDecl = matching;
   auto *specialization = newDecl;
 
+  // Each step below may replace the declaration, or wrap it in a thunk that
+  // forwards to it, and so depends on what it depends on.
+  auto forwardTo = [&](ValueDecl *callee, ValueDecl *thunk) {
+    if (thunk != callee)
+      Impl.recordForwardingSource(thunk, callee);
+    return thunk;
+  };
+
   if (auto *fn = dyn_cast<AbstractFunctionDecl>(newDecl)) {
     if (!subst.empty()) {
-      newDecl = rewriteIntegerTypes(subst, decl, fn);
+      newDecl = forwardTo(fn, rewriteIntegerTypes(subst, decl, fn));
     }
   }
 
   if (auto *fn = dyn_cast<FuncDecl>(decl)) {
-    newDecl = addThunkForDependentTypes(fn, cast<FuncDecl>(newDecl));
+    auto *callee = cast<FuncDecl>(newDecl);
+    newDecl = forwardTo(callee, addThunkForDependentTypes(fn, callee));
 
     if (needsThunkForMetatypes) {
-      newDecl = generateThunkForExtraMetatypes(subst, fn,
-                                               cast<FuncDecl>(newDecl));
+      callee = cast<FuncDecl>(newDecl);
+      newDecl = forwardTo(callee,
+                          generateThunkForExtraMetatypes(subst, fn, callee));
     }
   }
 

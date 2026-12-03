@@ -5055,18 +5055,19 @@ namespace {
 
     void addLifetimeDependencies(const clang::FunctionDecl *decl,
                                  AbstractFunctionDecl *result) {
-      if (decl->getTemplatedKind() == clang::FunctionDecl::TK_FunctionTemplate)
-        return;
-
       // FIXME: support C functions imported as members.
       if (!isClangNamespace(result->getDeclContext()) &&
           result->getImportAsMemberStatus().isImportAsMember() &&
           !isa<clang::CXXMethodDecl, clang::ObjCMethodDecl>(decl))
         return;
       // Parameter indices below are shared between Clang and Swift. A variadic
-      // function gets a trailing 'CVarArg...' parameter.
-      assert(result->getParameters()->size() ==
-             decl->getNumParams() + decl->isVariadic());
+      // function gets an extra variadic parameter, and a function template a
+      // metatype parameter, after the C++ ones, for each template parameter
+      // its signature does not mention.
+      unsigned numParams = decl->getNumParams() + decl->isVariadic();
+      ASSERT(result->getParameters()->size() == numParams ||
+             (decl->getDescribedFunctionTemplate() &&
+              result->getParameters()->size() > numParams));
 
       // The note for a lifetime annotation Swift could not represent. The first
       // one found is the one reported.

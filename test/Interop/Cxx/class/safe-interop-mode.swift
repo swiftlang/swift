@@ -85,6 +85,19 @@ void unsafeFunc(View v1 [[clang::noescape]], View v2); // expected-note {{non-'E
 // expected-warning@+1{{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 View returnsViewNoAnnotation(const Owner &o); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 
+// A function template is diagnosed, and so is the specialization Swift calls.
+template <typename T>
+// expected-warning@+1 2 {{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
+View returnsViewNoAnnotationTemplate(const T &t); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
+
+template <typename T>
+View returnsViewLifetimeboundTemplate(const T &t [[clang::lifetimebound]]);
+
+// The template parameter Swift imports is Escapable, so a value of it passed
+// by value has no storage to borrow, as for a function that is not a template.
+template <typename T>
+View returnsViewFromValueTemplate(T t [[clang::lifetimebound]]); // expected-note {{Swift cannot represent the lifetime annotation on parameter 't', which has no borrowable storage}}
+
 struct InferredNonEscapable {
   View v;
 };
@@ -349,6 +362,10 @@ func useInferredLifetimeDependency(o: Owner, g: HasUnannotatedViewGetter) {
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = returnsViewNoAnnotation(o) // expected-note{{reference to unsafe global function 'returnsViewNoAnnotation'}}
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+    let _ = returnsViewNoAnnotationTemplate(o) // expected-note{{reference to unsafe global function 'returnsViewNoAnnotationTemplate'}}
+    // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+    let _ = returnsViewFromValueTemplate(o) // expected-note{{reference to unsafe global function 'returnsViewFromValueTemplate'}}
+    // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = returnsInferredNonEscapable(o) // expected-note{{reference to unsafe global function 'returnsInferredNonEscapable'}}
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = g.getView() // expected-note{{reference to unsafe instance method 'getView()'}}
@@ -362,6 +379,7 @@ func useDefaultConstructedView() {
 
 func useAnnotatedLifetimeDependency(o: Owner) {
     let _ = returnsViewLifetimebound(o)
+    let _ = returnsViewLifetimeboundTemplate(o)
     let _ = returnsViewHandWrittenLifetime(o)
     let _ = returnsViewByValueLifetime(o)
     let _ = returnsViewAuditedSafe(o)
