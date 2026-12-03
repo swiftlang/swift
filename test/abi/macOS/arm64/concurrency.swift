@@ -606,3 +606,4 @@ Added: _$sScC20_resumeSynchronously9returning__yxn_BeBetF
 // Async{Throwing}Stream (Typed throws, nonisolated(nonsending), onCancel)
 Added: _$sScs9unfolding8onCancelScsyxq_GxSgyYaq_YKc_yycSgtcfC
 Added: _$sScs_15bufferingPolicy_Scsyxq_Gxm_Scs12ContinuationV09BufferingB0Oyxq___GyADyxq__GXEtcfC
+Added: _$sScS30nonisolatedNonsendingUnfolding15sendingOnCancelScSyxGxSgyYaYbYCc_yycSgntcfC
