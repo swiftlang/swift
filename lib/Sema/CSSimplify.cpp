@@ -12757,14 +12757,27 @@ bool ConstraintSystem::resolveKeyPath(TypeVariableType *typeVar,
   // The solver cannot account for that during inference because Root
   // and Value types are required to be only resolved enough to infer
   // a capability of a key path itself.
-  if (auto *BGT = contextualType->getAs<NominalType>()) {
+  //
+  // For `any KeyPath<...> & Sendable`, the requirements come from the key
+  // path class that it is composed with.
+  auto keyPathClassTy = contextualType;
+  if (contextualType->isExistentialType()) {
+    if (auto superclassTy = contextualType->getSuperclass())
+      keyPathClassTy = superclassTy;
+  }
+
+  if (auto *BGT = keyPathClassTy->getAs<NominalType>()) {
     auto keyPathTy = openUnboundGenericType(
         BGT->getDecl(), BGT->getParent(), locator, /*isTypeResolution=*/false);
 
+    // The existential is the type of the key path, the opened class type
+    // only serves to introduce the requirements of its generic parameters.
+    auto fixedTy =
+        contextualType->isExistentialType() ? contextualType : keyPathTy;
     assignFixedType(
-        typeVar, keyPathTy, /*updateState=*/true,
+        typeVar, fixedTy, /*updateState=*/true,
         /*notifyInference=*/!flags.contains(TMF_BindingTypeVariable));
-    addConstraint(ConstraintKind::Equal, keyPathTy, contextualType, locator);
+    addConstraint(ConstraintKind::Equal, keyPathTy, keyPathClassTy, locator);
     return true;
   }
 
