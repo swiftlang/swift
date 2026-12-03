@@ -1448,6 +1448,16 @@ namespace {
     return Size(tagBytes).getValueInBits();
   }
   
+  /// The number of extra tag bytes an enum laid out with fixed layout
+  /// optimizations uses for the given number of extra tag bits. The storage
+  /// for the extra tag is an integer type from getIntegerTypeForTag, so 17 to
+  /// 24 bits take 4 bytes rather than 3, as they do in the runtime's layout.
+  static unsigned getExtraTagByteCountForBits(unsigned tagBits) {
+    if (tagBits == 0)
+      return 0;
+    return Size::forBits(getIntegerBitSizeForTag(tagBits)).getValue();
+  }
+
   static std::pair<Size, llvm::IntegerType *>
   getIntegerTypeForTag(IRGenModule &IGM, unsigned tagBits) {
     auto typeBits = getIntegerBitSizeForTag(tagBits);
@@ -7342,7 +7352,7 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
     unsigned runtimeExtraTagByteCount =
       getEnumTagBytesForTagCount(NumExtraTagValues);
     extraTagByteCount = AllowFixedLayoutOptimizations
-      ? (ExtraTagBitCount + 7U) / 8U
+      ? getExtraTagByteCountForBits(ExtraTagBitCount)
       : runtimeExtraTagByteCount;
     if (extraTagByteCount != runtimeExtraTagByteCount)
       nonRuntimeExtraTagByteCount = extraTagByteCount;
@@ -7539,7 +7549,7 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
            "cannot use spare bits without fixed layout optimizations");
     extraTagByteCount = getEnumTagBytesForTagCount(numTags);
   } else {
-    extraTagByteCount = (ExtraTagBitCount + 7U) / 8U;
+    extraTagByteCount = getExtraTagByteCountForBits(ExtraTagBitCount);
   }
 
   // A spare bit mask is an APInt, whose width in bits must fit in 32 bits.

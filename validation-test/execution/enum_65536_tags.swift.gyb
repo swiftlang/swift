@@ -1,0 +1,132 @@
+// RUN: %target-run-simple-swiftgyb | %FileCheck %t/main.swift
+// RUN: %target-run-simple-swiftgyb(-O) | %FileCheck %t/main.swift
+// REQUIRES: executable_test
+
+// Enums with 65,536 or more tag values need more than 2 tag bytes. Fixed
+// layout optimizations give 65,536 tag values 2 bytes where the runtime gives
+// 4, and 65,537 to 2^24 tag values 4 bytes, as the runtime does. Verify that
+// generic code and concrete code agree on these enums' layouts.
+
+%{
+def cases(prefix, count, per_line=16):
+  names = ['%s%d' % (prefix, i) for i in range(count)]
+  return '\n'.join('  case ' + ', '.join(names[i:i + per_line])
+                   for i in range(0, count, per_line))
+}%
+
+@inline(never)
+@_optimize(none)
+func genericSize<T: ~Copyable>(_: T.Type) -> Int {
+  return MemoryLayout<T>.size
+}
+
+@inline(never)
+@_optimize(none)
+func genericAssign<T>(_ dst: inout T, _ src: T) {
+  dst = src
+}
+
+struct EmptyWithDeinit: ~Copyable {
+  deinit { print("EmptyWithDeinit deinit") }
+}
+
+struct G<T: ~Copyable>: ~Copyable {
+  var e: T
+  var flag: UInt8
+}
+
+@inline(never)
+@_optimize(none)
+func genericDrop<T: ~Copyable>(_ g: consuming G<T>) {}
+
+@inline(never)
+@_optimize(none)
+func genericMove<T: ~Copyable>(_ g: consuming G<T>) -> G<T> {
+  return g
+}
+
+struct WithFlag<T> {
+  var e: T
+  var flag: UInt8
+}
+
+// 65,535 empty cases and an empty payload need 65,536 extra tag values, which
+// fit in 2 bytes.
+enum SP65536: ~Copyable {
+  case p(EmptyWithDeinit)
+${cases('c', 65535)}
+}
+
+// 65,536 empty cases need 65,537 extra tag values and 17 bits.
+enum SP65537: ~Copyable {
+  case p(EmptyWithDeinit)
+${cases('c', 65536)}
+}
+
+// 2 payload cases and 65,535 empty cases with empty payloads need 65,537 tag
+// values and 17 bits.
+enum MP65537: ~Copyable {
+  case p0(EmptyWithDeinit), p1(EmptyWithDeinit)
+${cases('c', 65535)}
+}
+
+// A generic enum uses the runtime's count, 4 bytes for 65,536 tag values.
+enum GenericSP65536<T> {
+  case p(T)
+${cases('c', 65535)}
+}
+
+// CHECK: SP65536 size: 2, generic size: 2
+print("SP65536 size: \(MemoryLayout<SP65536>.size), generic size: \(genericSize(SP65536.self))")
+// CHECK-NEXT: SP65537 size: 4, generic size: 4
+print("SP65537 size: \(MemoryLayout<SP65537>.size), generic size: \(genericSize(SP65537.self))")
+// CHECK-NEXT: MP65537 size: 4, generic size: 4
+print("MP65537 size: \(MemoryLayout<MP65537>.size), generic size: \(genericSize(MP65537.self))")
+// CHECK-NEXT: GenericSP65536<Void> size: 4, generic size: 4
+print("GenericSP65536<Void> size: \(MemoryLayout<GenericSP65536<Void>>.size), generic size: \(genericSize(GenericSP65536<Void>.self))")
+
+// CHECK-NEXT: EmptyWithDeinit deinit
+// CHECK-NEXT: SP65536 payload destroyed
+genericDrop(G(e: SP65536.p(EmptyWithDeinit()), flag: 0xAA))
+print("SP65536 payload destroyed")
+
+// CHECK-NEXT: SP65536 empty case destroyed
+genericDrop(G(e: SP65536.c65534, flag: 0xAA))
+print("SP65536 empty case destroyed")
+
+// CHECK-NEXT: SP65536 flag after move: 170
+// CHECK-NEXT: EmptyWithDeinit deinit
+do {
+  let g = genericMove(G(e: SP65536.p(EmptyWithDeinit()), flag: 0xAA))
+  print("SP65536 flag after move: \(g.flag)")
+  genericDrop(g)
+}
+
+// CHECK-NEXT: EmptyWithDeinit deinit
+// CHECK-NEXT: SP65537 payload destroyed
+genericDrop(G(e: SP65537.p(EmptyWithDeinit()), flag: 0xAA))
+print("SP65537 payload destroyed")
+
+// CHECK-NEXT: SP65537 empty case destroyed
+genericDrop(G(e: SP65537.c65535, flag: 0xAA))
+print("SP65537 empty case destroyed")
+
+// CHECK-NEXT: EmptyWithDeinit deinit
+// CHECK-NEXT: MP65537 payload destroyed
+genericDrop(G(e: MP65537.p1(EmptyWithDeinit()), flag: 0xAA))
+print("MP65537 payload destroyed")
+
+// CHECK-NEXT: MP65537 empty case destroyed
+genericDrop(G(e: MP65537.c65534, flag: 0xAA))
+print("MP65537 empty case destroyed")
+
+// CHECK-NEXT: GenericSP65536<Void> flag after assign: 170
+// CHECK-NEXT: GenericSP65536<Void> value after assign: c65534
+do {
+  var s = WithFlag(e: GenericSP65536<Void>.c0, flag: 0xAA)
+  genericAssign(&s.e, .c65534)
+  print("GenericSP65536<Void> flag after assign: \(s.flag)")
+  let isLast: Bool
+  if case .c65534 = s.e { isLast = true } else { isLast = false }
+  print("GenericSP65536<Void> value after assign: \(isLast ? "c65534" : "other")")
+}
