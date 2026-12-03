@@ -230,6 +230,63 @@ bb3:
   return %ret : $Bool
 }
 
+sil @advance : $@convention(thin) (@inout Int) -> ()
+
+// rdar://193762282
+// The second index is reloaded after a call that writes to its location. The
+// load must not be cloned to the first check, which is before the write.
+// CHECK-LABEL: sil [ossa] @test_index_load_after_write :
+// CHECK:      [[POS:%[0-9]+]] = alloc_stack $Int
+// CHECK:      [[CHECK:%[0-9]+]] = function_ref @checkIndex
+// CHECK:      [[ADV:%[0-9]+]] = function_ref @advance
+// CHECK:      apply [[CHECK]](
+// CHECK-NEXT: apply [[ADV]]([[POS]])
+// CHECK-NEXT: [[IDX2:%[0-9]+]] = load [trivial] [[POS]]
+// CHECK-NEXT: apply [[CHECK]]([[IDX2]], %0)
+// CHECK-LABEL: } // end sil function 'test_index_load_after_write'
+sil [ossa] @test_index_load_after_write : $@convention(thin) (@guaranteed Span<Int>) -> () {
+bb0(%0 : @guaranteed $Span<Int>):
+  %pos = alloc_stack $Int
+  %zero = integer_literal $Builtin.Int64, 0
+  %idx1 = struct $Int (%zero : $Builtin.Int64)
+  store %idx1 to [trivial] %pos : $*Int
+  %check_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %advance_fn = function_ref @advance : $@convention(thin) (@inout Int) -> ()
+  %use_fn = function_ref @use : $@convention(thin) (Int) -> ()
+  %c1 = apply %check_fn(%idx1, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %a = apply %advance_fn(%pos) : $@convention(thin) (@inout Int) -> ()
+  %idx2 = load [trivial] %pos : $*Int
+  %c2 = apply %check_fn(%idx2, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %u = apply %use_fn(%idx2) : $@convention(thin) (Int) -> ()
+  dealloc_stack %pos : $*Int
+  %t = tuple ()
+  return %t : $()
+}
+
+// rdar://193762282
+// CHECK-LABEL: sil @test_index_load_from_inout_after_write :
+// CHECK:      [[CHECK:%[0-9]+]] = function_ref @checkIndex
+// CHECK:      [[ADV:%[0-9]+]] = function_ref @advance
+// CHECK:      apply [[CHECK]](
+// CHECK-NEXT: apply [[ADV]](%1)
+// CHECK-NEXT: [[IDX2:%[0-9]+]] = load %1
+// CHECK-NEXT: apply [[CHECK]]([[IDX2]], %0)
+// CHECK-LABEL: } // end sil function 'test_index_load_from_inout_after_write'
+sil @test_index_load_from_inout_after_write : $@convention(thin) (@guaranteed Span<Int>, @inout Int) -> () {
+bb0(%0 : $Span<Int>, %1 : $*Int):
+  %check_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %advance_fn = function_ref @advance : $@convention(thin) (@inout Int) -> ()
+  %use_fn = function_ref @use : $@convention(thin) (Int) -> ()
+  %idx1 = load %1 : $*Int
+  %c1 = apply %check_fn(%idx1, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %a = apply %advance_fn(%1) : $@convention(thin) (@inout Int) -> ()
+  %idx2 = load %1 : $*Int
+  %c2 = apply %check_fn(%idx2, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %u = apply %use_fn(%idx2) : $@convention(thin) (Int) -> ()
+  %t = tuple ()
+  return %t : $()
+}
+
 sil [_semantics "fixed_storage.check_index"] @checkIndex_addr : $@convention(method) (Int, @in_guaranteed Span<Int>) -> ()
 
 sil @replace_span : $@convention(thin) (@inout Span<Int>) -> ()
