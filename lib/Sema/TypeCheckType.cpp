@@ -2370,9 +2370,8 @@ static void diagnoseExperimentalStdlibTypes(TypeDecl *typeDecl, SourceLoc loc,
                        featureName);
   };
 
-  if (nameString == "Cell" ||
-      nameString == "ConstCell" ||
-      nameString == "Volatile") {
+  if (nameString == "Cell" || nameString == "MutableCell" ||
+      nameString == "ConstCell") {
     if (ctx.LangOpts.hasFeature(Feature::Cells))
       return;
 
