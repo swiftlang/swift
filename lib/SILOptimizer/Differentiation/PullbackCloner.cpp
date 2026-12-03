@@ -707,6 +707,22 @@ private:
     return (insertion.first->getSecond() = newBuf);
   }
 
+  /// Swap on the selected edge so untaken predecessors do not retain array
+  /// storage and force a copy on the next in-place update.
+  void swapAdjointBuffers(TangentBuilder &edgeBuilder, SILLocation loc,
+                          SILValue source, SILValue destination) {
+    assert(stripAddressProjections(destination) != source &&
+           "adjoint buffers in distinct blocks must be disjoint");
+
+    auto *tmp =
+        edgeBuilder.createAllocStack(loc, source->getType().getObjectType());
+    edgeBuilder.createCopyAddr(loc, source, tmp, IsTake, IsInitialization);
+    edgeBuilder.createCopyAddr(loc, destination, source, IsTake,
+                               IsInitialization);
+    edgeBuilder.createCopyAddr(loc, tmp, destination, IsTake, IsInitialization);
+    edgeBuilder.createDeallocStack(loc, tmp);
+  }
+
   /// Initializes the adjoint buffer for the original value. Asserts that the
   /// original value does not already have an adjoint buffer.
   void setAdjointBuffer(SILBasicBlock *origBB, SILValue originalValue,
@@ -3235,6 +3251,11 @@ SILBasicBlock *PullbackCloner::Implementation::buildPullbackSuccessor(
   // predecessor blocks.
   auto &predBBActiveValues = activeValues[origPredBB];
   llvm::SmallSet<std::pair<SILValue, SILValue>, 32> propagatedAdjoints;
+  TangentBuilder pullbackTrampolineBBBuilder(pullbackTrampolineBB,
+                                             getContext());
+  pullbackTrampolineBBBuilder.setCurrentDebugScope(
+      remapScope(origPredBB->getTerminator()->getDebugScope()));
+
   for (auto activeValue : predBBActiveValues) {
     LLVM_DEBUG(getADDebugStream()
                << "Propagating adjoint of active value " << activeValue
@@ -3273,23 +3294,27 @@ SILBasicBlock *PullbackCloner::Implementation::buildPullbackSuccessor(
       break;
     }
     case SILValueCategory::Address: {
-      // Propagate adjoint buffers using `copy_addr`.
       auto adjBuf = getAdjointBuffer(origBB, activeValue);
       auto predAdjBuf = getAdjointBuffer(origPredBB, activeValue);
-      if (propagatedAdjoints.insert({adjBuf, predAdjBuf}).second)
+      if (!propagatedAdjoints.insert({adjBuf, predAdjBuf}).second)
+        break;
+
+      // If the definition does not dominate this block, its adjoint here can
+      // be a zero that later loop iterations reuse. A swap would overwrite it.
+      if (adjBuf->getType().isTrivial(getPullback()) ||
+          !isa<AllocStackInst>(adjBuf) ||
+          !domInfo->dominates(activeValue->getParentBlock(), origBB)) {
         builder.createCopyAddr(loc, adjBuf, predAdjBuf, IsNotTake,
                                IsNotInitialization);
+        break;
+      }
+      swapAdjointBuffers(pullbackTrampolineBBBuilder, loc, adjBuf, predAdjBuf);
       break;
     }
     }
   }
 
   // Propagate pullback struct argument.
-  TangentBuilder pullbackTrampolineBBBuilder(
-      pullbackTrampolineBB, getContext());
-  pullbackTrampolineBBBuilder.setCurrentDebugScope(
-      remapScope(origPredBB->getTerminator()->getDebugScope()));
-
   auto *pullbackTrampolineBBArg = pullbackTrampolineBB->getArguments().front();
   if (vjpCloner.getLoopInfo()->getLoopFor(origPredBB)) {
     assert(pullbackTrampolineBBArg->getType() ==
