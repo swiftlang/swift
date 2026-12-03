@@ -259,6 +259,13 @@ Type subtypeJoin(Type lhs, Type rhs, bool *existentialUpperBound);
 /// \returns the meet of the two types.
 Type subtypeMeet(Type lhs, Type rhs, bool *uninhabited);
 
+/// Set requires 'Element: Hashable', and Dictionary requires 'Key: Hashable'.
+/// Returns true if \p type is fully known and does not conform to Hashable,
+/// for example Any, Optional<Any>, or a superclass that does not conform.
+/// Returns false if \p type has type variables, type parameters, joins or
+/// meets, because the answer is not known yet.
+bool isKnownNonHashable(Type type);
+
 /// Replace JoinType and MeetType with fresh type variables.
 Type openTypeJoinsAndMeets(ConstraintSystem &cs, Type type,
                            ConstraintLocator *locator);

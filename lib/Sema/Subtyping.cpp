@@ -1420,6 +1420,12 @@ static Type subtypeJoinMeetImpl(Operation op, Type lhs, Type rhs,
       auto keyResult = rec(lhsPair->first, rhsPair->first);
       auto valueResult = rec(lhsPair->second, rhsPair->second);
 
+      // Dictionary requires 'Key: Hashable'. For example, if B and C are
+      // Hashable subclasses of a class A that is not Hashable, then
+      // [B: V] join [C: V] is not [A: V].
+      if (op == Operation::Join && isKnownNonHashable(keyResult))
+        return fail();
+
       return DictionaryType::get(keyResult, valueResult);
     }
 
@@ -1428,6 +1434,11 @@ static Type subtypeJoinMeetImpl(Operation op, Type lhs, Type rhs,
       auto rhsElt = *ConstraintSystem::isSetType(rhs);
 
       auto result = rec(lhsElt, rhsElt);
+
+      // Set requires 'Element: Hashable'. For example, Int join String is
+      // Any, and Set<Any> is not a valid type.
+      if (op == Operation::Join && isKnownNonHashable(result))
+        return fail();
 
       auto &ctx = lhs->getASTContext();
       return NominalType::get(ctx.getSetDecl(), Type(), result, ctx);
@@ -1761,6 +1772,15 @@ static Type subtypeJoinMeetImpl(Operation op, Type lhs, Type rhs,
   }
 
   return fail();
+}
+
+bool swift::constraints::isKnownNonHashable(Type type) {
+  if (type->hasTypeVariable() || type->hasTypeParameter() ||
+      type->hasJoinOrMeet() || type->hasError())
+    return false;
+
+  return !TypeChecker::conformsToKnownProtocol(
+      type, KnownProtocolKind::Hashable, /*allowMissing=*/false);
 }
 
 Type swift::constraints::subtypeJoin(Type lhs, Type rhs,
