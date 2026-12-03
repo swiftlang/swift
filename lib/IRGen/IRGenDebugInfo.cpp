@@ -359,12 +359,15 @@ public:
 
     // If the source buffer is a macro, extract its full text. Only do so on a
     // DIFile cache miss, as the text is ignored on a hit and every distinct
-    // location could otherwise allocate another copy of the buffer.
+    // location could otherwise allocate another copy of the buffer. A
+    // #sourceLocation region names a different file, whose contents are not
+    // the buffer's text.
     std::optional<StringRef> Source;
     bool ForceGeneratedSourceToDisk = Opts.DWARFVersion < 5;
     SmallString<128> Filename(
         SM.getDisplayNameForLoc(SL, ForceGeneratedSourceToDisk));
-    if (!ForceGeneratedSourceToDisk && !getCachedFile(Filename)) {
+    if (!ForceGeneratedSourceToDisk && !SM.isLocInVirtualFile(SL) &&
+        !getCachedFile(Filename)) {
       auto BufferID = SM.findBufferContainingLoc(SL);
       if (auto generatedInfo = SM.getGeneratedSourceInfo(BufferID)) {
         // We only care about macro expansion buffers,

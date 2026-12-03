@@ -8223,8 +8223,9 @@ ParserStatus Parser::parseLineDirective(bool isLine) {
       StartLine - SourceMgr.getLineAndColumnInBuffer(nextLineStartLoc).first;
 
   // Create a new virtual file for the region started by the #line marker.
-  bool isNewFile = SourceMgr.openVirtualFile(nextLineStartLoc,
-                                             Filename.value(), LineOffset);
+  bool isNewFile = SourceMgr.openVirtualFile(
+      nextLineStartLoc, SF.resolveVirtualFileName(Filename.value()),
+      LineOffset);
   assert(isNewFile);(void)isNewFile;
 
   // Lexing of next token must be deferred until after virtual file setup.

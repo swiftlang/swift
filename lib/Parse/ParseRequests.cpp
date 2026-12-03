@@ -448,8 +448,9 @@ SourceFileParsingResult parseSourceFileViaASTGen(SourceFile &SF) {
   for (size_t i = 0; i != numVirtualFiles; ++i) {
     auto &VF = virtualFiles[i];
     Ctx.SourceMgr.createVirtualFile(
-        bufferStart.getAdvancedLoc(VF.StartPosition), VF.Name.unbridged(),
-        VF.LineOffset, VF.EndPosition - VF.StartPosition);
+        bufferStart.getAdvancedLoc(VF.StartPosition),
+        SF.resolveVirtualFileName(VF.Name.unbridged()), VF.LineOffset,
+        VF.EndPosition - VF.StartPosition);
     StringRef name = Ctx.AllocateCopy(VF.Name.unbridged());
     SF.VirtualFilePaths.emplace_back(
         name, bufferStart.getAdvancedLoc(VF.NamePosition));
