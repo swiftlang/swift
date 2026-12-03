@@ -2349,49 +2349,141 @@ static ValueDecl *getWithUnsafeContinuation(ASTContext &ctx,
   return builder.build(id);
 }
 
-// createSplitContinuation<T> : (T.Type) -> Builtin.RawUnsafeContinuation
+// createSplitContinuation<T: ~Copyable, F: Error> :
+//   (inout T, inout F) -> Builtin.RawUnsafeContinuation
 static ValueDecl *getCreateSplitContinuation(ASTContext &ctx,
                                                 Identifier id) {
-  return getBuiltinFunction(ctx, id, _thin,
-                            _generics(_unrestricted,
-                                      _conformsTo(
-                                        _typeparam(0), _escapable)
-                                        // we allow ~Copyable results
-                                      ),
-                            _parameters(_metatype(_typeparam(0))),
-                            _rawUnsafeContinuation);
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
+  // We allow ~Copyable results.
+  auto resultTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
+  builder.addConformanceRequirement(resultTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.addParameter(resultTy, ParamSpecifier::InOut);
+  builder.addParameter(errorTy, ParamSpecifier::InOut);
+  builder.setResult(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  return builder.build(id);
 }
 
-// awaitSplitThrowingContinuation<T> :
-//   (Builtin.RawUnsafeContinuation) async throws -> sending T
+// withSplitContinuation<T: ~Copyable, F: Error, R: ~Copyable, E: Error> :
+//   (T.Type, F.Type, nonisolated(nonsending) (Builtin.RawUnsafeContinuation)
+//    async throws(E) -> R) async throws(E) -> R
+static ValueDecl *getWithSplitContinuation(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 4);
+
+  auto T = makeGenericParam(0);
+  auto F = makeGenericParam(1);
+  auto R = makeGenericParam(2);
+  auto E = makeGenericParam(3);
+  builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(F, KnownProtocolKind::Error);
+  builder.addConformanceRequirement(R, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(E, KnownProtocolKind::Error);
+
+  // The function runs on the caller's isolation, like the body of
+  // withContinuation.
+  auto extInfo = ASTExtInfoBuilder()
+      .withNoEscape()
+      .withAsync()
+      .withThrows(/* throws */ true, E.build(builder))
+      .withIsolation(FunctionTypeIsolation::forNonisolatedNonsending())
+      .build();
+  auto fnParamTy = FunctionType::get(
+      {FunctionType::Param::bodyAccess(ctx.TheRawUnsafeContinuationType)},
+      /* yields */ {}, R.build(builder), extInfo);
+
+  builder.addParameter(makeMetatype(T));
+  builder.addParameter(makeMetatype(F));
+  builder.addParameter(makeConcrete(fnParamTy));
+  builder.setResult(R);
+  builder.setAsync();
+  builder.setThrows();
+  builder.setThrownError(E);
+
+  return builder.build(id);
+}
+
+/// The handlers a split continuation is awaited with, which are nil if the
+/// await has no such handler:
+///   ((UInt8) -> ())?, ((UInt8, UInt8) -> ())?
+static void addSplitContinuationHandlerParameters(
+    ASTContext &ctx, BuiltinFunctionBuilder &builder) {
+  auto noEscape = ASTExtInfoBuilder().withNoEscape().build();
+  AnyFunctionType::Param cancellationParams[] = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  builder.addParameter(makeConcrete(OptionalType::get(FunctionType::get(
+      cancellationParams, /* yields */ {}, ctx.TheEmptyTupleType, noEscape))));
+  AnyFunctionType::Param escalationParams[] = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  builder.addParameter(makeConcrete(OptionalType::get(FunctionType::get(
+      escalationParams, /* yields */ {}, ctx.TheEmptyTupleType, noEscape))));
+}
+
+// awaitSplitThrowingContinuation<T: ~Copyable, F: Error> :
+//   (Builtin.RawUnsafeContinuation, F.Type, ((UInt8) -> ())?,
+//    ((UInt8, UInt8) -> ())?) async throws(F) -> sending T
 static ValueDecl *getAwaitSplitThrowingContinuation(ASTContext &ctx,
                                                        Identifier id) {
-  BuiltinFunctionBuilder builder(ctx);
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
+
+  auto resultTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
 
   builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  builder.addParameter(makeMetatype(errorTy));
+  addSplitContinuationHandlerParameters(ctx, builder);
 
-  auto resultTy = makeGenericParam();
   builder.addConformanceRequirement(resultTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
   builder.setResult(resultTy);
 
   builder.setAsync();
   builder.setThrows();
+  builder.setThrownError(errorTy);
   builder.setSendingResult();
 
   return builder.build(id);
 }
 
-// getSplitContinuationAddr<T> :
-//   (Builtin.RawUnsafeContinuation, T*) -> Builtin.RawUnsafeContinuation
+// getSplitContinuationAddr<T: ~Copyable, F: Error> :
+//   (Builtin.RawUnsafeContinuation, inout T, inout F, ((UInt8) -> ())?,
+//    ((UInt8, UInt8) -> ())?) -> Builtin.RawUnsafeContinuation
 static ValueDecl *getGetSplitContinuationAddr(ASTContext &ctx,
                                                  Identifier id) {
-  BuiltinFunctionBuilder builder(ctx);
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
   builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
-  auto resumeTy = makeGenericParam();
+  auto resumeTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
   builder.addConformanceRequirement(resumeTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
   builder.addParameter(resumeTy, ParamSpecifier::InOut);
+  builder.addParameter(errorTy, ParamSpecifier::InOut);
+  addSplitContinuationHandlerParameters(ctx, builder);
   builder.setResult(makeConcrete(ctx.TheRawUnsafeContinuationType));
   return builder.build(id);
+}
+
+// initializeContinuationUnboxedError<F: Error> :
+//   (Builtin.RawUnsafeContinuation, __owned F) -> ()
+static ValueDecl *getInitializeContinuationUnboxedError(ASTContext &ctx,
+                                                        Identifier id) {
+  BuiltinFunctionBuilder builder(ctx);
+  auto errorTy = makeGenericParam();
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  builder.addParameter(errorTy, ParamSpecifier::LegacyOwned);
+  builder.setResult(makeConcrete(ctx.TheEmptyTupleType));
+  return builder.build(id);
+}
+
+// continuationHasUnboxedError : (Builtin.RawUnsafeContinuation) -> Builtin.Int1
+static ValueDecl *getContinuationHasUnboxedError(ASTContext &ctx,
+                                                 Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawUnsafeContinuation), _int(1));
 }
 
 // destroySplitContinuation : (Builtin.RawUnsafeContinuation) -> ()
@@ -3829,7 +3921,17 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     return getResumeContinuationReturning(Context, Id);
 
   case BuiltinValueKind::ResumeThrowingContinuationThrowing:
+  case BuiltinValueKind::InitializeContinuationError:
     return getResumeContinuationThrowing(Context, Id);
+
+  case BuiltinValueKind::InitializeContinuationResult:
+    return getResumeContinuationReturning(Context, Id);
+
+  case BuiltinValueKind::InitializeContinuationUnboxedError:
+    return getInitializeContinuationUnboxedError(Context, Id);
+
+  case BuiltinValueKind::ContinuationHasUnboxedError:
+    return getContinuationHasUnboxedError(Context, Id);
 
   case BuiltinValueKind::WithUnsafeContinuation:
     return getWithUnsafeContinuation(Context, Id, /*throws=*/false);
@@ -3839,6 +3941,9 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
 
   case BuiltinValueKind::CreateSplitContinuation:
     return getCreateSplitContinuation(Context, Id);
+
+  case BuiltinValueKind::WithSplitContinuation:
+    return getWithSplitContinuation(Context, Id);
 
   case BuiltinValueKind::AwaitSplitThrowingContinuation:
     return getAwaitSplitThrowingContinuation(Context, Id);

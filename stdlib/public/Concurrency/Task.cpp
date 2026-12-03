@@ -36,6 +36,7 @@
 #include "swift/Basic/Lazy.h"
 #include "swift/Runtime/Casting.h"
 #include "swift/Runtime/Concurrency.h"
+#include "swift/Runtime/Error.h"
 #include "swift/Runtime/EnvironmentVariables.h"
 #include "swift/Runtime/HeapObject.h"
 #include "swift/Runtime/Heap.h"
@@ -45,6 +46,7 @@
 #include "SwiftPlatform/Concurrency.h"
 #endif
 #include <atomic>
+#include <cstring>
 #include <new>
 
 // <unordered_set> cannot be included at all under -ffreestanding (its own
@@ -92,6 +94,7 @@ asm("\n .globl _swift_async_extendedFramePointerFlags" \
 #endif // !defined(SWIFT_CONCURRENCY_BACK_DEPLOYMENT)
 
 using namespace swift;
+using AwaitStatus = ContinuationAsyncContext::AwaitStatus;
 using FutureFragment = AsyncTask::FutureFragment;
 using TaskGroup = swift::TaskGroup;
 
@@ -640,19 +643,27 @@ Job *AsyncTask::flagAsEnqueuedOnExecutor(SerialExecutorRef newExecutor) {
 #endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 }
 
-// Always and only called by the task on itself
-void AsyncTask::flagAsSuspended(TaskDependencyStatusRecord *dependencyStatusRecord) {
-  SWIFT_TASK_DEBUG_LOG("[Dependency] %p->flagAsSuspended() with dependencyRecord %p", this,
+// Always and only called by the task on itself. Publishes the records that
+// `linkRecords` links below `dependencyStatusRecord` in the same status update,
+// and doesn't suspend if `linkRecords` returns false.
+static bool flagTaskAsSuspended(
+    AsyncTask *task, TaskDependencyStatusRecord *dependencyStatusRecord,
+    bool withLock,
+    llvm::function_ref<bool(const ActiveTaskStatus &, TaskStatusRecord *)>
+        linkRecords) {
+  SWIFT_TASK_DEBUG_LOG("[Dependency] %p->flagAsSuspended() with dependencyRecord %p", task,
                   dependencyStatusRecord);
   assert(dependencyStatusRecord != NULL);
 
-  auto oldStatus = _private()._status().load(std::memory_order_relaxed);
+  auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
   // We can only be suspended if we were previously running. See state
   // transitions listed out in Task.h
   assert(oldStatus.isRunning());
 
-  addStatusRecord(this, dependencyStatusRecord, oldStatus, [&](ActiveTaskStatus unused,
-                  ActiveTaskStatus &newStatus) {
+  auto suspend = [&](ActiveTaskStatus status, ActiveTaskStatus &newStatus) {
+    if (linkRecords && !linkRecords(status, dependencyStatusRecord))
+      return false;
+
     newStatus = newStatus.withRunning(false);
     newStatus = newStatus.withoutStoredPriorityEscalation();
     newStatus = newStatus.withTaskDependency();
@@ -669,25 +680,41 @@ void AsyncTask::flagAsSuspended(TaskDependencyStatusRecord *dependencyStatusReco
     // published it in the ActiveTaskStatus since someone else could
     // concurrently made us runnable.
     dependencyStatusRecord->performEscalationAction(
-        this, oldStatus.getStoredPriority(), newStatus.getStoredPriority());
+        task, status.getStoredPriority(), newStatus.getStoredPriority());
 
-    // Always add the dependency status record
+    // Keep the status the record is published in for the override below.
+    oldStatus = status;
     return true;
-  });
+  };
+  bool added =
+      withLock ? addStatusRecordWithLock(task, dependencyStatusRecord,
+                                         oldStatus, suspend)
+               : addStatusRecord(task, dependencyStatusRecord, oldStatus,
+                                 suspend);
+  if (!added)
+    return false;
 
 #if SWIFT_CONCURRENCY_ENABLE_PRIORITY_ESCALATION
   // Successfully dropped task drain lock, make sure to remove override on
   // thread due to task
   if (oldStatus.isStoredPriorityEscalated()) {
      SWIFT_TASK_DEBUG_LOG("[Override] Reset override %#x on thread from task %p",
-       oldStatus.getStoredPriority(), this);
+       oldStatus.getStoredPriority(), task);
      swift_dispatch_lock_override_end((qos_class_t) oldStatus.getStoredPriority());
   }
 #endif
 
-  swift_task_exitThreadLocalContext((char *)&_private().ExclusivityAccessSet[0]);
-  restoreTaskVoucher(this);
-  return;
+  swift_task_exitThreadLocalContext(
+      (char *)&task->_private().ExclusivityAccessSet[0]);
+  restoreTaskVoucher(task);
+  return true;
+}
+
+void AsyncTask::flagAsSuspended(TaskDependencyStatusRecord *dependencyStatusRecord) {
+  [[maybe_unused]] bool suspended =
+      flagTaskAsSuspended(this, dependencyStatusRecord, /*withLock=*/false,
+                          /*linkRecords=*/nullptr);
+  assert(suspended);
 }
 
 void AsyncTask::destroyTaskDependency(TaskDependencyStatusRecord *dependencyRecord) {
@@ -731,6 +758,15 @@ void AsyncTask::flagAsSuspendedOnTask(AsyncTask *task) {
 }
 
 void AsyncTask::flagAsSuspendedOnContinuation(ContinuationAsyncContext *context) {
+  [[maybe_unused]] bool suspended = flagAsSuspendedOnContinuation(
+      context, /*withLock=*/false, /*linkRecords=*/nullptr);
+  assert(suspended);
+}
+
+bool AsyncTask::flagAsSuspendedOnContinuation(
+    ContinuationAsyncContext *context, bool withLock,
+    llvm::function_ref<bool(const ActiveTaskStatus &, TaskStatusRecord *)>
+        linkRecords) {
   assert(_private().dependencyRecord == nullptr);
 
   void *allocation = _swift_task_alloc_specific(this, sizeof(class TaskDependencyStatusRecord));
@@ -738,7 +774,10 @@ void AsyncTask::flagAsSuspendedOnContinuation(ContinuationAsyncContext *context)
   SWIFT_TASK_DEBUG_LOG("[Dependency] Create a dependencyRecord %p for dependency on continuation %p", allocation, context);
   _private().dependencyRecord = record;
 
-  this->flagAsSuspended(record);
+  if (flagTaskAsSuspended(this, record, withLock, linkRecords))
+    return true;
+  destroyTaskDependency(record);
+  return false;
 }
 
 void AsyncTask::flagAsSuspendedOnTaskGroup(TaskGroup *taskGroup) {
@@ -2499,10 +2538,7 @@ SerialExecutorRef swift::getCurrentContinuationResumeExecutor() {
 SWIFT_CC(swift)
 static AsyncTask *swift_continuation_initImpl(ContinuationAsyncContext *context,
                                               AsyncContinuationFlags flags) {
-  context->Flags = ContinuationAsyncContext::FlagsType();
-  if (flags.canThrow()) context->Flags.setCanThrow(true);
-  if (flags.isExecutorSwitchForced())
-    context->Flags.setIsExecutorSwitchForced(true);
+  context->ErrorType = 0;
   context->ErrorResult = nullptr;
 
   // Resume on the executor the task is suspending on, unless there's an
@@ -2516,11 +2552,20 @@ static AsyncTask *swift_continuation_initImpl(ContinuationAsyncContext *context,
   if (!flags.hasExecutorOverride())
     context->ResumeToExecutor = getCurrentContinuationResumeExecutor();
 
+  // Code compiled with SDKs before swift_continuation_await does the await
+  // inline, with a compare-exchange of the whole word from Pending. It never
+  // forces the executor switch, so clear the word, flags and padding included.
+  auto *syncWord = reinterpret_cast<char *>(&context->AwaitSynchronization);
+  memset(syncWord, 0,
+         reinterpret_cast<char *>(&context->ErrorResult) - syncWord);
+  if (flags.isExecutorSwitchForced())
+    context->Flags.setIsExecutorSwitchForced(true);
+
   // We can initialize this with a relaxed store because resumption
   // must happen-after this call.
   context->AwaitSynchronization.store(flags.isPreawaited()
-                                        ? ContinuationStatus::Awaited
-                                        : ContinuationStatus::Pending,
+                                        ? AwaitStatus::Awaited
+                                        : AwaitStatus::Pending,
                                       std::memory_order_relaxed);
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
   context->Cond = nullptr;
@@ -2561,12 +2606,12 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
   auto &sync = context->AwaitSynchronization;
 
   auto oldStatus = sync.load(std::memory_order_acquire);
-  assert((oldStatus == ContinuationStatus::Pending ||
-          oldStatus == ContinuationStatus::Resumed) &&
+  assert((oldStatus == AwaitStatus::Pending ||
+          oldStatus == AwaitStatus::Resumed) &&
          "awaiting a corrupt or already-awaited continuation");
 
   // If the status is already Resumed, we can resume immediately.
-  if (oldStatus == ContinuationStatus::Resumed) {
+  if (oldStatus == AwaitStatus::Resumed) {
     // Tell TSan about the acquire from the load above. The non-Resumed path
     // does this after the compare_exchange below, where the task is already
     // loaded. Here we'd have to fetch it, so skip that when TSan is off.
@@ -2611,7 +2656,7 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
 #endif
   // Try to transition to Awaited
   bool success =
-    sync.compare_exchange_strong(oldStatus, ContinuationStatus::Awaited,
+    sync.compare_exchange_strong(oldStatus, AwaitStatus::Awaited,
                                  /*success*/ std::memory_order_release,
                                  /*failure*/ std::memory_order_acquire);
 
@@ -2626,7 +2671,7 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
     do {
       Cond.wait();
       oldStatus = sync.load(std::memory_order_relaxed);
-    } while (oldStatus != ContinuationStatus::Resumed);
+    } while (oldStatus != AwaitStatus::Resumed);
 
     Cond.unlock();
 #else
@@ -2639,7 +2684,7 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
 
   // If it failed, it should be because someone concurrently resumed
   // (note that the compare-exchange above is strong).
-  assert(oldStatus == ContinuationStatus::Resumed &&
+  assert(oldStatus == AwaitStatus::Resumed &&
          "continuation was concurrently corrupted or awaited");
 
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
@@ -2668,7 +2713,7 @@ static void resumeTaskAfterContinuation(
   auto &sync = context->AwaitSynchronization;
 
   auto status = sync.load(std::memory_order_acquire);
-  assert(status != ContinuationStatus::Resumed &&
+  assert(status != AwaitStatus::Resumed &&
          "continuation was already resumed");
 
   // Make sure TSan knows that the resume call happens-before the task
@@ -2688,21 +2733,21 @@ static void resumeTaskAfterContinuation(
   // waiting thread. In regular model, we immediately enqueue the task and can
   // skip updates to the continuation state since there shouldn't be a racing
   // attempt to resume the continuation.
-  if (status == ContinuationStatus::Pending &&
-      sync.compare_exchange_strong(status, ContinuationStatus::Resumed,
+  if (status == AwaitStatus::Pending &&
+      sync.compare_exchange_strong(status, AwaitStatus::Resumed,
                                    /*success*/ std::memory_order_release,
                                    /*failure*/ std::memory_order_acquire)) {
     return;
   }
-  assert(status == ContinuationStatus::Awaited &&
+  assert(status == AwaitStatus::Awaited &&
          "detected concurrent attempt to resume continuation");
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-  // If we see status == ContinuationStatus::Awaited, then we should also be
+  // If we see status == AwaitStatus::Awaited, then we should also be
   // seeing a pointer to the cond var since we're doing a load acquire on sync
   // which pairs with the store release in swift_continuation_awaitImpl
   assert(context->Cond != nullptr);
 
-  sync.store(ContinuationStatus::Resumed, std::memory_order_relaxed);
+  sync.store(AwaitStatus::Resumed, std::memory_order_relaxed);
   context->Cond->signal();
 #else
   // TODO: maybe in some mode we should set the status to Resumed here
@@ -2757,6 +2802,37 @@ void swift::makeResumedTaskRunnable(
 #endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 }
 
+/// Move the error in `box` into the buffer of a continuation that expects an
+/// unboxed error, and record that it threw. Code compiled before typed errors
+/// throws a box, which holds a `Failure`.
+static void unboxContinuationError(ContinuationAsyncContext *context,
+                                   /* +1 */ SwiftError *box) {
+  uintptr_t typeWord = context->ErrorType;
+  if (typeWord == ContinuationUnboxedErrorUnknownType)
+    swift_Concurrency_fatalError(
+        0, "a continuation that expects an unboxed error was resumed with a "
+           "box");
+  auto *errorType = reinterpret_cast<const Metadata *>(typeWord);
+  auto *buffer = reinterpret_cast<OpaqueValue *>(context->ErrorResult);
+
+  // `any Error`, the only existential that can be a `Failure`, is represented
+  // by the box itself.
+  if (errorType->getKind() == MetadataKind::Existential) {
+    *reinterpret_cast<SwiftError **>(buffer) = box;
+  } else {
+    void *scratch = nullptr;
+    ErrorValueResult value;
+    swift_getErrorValue(box, &scratch, &value);
+    // A class `Failure` can hold an instance of a subclass.
+    assert((value.type == errorType || errorType->isAnyClass()) &&
+           "a continuation was resumed with an error of the wrong type");
+    errorType->vw_initializeWithCopy(buffer,
+                                     const_cast<OpaqueValue *>(value.value));
+    swift_errorRelease(box);
+  }
+  context->ErrorType = typeWord | ContinuationUnboxedErrorThrew;
+}
+
 namespace {
 
 /// A continuation being resumed: either a task suspended (or about to suspend)
@@ -2780,14 +2856,21 @@ struct ResumingContinuation {
     Context = static_cast<ContinuationAsyncContext *>(Task->ResumeContext);
   }
 
-  /// Store `error` as the result if it is non-null, and resume. A normal result
-  /// must already have been stored.
+  /// Store `error` as the result if it is non-null, and resume. A normal result,
+  /// or an error the compiler stored inline, must already have been stored.
   void resume(/* +1 */ SwiftError *error,
               const ContinuationResumingExecutors *resumingExecutors) {
-    concurrency::trace::task_continuation_resume(Context, error != nullptr);
-    if (error)
-      Context->ErrorResult = error;
-
+    bool threw;
+    if (Context->hasUnboxedError()) {
+      if (error)
+        unboxContinuationError(Context, error);
+      threw = Context->ErrorType & ContinuationUnboxedErrorThrew;
+    } else {
+      if (error)
+        Context->ErrorResult = error;
+      threw = Context->ErrorResult != nullptr;
+    }
+    concurrency::trace::task_continuation_resume(Context, threw);
     if (Task)
       resumeTaskAfterContinuation(Task, Context, resumingExecutors);
     else
@@ -2817,20 +2900,12 @@ static void swift_continuation_throwingResumeWithErrorImpl(AsyncTask *task,
 
 SWIFT_CC(swift)
 void swift::swift_continuation_resumeOnExecutors(
-    AsyncTask *continuation, /* +1 */ OpaqueValue *result,
-    /* +1 */ SwiftError *error, SerialExecutorRef serialExecutor,
-    TaskExecutorRef taskExecutor, const Metadata *resultType) {
-  ResumingContinuation resuming(continuation);
-
-  // The result is passed at +1 either way: move it into the continuation, or
-  // destroy it when resuming by throwing.
-  if (error)
-    resultType->vw_destroy(result);
-  else
-    resultType->vw_initializeWithTake(resuming.Context->NormalResult, result);
-
+    AsyncTask *continuation, SerialExecutorRef serialExecutor,
+    TaskExecutorRef taskExecutor) {
+  // The compiler has already stored the result or the error.
   ContinuationResumingExecutors resumingExecutors{serialExecutor, taskExecutor};
-  resuming.resume(error, &resumingExecutors);
+  ResumingContinuation(continuation)
+      .resume(/*error=*/nullptr, &resumingExecutors);
 }
 
 bool swift::swift_task_isCancelled(AsyncTask *task) {

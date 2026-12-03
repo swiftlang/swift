@@ -804,7 +804,7 @@ public struct UnsafeContinuation<T, E: Error>: Sendable {
   @export(implementation)
   public func resume(throwing error: consuming E) {
     #if compiler(>=5.5) && $BuiltinContinuation
-    unsafe Builtin.resumeThrowingContinuationThrowing(context, error)
+    unsafe _continuationResumeThrowing(context, error)
     #else
     fatalError("Swift compiler is incompatible with this SDK version")
     #endif
@@ -918,8 +918,9 @@ extension UnsafeContinuation {
     isolatedTo serialExecutor: UnownedSerialExecutor,
     taskExecutor: UnownedTaskExecutor
   ) {
+    unsafe _continuationInitializeResult(context, value)
     unsafe _continuationResumeOnExecutors(
-      context, value, nil, serialExecutor._executor, taskExecutor._executor)
+      context, serialExecutor._executor, taskExecutor._executor)
   }
 
   /// Resume the task awaiting the continuation by having it throw the given
@@ -940,10 +941,9 @@ extension UnsafeContinuation {
     isolatedTo serialExecutor: UnownedSerialExecutor,
     taskExecutor: UnownedTaskExecutor
   ) {
-    // There is no value to return, so pass an empty one for the runtime to
-    // destroy.
+    unsafe _continuationInitializeError(context, error)
     unsafe _continuationResumeOnExecutors(
-      context, (), error, serialExecutor._executor, taskExecutor._executor)
+      context, serialExecutor._executor, taskExecutor._executor)
   }
 
   /// Resume the task awaiting the continuation by having it either return or
@@ -990,8 +990,9 @@ extension UnsafeContinuation {
     returning value: sending T,
     isolatedTo serialExecutor: UnownedSerialExecutor
   ) {
+    unsafe _continuationInitializeResult(context, value)
     unsafe _continuationResumeOnExecutors(
-      context, value, nil, serialExecutor._executor, _getUndefinedTaskExecutor())
+      context, serialExecutor._executor, _getUndefinedTaskExecutor())
   }
 
   /// Resume the task awaiting the continuation by having it throw the given
@@ -1010,8 +1011,9 @@ extension UnsafeContinuation {
     throwing error: consuming E,
     isolatedTo serialExecutor: UnownedSerialExecutor
   ) {
+    unsafe _continuationInitializeError(context, error)
     unsafe _continuationResumeOnExecutors(
-      context, (), error, serialExecutor._executor, _getUndefinedTaskExecutor())
+      context, serialExecutor._executor, _getUndefinedTaskExecutor())
   }
 
   /// Resume the task awaiting the continuation by having it either return or
@@ -1054,8 +1056,9 @@ extension UnsafeContinuation {
     returning value: sending T,
     on taskExecutor: UnownedTaskExecutor
   ) {
+    unsafe _continuationInitializeResult(context, value)
     unsafe _continuationResumeOnExecutors(
-      context, value, nil, _getGenericSerialExecutor(), taskExecutor._executor)
+      context, _getGenericSerialExecutor(), taskExecutor._executor)
   }
 
   /// Resume the task awaiting the continuation by having it throw the given
@@ -1074,8 +1077,9 @@ extension UnsafeContinuation {
     throwing error: consuming E,
     on taskExecutor: UnownedTaskExecutor
   ) {
+    unsafe _continuationInitializeError(context, error)
     unsafe _continuationResumeOnExecutors(
-      context, (), error, _getGenericSerialExecutor(), taskExecutor._executor)
+      context, _getGenericSerialExecutor(), taskExecutor._executor)
   }
 
   /// Resume the task awaiting the continuation by having it either return or

@@ -11157,10 +11157,17 @@ public:
   /// resumed in an error state, or `nullptr` if the continuation does not support
   /// failure.
   ///
-  /// This basic block should take an argument of Error type.
+  /// This basic block should take an argument of Error type, unless the
+  /// continuation is a split continuation, which delivers the error into a
+  /// buffer.
   SILBasicBlock *getErrorBB() const {
     return Successors[1].getBB();
   }
+
+  /// Whether the continuation is a split continuation, bound to this function
+  /// by a `getSplitContinuationAddr` builtin. It delivers both the value and
+  /// the error into buffers, so neither successor takes an argument.
+  bool isSplitContinuation() const;
 
   SuccessorListTy getSuccessors() {
     if (getErrorBB())
