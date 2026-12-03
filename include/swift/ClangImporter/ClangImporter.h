@@ -844,6 +844,8 @@ public:
 
   bool tryDefineCXXAssignmentOperatorBody(clang::CXXMethodDecl *assignOp);
 
+  void noteUnusableForeignTypeCause(UnusableForeignType type) override;
+
   void checkCalledClangFunction(const ValueDecl *funcDecl,
                                 SourceLoc callSiteLoc) override;
 
