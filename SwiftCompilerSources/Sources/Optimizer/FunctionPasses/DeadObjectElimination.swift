@@ -539,6 +539,9 @@ private struct UseCollector : AddressDefUseWalker {
     let valueType = accessTree[index].access.valueType
     var hasStore = false
     var hasLoad = false
+    // True if the rewrite needs to materialize the value of type `valueType`, i.e. if the accesses
+    // cannot be just dropped (see `SelectedAccesses.canDropWithoutRewriting`).
+    var needsValue = false
     var projectedLoadBorrows = Stack<LoadBorrowInst>(context)
     defer { projectedLoadBorrows.deinitialize() }
     var projectedMutations = Stack<Instruction>(context)
@@ -562,25 +565,32 @@ private struct UseCollector : AddressDefUseWalker {
         case .destroy(let destroy):
           if !subPath.isEmpty {
             projectedMutations.append(destroy)
+            needsValue = true
           }
         case .store(let store):
           hasStore = true
           if !subPath.isEmpty {
             projectedMutations.append(store)
           }
+          if store.needDestroy {
+            needsValue = true
+          }
         case .load(let load):
           hasLoad = true
+          needsValue = true
           if let loadBorrow = load as? LoadBorrowInst {
             projectedLoadBorrows.append(loadBorrow)
           }
         case .loadTake(let load):
           hasLoad = true
+          needsValue = true
           if !subPath.isEmpty {
             projectedMutations.append(load)
           }
         case .markDependenceAddr(let markDep):
           hasLoad = true
           hasStore = true
+          needsValue = true
           projectedMutations.append(markDep)
         }
         index += 1
@@ -595,6 +605,12 @@ private struct UseCollector : AddressDefUseWalker {
     }
 
     if hasLoad && hasTrivialStoresToUnknownStorage {
+      return false
+    }
+
+    // We cannot create SSA values of an address-only type, e.g. an aggregate containing a resilient
+    // type, or a payload-less case (`inject_enum_addr`) of an address-only enum.
+    if needsValue && !valueType.isLoadable(in: allocation.parentFunction) {
       return false
     }
 
