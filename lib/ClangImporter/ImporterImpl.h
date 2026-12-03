@@ -451,7 +451,39 @@ public:
     /// A shared foreign reference type whose definition (or base's definition)
     /// is not reachable, so its retain/release operations cannot be resolved.
     UnreachableForeignReferenceType,
+
+    /// A C++ record that cannot be used as a value because its destructor is
+    /// protected.
+    ProtectedDestructor,
+
+    /// A C++ record that cannot be used as a value because its copy
+    /// constructor is protected and it has no public move constructor.
+    ProtectedCopyConstructor,
+
+    /// A C++ record that cannot be used as a value because its move
+    /// constructor is protected and it has no public copy constructor.
+    ProtectedMoveConstructor,
   };
+
+  /// Whether a C++ record that Swift copies and destroys field by field is
+  /// unusable if one of its C++ base classes is unusable for \p reason.
+  ///
+  /// A reason is inherited when it applies to the base class subobject of a
+  /// derived record as well as to values of the base class itself.
+  static bool isInheritedByDerivedClasses(Reason reason) {
+    switch (reason) {
+    case Reason::UnreachableForeignReferenceType:
+      return true;
+    case Reason::ProtectedDestructor:
+    case Reason::ProtectedCopyConstructor:
+    case Reason::ProtectedMoveConstructor:
+      // The protected special members are accessible from the derived record,
+      // which ClangImporter only imports if it can copy (or move) and destroy
+      // its base class subobjects.
+      return false;
+    }
+    llvm_unreachable("unhandled reason");
+  }
 
 private:
   llvm::PointerIntPair<NominalTypeDecl *, 3, Reason> declAndReason;
@@ -1224,7 +1256,9 @@ public:
   ///     function pointer), or the instance type of a metatype; or
   ///   - T is a struct or enum that Swift copies and destroys field by field,
   ///     and one of its stored properties, enum payloads, or C++ base classes
-  ///     exposes U.
+  ///     exposes U. Exception: if a C++ base class is U itself, T exposes U
+  ///     only if U is unusable for a reason that derived classes inherit
+  ///     (see \c UnusableForeignType::isInheritedByDerivedClasses).
   ///
   /// The last rule does not apply to:
   ///   - classes, since copying a reference doesn't copy the object;
@@ -2968,9 +3002,34 @@ bool isEscapabilityAnnotation(const clang::SwiftAttrAttr *attr);
 /// by SWIFT_NONCOPYABLE_WITH_DESTROY) or SWIFT_COPYABLE_IF.
 bool isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr);
 
+/// Returns how Swift can copy and move values of \p type. If \p asBase is true,
+/// checks \p type as a base class of another record, i.e., treats its own
+/// protected special members as accessible.
 CxxValueSemanticsKind
 getCxxValueSemanticsKind(const clang::Type *type,
-                         ClangImporter::Implementation &Impl);
+                         ClangImporter::Implementation &Impl,
+                         bool asBase = false);
+
+/// Whether \p type is a C++ record that Swift cannot use as a value only
+/// because it has a protected destructor, copy constructor, or move
+/// constructor, so that it can still be a base class of an imported record.
+bool isUsableOnlyAsBase(const clang::Type *type,
+                        ClangImporter::Implementation &Impl);
+
+/// A protected special member of a C++ record, and the reason it makes the
+/// record unusable as a value.
+struct ProtectedSpecialMember {
+  const clang::CXXMethodDecl *member;
+  UnusableForeignType::Reason reason;
+};
+
+/// Returns the protected destructor of \p decl if it has one, and otherwise
+/// its protected copy or move constructor (in that order), if any.
+///
+/// For a record that \c isUsableOnlyAsBase, the result is the member that
+/// makes it unusable as a value.
+std::optional<ProtectedSpecialMember>
+findProtectedSpecialMember(const clang::CXXRecordDecl *decl);
 
 /// Create the implicit 'newValue' parameter of a synthesized setter.
 ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);

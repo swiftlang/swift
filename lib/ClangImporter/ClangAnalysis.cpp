@@ -1397,9 +1397,20 @@ private:
           auto *baseRecord = base.getType()->getAsCXXRecordDecl();
           if (!baseRecord)
             continue;
-          if (auto *baseDecl = dyn_cast_or_null<NominalTypeDecl>(
-                  Impl.importDecl(baseRecord, Impl.CurrentVersion)))
-            visitHeldType(baseDecl, lowLink, found);
+          auto *baseDecl = dyn_cast_or_null<NominalTypeDecl>(
+              Impl.importDecl(baseRecord, Impl.CurrentVersion));
+          if (!baseDecl)
+            continue;
+
+          // Skip base classes that are unusable but whose derived classes are
+          // usable.
+          auto unusableBase = Impl.UnusableForeignTypes.lookup(baseDecl);
+          if (unusableBase && unusableBase.getDecl() == baseDecl &&
+              !UnusableForeignType::isInheritedByDerivedClasses(
+                  unusableBase.getReason()))
+            continue;
+
+          visitHeldType(baseDecl, lowLink, found);
         }
       }
     } else {
@@ -1463,6 +1474,44 @@ UnusableForeignType ClangImporter::Implementation::exposesUnusableForeignType(
   return found;
 }
 
+/// Emits notes that point to the C++ declarations that make \p type unusable,
+/// if any.
+static void
+noteUnusableForeignTypeCause(ClangImporter::Implementation &Impl,
+                             UnusableForeignType type) {
+  using Reason = UnusableForeignType::Reason;
+  // The %select index of diag::protected_special_member_here.
+  auto getMemberKind = [](Reason reason) -> std::optional<unsigned> {
+    switch (reason) {
+    case Reason::UnreachableForeignReferenceType:
+      return std::nullopt;
+    case Reason::ProtectedDestructor:
+      return 0;
+    case Reason::ProtectedCopyConstructor:
+      return 1;
+    case Reason::ProtectedMoveConstructor:
+      return 2;
+    }
+    llvm_unreachable("unhandled reason");
+  };
+  auto memberKind = getMemberKind(type.getReason());
+  if (!memberKind)
+    return;
+
+  auto *cxxRecord =
+      dyn_cast_or_null<clang::CXXRecordDecl>(type.getDecl()->getClangDecl());
+  if (!cxxRecord)
+    return;
+  auto protectedMember = findProtectedSpecialMember(cxxRecord);
+  if (!protectedMember)
+    return;
+  auto loc = Impl.importSourceLoc(protectedMember->member->getLocation());
+  if (loc.isInvalid())
+    return;
+  Impl.SwiftContext.Diags.diagnose(loc, diag::protected_special_member_here,
+                                   *memberKind);
+}
+
 /// Returns the outermost function, property, or top-level code enclosing \p DC,
 /// or null if \p DC is a type, an extension, or a file.
 ///
@@ -1515,6 +1564,7 @@ static bool diagnoseUnusableForeignTypeUse(ClangImporter::Implementation &Impl,
   Impl.SwiftContext.Diags.diagnose(loc, diag::unusable_foreign_type_use, type,
                                    decl,
                                    static_cast<unsigned>(unusable.getReason()));
+  noteUnusableForeignTypeCause(Impl, unusable);
   return true;
 }
 
