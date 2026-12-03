@@ -660,6 +660,11 @@ def disable_implicit_string_processing_module_import : Flag<["-"],
   "disable-implicit-string-processing-module-import">,
   HelpText<"Disable the implicit import of the _StringProcessing module.">;
 
+def enable_implicit_default_executors_module_import : Flag<["-"],
+  "enable-implicit-default-executors-module-import">,
+  HelpText<"Experimental: implicitly import the _DefaultExecutors module, "
+           "whose executors the async entry point installs.">;
+
 def disable_implicit_com_module_import
   : Flag<["-"], "disable-implicit-com-module-import">,
     HelpText<"Disable the implicit import of the COM module.">;

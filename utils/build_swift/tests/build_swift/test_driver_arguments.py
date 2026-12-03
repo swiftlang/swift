@@ -549,6 +549,11 @@ class TestDriverArgumentParser(
         namespace = self.parse_default_args(['--lldb-assertions'])
         self.assertTrue(namespace.build_lldb)
 
+    def test_implied_defaults_experimental_platform_executors_io(self):
+        namespace = self.parse_default_args(
+            ['--enable-experimental-platform-executors-io-uring'])
+        self.assertTrue(namespace.enable_experimental_platform_executors_io)
+
     def test_implied_defaults_build_variant(self):
         namespace = self.parse_default_args(['--debug'])
 

@@ -525,6 +525,10 @@ public:
   /// imported.
   bool shouldImportSwiftStringProcessing() const;
 
+  /// Whether the module that picks the default executors of the platform
+  /// should be implicitly imported.
+  bool shouldImportSwiftDefaultExecutors() const;
+
   /// Whether the CXX module should be implicitly imported.
   bool shouldImportCxx() const;
 
@@ -799,6 +803,14 @@ public:
   /// Whether the Swift String Processing support library can be imported
   /// i.e. if it can be found.
   bool canImportSwiftStringProcessing() const;
+
+  /// Verify that if an implicit import of the `_DefaultExecutors` module is
+  /// expected, it can actually be imported. Emit a warning, otherwise.
+  void verifyImplicitDefaultExecutorsImport();
+
+  /// Whether the module that picks the default executors of the platform can
+  /// be imported, i.e. if it can be found.
+  bool canImportSwiftDefaultExecutors() const;
 
   /// Whether the Cxx library can be imported
   bool canImportCxx() const;

@@ -747,6 +747,24 @@ static void recordShadowedDeclsAfterTypeMatch(
         }
       }
 
+      // Next, prefer any other module over the _DefaultExecutors module,
+      // which is imported implicitly, so that its declarations never make a
+      // lookup ambiguous.
+      if (auto deModule = ctx.getLoadedModule(ctx.Id_DefaultExecutors)) {
+        if ((firstModule == deModule) != (secondModule == deModule)) {
+          // If second module is _DefaultExecutors, then it is shadowed by
+          // first.
+          if (secondModule == deModule) {
+            shadowed.insert(secondDecl);
+            continue;
+          }
+
+          // Otherwise, the first declaration is shadowed by the second.
+          shadowed.insert(firstDecl);
+          break;
+        }
+      }
+
       // Next, prefer any other module over the Observation module.
       if (auto obsModule = ctx.getLoadedModule(ctx.Id_Observation)) {
         if ((firstModule == obsModule) != (secondModule == obsModule)) {

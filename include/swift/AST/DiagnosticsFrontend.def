@@ -233,6 +233,8 @@ WARNING(warn_implicit_concurrency_import_failed,none,
         "unable to perform implicit import of \"_Concurrency\" module: no such module found", ())
 REMARK(warn_implicit_string_processing_import_failed,none,
        "unable to perform implicit import of \"_StringProcessing\" module: no such module found", ())
+WARNING(warn_implicit_default_executors_import_failed,none,
+        "unable to perform implicit import of \"_DefaultExecutors\" module: no such module found", ())
 
 ERROR(error_bad_module_name,none,
       "module name \"%0\" is not a valid identifier"

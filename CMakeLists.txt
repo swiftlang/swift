@@ -831,6 +831,91 @@ option(SWIFT_ENABLE_VOLATILE
   "Enable build of the Swift Volatile module"
   FALSE)
 
+option(SWIFT_ENABLE_PLATFORM_EXECUTORS
+  "Enable build of the platform executors modules"
+  FALSE)
+
+# The platform executors modules are built from the sources of the
+# swift-platform-executors checkout:
+# - `PlatformExecutors`, the executors, for the platforms other than the Apple
+#   platforms. It uses containers of swift-collections, built from the
+#   swift-collections checkout as the private module
+#   `_PlatformExecutorsCollections`.
+# - With SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO, the experimental I/O:
+#   `AsyncIO`, the protocols and vocabulary types of the executor I/O
+#   interfaces and their implementations, for the platforms that have
+#   `PlatformExecutors`. Nothing I/O-related is built for the Apple platforms.
+#
+# Only the versions of swift-platform-executors that can be built in the
+# toolchain have `Sources/AsyncIO`, so the modules are built only when it
+# exists, even without the experimental I/O.
+set(SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-platform-executors"
+  CACHE PATH "Path to the swift-platform-executors checkout")
+set(SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-collections"
+  CACHE PATH "Path to the swift-collections checkout")
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND
+   NOT IS_DIRECTORY "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/AsyncIO")
+  message(STATUS "Not building the platform executors modules: "
+    "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/AsyncIO "
+    "does not exist")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+endif()
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND NOT SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)
+  message(STATUS "Not building the platform executors modules: they require "
+    "Concurrency (SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+endif()
+set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS ${SWIFT_ENABLE_PLATFORM_EXECUTORS})
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
+   NOT IS_DIRECTORY "${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}/Sources/BasicContainers")
+  message(STATUS "Not building PlatformExecutors: "
+    "${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE}/Sources/BasicContainers "
+    "does not exist")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS FALSE)
+endif()
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND NOT SWIFT_ENABLE_SYNCHRONIZATION)
+  message(STATUS "Not building PlatformExecutors: it requires Synchronization "
+    "(SWIFT_ENABLE_SYNCHRONIZATION)")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS FALSE)
+endif()
+
+# The experimental I/O of the platform executors, the `ExperimentalIO` trait of
+# swift-platform-executors. Its declarations aren't available on any OS yet.
+option(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO
+  "Enable build of the experimental I/O of the platform executors"
+  FALSE)
+if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO AND
+   NOT SWIFT_ENABLE_PLATFORM_EXECUTORS)
+  message(STATUS "Not building the experimental I/O of the platform executors: "
+    "the platform executors modules aren't built")
+  set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO FALSE)
+endif()
+
+# The experimental io_uring backend of `AsyncIO` on Linux, the
+# `ExperimentalIOUring` trait of swift-platform-executors. It uses swift-system,
+# built from the swift-system checkout as private modules.
+option(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING
+  "Enable the experimental io_uring backend of AsyncIO on Linux"
+  FALSE)
+set(SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-system"
+  CACHE PATH "Path to the swift-system checkout")
+if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND
+   NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
+  message(STATUS "Not building the io_uring backend of AsyncIO: "
+    "PlatformExecutors isn't built")
+  set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING FALSE)
+endif()
+if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND
+   NOT SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO)
+  message(STATUS "Not building the io_uring backend of AsyncIO: it "
+    "requires the experimental I/O "
+    "(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO)")
+  set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING FALSE)
+endif()
+
 option(SWIFT_ENABLE_DISPATCH
   "Enable use of libdispatch"
   TRUE)
@@ -1492,6 +1577,70 @@ foreach(sdk ${SWIFT_SDKS})
   unset(UNIVERSAL_LIBRARY_NAMES_${SWIFT_SDK_${sdk}_LIB_SUBDIR} CACHE)
 endforeach()
 
+# PlatformExecutors is only for the platforms other than the Apple platforms.
+# When none of them is built, don't add it at all, so that its C shim's module
+# map isn't put into `lib/swift` either.
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS)
+  list_intersect("${SWIFT_SDKS}" "ANDROID;LINUX;LINUX_STATIC;FREEBSD;WINDOWS"
+    _platform_executors_sdks)
+  if(NOT _platform_executors_sdks)
+    set(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS FALSE)
+  endif()
+endif()
+
+# `AsyncIO` and `_DefaultExecutors` are only for the platforms other than the
+# Apple platforms.
+list_intersect("${SWIFT_SDKS}" "ANDROID;LINUX;LINUX_STATIC;FREEBSD;WINDOWS"
+  _platform_executors_non_apple_sdks)
+
+# `_DefaultExecutors` picks the platform executors as the default executors of a
+# program. The Apple platforms keep the default executors of `_Concurrency`.
+set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE FALSE)
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
+   _platform_executors_non_apple_sdks)
+  set(SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE TRUE)
+endif()
+
+# `AsyncIO` has the I/O interfaces and implementations, so it is only built with
+# the platform executors implementations. It is not built for the Apple
+# platforms, so with the experimental I/O switch nothing I/O-related is built
+# there.
+set(SWIFT_ENABLE_ASYNC_IO ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO})
+if(SWIFT_ENABLE_ASYNC_IO AND
+   (NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR
+    NOT _platform_executors_non_apple_sdks))
+  set(SWIFT_ENABLE_ASYNC_IO FALSE)
+endif()
+
+# The io_uring backend is only for Linux with glibc.
+if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND
+   (NOT SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS OR NOT "LINUX" IN_LIST SWIFT_SDKS))
+  set(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING FALSE)
+endif()
+
+# The io_uring backend needs the socket support of swift-system
+# (`SystemSockets`), which isn't in a swift-system release yet: it's
+# https://github.com/apple/swift-system/pull/403. The backend also uses the
+# `sendMessage` and `receiveMessage` requests of a1abc501b, which is on top of
+# that PR on the `fb-io-uring-udp-messages` branch that the package depends on.
+# update-checkout pins swift-system 1.8.1, so until a release has them and the
+# pin is bumped, the backend only builds with a swift-system checkout that has
+# them.
+if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING)
+  if(IS_DIRECTORY "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE}/Sources/SystemSockets")
+    set(_platform_executors_swift_system_status
+      "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE} has it")
+  else()
+    set(_platform_executors_swift_system_status
+      "${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE} doesn't have it (no Sources/SystemSockets), so the build will fail")
+  endif()
+  message(WARNING "The experimental io_uring backend of AsyncIO "
+    "needs the socket support of swift-system from "
+    "https://github.com/apple/swift-system/pull/403, which isn't in the "
+    "swift-system version that update-checkout pins yet: "
+    "${_platform_executors_swift_system_status}.")
+endif()
+
 if(SWIFT_PARALLEL_LINK_JOBS)
   if(NOT CMAKE_MAKE_PROGRAM MATCHES "ninja")
     message(WARNING "Job pooling is only available with Ninja generators.")
@@ -1588,6 +1737,11 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Observation Support:                ${SWIFT_ENABLE_EXPERIMENTAL_OBSERVATION}")
   message(STATUS "Synchronization Support:            ${SWIFT_ENABLE_SYNCHRONIZATION}")
   message(STATUS "Volatile Support:                   ${SWIFT_ENABLE_VOLATILE}")
+  message(STATUS "Platform Executors:                 ${SWIFT_ENABLE_PLATFORM_EXECUTORS}")
+  message(STATUS "Platform Executors (non-Apple):     ${SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS}")
+  message(STATUS "Default Executors (non-Apple):      ${SWIFT_ENABLE_DEFAULT_EXECUTORS_MODULE}")
+  message(STATUS "Async I/O (non-Apple):              ${SWIFT_ENABLE_ASYNC_IO}")
+  message(STATUS "Async I/O (io_uring):               ${SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
   message(STATUS "Runtime Support:                    ${SWIFT_ENABLE_RUNTIME_MODULE}")
   message(STATUS "C++ Interop Support:                ${SWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP}")
@@ -1900,6 +2054,24 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
           -DCMAKE_OSX_SYSROOT:PATH=${SWIFT_SDK_${sdk}_ARCH_${arch}_PATH})
 
       set(runtimes_to_enable StringProcessing|Synchronization|Distributed|Observation)
+      set(platform_executors_options)
+      if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+        set(_platform_executors_sdks ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
+        if(SWIFT_ENABLE_PLATFORM_EXECUTORS_IMPLEMENTATIONS AND
+           sdk IN_LIST _platform_executors_sdks)
+          string(APPEND runtimes_to_enable |PlatformExecutors)
+          list(APPEND platform_executors_options
+            -DSwiftPlatformExecutors_SWIFT_COLLECTIONS_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_COLLECTIONS_SOURCE})
+          if(SWIFT_ENABLE_ASYNC_IO)
+            string(APPEND runtimes_to_enable |AsyncIO)
+            if(SWIFT_ENABLE_EXPERIMENTAL_PLATFORM_EXECUTORS_IO_URING AND sdk STREQUAL "LINUX")
+              list(APPEND platform_executors_options
+                -DSwiftAsyncIO_ENABLE_IO_URING:BOOL=YES
+                -DSwiftAsyncIO_SWIFT_SYSTEM_SOURCE_DIR:PATH=${SWIFT_PATH_TO_SWIFT_SYSTEM_SOURCE})
+            endif()
+          endif()
+        endif()
+      endif()
       if(sdk STREQUAL "OSX")
         string(APPEND runtimes_to_enable |Runtime)
       endif()
@@ -1913,6 +2085,7 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
         BUILD_ALWAYS 1
         CMAKE_ARGS
           -DSwift_ENABLE_RUNTIMES=${runtimes_to_enable}
+          ${platform_executors_options}
           -DBUILD_SHARED_LIBS=YES
           -DCMAKE_Swift_COMPILER_WORKS:BOOLEAN=YES
           -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
