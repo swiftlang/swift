@@ -962,7 +962,7 @@ def enable_experimental_cxx_interop :
 def cxx_interoperability_mode :
   Joined<["-"], "cxx-interoperability-mode=">,
   Flags<[FrontendOption, SwiftSymbolGraphExtractOption,
-         SwiftSynthesizeInterfaceOption]>,
+         SwiftSynthesizeInterfaceOption, SwiftAPIDigesterOption]>,
   HelpText<"Enables C++ interoperability; pass 'default' to enable or 'off' to disable">;
 
 def experimental_c_foreign_reference_types :
@@ -1609,7 +1609,9 @@ def num_threads : Separate<["-"], "num-threads">,
   HelpText<"Enable multi-threading and specify number of threads">,
   MetaVarName<"<n>">;
 
-def Xfrontend : Separate<["-"], "Xfrontend">, Flags<[HelpHidden]>,
+def Xfrontend : Separate<["-"], "Xfrontend">,
+  Flags<[HelpHidden, SwiftSymbolGraphExtractOption,
+         SwiftSynthesizeInterfaceOption]>,
   MetaVarName<"<arg>">, HelpText<"Pass <arg> to the Swift frontend">;
 
 def Xcc : Separate<["-"], "Xcc">,

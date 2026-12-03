@@ -8,14 +8,13 @@ target_sources(swiftSILOptimizer PRIVATE
   BasicCalleeAnalysis.cpp
   CallerAnalysis.cpp
   ClassHierarchyAnalysis.cpp
-  ClosureScope.cpp
   ColdBlockInfo.cpp
   DeadEndBlocksAnalysis.cpp
   DestructorAnalysis.cpp
   DifferentiableActivityAnalysis.cpp
   EpilogueARCAnalysis.cpp
   FunctionOrder.cpp
-  IVAnalysis.cpp
+  InductionVariableAnalysis.cpp
   IsSelfRecursiveAnalysis.cpp
   LoopAnalysis.cpp
   LoopRegionAnalysis.cpp

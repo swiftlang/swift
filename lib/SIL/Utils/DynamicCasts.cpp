@@ -141,6 +141,19 @@ classifyDynamicCastToProtocol(SILFunction *function, CanType source, CanType tar
     if (!matchesActorIsolation(conformance, function))
       return DynamicCastFeasibility::MaySucceed;
 
+    // TargetProtocol comes from the P in "any P" (but not "any P & ~Copyable"),
+    // so there are implied requirements for each of the invertible protocols.
+    //
+    // Conservatively check the source against each of the invertible protocols.
+    // If it doesn't conform to them, we can't guarantee that the cast will
+    // succeed.
+    auto &ctx = TargetProtocol->getASTContext();
+    for (auto ip : InvertibleProtocolSet::allKnown()) {
+      auto *invertibleProto = ctx.getProtocol(getKnownProtocolKind(ip));
+      if (invertibleProto && !checkConformance(source, invertibleProto))
+        return DynamicCastFeasibility::MaySucceed;
+    }
+
     // The compile-time conformance may be provided by a @reparented
     // extension whose availability isn't the same as the availability of
     // the resilient-parent protocol itself. In that case, if the deployment
@@ -702,6 +715,9 @@ swift::classifyDynamicCast(SILFunction *function,
   // Function casts.
   if (auto sourceFunction = dyn_cast<FunctionType>(source)) {
     if (auto targetFunction = dyn_cast<FunctionType>(target)) {
+      // Note that this logic must be aligned with with tryCastToFunction() in
+      // stdlib/public/runtime/DynamicCast.cpp
+
       // A function cast can succeed if the function types can be identical,
       // or if the target type is throwier than the original.
 
@@ -720,10 +736,10 @@ swift::classifyDynamicCast(SILFunction *function,
             != sourceFunction->getRepresentation())
         return DynamicCastFeasibility::WillFail;
 
-      if (AnyFunctionType::equalParams(sourceFunction.getParams(),
-                                       targetFunction.getParams()) &&
+      if (!AnyFunctionType::equalParams(sourceFunction.getParams(),
+                                        targetFunction.getParams()) &&
           sourceFunction.getResult() == targetFunction.getResult())
-        return DynamicCastFeasibility::WillSucceed;
+        return DynamicCastFeasibility::WillFail;
 
       // Be conservative about function type relationships we may add in
       // the future.

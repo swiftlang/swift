@@ -33,7 +33,7 @@ swift_compiler_sources(Optimizer
   DiagnoseResolvedLifetimes.swift
   EmbeddedWitnessCallSpecialization.swift
   ImplicitDestroyChecker.swift
-  FunctionSignatureOptimization.swift
+  ForwardChainSinking.swift
   InitializeStaticGlobals.swift
   KillInvalidDebugValues.swift
   LetPropertyLowering.swift

@@ -1985,7 +1985,7 @@ void destroyClosureContext(IRGenModule &IGM, IRGenFunction &forwarder,
 
   emitDeallocateUninitializedHeapObject(
       forwarder, rawContextPtr, offsets.getSize(), offsets.getAlignMask(),
-      layout->computeTypedMallocTypeDescriptor(IGM));
+      layout->computeTypedMallocTypeDescriptor(IGM, /*isAllocation=*/false));
 }
 
 } // end anonymous namespace
@@ -2904,7 +2904,8 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
         auto descriptor = IGF.IGM.getAddrOfCaptureDescriptor(SILFn, origType,
                                                        substType, subs,
                                                        layout);
-        auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(IGF.IGM);
+        auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(
+            IGF.IGM, /*isAllocation=*/true);
         auto metadata = layout.getPrivateMetadata(
             IGF.IGM, descriptor, maybeDescriptor, "closure", unownedFields,
             /*isStackAllocated=*/true, outType->isNondeinitable());
@@ -3209,7 +3210,9 @@ llvm::Constant *irgen::emitGlobalBlock(IRGenModule &IGM,
       llvm::ConstantExpr::getBitCast(invokeFunction, IGM.FunctionPtrTy),
       IGM.getOptions().PointerAuth.BlockInvocationFunctionPointers,
       invokeTy);
-  header.add(descriptor);
+  header.addSignedPointer(descriptor,
+                          IGM.getOptions().PointerAuth.BlockDescriptorPointers,
+                          PointerAuthEntity());
   header.finishAndAddTo(blockFields);
 
   blockFields.addAlignmentPadding(storageTL.getFixedAlignment());
@@ -3250,8 +3253,8 @@ void irgen::emitBlockHeader(IRGenFunction &IGF,
   llvm::Value *invokeVal = llvm::ConstantExpr::getBitCast(invokeFunction,
                                                       IGF.IGM.FunctionPtrTy);
 
-  auto descriptorVal = llvm::ConstantExpr::getBitCast(descriptor,
-                                                      IGF.IGM.Int8PtrTy);
+  llvm::Value *descriptorVal =
+      llvm::ConstantExpr::getBitCast(descriptor, IGF.IGM.Int8PtrTy);
 
   // Store the block header.
   auto layout = IGF.IGM.DataLayout.getStructLayout(IGF.IGM.ObjCBlockStructTy);
@@ -3272,8 +3275,13 @@ void irgen::emitBlockHeader(IRGenFunction &IGF,
   }
   IGF.Builder.CreateStore(invokeVal, invokeAddr);
 
-  IGF.Builder.CreateStore(descriptorVal,
-                          IGF.Builder.CreateStructGEP(headerAddr, 4, layout));
+  auto descriptorAddr = IGF.Builder.CreateStructGEP(headerAddr, 4, layout);
+  if (auto &schema = IGF.getOptions().PointerAuth.BlockDescriptorPointers) {
+    auto descriptorAuthInfo = PointerAuthInfo::emit(
+        IGF, schema, descriptorAddr.getAddress(), PointerAuthEntity());
+    descriptorVal = emitPointerAuthSign(IGF, descriptorVal, descriptorAuthInfo);
+  }
+  IGF.Builder.CreateStore(descriptorVal, descriptorAddr);
 }
 
 llvm::Value *IRGenFunction::popAsyncContext(llvm::Value *calleeContext) {
@@ -3293,7 +3301,6 @@ IRGenFunction::emitAsyncResumeProjectContext(llvm::Value *calleeContext) {
   auto  callerContext = popAsyncContext(calleeContext);
 
   // TODO: remove this once all platforms support lowering the intrinsic.
-  // At the time of this writing only arm64 supports it.
   if (IGM.TargetInfo.canUseSwiftAsyncContextAddrIntrinsic()) {
     llvm::Value *storedCallerContext = callerContext;
     auto contextLocationInExtendedFrame =

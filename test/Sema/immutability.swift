@@ -255,7 +255,7 @@ func test_arguments(_ a : Int,
 }
 
 
-protocol ClassBoundProtocolMutating : class {
+protocol ClassBoundProtocolMutating : AnyObject {
   mutating       // expected-error {{'mutating' is not valid on instance methods in class-bound protocols}} {{3-12=}}
   func f()
 }
@@ -355,7 +355,7 @@ extension OpaqueBase {
   var x: Int { get { return 0 } set { } } // expected-note {{candidate is marked 'mutating' but protocol does not allow it}}
 }
 
-protocol OpaqueRefinement : class, OpaqueBase {
+protocol OpaqueRefinement : AnyObject, OpaqueBase {
   var x: Int { get set } // expected-note {{protocol requires property 'x' with type 'Int'}}
 }
 
@@ -658,8 +658,8 @@ func f(a : FooClass, b : LetStructMembers) {
 class MutableSubscripts {
   var x : Int = 0
 
-  subscript(x: inout Int) -> () { x += 1 } // expected-error {{'inout' may only be used on function or initializer parameters}}
-  subscript<T>(x: inout T) -> () { // expected-error {{'inout' may only be used on function or initializer parameters}}
+  subscript(x: inout Int) -> () { x += 1 }
+  subscript<T>(x: inout T) -> () {
     fatalError()
   }
 

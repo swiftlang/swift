@@ -7,7 +7,7 @@ class MyViewCell: UITableViewCell {
   let label2 = UILabel(frame: .zero)
   let label3 = UILabel(frame: .zero)
   required init?(coder aDecoder: NSCoder) { fatalError("no") }
-  override init(style: UITableViewCellStyle, reuseIdentifier: String?) {
+  override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
     super.init(style: .default, reuseIdentifier: reuseIdentifier)
     NSLayoutConstraint.activate([ // expected-error{{reasonable time}}
         NSLayoutConstraint(item: View1, attribute: .top, relatedBy: .equal, toItem: label1, attribute: .top, multiplier: 1, constant: 1),

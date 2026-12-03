@@ -53,11 +53,11 @@ import Foundation
 
 @c(get_int_alias)
 public func getIntAlias() -> IntFromCFramework { 42 }
-// CHECK: SWIFT_EXTERN IntFromCFramework get_int_alias(void) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK: SWIFT_EXTERN IntFromCFramework get_int_alias(void) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("Lib", "c:@F@get_int_alias") SWIFT_WARN_UNUSED_RESULT;
 
 @c(imports_cgpoint)
 public func importsCGPoint(pt: CGPoint) {  }
-// CHECK: SWIFT_EXTERN void imports_cgpoint(CGPoint pt) SWIFT_NOEXCEPT;
+// CHECK: SWIFT_EXTERN void imports_cgpoint(CGPoint pt) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("Lib", "c:@F@imports_cgpoint");
 
 // CHECK: #if defined(__cplusplus)
 // CHECK: } // extern "C"
@@ -76,5 +76,5 @@ public func importsCGPointObjC(pt: CGPoint) {  }
 // CHECK-NEXT: #endif
 
 // CHECK: #if defined(__OBJC__)
-// CHECK: SWIFT_EXTERN void imports_cgpoint_objc(CGPoint pt) SWIFT_NOEXCEPT;
+// CHECK: SWIFT_EXTERN void imports_cgpoint_objc(CGPoint pt) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("Lib", "c:@F@imports_cgpoint_objc");
 // CHECK: #endif

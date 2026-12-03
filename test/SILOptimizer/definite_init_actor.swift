@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -module-name test -target %target-swift-5.1-abi-triple -swift-version 5 -sil-verify-all -Xllvm -sil-print-types -emit-sil %s | %FileCheck --enable-var-scope --implicit-check-not='hop_to_executor' %s
+// RUN: %target-swift-frontend -module-name test -target %target-swift-5.1-abi-triple -sil-verify-all -Xllvm -sil-print-types -emit-sil %s | %FileCheck --enable-var-scope --implicit-check-not='hop_to_executor' %s
 
 // REQUIRES: concurrency
 
@@ -368,7 +368,7 @@ actor TaskMaster {
     init() async {
 
         ////// for the closure
-        // CHECK-LABEL: sil private @$s4test10TaskMasterCACyYacfcyyYacfU_ :
+        // CHECK-LABEL: sil private [closure] @$s4test10TaskMasterCACyYacfcyyYacfU_ :
         // CHECK:           hop_to_executor {{%[0-9]+}} : $TaskMaster
         // CHECK: } // end sil function '$s4test10TaskMasterCACyYacfcyyYacfU_'
         task = Task.detached { await self.sayHello() }

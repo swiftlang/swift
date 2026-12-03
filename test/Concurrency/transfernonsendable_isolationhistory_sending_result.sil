@@ -38,7 +38,7 @@ sil @makeFresh : $@convention(thin) <T> () -> @out T
 sil [ossa] @sending_result_suppress_direct : $@convention(thin) <T> (@in_guaranteed T) -> @sil_sending @out T {
 bb0(%out : $*T, %t : $*T):
   debug_value %t : $*T, let, name "t", argno 1, expr op_deref
-  copy_addr %t to [init] %out : $*T // expected-warning {{}} expected-note {{}}
+  copy_addr %t to [init] %out : $*T // expected-warning {{returning 't' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 't' risks causing data races since the caller assumes that 't' can be safely sent to other isolation domains}}
   %r = tuple ()
   return %r : $()
 }
@@ -51,7 +51,7 @@ bb0(%out : $*T, %t : $*T):
   %y = alloc_stack [lexical] [var_decl] $T, let, name "y"
   // expected-note@+1 {{'y' is connected to 't' which is accessible to code in the current isolation context}}
   copy_addr %t to [init] %y : $*T
-  copy_addr %y to [init] %out : $*T // expected-warning {{}} expected-note {{}}
+  copy_addr %y to [init] %out : $*T // expected-warning {{returning 'y' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'y' risks causing data races since the caller assumes that 'y' can be safely sent to other isolation domains}}
   destroy_addr %y : $*T
   dealloc_stack %y : $*T
   %r = tuple ()
@@ -67,7 +67,7 @@ bb0(%out : $*T, %t : $*T):
   copy_addr %t to [init] %y : $*T
   %z = alloc_stack [lexical] [var_decl] $T, let, name "z"
   copy_addr %y to [init] %z : $*T // expected-note {{'z' is connected to 'y'}}
-  copy_addr %z to [init] %out : $*T // expected-warning {{}} expected-note {{}}
+  copy_addr %z to [init] %out : $*T // expected-warning {{returning 'z' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'z' risks causing data races since the caller assumes that 'z' can be safely sent to other isolation domains}}
   destroy_addr %z : $*T
   dealloc_stack %z : $*T
   destroy_addr %y : $*T
@@ -118,7 +118,7 @@ bb2:
   br bb3
 
 bb3:
-  copy_addr %y to [init] %out : $*T // expected-warning {{}} expected-note {{}}
+  copy_addr %y to [init] %out : $*T // expected-warning {{returning 'y' as a 'sending' result risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{returning 'y' risks causing data races since the caller assumes that 'y' can be safely sent to other isolation domains}}
   destroy_addr %y : $*T
   dealloc_stack %y : $*T
   %r = tuple ()

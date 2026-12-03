@@ -105,3 +105,39 @@ struct NC<T>: ~Copyable {
 public func testDeinitExponential() {
   _ = NC<Int>(t: 1) // expected-note {{generic specialization called here}}
 }
+
+// Growing, but bounded specialization chains are fine: `Content` strictly
+// shrinks in each recursion while `V` grows. The nesting depth exceeds the
+// limit of accepted specialization cycles.
+
+public protocol Maker {
+  func make<V>(_ v: V)
+}
+
+public struct Base: Maker {
+  @inline(never)
+  public func make<V>(_ v: V) {
+    print(MemoryLayout<V>.size)
+  }
+}
+
+public struct Wrapper<T> {
+  var t: T
+}
+
+public struct Modified<Content: Maker>: Maker {
+  var content: Content
+
+  @inline(never)
+  public func make<V>(_ v: V) {
+    content.make(Wrapper(t: v))
+  }
+}
+
+public func testShrinking() {
+  let m = Modified(content: Modified(content: Modified(content: Modified(content:
+          Modified(content: Modified(content: Modified(content: Modified(content:
+          Modified(content: Modified(content: Modified(content: Modified(content:
+          Modified(content: Modified(content: Modified(content: Base())))))))))))))))
+  m.make(1)
+}

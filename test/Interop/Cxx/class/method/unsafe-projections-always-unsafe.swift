@@ -1,7 +1,10 @@
 // RUN: %target-typecheck-verify-swift -I %S/Inputs -cxx-interoperability-mode=default \
+// RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -verify-additional-prefix default- \
 // RUN:   -verify-additional-file %S/Inputs%{fs-sep}unsafe-projections.h \
 // RUN:   -verify-additional-file %S/Inputs%{fs-sep}always-unsafe-projections.h
+
+// REQUIRES: swift_feature_Lifetimes
 
 
 import UnsafeProjections
@@ -104,4 +107,22 @@ func useCustomNamed(_ c: inout CustomNamed) {
   // Kept its name because of a custom Swift name, not because the feature let
   // it; like without the feature, it is only '@unsafe'.
   _ = c.get()
+}
+
+func useNonEscapableViews(_ o: NonEscapableViewOwner,
+                          _ d: NonEscapableViewOwnerDerived) {
+  // The view borrows 'o', and Swift enforces that.
+  _ = o.view()
+  _ = d.view()
+  _ = o.__viewUnsafe() // expected-warning {{'__viewUnsafe()' is deprecated: renamed to 'view()'}}
+  // expected-note@-1 {{use 'view()' instead}}
+
+  // Swift would have to infer what the view depends on.
+  _ = o.unboundView() // expected-error {{expression uses constructs that are very hard to use correctly and must be marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe instance method 'unboundView()'}}
+  _ = d.unboundView() // expected-error {{expression uses constructs that are very hard to use correctly and must be marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe instance method 'unboundView()'}}
+  _ = unsafe o.unboundView()
+  _ = o.__unboundViewUnsafe() // expected-warning {{'__unboundViewUnsafe()' is deprecated: renamed to 'unboundView()'}}
+  // expected-note@-1 {{use 'unboundView()' instead}}
 }

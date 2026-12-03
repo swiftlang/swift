@@ -4,7 +4,7 @@
 // REQUIRES: concurrency
 // REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
-class NonSendable {} // expected-note {{}}
+class NonSendable {} // expected-note {{class 'NonSendable' does not conform to the 'Sendable' protocol}}
 
 @MainActor var global = NonSendable()
 

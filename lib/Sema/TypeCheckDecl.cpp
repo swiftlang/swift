@@ -2360,6 +2360,9 @@ Type YieldsTypeRequest::evaluate(Evaluator &evaluator, FuncDecl *decl,
 
     TypeRepr *yieldTyRepr = YL->get(idx).getTypeRepr();
     assert(funcDecl->isCoroutine() && yieldTyRepr);
+    if (auto *yieldRepr = dyn_cast<YieldTypeRepr>(yieldTyRepr)) {
+      yieldTyRepr = yieldRepr->getBase();
+    }
 
     auto options = TypeResolutionOptions(TypeResolverContext::FunctionResult);
     if (funcDecl->isCoroutine())
@@ -3484,9 +3487,14 @@ ImplicitKnownProtocolConformanceRequest::evaluate(Evaluator &evaluator,
 }
 
 /// Give \p decl the dependencies of the declaration \p source that it forwards
-/// to. A member operator becomes a static function that takes 'self' as its
-/// leading parameter, which shifts the source's dependence indices; every other
-/// forwarding declaration has the same shape as its source.
+/// to. Two kinds of forwarding declarations differ in shape from their source,
+/// which shifts the source's dependence indices:
+/// - a member operator becomes a static function that takes 'self' as its
+///   leading parameter;
+/// - the thunk around a C++ function template specialization takes a trailing
+///   metatype parameter for each template parameter the signature does not
+///   mention.
+/// Every other forwarding declaration has the same shape as its source.
 static std::optional<llvm::ArrayRef<LifetimeDependenceInfo>>
 forwardLifetimeDependencies(Evaluator &evaluator, ValueDecl *decl,
                             ValueDecl *source) {
@@ -3497,30 +3505,44 @@ forwardLifetimeDependencies(Evaluator &evaluator, ValueDecl *decl,
 
   auto *forwarding = dyn_cast<AbstractFunctionDecl>(decl);
   auto *forwarded = dyn_cast<AbstractFunctionDecl>(source);
-  if (!forwarding || !forwarded ||
-      forwarding->hasSelfInLifetimeDependenceIndices() ==
-          forwarded->hasSelfInLifetimeDependenceIndices())
+  if (!forwarding || !forwarded)
     return dependencies;
 
-  // 'self' is now the first parameter, so the source's parameters shift up by
-  // one. The result index does not move: the source's parameters plus 'self' is
-  // this declaration's parameter count.
-  unsigned selfIndex = forwarded->getParameters()->size();
-  ASSERT(forwarding->getParameters()->size() == selfIndex + 1 &&
+  unsigned sourceParamCount = forwarded->getParameters()->size();
+  unsigned paramCount = forwarding->getParameters()->size();
+  bool selfMovedToFront = forwarding->hasSelfInLifetimeDependenceIndices() !=
+                          forwarded->hasSelfInLifetimeDependenceIndices();
+  if (!selfMovedToFront && paramCount <= sourceParamCount)
+    return dependencies;
+  ASSERT((!selfMovedToFront || paramCount == sourceParamCount + 1) &&
          "a forwarding declaration that takes 'self' as its first parameter "
          "must otherwise have the source's parameters");
-  auto mapIndex = [selfIndex](unsigned index) -> unsigned {
-    if (index == selfIndex)
-      return 0;
-    return index < selfIndex ? index + 1 : index;
+  ASSERT((selfMovedToFront ||
+          llvm::all_of(
+              forwarding->getParameters()->getArray().drop_front(
+                  sourceParamCount),
+              [](ParamDecl *param) {
+                return param->getInterfaceType()->is<MetatypeType>();
+              })) &&
+         "a forwarding declaration can only add trailing metatypes");
+
+  // Move the source's parameters, 'self' and result to where they are here.
+  unsigned sourceResultIndex = forwarded->getLifetimeDependenceResultIndex();
+  unsigned resultIndex = forwarding->getLifetimeDependenceResultIndex();
+  unsigned selfIndex = selfMovedToFront ? 0 : paramCount;
+  auto mapIndex = [&](unsigned index) -> unsigned {
+    if (index < sourceParamCount)
+      return index + selfMovedToFront;
+    if (index == sourceResultIndex)
+      return resultIndex;
+    return selfIndex;
   };
 
   auto &ctx = decl->getASTContext();
-  unsigned indexCount = forwarding->getLifetimeDependenceResultIndex();
   auto mapIndices = [&](IndexSubset *indices) -> IndexSubset * {
     if (!indices)
       return nullptr;
-    SmallBitVector mapped(indexCount);
+    SmallBitVector mapped(resultIndex);
     for (unsigned index : indices->getIndices())
       mapped.set(mapIndex(index));
     return IndexSubset::get(ctx, mapped);
@@ -3576,10 +3598,11 @@ LifetimeDependenceInfoRequest::evaluate(Evaluator &evaluator,
   }
 
   // A declaration the C++ importer synthesized around another one -- a member
-  // cloned into a derived class, an accessor, an operator function -- hands back
-  // the value that declaration produces, so it depends on the same things. Only
-  // the original carries the C++ annotations, so inferring dependencies here
-  // instead would give a different, and possibly wider, answer.
+  // cloned into a derived class, an accessor, an operator function, a thunk
+  // around a function template specialization -- hands back the value that
+  // declaration produces, so it depends on the same things. Only the original
+  // carries the C++ annotations, so inferring dependencies here instead would
+  // give a different, and possibly wider, answer.
   if (auto *loader = decl->getASTContext().getClangModuleLoader()) {
     if (auto *source = loader->getForwardingSource(decl)) {
       // The source may have nothing to forward even when this declaration needs

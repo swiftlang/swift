@@ -662,6 +662,50 @@ GenericSignature buildGenericSignature(
     SmallVector<Requirement, 2> addedRequirements,
     DefaultRequirementOptions options);
 
+/// Represents a failed run of Knuth-Bendix completion.
+struct CompletionError {
+  /// Must be kept in sync with requirement_machine_completion_failed in
+  /// DiagnosticsSema.def.
+  enum FailureKind {
+    /// Maximum number of rules exceeded.
+    MaxRuleCount,
+
+    /// Maximum rule length exceeded.
+    MaxRuleLength,
+
+    /// Maximum concrete type nesting depth exceeded.
+    MaxConcreteNesting,
+
+    /// Maximum concrete type size exceeded.
+    MaxConcreteSize,
+
+    /// Maximum type difference count exceeded.
+    MaxTypeDifferences
+  };
+
+  /// Which limit was hit.
+  FailureKind Kind;
+
+  /// The rule that tripped the limit.
+  std::string FailedRule;
+
+  CompletionError(FailureKind kind, std::string failedRule)
+    : Kind(kind), FailedRule(failedRule) {}
+
+  void reportFatal() const;
+
+  /// Must be kept in sync with requirement_machine_completion_failed in
+  /// DiagnosticsSema.def.
+  enum OwnerKind {
+    GenericSignature,
+    Protocol,
+    OpaqueReturnType,
+    WitnessMatching
+  };
+
+  void diagnose(ASTContext &ctx, OwnerKind owner, SourceLoc loc) const;
+};
+
 /// Summary of error conditions detected by the Requirement Machine.
 enum class GenericSignatureErrorFlags {
   /// The original requirements referenced a non-existent type parameter,
@@ -675,13 +719,13 @@ enum class GenericSignatureErrorFlags {
   /// must be discarded and a new one built for queries.
   HasConcreteConformances = (1<<1),
 
-  /// The Knuth-Bendix completion procedure failed to construct a confluent
-  /// rewrite system.
+  /// Knuth-Bendix completion hit an internal limit before a complete
+  /// rewriting system could be obtained.
   CompletionFailed = (1<<2),
 
   /// A request evaluator cycle prevented us from computing this generic
   /// signature.
-  CircularReference = (1<<3),
+  CircularReference = (1<<2),
 };
 
 using GenericSignatureErrors = OptionSet<GenericSignatureErrorFlags>;
@@ -689,8 +733,55 @@ using GenericSignatureErrors = OptionSet<GenericSignatureErrorFlags>;
 /// AbstractGenericSignatureRequest and InferredGenericSignatureRequest
 /// return this type, which stores a GenericSignature together with the
 /// above set of error flags.
-using GenericSignatureWithError = llvm::PointerIntPair<GenericSignature, 3,
-                                                       GenericSignatureErrors>;
+struct GenericSignatureWithError {
+private:
+  GenericSignature Sig;
+
+public:
+  /// If any of these are set, the generic signature is invalid in some way.
+  GenericSignatureErrors Errors;
+
+  /// If this is set, Knuth-Bendix completion failed. A placeholder
+  /// generic signature is returned in this case.
+  std::optional<CompletionError> CompletionResult;
+
+  GenericSignature getGenericSignature() const {
+    if (CompletionResult)
+      CompletionResult->reportFatal();
+    return Sig;
+  }
+
+  /// Only call this if you're diagnosing CompletionResult some other way,
+  /// otherwise you'll silently drop errors on the floor.
+  GenericSignature getGenericSignatureUnchecked() const {
+    return Sig;
+  }
+
+  /// Empty signature was constructed.
+  GenericSignatureWithError()
+      : GenericSignatureWithError(GenericSignature()) {}
+
+  /// Valid generic signature was constructed.
+  GenericSignatureWithError(GenericSignature sig)
+      : GenericSignatureWithError(sig, GenericSignatureErrors()) {}
+
+  /// Generic signature was constructed, possibly with an error.
+  GenericSignatureWithError(GenericSignature sig, GenericSignatureErrors errors)
+      : GenericSignatureWithError(sig, errors, std::nullopt) {}
+
+  /// Knuth-Bendix completion failed.
+  GenericSignatureWithError(GenericSignature sig, CompletionError completionResult)
+      : GenericSignatureWithError(sig, GenericSignatureErrorFlags::CompletionFailed,
+                                  completionResult) {}
+
+  /// General form.
+  GenericSignatureWithError(GenericSignature sig, GenericSignatureErrors errors,
+                            std::optional<CompletionError> completionResult)
+      : Sig(sig), Errors(errors), CompletionResult(completionResult) {
+    ASSERT(CompletionResult.has_value() ==
+           Errors.contains(GenericSignatureErrorFlags::CompletionFailed));
+  }
+};
 
 /// Build a generic signature from the given requirements, which are not
 /// required to be minimal or canonical, and may contain unresolved

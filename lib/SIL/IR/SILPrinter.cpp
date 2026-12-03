@@ -33,6 +33,7 @@
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/CFG.h"
+#include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILCoverageMap.h"
@@ -766,6 +767,10 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
   } PrintState;
   LineComments lineComments;
   unsigned LastBufferID;
+
+  /// Number of spaces to indent every line this printer emits, used when
+  /// printing a block nested inside another instruction.
+  unsigned BaseIndent = 0;
   llvm::DenseSet<const SILBasicBlock *> printedBlocks;
   llvm::SmallPtrSet<SILBasicBlock *, 32> loopHeaders;
 
@@ -864,6 +869,8 @@ class SILPrinter : public SILInstructionVisitor<SILPrinter> {
     return *this;
   }
 
+  void printIndent() { PrintState.OS.indent(BaseIndent); }
+
 public:
   SILPrinter(
       SILPrintContext &PrintCtx,
@@ -958,6 +965,7 @@ public:
       if (arg->use_empty() && name.empty())
         continue;
 
+      printIndent();
       *this << "// " << Ctx.getID(arg);
       if (!name.empty()) {
         *this << " \"" << name << '\"';
@@ -1046,8 +1054,6 @@ public:
   void print(const SILBasicBlock *BB) {
     markBlockAsPrinted(BB);
 
-    bool isDebug = BB->isDebugReconstructionBlock();
-
     // Output uses for BB arguments. These are put into place as comments before
     // the block header.
     printBlockArgumentUses(BB);
@@ -1055,19 +1061,18 @@ public:
     // If the basic block has a name available, print it as well
     auto debugName = BB->getDebugName();
     if (debugName.has_value()) {
+      printIndent();
       *this << "// " << debugName.value() << '\n';
     }
 
     if (SILPrintLoopHeaders &&
         loopHeaders.count(const_cast<SILBasicBlock *>(BB))) {
+      printIndent();
       *this << "// Loop header\n";
     }
 
     // Then print the name of our block, the arguments, and the block colon.
-    // Debug-only (transform) blocks are embedded inside a debug_value and get
-    // extra indentation so they visually nest inside the enclosing instruction.
-    if (isDebug)
-      *this << "  ";
+    printIndent();
     *this << Ctx.getID(BB);
     printBlockArguments(BB);
     *this << ":";
@@ -1106,6 +1111,7 @@ public:
             auto Buffer = SM.findBufferContainingLoc(CurSourceLoc);
             auto Line = SM.getLineAndColumnInBuffer(CurSourceLoc).first;
             auto LineLength = SM.getLineLength(Buffer, Line);
+            printIndent();
             PrintState.OS << "  // "
                           << SM.extractText(
                                  {SM.getLocForLineCol(Buffer, Line, 0),
@@ -1127,8 +1133,6 @@ public:
                 PrintState.OS, "call-site", AI.getCalleeFunction()->getName(),
                 AI.getSpecializationInfo(), AI.getSubstitutionMap());
       }
-      if (isDebug)
-        *this << "  ";
       print(&I);
     }
   }
@@ -1332,6 +1336,14 @@ public:
     }
   }
 
+  /// Print the scopes referenced by \p I, including its debug variable's scope.
+  void printDebugScopes(const SILInstruction &I, const SourceManager &SM) {
+    printDebugScope(I.getDebugScope(), SM);
+    if (auto DVI = DebugVarCarryingInst(const_cast<SILInstruction *>(&I)))
+      if (auto Var = DVI.getVarInfo(/* complete = */ false))
+        printDebugScope(Var->Scope, SM);
+  }
+
   void printDebugScopeRef(const SILDebugScope *DS, const SourceManager &SM,
                           bool PrintComma = true) {
     if (DS) {
@@ -1413,6 +1425,9 @@ public:
   }
 
   void print(const SILInstruction *I) {
+    if (isa<FunctionRefInst>(I) || isa<DynamicFunctionRefInst>(I) ||
+        isa<PreviousDynamicFunctionRefInst>(I))
+      printIndent();
     if (auto *FRI = dyn_cast<FunctionRefInst>(I))
       *this << "  // function_ref "
             << demangleSymbol(FRI->getReferencedFunction()->getName())
@@ -1426,6 +1441,7 @@ public:
             << demangleSymbol(FRI->getInitiallyReferencedFunction()->getName())
             << "\n";
 
+    printIndent();
     *this << "  ";
 
     // Print results.
@@ -2257,15 +2273,21 @@ public:
       // SILValue numbering.
       // The print context has its own buffering output stream that can
       // conflict with the parent one, so print it to a string first.
+      // The block nests one level (2 spaces) inside the instruction's own
+      // 2-space indentation.
+      unsigned BlockIndent = BaseIndent + 4;
       std::string blockStr;
       {
         llvm::raw_string_ostream blockOS(blockStr);
         SILPrintContext DebugCtx(blockOS, Ctx.printVerbose(), Ctx.sortSIL(),
                                  Ctx.printDebugInfo(), Ctx.printFullConvention());
         SILPrinter DebugPrinter(DebugCtx);
+        DebugPrinter.BaseIndent = BlockIndent;
         DebugPrinter.print(DebugBB);
       }
-      *this << ", transform {\n" << blockStr << "  }";
+      *this << ", transform {\n" << blockStr;
+      PrintState.OS.indent(BlockIndent);
+      *this << "}";
     }
   }
 
@@ -2595,6 +2617,10 @@ public:
   void visitUncheckedOwnershipInst(UncheckedOwnershipInst *I) {
     *this << getIDAndType(I->getOperand());
     printForwardingOwnershipKind(I);
+  }
+
+  void visitValueToAddressInst(ValueToAddressInst *I) {
+    *this << getIDAndType(I->getOperand());
   }
 
   void visitUnownedCopyValueInst(UnownedCopyValueInst *I) {
@@ -3720,7 +3746,7 @@ void SILBasicBlock::print(SILPrintContext &Ctx) const {
   auto &SM = this->getParent()->getModule().getASTContext().SourceMgr;
   for (auto &I : *this) {
     SILPrinter P(Ctx);
-    P.printDebugScope(I.getDebugScope(), SM);
+    P.printDebugScopes(I, SM);
   }
 
   SILPrinter(Ctx).print(this);
@@ -3833,7 +3859,7 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
     for (auto &BB : *this)
       for (auto &I : BB) {
         SILPrinter P(PrintCtx);
-        P.printDebugScope(I.getDebugScope(), SM);
+        P.printDebugScopes(I, SM);
       }
     OS << "\n";
   }
@@ -3881,6 +3907,8 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   case IsDistributedThunk: OS << "[distributed_thunk] "; break;
   case IsDistributedProxyAdapterThunk: OS << "[distributed_proxy_adapter_thunk] "; break;
   }
+  if (isClosure())
+    OS << "[closure] ";
   if (isDynamicallyReplaceable()) {
     OS << "[dynamically_replacable] ";
   }

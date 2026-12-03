@@ -1,4 +1,5 @@
-// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify -solver-disable-enumerate-supertypes
+// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify -solver-disable-enumerate-supertypes -language-mode 4 -verify-additional-prefix swift4-
+// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify -solver-disable-enumerate-supertypes -verify-additional-prefix swift%language_mode-
 // REQUIRES: swift_feature_KeyPathWithMethodMembers
 
 struct Sub: Hashable {
@@ -77,7 +78,7 @@ extension Array where Element == A {
 protocol P { var member: String { get } }
 extension B : P { var member : String { return "Member Value" } }
 
-struct Exactly<T> {}
+struct Exactly<T> {} // expected-swift5-note 2 {{arguments to generic parameter 'T' ('WritableKeyPath<VisibilityTesting, Int>' and 'KeyPath<VisibilityTesting, Int>') are expected to be equal}}
 
 func expect<T>(_ x: inout T, toHaveType _: Exactly<T>.Type) {}
 
@@ -127,7 +128,7 @@ func testKeyPath(sub: Sub, optSub: OptSub,
   // expected-error@+1{{generic parameter 'T' could not be inferred}}
   _ = \C.value
 
-  // expected-error@+1{{}}
+  // expected-error@+1{{value of type '() -> ()' has no member 'noMember'}}
   _ = \(() -> ()).noMember
 
   let _: (A) -> Prop = \.property
@@ -302,7 +303,7 @@ func tupleGeneric<T, U>(_ v: (T, U)) {
   _ = v[keyPath: tuple_el_1()]
 
   _ = ("tuple", "too", "big")[keyPath: tuple_el_1()]
-  // expected-note@-12 {{}}
+  // expected-note@-12 {{in call to function 'tuple_el_1()'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}
   // expected-error@-4 {{key path with root type '(T, U)' cannot be applied to a base of type '(String, String, String)'}}
@@ -691,7 +692,7 @@ struct VisibilityTesting {
       toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
     // Allow WritableKeyPath for Swift 3/4 only.
     expect(&zRef,
-      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
+      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self) // expected-swift5-error {{cannot convert value of type 'Exactly<WritableKeyPath<VisibilityTesting, Int>>.Type' to expected argument type 'Exactly<KeyPath<VisibilityTesting, Int>>.Type'}}
   }
 
   func inPrivateContext() {
@@ -714,7 +715,7 @@ struct VisibilityTesting2 {
     var zRef = \VisibilityTesting.z
     // Allow WritableKeyPath for Swift 3/4 only.
     expect(&xRef,
-      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
+      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self) // expected-swift5-error {{cannot convert value of type 'Exactly<WritableKeyPath<VisibilityTesting, Int>>.Type' to expected argument type 'Exactly<KeyPath<VisibilityTesting, Int>>.Type'}}
     expect(&yRef,
       toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
     expect(&zRef,
@@ -1091,12 +1092,14 @@ func testMemberAccessOnOptionalKeyPathComponent() {
   _ = \S1a.b_opt.c.d
   // expected-error@-1 {{value of optional type 'S1b?' must be unwrapped to refer to member 'c' of wrapped base type 'S1b'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'c' only for non-'nil' base values}} {{17-17=?}}
+  // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{17-17=!}}
   let _: KeyPath<S1a, Int> = \S1a.b_opt.c.d
   // expected-error@-1 {{value of optional type 'S1b?' must be unwrapped to refer to member 'c' of wrapped base type 'S1b'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'c' only for non-'nil' base values}} {{40-40=?}}
-  // expected-error@-3 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
-  // expected-note@-4 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{42-42=?}}
-  // expected-note@-5 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{42-42=!}}
+  // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{40-40=!}}
+  // expected-error@-4 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
+  // expected-note@-5 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{42-42=?}}
+  // expected-note@-6 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{42-42=!}}
   _ = \S1a.b_opt?.c.d
   // expected-error@-1 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{20-20=?}}

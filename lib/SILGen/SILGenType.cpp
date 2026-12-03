@@ -26,7 +26,6 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/RequirementEnvironment.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/TypeMemberVisitor.h"
@@ -451,10 +450,12 @@ public:
         // It will be imported as the following type:
         //   () -> NSString
         // But the first is correct, so make sure we don't mark this witness
-        // as foreign.
+        // as foreign. Static C++ methods have no self parameter, so they go
+        // through the native thunk.
         const auto *clangDecl = witness.getDecl()->getClangDecl();
+        auto *cxxMethod = dyn_cast_or_null<clang::CXXMethodDecl>(clangDecl);
         if (clangDecl &&
-            (dyn_cast<clang::CXXMethodDecl>(clangDecl) ||
+            ((cxxMethod && !cxxMethod->isStatic()) ||
              (isa<clang::FunctionDecl>(clangDecl) &&
               cast<clang::FunctionDecl>(clangDecl)->isOverloadedOperator())))
           newDecl = newDecl.asForeign();
@@ -625,42 +626,7 @@ public:
   }
 
   Witness getWitness(ValueDecl *decl) {
-    auto witness = Conformance->getWitness(decl);
-    // A conformance from another module that we're emitting here, such as
-    // the conformance of a back-deployed type, has deserialized witnesses,
-    // which lack the witness thunk signature. Recompute it.
-    if (witness && !witness.getWitnessThunkSignature() &&
-        witness.getDecl() != decl &&
-        Conformance->getDeclContext()->getParentModule() !=
-            SGM.M.getSwiftModule())
-      return completeDeserializedWitness(decl, witness);
-    return witness;
-  }
-
-  Witness completeDeserializedWitness(ValueDecl *req, Witness witness) {
-    auto *proto = Conformance->getProtocol();
-    GenericSignature reqSig = proto->getGenericSignature();
-    if (auto *func = dyn_cast<AbstractFunctionDecl>(req)) {
-      if (func->hasGenericParamList())
-        reqSig = func->getGenericSignature();
-    } else if (auto *subscript = dyn_cast<SubscriptDecl>(req)) {
-      if (subscript->hasGenericParamList())
-        reqSig = subscript->getGenericSignature();
-    }
-
-    RequirementEnvironment reqEnv(Conformance->getDeclContext(), reqSig, proto,
-                                  /*covariantSelf*/ nullptr, Conformance);
-    // Deserialized substitutions are expressed in terms of the interface
-    // types of the witness thunk signature, rather than its archetypes.
-    auto subs = witness.getSubstitutions();
-    if (auto thunkSig = reqEnv.getWitnessThunkSignature())
-      subs = subs.subst(
-          thunkSig.getGenericEnvironment()->getForwardingSubstitutionMap());
-    return Witness(witness.getDecl(), subs,
-                   reqEnv.getWitnessThunkSignature(),
-                   reqEnv.getRequirementToWitnessThunkSubs(),
-                   witness.getDerivativeGenericSignature(),
-                   witness.getEnterIsolation());
+    return Conformance->getWitness(decl);
   }
 
   // Treat placeholders and missing methods as no-ops. These may be encountered

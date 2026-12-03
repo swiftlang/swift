@@ -176,6 +176,7 @@ function(get_test_dependencies SDK result_var_name)
      ("${SDK}" STREQUAL "WINDOWS") OR
      ("${SDK}" STREQUAL "HAIKU") OR
      ("${SDK}" STREQUAL "WASI") OR
+     ("${SDK}" STREQUAL "WASIP3") OR
      ("${SDK}" STREQUAL "EMSCRIPTEN"))
     # No extra dependencies.
   else()
@@ -353,6 +354,7 @@ normalize_boolean_spelling(SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
 normalize_boolean_spelling(SWIFT_ENABLE_BACKTRACING)
 normalize_boolean_spelling(SWIFT_ENABLE_RUNTIME_MODULE)
 normalize_boolean_spelling(SWIFT_BUILD_SWIFT_SYNTAX)
+normalize_boolean_spelling(SWIFT_ENABLE_WASM_PLUGINS)
 normalize_boolean_spelling(SWIFT_ENABLE_SYNCHRONIZATION)
 normalize_boolean_spelling(SWIFT_ENABLE_VOLATILE)
 normalize_boolean_spelling(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)

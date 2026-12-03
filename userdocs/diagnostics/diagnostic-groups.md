@@ -53,6 +53,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:oslog>
 - <doc:option-obsoleted-by-module-selectors>
 - <doc:unstable-global-actor-shared>
+- <doc:prefix-mapped-file-path>
 - <doc:public-import-of-project-internal-module>
 - <doc:result-builder-methods>
 - <doc:spi-import-ignored>
@@ -111,6 +112,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:module-not-testable>
 - <doc:module-self-import>
 - <doc:multiple-inheritance>
+- <doc:mutable-nonescaping-function>
 - <doc:nominal-types>
 - <doc:non-sendable-types-and-objective-c-interoperability>
 - <doc:non-sendable-values-in-async-conformances-and-overrides>
@@ -119,6 +121,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:exclusivity-violation>
 - <doc:performance-hints>
 - <doc:unstable-global-actor-shared>
+- <doc:prefix-mapped-file-path>
 - <doc:property-wrapper-requirements>
 - <doc:conformance-isolation>
 - <doc:protocol-type-non-conformance>

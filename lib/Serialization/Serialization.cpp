@@ -609,6 +609,8 @@ Serializer::addGenericEnvironmentRef(GenericEnvironment *env) {
 
 SubstitutionMapID
 Serializer::addSubstitutionMapRef(SubstitutionMap substitutions) {
+  if (!substitutions)
+    return 0;
   return SubstitutionMapsToSerialize.addRef(substitutions);
 }
 
@@ -953,6 +955,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_ONE_OPERAND);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_VALUES);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_OWNERSHIP_VALUES);
+  BLOCK_RECORD(sil_block, SIL_ONE_TYPE_VALUES_CATEGORIES);
   BLOCK_RECORD(sil_block, SIL_TWO_OPERANDS);
   BLOCK_RECORD(sil_block, SIL_TAIL_ADDR);
   BLOCK_RECORD(sil_block, SIL_INST_APPLY);
@@ -972,9 +975,12 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_DEFAULT_WITNESS_TABLE);
   BLOCK_RECORD(sil_block, SIL_DEFAULT_WITNESS_TABLE_NO_ENTRY);
   BLOCK_RECORD(sil_block, SIL_DEFAULT_OVERRIDE_TABLE);
+  BLOCK_RECORD(sil_block, SIL_DEFAULT_OVERRIDE_TABLE_ENTRY);
+  BLOCK_RECORD(sil_block, SIL_DIFFERENTIABILITY_WITNESS);
   BLOCK_RECORD(sil_block, SIL_INST_WITNESS_METHOD);
   BLOCK_RECORD(sil_block, SIL_SPECIALIZE_ATTR);
   BLOCK_RECORD(sil_block, SIL_ARG_EFFECTS_ATTR);
+  BLOCK_RECORD(sil_block, SIL_PROPERTY);
   BLOCK_RECORD(sil_block, SIL_ONE_OPERAND_EXTRA_ATTR);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_ONE_OPERAND_EXTRA_ATTR);
   BLOCK_RECORD(sil_block, SIL_TWO_OPERANDS_EXTRA_ATTR);
@@ -989,6 +995,8 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_PACK_ELEMENT_GET);
   BLOCK_RECORD(sil_block, SIL_PACK_ELEMENT_SET);
   BLOCK_RECORD(sil_block, SIL_TYPE_VALUE);
+  BLOCK_RECORD(sil_block, SIL_THUNK);
+  BLOCK_RECORD(sil_block, SIL_VALUES);
   BLOCK_RECORD(sil_block, SIL_DEBUG_SCOPE);
   BLOCK_RECORD(sil_block, SIL_DEBUG_SCOPE_REF);
   BLOCK_RECORD(sil_block, SIL_SOURCE_LOC);
@@ -996,6 +1004,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_DEBUG_VALUE);
   BLOCK_RECORD(sil_block, SIL_DEBUG_VALUE_DELIMITER);
   BLOCK_RECORD(sil_block, SIL_EXTRA_STRING);
+  BLOCK_RECORD(sil_block, SIL_DEBUG_RECONSTRUCTION_BLOCK);
   BLOCK_RECORD(sil_block, SIL_STAGE);
 
   BLOCK(SIL_INDEX_BLOCK);
@@ -2049,15 +2058,11 @@ void Serializer::writeLocalNormalProtocolConformance(
       // for diagnostics and we reference fewer declarations that way.
       subs = subs.getCanonical();
 
-      // Map archetypes to type parameters, since we always substitute them
-      // away. Note that in a merge-modules pass, we're serializing conformances
-      // that we deserialized, so they will already have their replacement types
-      // in terms of interface types; hence the hasPrimaryArchetype() check is
-      // necessary for correctness, not just as a fast path.
-      if (subs.getRecursiveProperties().hasPrimaryArchetype())
-        subs = subs.mapReplacementTypesOutOfEnvironment();
-
       data.push_back(addSubstitutionMapRef(subs));
+      data.push_back(addGenericSignatureRef(witness.getWitnessThunkSignature()));
+      data.push_back(addSubstitutionMapRef(witness.getRequirementToWitnessThunkSubs()));
+      data.push_back(addGenericSignatureRef(witness.getDerivativeGenericSignature()));
+
       data.push_back(witness.getEnterIsolation().has_value() ? 1 : 0);
   }, /*useResolver=*/true);
 
@@ -2436,7 +2441,10 @@ void Serializer::writeCrossReference(const DeclContext *DC, uint32_t pathLen) {
     Identifier discriminator;
     if (generic->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile = cast<FileUnit>(generic->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
+      // Clang modules do not provide a namespace, so no discriminator is
+      // needed, even for non-public C++ members.
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
     }
 
     bool isProtocolExt = DC->getParent()->getExtendedProtocolDecl();
@@ -2622,7 +2630,8 @@ void Serializer::writeCrossReference(const Decl *D) {
     if (type->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile =
          cast<FileUnit>(type->getDeclContext()->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
     }
 
     Identifier name = type->getName();
@@ -2745,6 +2754,21 @@ getStableSelfAccessKind(swift::SelfAccessKind MM) {
   }
 
   llvm_unreachable("Unhandled StaticSpellingKind in switch.");
+}
+
+static serialization::YieldListKind getYieldListKind(const YieldList *yields) {
+  if (!yields) {
+    return serialization::YieldListKind::None;
+  }
+
+  switch (yields->getKind()) {
+  case swift::YieldListKind::YieldsClause:
+    return serialization::YieldListKind::YieldsClause;
+  case swift::YieldListKind::YieldResult:
+    return serialization::YieldListKind::YieldResult;
+  }
+
+  llvm_unreachable("Unhandled YieldListKind in switch.");
 }
 
 static uint8_t getRawStableMacroRole(swift::MacroRole context) {
@@ -5169,6 +5193,7 @@ public:
                            fn->isUserAccessible(),
                            fn->isDistributedThunk(),
                            fn->hasSendingResult(),
+                           uint8_t(getYieldListKind(fn->getYields())),
                            nameComponentsAndDependencies);
 
     writeGenericParams(fn->getGenericParams());

@@ -172,3 +172,72 @@ bb0(%0 : $*AONE):
   %9 = tuple ()
   return %9
 }
+
+class C {}
+
+struct NEC : ~Escapable {
+  var c: C
+
+  @_lifetime(immortal)
+  init()
+}
+
+sil @borrowNECField : $@convention(method) (@in_guaranteed NEC) -> @guaranteed C
+sil @useC : $@convention(thin) (@guaranteed C) -> ()
+
+// A borrow accessor with a @guaranteed result accesses the local variable like a call.
+// CHECK-LABEL: testBorrowAccessorGuaranteedResult: local_variable_reachable_uses with: %1, @instruction
+// CHECK: ### Access map:
+// CHECK-NEXT: Access map for:   %{{.*}} = alloc_stack $NEC
+// CHECK-NEXT: assign: value, hasEscaped: false, store,   destroy_addr %{{.*}} : $*NEC
+// CHECK-NEXT: assign: no, hasEscaped: false, apply,   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed C
+// CHECK-NEXT: assign: value, hasEscaped: false, store,   copy_addr %0 to [init] %{{.*}} : $*NEC
+// CHECK-NEXT: ### Modify:   copy_addr %0 to [init] %{{.*}} : $*NEC
+// CHECK-NEXT: ### Reachable access:
+// CHECK-NEXT: apply,   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed C
+// CHECK-NEXT: testBorrowAccessorGuaranteedResult: local_variable_reachable_uses with: %1, @instruction
+sil [ossa] @testBorrowAccessorGuaranteedResult : $@convention(thin) (@in_guaranteed NEC) -> () {
+bb0(%0 : $*NEC):
+  %1 = alloc_stack $NEC
+  specify_test "local_variable_reachable_uses %1 @instruction"
+  copy_addr %0 to [init] %1
+  %3 = function_ref @borrowNECField : $@convention(method) (@in_guaranteed NEC) -> @guaranteed C
+  %4 = apply %3(%1) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed C
+  %5 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %4
+  destroy_addr %1
+  dealloc_stack %1
+  %10 = tuple ()
+  return %10
+}
+
+sil @borrowNECFieldAddress : $@convention(method) (@in_guaranteed NEC) -> @guaranteed_address C
+
+// A borrow accessor with an address result accesses the local variable like a call.
+// CHECK-LABEL: testBorrowAccessorAddressResult: local_variable_reachable_uses with: %1, @instruction
+// CHECK: ### Access map:
+// CHECK-NEXT: Access map for:   %{{.*}} = alloc_stack $NEC
+// CHECK-NEXT: assign: value, hasEscaped: false, store,   destroy_addr %{{.*}} : $*NEC
+// CHECK-NEXT: assign: no, hasEscaped: false, apply,   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed_address C
+// CHECK-NEXT: assign: value, hasEscaped: false, store,   copy_addr %0 to [init] %{{.*}} : $*NEC
+// CHECK-NEXT: ### Modify:   copy_addr %0 to [init] %{{.*}} : $*NEC
+// CHECK-NEXT: ### Reachable access:
+// CHECK-NEXT: apply,   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed_address C
+// CHECK-NEXT: testBorrowAccessorAddressResult: local_variable_reachable_uses with: %1, @instruction
+sil [ossa] @testBorrowAccessorAddressResult : $@convention(thin) (@in_guaranteed NEC) -> () {
+bb0(%0 : $*NEC):
+  %1 = alloc_stack $NEC
+  specify_test "local_variable_reachable_uses %1 @instruction"
+  copy_addr %0 to [init] %1
+  %3 = function_ref @borrowNECFieldAddress : $@convention(method) (@in_guaranteed NEC) -> @guaranteed_address C
+  %4 = apply %3(%1) : $@convention(method) (@in_guaranteed NEC) -> @guaranteed_address C
+  %5 = load_borrow %4
+  %6 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %7 = apply %6(%5) : $@convention(thin) (@guaranteed C) -> ()
+  end_borrow %5
+  destroy_addr %1
+  dealloc_stack %1
+  %11 = tuple ()
+  return %11
+}

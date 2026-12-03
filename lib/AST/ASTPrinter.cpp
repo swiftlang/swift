@@ -1646,6 +1646,22 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
+  // A compiler without CoroutineAccessors can't spell a protocol requirement
+  // declared with `yielding borrow` instead of `get`.  The binary module's
+  // requirement has an old-ABI `read` accessor, so print `@_borrowed`, which
+  // makes such a compiler compute the same `read` requirement.
+  if (Options.SuppressCoroutineAccessors) {
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D)) {
+      if (isa<ProtocolDecl>(ASD->getDeclContext()) &&
+          ASD->getParsedAccessor(AccessorKind::YieldingBorrow) &&
+          !ASD->getParsedAccessor(AccessorKind::Get) &&
+          !attrs.hasAttribute<BorrowedAttr>()) {
+        Printer.printAttrName("@_borrowed");
+        Printer << " ";
+      }
+    }
+  }
+
   // If we are suppressing @implementation, also suppress @objc on extensions.
   if (auto ED = dyn_cast<ExtensionDecl>(D)) {
     if (ED->isObjCImplementation() &&
@@ -2652,13 +2668,9 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
   }
 
   if (Options.SkipHiddenCArrayProjections) {
-    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-      auto clangLoader = D->getASTContext().getClangModuleLoader();
-      auto visibleProjection = clangLoader->getVisibleCArrayProjection();
-      
-      if (visibleProjection != cArrayAttr->getProjection())
+    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>())
+      if (!cArrayAttr->isVisible(D->getASTContext()))
         return false;
-    }
   }
 
   if (Options.SkipPrivateSystemDecls &&
@@ -2811,6 +2823,27 @@ void PrintAST::printSelfAccessKindModifiersIfNeeded(const FuncDecl *FD) {
   }
 }
 
+/// When printing an inlineable `yielding borrow`/`yielding mutate` accessor,
+/// we emit two blocks depending on whether CoroutineAccessors is enabled.
+/// For older compilers, we emit the feature-disabled block using the
+/// legacy `_read`/`_modify` keyword so it can be correctly inlined.
+static bool printsWithLegacyCoroutineKeyword(const AccessorDecl *accessor,
+                                             const PrintOptions &options) {
+  return requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
+         options.SuppressCoroutineAccessors;
+}
+
+static AccessorKind getLegacyCoroutineAccessorKind(AccessorKind kind) {
+  switch (kind) {
+  case AccessorKind::YieldingBorrow:
+    return AccessorKind::Read;
+  case AccessorKind::YieldingMutate:
+    return AccessorKind::Modify;
+  default:
+    return kind;
+  }
+}
+
 void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
                               bool printedInitializer) {
   if (isa<VarDecl>(ASD) && !Options.PrintPropertyAccessors)
@@ -2924,8 +2957,26 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
       }
     }
 
+    // A requirement declared with `yielding borrow` instead of `get` (or
+    // `yielding mutate` instead of `set`) has a different witness table
+    // layout, so it must be printed as declared.  Older compilers get
+    // `get`/`set`; printAttributes() adds `@_borrowed` for a requirement
+    // declared with `yielding borrow`.  (Requirements can't
+    // use the legacy `_read`/`_modify` spelling, but abstractly printed
+    // concrete storage can.)
+    auto *yieldingBorrow = ASD->getParsedAccessor(AccessorKind::YieldingBorrow);
+    auto *yieldingMutate = ASD->getParsedAccessor(AccessorKind::YieldingMutate);
+    if (Options.SuppressCoroutineAccessors) {
+      yieldingBorrow = nullptr;
+      yieldingMutate = nullptr;
+    }
+
     if (ASD->getParsedAccessor(AccessorKind::Borrow)) {
       printWithSpace("borrow");
+    } else if (yieldingBorrow && !ASD->getParsedAccessor(AccessorKind::Get)) {
+      printWithSpace(yieldingBorrow->isSpelledWithLegacyCoroutineSyntax()
+                         ? getAccessorLabel(AccessorKind::Read)
+                         : StringRef("yielding borrow"));
     } else {
       printWithSpace("get");
     }
@@ -2943,6 +2994,10 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
 
       if (ASD->getParsedAccessor(AccessorKind::Mutate)) {
         printWithSpace("mutate");
+      } else if (yieldingMutate && !ASD->getParsedAccessor(AccessorKind::Set)) {
+        printWithSpace(yieldingMutate->isSpelledWithLegacyCoroutineSyntax()
+                           ? getAccessorLabel(AccessorKind::Modify)
+                           : StringRef("yielding mutate"));
       } else {
         printWithSpace("set");
       }
@@ -3004,12 +3059,19 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
   // Collect the accessor declarations that we should print.
   SmallVector<AccessorDecl *, 4> accessorsToPrint;
   auto AddAccessorToPrint = [&](AccessorKind kind) {
-    if (Options.SuppressCoroutineAccessors &&
-        requiresFeatureCoroutineAccessors(kind))
-      return;
     auto *Accessor = ASD->getAccessor(kind);
     if (!Accessor)
       return;
+    // A `yielding` accessor printed with the legacy keyword stands in for the
+    // legacy accessor; don't print both.
+    if (kind == AccessorKind::Read || kind == AccessorKind::Modify) {
+      auto yieldingKind = kind == AccessorKind::Read
+                              ? AccessorKind::YieldingBorrow
+                              : AccessorKind::YieldingMutate;
+      if (auto *yielding = ASD->getAccessor(yieldingKind))
+        if (printsWithLegacyCoroutineKeyword(yielding, Options))
+          return;
+    }
     if (shouldPrint(Accessor))
       accessorsToPrint.push_back(Accessor);
   };
@@ -3801,6 +3863,13 @@ suppressingFeatureAvailabilityOSVersionQueryKind(
   action();
 }
 
+static void
+suppressingFeatureCChar32IsUInt32(PrintOptions &options,
+                                  llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressCChar32IsUInt32, true);
+  action();
+}
+
 /// Suppress the printing of a particular feature.
 static void suppressingFeature(const PrintOptions &_options, Feature feature,
                                llvm::function_ref<void()> action) {
@@ -4189,7 +4258,14 @@ void PrintAST::visitTypeAliasDecl(TypeAliasDecl *decl) {
 
   if (ShouldPrint) {
     Printer << " = ";
-    printTypeLoc(TypeLoc(decl->getUnderlyingTypeRepr(), Ty));
+    if (Options.SuppressCChar32IsUInt32 && usesFeatureCChar32IsUInt32(decl)) {
+      // Compilers without $CChar32IsUInt32 expect the old definition.
+      // Unqualified lookup is fine: this is only printed in the stdlib's own
+      // interface, where 'Unicode' always refers to Swift.Unicode.
+      Printer << "Unicode.Scalar";
+    } else {
+      printTypeLoc(TypeLoc(decl->getUnderlyingTypeRepr(), Ty));
+    }
     printDeclGenericRequirements(decl);
   }
 }
@@ -4799,10 +4875,6 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
 }
 
 void PrintAST::visitAccessorDecl(AccessorDecl *decl) {
-  if (Options.SuppressCoroutineAccessors &&
-      requiresFeatureCoroutineAccessors(decl->getAccessorKind())) {
-    return;
-  }
   printDocumentationComment(decl);
   printAttributes(decl);
   // Explicitly print 'mutating' and 'nonmutating' if needed.
@@ -4821,7 +4893,10 @@ void PrintAST::visitAccessorDecl(AccessorDecl *decl) {
   case AccessorKind::Borrow:
     recordDeclLoc(decl,
       [&]{
-        Printer << getAccessorLabel(decl->getAccessorKind());
+        auto kind = decl->getAccessorKind();
+        if (printsWithLegacyCoroutineKeyword(decl, Options))
+          kind = getLegacyCoroutineAccessorKind(kind);
+        Printer << getAccessorLabel(kind);
       });
     break;
   case AccessorKind::Set:
@@ -4898,7 +4973,34 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
         printFunctionParameters(decl);
       });
 
-    if (decl->isCoroutine()) {
+    if (decl->isSingleYieldFunction()) {
+      auto yield = decl->getSingleYieldType();
+      Printer.printStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+      SWIFT_DEFER {
+        Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+      };
+      Printer << " -> ";
+      Printer.printKeyword("yield", Options);
+      switch (yield.getFlags().getOwnershipSpecifier()) {
+      case ParamSpecifier::Borrowing:
+        Printer << " ";
+        Printer.printKeyword("borrow", Options);
+        break;
+      case ParamSpecifier::InOut:
+        Printer << " ";
+        Printer.printKeyword("inout", Options);
+        break;
+      default:
+        break;
+      }
+      Printer << " ";
+      TypeRepr *yieldRepr = decl->getYields()->get(0).getTypeRepr();
+      if (auto *repr = dyn_cast_or_null<YieldTypeRepr>(yieldRepr)) {
+        yieldRepr = repr->getBase();
+      }
+      TypeLoc TheTypeLoc(yieldRepr, yield.getType());
+      printTypeLoc(TheTypeLoc, getNonRecursiveOptions(decl));
+    } else if (decl->isCoroutine()) {
       SmallVector<AnyFunctionType::Yield, 1> yields;
       decl->getYieldInterfaceTypes(yields);
       auto *bodyYields = decl->getYields();
@@ -4907,7 +5009,9 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
       SWIFT_DEFER {
         Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
       };
-      Printer << " yields (";
+      Printer << " ";
+      Printer.printKeyword("yields", Options);
+      Printer << " (";
 
       for (auto [idx, yield] : llvm::enumerate(yields)) {
         if (idx > 0)
@@ -7445,7 +7549,6 @@ public:
       Printer.printSimpleAttr("@yield_once") << " ";
     }
 
-    SmallString<64> buf;
     switch (Options.PrintFunctionRepresentationAttrs) {
     case PrintOptions::FunctionRepresentationMode::None:
       return;
@@ -7542,7 +7645,6 @@ public:
       }
     }
 
-    SmallString<64> buf;
     switch (Options.PrintFunctionRepresentationAttrs) {
     case PrintOptions::FunctionRepresentationMode::None:
       break;

@@ -32,8 +32,8 @@ func test(nc1: borrowing NC) throws {
 
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion17testLocalVariableyyF : $@convention(thin) () -> () {
 // CHECK: [[NC_STACK:%.*]] = alloc_stack [lexical] [var_decl] $NC, let, name "nc1"
+// CHECK: [[NC:%.*]] = apply
 // CHECK: [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17testLocalVariableyyFyyXEfU_
-// CHECK: [[NC:%.*]] = load [[NC_STACK]]
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@guaranteed NC) -> ()
 // CHECK: [[DEP:%.*]] = mark_dependence [[PA]] on [[NC]]
 // CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEnF
@@ -136,15 +136,13 @@ func testFunctionValueThroughThunk() -> Int {
 @_transparent
 func transparentCalledExactlyOnce<R>(_ fn: @once () -> R) -> R { fn() }
 
-// Once inlined, the closure is stored into the stack slot of the consuming
-// parameter.
+// The parameter is immutable, so once inlined, the closure is never stored to
+// memory and its call is inlined too.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   [[SLOT:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @once @callee_owned
-// CHECK:   store [[PA]] to [[SLOT]]
-// CHECK:   apply
-// CHECK:   dealloc_stack [[SLOT]]
-// CHECK:   dealloc_stack [[PA]]
+// CHECK-NOT: partial_apply
+// CHECK-NOT: alloc_stack [lexical]
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iFSiyXEfU_
+// CHECK:   apply [[CLOSURE]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iF'
 func testInlinedConsumingParameter(_ x: Int) -> Int {
   transparentCalledExactlyOnce { x + 1 }
@@ -156,17 +154,14 @@ func transparentRebound(_ fn: @once () -> Int) -> Int {
   return g()
 }
 
-// Once inlined, the closure is moved from the stack slot of the parameter into
-// the stack slot of `g`.
+// Once inlined, the closure is stored into the stack slot of `g`.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF : $@convention(thin) (Int) -> Int {
 // CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   [[SLOT:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @once @callee_owned
-// CHECK:   store [[PA]] to [[SLOT]]
 // CHECK:   [[G:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @once @callee_owned
-// CHECK:   copy_addr [take] {{%.*}} to [init] [[G]]
+// CHECK:   store [[PA]] to [[G]]
+// CHECK-NOT: alloc_stack
 // CHECK:   apply
 // CHECK:   dealloc_stack [[G]]
-// CHECK:   dealloc_stack [[SLOT]]
 // CHECK:   dealloc_stack [[PA]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF'
 func testInlinedRebinding(_ x: Int) -> Int {
@@ -241,7 +236,7 @@ func sink(_ k: consuming Klass) {}
 // CHECK:   strong_release [[K]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyF'
 
-// CHECK-LABEL: sil private @$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
+// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
 // CHECK: bb0([[CAPTURE:%.*]] : @closureCapture $Klass):
 // CHECK:   strong_retain [[CAPTURE]]
 // CHECK:   [[SINK:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4sinkyyAA5KlassCnF
@@ -263,7 +258,7 @@ func testConsumedCopyableCapture() {
 // CHECK:   strong_release [[K]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyF'
 
-// CHECK-LABEL: sil private @$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
+// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
 // CHECK: bb0([[CAPTURE:%.*]] : @closureCapture $Klass):
 // CHECK:   strong_retain [[CAPTURE]]
 // CHECK:   [[SINK:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4sinkyyAA5KlassCnF

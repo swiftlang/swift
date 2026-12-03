@@ -172,11 +172,13 @@ private:
   /// Maps functions to the information the analysis keeps for each function.
   llvm::DenseMap<SILFunction *, FunctionInfo *> FunctionInfos;
 
+  /// Used to check closure group membership in getFunctionInfo.
+  SILPassManager *PM = nullptr;
+
   llvm::SpecificBumpPtrAllocator<FunctionInfo> Allocator;
 
 public:
-  AccessSummaryAnalysis()
-      : BottomUpIPAnalysis(SILAnalysisKind::AccessSummary) {}
+  AccessSummaryAnalysis() {}
 
   /// Returns a summary of the accesses performed by the given function.
   const FunctionSummary &getOrCreateSummary(SILFunction *Fn);
@@ -185,7 +187,7 @@ public:
   /// BAI or the root if no such node exists.
   const IndexTrieNode *findSubPathAccessed(BeginAccessInst *BAI);
 
-  virtual void initialize(SILPassManager *PM) override {}
+  virtual void initialize(SILPassManager *PM) override { this->PM = PM; }
   virtual void invalidate() override;
   virtual void invalidate(SILFunction *F, InvalidationKind K) override;
   virtual void notifyAddedOrModifiedFunction(SILFunction *F) override {}
@@ -193,10 +195,6 @@ public:
     invalidate(F, InvalidationKind::Nothing);
   }
   virtual void invalidateFunctionTables() override {}
-
-  static bool classof(const SILAnalysis *S) {
-    return S->getKind() == SILAnalysisKind::AccessSummary;
-  }
 
   /// Returns a description of the subpath suitable for use in diagnostics.
   /// The base type must be the type of the root of the path.

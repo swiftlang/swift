@@ -434,6 +434,18 @@ namespace {
       return Type();
     }
 
+#if LLVM_VERSION_MAJOR >= 24
+    ImportResult
+    VisitCooperativeMatrixType(const clang::CooperativeMatrixType *type) {
+      Impl.addImportDiagnostic(
+          type,
+          Diagnostic(diag::unsupported_builtin_type, type->getTypeClassName()),
+          clang::SourceLocation());
+      // OpenCL cooperative matrix types are not supported in Swift.
+      return Type();
+    }
+#endif
+
     ImportResult VisitComplexType(const clang::ComplexType *type) {
       Impl.addImportDiagnostic(type, Diagnostic(diag::unsupported_builtin_type,
                                                 type->getTypeClassName()),
@@ -1149,7 +1161,7 @@ namespace {
 
         // Import the underlying integer type.
         auto result = Visit(clangDecl->getIntegerType());
-        // Unicode.Scalar (from char32_t or wchar_t) doesn't conform to
+        // Unicode.Scalar (from wchar_t) doesn't conform to
         // _ExpressibleByBuiltinIntegerLiteral, which is required for enum
         // constant values. Use UInt32 instead.
         if (result.AbstractType && result.AbstractType->isUnicodeScalar())
@@ -1259,10 +1271,10 @@ namespace {
             auto *genericEnv = imported->getGenericEnvironment();
 
             for (auto typeParam : imported->getGenericParams()->getParams()) {
-              Type importedTypeArg = genericEnv->mapTypeIntoEnvironment(
-                  typeParam->getDeclaredInterfaceType())
-                  ->castTo<ArchetypeType>()
-                  ->getExistentialType();
+              Type importedTypeArg = importer::getExistentialBoundForParam(
+                  genericEnv, typeParam->getDeclaredInterfaceType());
+              assert(importedTypeArg &&
+                     "generic context must map its own parameters");
               importedTypeArgs.push_back(importedTypeArg);
             }
           }
@@ -1791,7 +1803,7 @@ static ImportedType adjustTypeForConcreteImport(
 
   assert(importedType);
 
-  // When Unicode.Scalar (from char32_t or wchar_t) is used as an enum's
+  // When Unicode.Scalar (from wchar_t) is used as an enum's
   // underlying type, import as UInt32 instead. Unicode.Scalar doesn't conform
   // to _ExpressibleByBuiltinIntegerLiteral, which is required for enum cases.
   if (importKind == ImportTypeKind::Enum && importedType->isUnicodeScalar())
@@ -3004,8 +3016,6 @@ static ParamDecl *getParameterInfo(ClangImporter::Implementation *impl,
   if (!param->getType().isNull() && param->getType()->isLValueReferenceType() &&
       classifyCxxReferenceParameter(param->getType()) &&
       !swiftParamTy->isForeignReferenceType() &&
-      !(isa<clang::FunctionDecl>(paramContext) &&
-        cast<clang::FunctionDecl>(paramContext)->isOverloadedOperator()) &&
       !isa<clang::ObjCMethodDecl, clang::ObjCContainerDecl>(paramContext)) {
     paramInfo->setAddressable();
   }
@@ -4095,6 +4105,9 @@ public:
 
   RECURSE(Vector, getElementType())
   RECURSE(Matrix, getElementType())
+#if LLVM_VERSION_MAJOR >= 24
+  RECURSE(CooperativeMatrix, getElementType())
+#endif
 
   CArrayProjection VisitFunctionType(const clang::FunctionType *funcType) {
     auto result = CArrayProjection::Modern;
@@ -4249,6 +4262,13 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
 
     return tupleType;
   });
+}
+
+Type importer::getExistentialBoundForParam(GenericEnvironment *env,
+                                              Type param) {
+  auto *archetype =
+      env->mapTypeIntoEnvironment(param)->getAs<ArchetypeType>();
+  return archetype ? archetype->getExistentialType() : Type();
 }
 
 ImportedType importer::computeLegacyCArrayType(ImportedType modernType,

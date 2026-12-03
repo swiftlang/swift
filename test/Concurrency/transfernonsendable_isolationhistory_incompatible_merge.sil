@@ -79,7 +79,7 @@ bb0(%self : @guaranteed $NonisolatedClassWithMixedFields):
   %f = function_ref @mergeTwo : $@convention(thin) (@guaranteed NonSendableKlass, @guaranteed NonSendableKlass) -> ()
   %ab = begin_borrow %a : $NonSendableKlass
   %bb = begin_borrow %b : $NonSendableKlass
-  apply %f(%ab, %bb) : $@convention(thin) (@guaranteed NonSendableKlass, @guaranteed NonSendableKlass) -> () // expected-warning {{}}
+  apply %f(%ab, %bb) : $@convention(thin) (@guaranteed NonSendableKlass, @guaranteed NonSendableKlass) -> () // expected-warning {{executing operation could allow for references between values exposed to global actor 'CustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   end_borrow %bb : $NonSendableKlass
   end_borrow %ab : $NonSendableKlass
 
@@ -107,7 +107,7 @@ bb0(%self : @guaranteed $NonisolatedClassWithMixedFields):
   %customAddr = ref_element_addr %self : $NonisolatedClassWithMixedFields, #NonisolatedClassWithMixedFields.customField
   %acc = begin_access [modify] [unknown] %customAddr : $*NonSendableKlass
   %ac = copy_value %a : $NonSendableKlass
-  store %ac to [assign] %acc : $*NonSendableKlass // expected-warning {{}}
+  store %ac to [assign] %acc : $*NonSendableKlass // expected-warning {{assignment could allow for references between values exposed to main actor-isolated code and global actor 'CustomActor'-isolated code risking data races; this will be an error in a future Swift language mode}}
   end_access %acc : $*NonSendableKlass
 
   destroy_value %a : $NonSendableKlass
@@ -128,7 +128,7 @@ bb0(%self : @guaranteed $NonisolatedClassWithMixedFields):
   %mainVal = load [copy] %mainAddr : $*NonSendableKlass
   // expected-note@+1 {{'self.customField' is exposed to global actor 'CustomActor'-isolated code}}
   %customAddr = ref_element_addr %self : $NonisolatedClassWithMixedFields, #NonisolatedClassWithMixedFields.customField
-  store %mainVal to [assign] %customAddr : $*NonSendableKlass // expected-warning {{}}
+  store %mainVal to [assign] %customAddr : $*NonSendableKlass // expected-warning {{assignment could allow for references between values exposed to main actor-isolated code and global actor 'CustomActor'-isolated code risking data races; this will be an error in a future Swift language mode}}
   %r = tuple ()
   return %r : $()
 }
@@ -162,7 +162,7 @@ bb3:
   %customAddr = ref_element_addr %self : $NonisolatedClassWithMixedFields, #NonisolatedClassWithMixedFields.customField
   %av = load [copy] %box : $*NonSendableKlass
   %acc = begin_access [modify] [unknown] %customAddr : $*NonSendableKlass
-  store %av to [assign] %acc : $*NonSendableKlass // expected-warning {{}}
+  store %av to [assign] %acc : $*NonSendableKlass // expected-warning {{assignment could allow for references between values exposed to main actor-isolated code and global actor 'CustomActor'-isolated code risking data races; this will be an error in a future Swift language mode}}
   end_access %acc : $*NonSendableKlass
   destroy_addr %box : $*NonSendableKlass
   dealloc_stack %box : $*NonSendableKlass

@@ -17,8 +17,8 @@
 
 // Unannotated 'operator*' and 'operator[]' returning a reference to a
 // non-Escapable element are imported with addressors.
-// CHECK: @{{.*}}6HolderV7pointeeSo4ViewVvlu : $@convention(method) (@guaranteed Holder) -> UnsafePointer<View>
-// CHECK: @{{.*}}6HolderVySo4ViewVs5Int32Vcilu : $@convention(method) (Int32, @guaranteed Holder) -> UnsafePointer<View>
+// CHECK: @{{.*}}6HolderV7pointeeSo4ViewVvlu : $@convention(method) (@in_guaranteed Holder) -> UnsafePointer<View>
+// CHECK: @{{.*}}6HolderVySo4ViewVs5Int32Vcilu : $@convention(method) (Int32, @in_guaranteed Holder) -> UnsafePointer<View>
 
 // 'pointee' projects the wrapped value out of the optional.
 // CHECK: @{{.*}}optionalView{{.*}}7pointeeSo4ViewVvg : $@convention(method) (@in_guaranteed std{{.*}}optional<View>) -> @lifetime(borrow address_for_deps 0) @owned View

@@ -211,3 +211,19 @@ bb3:
   %9999 = tuple()
   return %9999 : $()
 }
+
+// A debug_value is allowed outside of the borrow scope, so it must not be
+// considered part of the load_borrow's liverange.
+
+sil [ossa] @test_debug_use_after_end_borrow : $@convention(thin) (@owned K) -> () {
+bb0(%0 : @owned $K):
+  %stk = alloc_stack $K
+  store %0 to [init] %stk : $*K
+  %ld = load_borrow %stk : $*K
+  end_borrow %ld : $K
+  destroy_addr %stk : $*K
+  debug_value %ld : $K, let, name "k"
+  dealloc_stack %stk : $*K
+  %r = tuple()
+  return %r : $()
+}

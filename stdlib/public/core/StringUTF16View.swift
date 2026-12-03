@@ -1163,6 +1163,8 @@ extension String.UTF16View {
     
     let isASCII = _guts.isASCII
     return _guts.withFastUTF8 { utf8 in
+      // `writeIdx` starts at 0 and only increases, so the checked stores below
+      // assume it is non-negative and keep only their upper-bound check.
       var writeIdx = 0
       let writeEnd = buffer.count
       var readIdx = range.lowerBound._encodedOffset
@@ -1208,13 +1210,13 @@ extension String.UTF16View {
         }
         #endif
         let (scalar, len) = unsafe _decodeScalar(utf8, startingAt: readIdx)
-        unsafe buffer[writeIdx] = scalar.utf16[0]
+        unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[0]
         readIdx &+= len
         writeIdx &+= 1
         if _slowPath(scalar.utf16.count == 2) {
           // Note: this is intentionally not using the _unchecked subscript.
           // (We rely on debug assertions to catch out of bounds access.)
-          unsafe buffer[writeIdx] = scalar.utf16[1]
+          unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[1]
           writeIdx &+= 1
         }
       }
@@ -1227,7 +1229,7 @@ extension String.UTF16View {
         
         // Note: this is intentionally not using the _unchecked subscript.
         // (We rely on debug assertions to catch out of bounds access.)
-        unsafe buffer[writeIdx] = scalar.utf16[0]
+        unsafe buffer[_assumeNonNegative(writeIdx)] = scalar.utf16[0]
         writeIdx &+= 1
       }
       _internalInvariant(writeIdx <= writeEnd)

@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/Test.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
@@ -82,6 +83,18 @@ void registerFunctionTestThunk(SwiftNativeFunctionTestThunk thunk) {
 
 void registerTestThunk(SwiftNativeFunctionTestThunk thunk) {
   Registry::get().registerTestThunk(thunk);
+}
+
+// Used by the mutation-tester utility (utils/swift-dev-utils).
+// The mutation tester instruments SwiftCompilerSources with conditional mutations,
+// each identified by a positive integer. This option selects the active mutation.
+// Zero (the default) means: no mutation is active.
+static llvm::cl::opt<int> MutationTest(
+    "mutation-test", llvm::cl::init(0),
+    llvm::cl::desc("Enable mutation <N> in a compiler built with mutated sources"));
+
+SwiftInt getMutationTestValue() {
+  return MutationTest;
 }
 
 FunctionTest::FunctionTest(StringRef name, Invocation invocation)

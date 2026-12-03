@@ -480,6 +480,27 @@ static void swift::enumerateUnsafeArgv(const F& body) {
 #include <wasi/api.h>
 #include <wasi/libc.h>
 
+#if defined(__wasip3__)
+#include <string.h>
+
+static char **swift::getUnsafeArgvArgc(int *outArgLen) {
+  wasip3_list_string_t args;
+  environment_get_arguments(&args);
+
+  size_t argc = args.len;
+  char **argv = static_cast<char **>(calloc(argc + 1, sizeof(char *)));
+  for (size_t i = 0; i < argc; ++i) {
+    size_t len = args.ptr[i].len;
+    argv[i] = static_cast<char *>(malloc(len + 1));
+    memcpy(argv[i], args.ptr[i].ptr, len);
+    argv[i][len] = '\0';
+  }
+  wasip3_list_string_free(&args);
+
+  *outArgLen = static_cast<int>(argc);
+  return argv;
+}
+#else
 static char **swift::getUnsafeArgvArgc(int *outArgLen) {
   __wasi_errno_t err;
 
@@ -508,6 +529,7 @@ static char **swift::getUnsafeArgvArgc(int *outArgLen) {
 
   return argv;
 }
+#endif
 
 template <typename F>
 static void swift::enumerateUnsafeArgv(const F& body) { }
@@ -685,6 +707,19 @@ static ExecutablePath getExecutablePath(void) {
   return "";
 }
 #elif defined(__OpenBSD__)
+#include <sys/param.h>
+
+#if OpenBSD >= 202610
+static ExecutablePath getExecutablePath(void) {
+  char buffer[PATH_MAX];
+  if (getexecpath(buffer, sizeof(buffer)) != 0) {
+    // Could not get the path to the current executable, e.g. the directory
+    // it was launched from is no longer reachable.
+    return "";
+  }
+  return buffer;
+}
+#else
 /// Storage for ``captureEarlyCWD()``.
 static std::atomic<const char *> earlyCWD { nullptr };
 
@@ -747,6 +782,7 @@ static ExecutablePath getExecutablePath(void) {
 
   return result;
 }
+#endif
 #else // Add your favorite OS's executable path getter here.
 static ExecutablePath getExecutablePath(void) {
   swift::fatalError(

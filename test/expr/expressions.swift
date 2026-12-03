@@ -27,7 +27,7 @@ _ = 4+7
 var bind_test1 : () -> () = func1
 var bind_test2 : Int = 4; func1 // expected-warning {{variable is unused}}
 
-(func1, func2) // expected-warning {{variable is unused}}
+(func1, func2) // expected-warning {{expression of type '(() -> (), (Int) -> Int)' is unused}}
 
 func basictest() {
 // expected-future-note@-1 3 {{add '@MainActor' to make global function 'basictest()' part of global actor 'MainActor'}}
@@ -108,9 +108,9 @@ do {
   __DSO_HANDLE__ // expected-error {{cannot find '__DSO_HANDLE__' in scope}}
 
   nil // expected-error {{'nil' requires a contextual type}}
-  #fileLiteral(resourceName: "what.txt") // expected-error {{could not infer type of file reference literal}} expected-note * {{}}
-  #imageLiteral(resourceName: "hello.png") // expected-error {{could not infer type of image literal}} expected-note * {{}}
-  #colorLiteral(red: 1, green: 0, blue: 0, alpha: 1) // expected-error {{could not infer type of color literal}} expected-note * {{}}
+  #fileLiteral(resourceName: "what.txt") // expected-error {{could not infer type of file reference literal}} expected-note * {{import Foundation to use 'URL' as the default file reference literal type}}
+  #imageLiteral(resourceName: "hello.png") // expected-error {{could not infer type of image literal}} expected-note * {{as the default image literal type}}
+  #colorLiteral(red: 1, green: 0, blue: 0, alpha: 1) // expected-error {{could not infer type of color literal}} expected-note * {{as the default color literal type}}
 }
 
 // Infix operators and attribute lists.

@@ -5,6 +5,6 @@
 // RUN: %check-in-clang-c %t/module-generated.h
 
 // CHECK: #include <stdarg.h>
-// CHECK: SWIFT_EXTERN void printem(va_list list) SWIFT_NOEXCEPT;
+// CHECK: SWIFT_EXTERN void printem(va_list list) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("valist", "c:@F@printem");
 @c
 public func printem(list: CVaListPointer) { }

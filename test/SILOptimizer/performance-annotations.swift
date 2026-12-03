@@ -635,9 +635,21 @@ func testAllocatingOnceClosure(_ x: Int) -> Int {
   }
 }
 
-// Calling the closure is fine, but dropping it releases its context.
+// The closure is never formed once `and` is inlined, so dropping it doesn't
+// release a context.
 @_noLocks
 func testDroppedAtMostOnceClosure(_ x: Int, _ y: Int) -> Bool {
-  and(x > 0, y > 0) // expected-once-error {{ending the lifetime of a value of type '@noescape @callable(once) @callee_owned () -> Bool' can cause a deallocation}}
+  and(x > 0, y > 0)
+}
+
+@inline(never)
+func dropAtMostOnce(_ body: @callable(once) () -> Bool) -> Bool { // expected-once-error {{ending the lifetime of a value of type '@noescape @callable(once) @callee_owned () -> Bool' can cause a deallocation}}
+  false
+}
+
+// Dropping a closure that's formed releases its context.
+@_noLocks
+func testDroppedAtMostOnceClosureInCallee(_ x: Int) -> Bool {
+  dropAtMostOnce { x > 0 } // expected-once-note {{called from here}}
 }
 #endif

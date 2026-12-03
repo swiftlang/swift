@@ -224,8 +224,10 @@ public:
     return Options.contains(ClassMetadataFlags::ClassHasObjCImplementation);
   }
 
+  /// \p isAllocation says whether the descriptor is for an allocation of the
+  /// class, as opposed to a deallocation.
   std::optional<uint64_t> computeTypedMallocTypeDescriptor(
-      IRGenModule &IGM, SILType selfType,
+      IRGenModule &IGM, SILType selfType, bool isAllocation,
       ArrayRef<SILType> tailElementTypes = {}) const;
 
 private:

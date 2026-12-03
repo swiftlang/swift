@@ -1,4 +1,5 @@
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -language-mode 4 -verify-additional-prefix swift4-
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -verify-additional-prefix swift%language_mode-
 
 enum Empty {}
 
@@ -246,7 +247,7 @@ enum RawTypeWithPayload : Int { // expected-error {{'RawTypeWithPayload' declare
 }
 
 enum RawTypeMismatch : Int { // expected-error {{'RawTypeMismatch' declares raw type 'Int', but does not conform to RawRepresentable and conformance could not be synthesized}} expected-note {{add stubs for conformance}}
-  case Barbur = "foo" // expected-error {{}}
+  case Barbur = "foo" // expected-error {{cannot convert value of type 'String' to raw type 'Int'}}
 }
 
 enum DuplicateMembers1 {
@@ -470,7 +471,7 @@ enum SE0036_Generic<T> {
 enum switch {} // expected-error {{keyword 'switch' cannot be used as an identifier here}} expected-note {{if this name is unavoidable, use backticks to escape it}} {{6-12=`switch`}}
 
 enum SE0155 {
-  case emptyArgs() // expected-warning {{enum element with associated values must have at least one associated value}}
+  case emptyArgs() // expected-swift4-warning {{enum element with associated values must have at least one associated value}} expected-swift5-error {{enum element with associated values must have at least one associated value}}
   // expected-note@-1 {{did you mean to remove the empty associated value list?}} {{17-19=}}
   // expected-note@-2 {{did you mean to explicitly add a 'Void' associated value?}} {{18-18=Void}}
 }

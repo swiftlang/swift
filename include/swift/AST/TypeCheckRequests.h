@@ -2355,13 +2355,13 @@ public:
 
 class InferredGenericSignatureRequest :
     public SimpleRequest<InferredGenericSignatureRequest,
-                         GenericSignatureWithError (const GenericSignatureImpl *,
-                                                    GenericParamList *,
-                                                    WhereClauseOwner,
-                                                    SmallVector<Requirement, 2>,
-                                                    SmallVector<TypeBase *, 2>,
-                                                    SourceLoc, ExtensionDecl *,
-                                                    DefaultRequirementOptions),
+                         GenericSignature(const GenericSignatureImpl *,
+                                          GenericParamList *,
+                                          WhereClauseOwner,
+                                          SmallVector<Requirement, 2>,
+                                          SmallVector<TypeBase *, 2>,
+                                          SourceLoc, ExtensionDecl *,
+                                          DefaultRequirementOptions),
                          RequestFlags::Uncached> {
 public:
   using SimpleRequest::SimpleRequest;
@@ -2370,7 +2370,7 @@ private:
   friend SimpleRequest;
 
   // Evaluation.
-  GenericSignatureWithError
+  GenericSignature
   evaluate(Evaluator &evaluator,
            const GenericSignatureImpl *baseSignature,
            GenericParamList *genericParams,

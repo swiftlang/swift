@@ -200,6 +200,8 @@ class IRGenDebugInfoImpl : public IRGenDebugInfo {
   llvm::StringMap<llvm::TrackingMDNodeRef> RuntimeErrorFnCache;
   llvm::StringSet<> OriginallyDefinedInTypes;
   llvm::StringSet<> AnchoredTypeAliases;
+  /// The typealiases already visited by anchorTypeAliasesIn().
+  llvm::SmallPtrSet<TypeAliasType *, 16> VisitedTypeAliases;
   TrackingDIRefMap DIRefMap;
   TrackingDIRefMap InnerTypeCache;
   TrackingDIRefMap ExistentialTypeAliasMap;
@@ -357,12 +359,15 @@ public:
 
     // If the source buffer is a macro, extract its full text. Only do so on a
     // DIFile cache miss, as the text is ignored on a hit and every distinct
-    // location could otherwise allocate another copy of the buffer.
+    // location could otherwise allocate another copy of the buffer. A
+    // #sourceLocation region names a different file, whose contents are not
+    // the buffer's text.
     std::optional<StringRef> Source;
     bool ForceGeneratedSourceToDisk = Opts.DWARFVersion < 5;
     SmallString<128> Filename(
         SM.getDisplayNameForLoc(SL, ForceGeneratedSourceToDisk));
-    if (!ForceGeneratedSourceToDisk && !getCachedFile(Filename)) {
+    if (!ForceGeneratedSourceToDisk && !SM.isLocInVirtualFile(SL) &&
+        !getCachedFile(Filename)) {
       auto BufferID = SM.findBufferContainingLoc(SL);
       if (auto generatedInfo = SM.getGeneratedSourceInfo(BufferID)) {
         // We only care about macro expansion buffers,
@@ -1221,8 +1226,41 @@ private:
     return DIMemberTy;
   }
 
+  /// Owns a temporary node and checks, in assert builds, that it ends in
+  /// replace().
+  ///
+  /// A temporary may be referenced by nodes created while the full type is
+  /// being built. Dropping it would reset those references to null, and, for a
+  /// temporary registered in the type caches as
+  /// createTemporaryReplaceableForwardDecl() does, leave null cache entries
+  /// behind. When there is not enough type information to build the full type,
+  /// replace it with a forward declaration instead.
+  template <class TempTy> class TemporaryDINode {
+    std::unique_ptr<TempTy, llvm::TempMDNodeDeleter> Temp;
+
+  public:
+    explicit TemporaryDINode(TempTy *Node) : Temp(Node) {}
+    TemporaryDINode(TemporaryDINode &&) = default;
+    TemporaryDINode &operator=(TemporaryDINode &&) = delete;
+    ~TemporaryDINode() {
+      assert(!Temp && "temporary node dropped without being replaced");
+    }
+
+    TempTy *get() const { return Temp.get(); }
+
+    /// Makes \p Replacement the definition, updating every reference to the
+    /// temporary, including its cache entries.
+    template <class NodeTy>
+    NodeTy *replace(llvm::DIBuilder &DBuilder, NodeTy *Replacement) {
+      assert(Temp && "temporary node already replaced");
+      return DBuilder.replaceTemporary(std::move(Temp), Replacement);
+    }
+  };
+  using TemporaryDIType = TemporaryDINode<llvm::DIType>;
+  using TemporaryDICompositeType = TemporaryDINode<llvm::DICompositeType>;
+
   /// Creates a temporary replaceable forward decl to protect against recursion.
-  llvm::TempDIType createTemporaryReplaceableForwardDecl(
+  TemporaryDIType createTemporaryReplaceableForwardDecl(
       TypeBase *Type, llvm::DIScope *Scope, llvm::DIFile *File, unsigned Line,
       unsigned SizeInBits, unsigned AlignInBits, llvm::DINode::DIFlags Flags,
       StringRef MangledName, StringRef Name) {
@@ -1242,7 +1280,7 @@ private:
         llvm::dwarf::DW_TAG_structure_type, "", Scope, File, Line,
         llvm::dwarf::DW_LANG_Swift, SizeInBits, AlignInBits, Flags,
         MangledName);
-    auto FwdDecl = llvm::TempDIType(ReplaceableType);
+    TemporaryDIType FwdDecl(ReplaceableType);
 
     auto TH = llvm::TrackingMDNodeRef(FwdDecl.get());
     DITypeCache[Type] = TH;
@@ -1348,9 +1386,11 @@ private:
       });
       if (Incomplete)
         // Without complete type info we can only create a forward decl.
-        return DBuilder.createForwardDecl(
-            llvm::dwarf::DW_TAG_structure_type, MangledName, Scope, File, Line,
-            llvm::dwarf::DW_LANG_Swift, SizeInBits, 0);
+        return FwdDecl.replace(
+            DBuilder,
+            DBuilder.createForwardDecl(
+                llvm::dwarf::DW_TAG_structure_type, MangledName, Scope, File,
+                Line, llvm::dwarf::DW_LANG_Swift, SizeInBits, 0));
     }
 
     SmallVector<llvm::Metadata *, 16> Members;
@@ -1365,7 +1405,7 @@ private:
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, MangledName,
         DBuilder.getOrCreateArray(Members), BoundParams, SpecificationOf,
         Annotations);
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   /// Creates debug info for a generic struct or class with archetypes (e.g.:
@@ -1420,7 +1460,7 @@ private:
             DITy, SuperClassDITy, 0, 0, llvm::DINode::FlagZero));
       }
     }
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   std::pair<bool, Type> getUnsubstitutedType(Type Ty, StringRef MangledName) {
@@ -1465,7 +1505,7 @@ private:
     llvm::DICompositeType *DIType = createOpaqueStruct(
         Scope, "", File, 0, SizeInBits, AlignInBits, Flags, MangledName,
         collectGenericParams(EnumTy), UnsubstitutedDITy);
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DIType);
+    return FwdDecl.replace(DBuilder, DIType);
   }
 
   /// Create a DICompositeType from a specialized struct. A specialized type
@@ -1563,9 +1603,11 @@ private:
         CompletedDebugTypeInfo::getFromTypeInfo(RawType, TI, IGM);
     if (!ElemDbgTy)
       // Without complete type info we can only create a forward decl.
-      return DBuilder.createForwardDecl(
-          llvm::dwarf::DW_TAG_enumeration_type, Name, Scope, File, Line,
-          llvm::dwarf::DW_LANG_Swift, SizeInBits, 0, MangledName);
+      return FwdDecl.replace(
+          DBuilder,
+          DBuilder.createForwardDecl(
+              llvm::dwarf::DW_TAG_enumeration_type, Name, Scope, File, Line,
+              llvm::dwarf::DW_LANG_Swift, SizeInBits, 0, MangledName));
 
     SmallVector<llvm::Metadata *, 16> Elements;
     for (auto *ElemDecl : Decl->getAllElements()) {
@@ -1582,7 +1624,7 @@ private:
         DBuilder.getOrCreateArray(Elements), EnumType,
         llvm::dwarf::DW_LANG_Swift, MangledName, false);
 
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   /// If the enum case is indirect, wrap the payload debug type in a
@@ -1637,9 +1679,11 @@ private:
               CompletedDebugTypeInfo::getFromTypeInfo(PayloadTy, TI, IGM, 0);
         if (!ElemDbgTy) {
           // Without complete type info we can only create a forward decl.
-          return DBuilder.createForwardDecl(
-              llvm::dwarf::DW_TAG_structure_type, Name, Scope, File, Line,
-              llvm::dwarf::DW_LANG_Swift, SizeInBits, 0, MangledName);
+          return FwdDecl.replace(
+              DBuilder,
+              DBuilder.createForwardDecl(
+                  llvm::dwarf::DW_TAG_structure_type, Name, Scope, File, Line,
+                  llvm::dwarf::DW_LANG_Swift, SizeInBits, 0, MangledName));
         }
         llvm::DIType *PayloadDITy = getOrCreateType(*ElemDbgTy);
         PayloadDITy =
@@ -1671,7 +1715,7 @@ private:
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
         DBuilder.getOrCreateArray(VPTy), llvm::dwarf::DW_LANG_Swift, nullptr,
         MangledName, nullptr, NumExtraInhabitants ? *NumExtraInhabitants : 0);
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   // Create debug information for an enum with no raw type.
@@ -1732,7 +1776,7 @@ private:
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
         DBuilder.getOrCreateArray(VPTy), llvm::dwarf::DW_LANG_Swift, nullptr,
         MangledName, nullptr, NumExtraInhabitants.value_or(0));
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   llvm::DICompositeType *createEnumType(CompletedDebugTypeInfo DbgTy,
@@ -1971,7 +2015,7 @@ private:
           Scope, MangledName, FnTy, MainFile, 0, Flags, MangledName,
           /*SpecificationOf=*/nullptr, NumExtraInhabitants);
     }
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   llvm::DIType *createTuple(DebugTypeInfo DbgTy, llvm::DIScope *Scope,
@@ -2009,7 +2053,7 @@ private:
         DBuilder.getOrCreateArray(Members), llvm::dwarf::DW_LANG_Swift, nullptr,
         MangledName);
 
-    return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+    return FwdDecl.replace(DBuilder, DITy);
   }
 
   /// Create a boolean annotation, which DWARF represents as a
@@ -2290,9 +2334,14 @@ private:
       llvm::DINodeArray Annotations = nullptr;
       // Foreign reference types are mangled like C structs, so nothing else
       // tells the debugger that their values are references.
-      if (Decl->isForeignReferenceType())
+      if (Decl->isForeignReferenceType()) {
         Annotations = DBuilder.getOrCreateArray(
             {createFlagAnnotation("swift.ForeignReferenceType")});
+      } else if (Decl->getForeignClassKind() ==
+                 ClassDecl::ForeignKind::CFType) {
+        Annotations =
+            DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
+      }
       if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
         if (ClassTy->isSpecialized())
           return createSpecializedStructOrClassType(
@@ -2363,7 +2412,7 @@ private:
         return getOrCreateDesugaredType(CanTy, DbgTy);
       }
 
-      llvm::TempDICompositeType FwdDecl(DBuilder.createReplaceableCompositeType(
+      TemporaryDICompositeType FwdDecl(DBuilder.createReplaceableCompositeType(
           llvm::dwarf::DW_TAG_structure_type, MangledName, Scope, nullptr, 0,
           llvm::dwarf::DW_LANG_Swift, SizeInBits, AlignInBits, Flags));
 
@@ -2381,7 +2430,7 @@ private:
           nullptr, DBuilder.getOrCreateArray(Members),
           llvm::dwarf::DW_LANG_Swift, /*VTableHolder=*/nullptr, MangledName);
 
-      return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+      return FwdDecl.replace(DBuilder, DITy);
     }
 
     // FIXME: (LLVM branch) This should probably be a DW_TAG_interface_type.
@@ -2441,8 +2490,10 @@ private:
 
     case TypeKind::Tuple: {
       // Tuples are also represented as structs.  Since tuples are ephemeral
-      // (not nominal) they don't have a source location.
-      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes)
+      // (not nominal) they don't have a source location. A tuple containing a
+      // pack expansion has no static element layout, so it stays opaque.
+      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes &&
+          !BaseTy->castTo<TupleType>()->containsPackExpansionType())
         return createTuple(DbgTy, Scope, SizeInBits, AlignInBits, Flags,
                            MangledName);
       else
@@ -2471,7 +2522,7 @@ private:
       auto DerivedFrom = Superclass.isNull()
                              ? nullptr
                              : getOrCreateDesugaredType(Superclass, DbgTy);
-      llvm::TempDICompositeType FwdDecl(DBuilder.createReplaceableCompositeType(
+      TemporaryDICompositeType FwdDecl(DBuilder.createReplaceableCompositeType(
           llvm::dwarf::DW_TAG_structure_type, MangledName, Scope, L.File,
           FwdDeclLine, llvm::dwarf::DW_LANG_Swift, SizeInBits, AlignInBits,
           Flags));
@@ -2497,7 +2548,7 @@ private:
           Flags, DerivedFrom, DBuilder.getOrCreateArray(Protocols),
           llvm::dwarf::DW_LANG_Swift, nullptr);
 
-      return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+      return FwdDecl.replace(DBuilder, DITy);
     }
 
     case TypeKind::ExistentialMetatype:
@@ -2861,8 +2912,9 @@ private:
     if (!Ty || Opts.DebugInfoLevel < IRGenDebugInfoLevel::ASTTypes)
       return;
     Ty.findIf([&](Type T) -> bool {
+      // Mangling is expensive, so only mangle each alias once.
       auto *Alias = llvm::dyn_cast<TypeAliasType>(T.getPointer());
-      if (!Alias)
+      if (!Alias || !VisitedTypeAliases.insert(Alias).second)
         return false;
       DebugTypeInfo AliasDbgTy = DebugTypeInfo::getForwardDecl(Alias);
       // Dedup by the alias's mangled name.
@@ -2884,9 +2936,53 @@ private:
   struct OriginallyDefinedInFinder : public TypeWalker {
     bool visitedOriginallyDefinedIn = false;
 
+    bool walkInner(Type Sub) {
+      if (!Sub)
+        return false;
+      OriginallyDefinedInFinder Inner;
+      Sub.walk(Inner);
+      if (Inner.visitedOriginallyDefinedIn)
+        visitedOriginallyDefinedIn = true;
+      return visitedOriginallyDefinedIn;
+    }
+
     TypeWalker::Action walkToTypePre(Type T) override {
       if (visitedOriginallyDefinedIn)
         return TypeWalker::Action::Stop;
+
+      // TypeWalker visits only the substitutions of a SIL function or box
+      // type, but the mangling also includes the unsubstituted parameters,
+      // results and box fields.
+      if (auto *FnTy = llvm::dyn_cast<SILFunctionType>(T.getPointer())) {
+        for (auto &Param : FnTy->getParameters())
+          if (walkInner(Param.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        for (auto &Yield : FnTy->getYields())
+          if (walkInner(Yield.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        for (auto &Result : FnTy->getResults())
+          if (walkInner(Result.getInterfaceType()))
+            return TypeWalker::Action::Stop;
+        if (auto Error = FnTy->getOptionalErrorResult())
+          if (walkInner(Error->getInterfaceType()))
+            return TypeWalker::Action::Stop;
+      }
+      if (auto *BoxTy = llvm::dyn_cast<SILBoxType>(T.getPointer())) {
+        for (auto &Field : BoxTy->getLayout()->getFields())
+          if (walkInner(Field.getLoweredType()))
+            return TypeWalker::Action::Stop;
+      }
+      // A dependent member type is mangled with its associated type's
+      // protocol.
+      if (auto *DMT = llvm::dyn_cast<DependentMemberType>(T.getPointer())) {
+        if (auto *Assoc = DMT->getAssocType()) {
+          if (Assoc->getProtocol()->getAttrs()
+                  .hasAttribute<OriginallyDefinedInAttr>()) {
+            visitedOriginallyDefinedIn = true;
+            return TypeWalker::Action::Stop;
+          }
+        }
+      }
 
       DeclContext *D = nullptr;
       if (auto *TAT = llvm::dyn_cast<TypeAliasType>(T.getPointer()))
@@ -3119,6 +3215,13 @@ private:
     if (DbgTy.isNull())
       // We can't use the empty type as an index into DenseMap.
       return createType(DbgTy, "", TheCU, MainFile);
+
+    // Tuples and metatypes can be described by their mangled name alone, even
+    // when they are emitted as a typedef of the canonical type or as a forward
+    // declaration. Emit the typealiases the name refers to, for the debugger to
+    // resolve them.
+    if (isa<TupleType, AnyMetatypeType>(DbgTy.getType()))
+      anchorTypeAliasesIn(DbgTy.getType());
 
     // Only the complete type of a foreign reference type carries the
     // annotation that tells the debugger its values are references, and it

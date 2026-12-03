@@ -19,6 +19,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/AddressWalker.h"
 #include "swift/SIL/ApplySite.h"
+#include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/InstWrappers.h"
 #include "swift/SIL/InstructionUtils.h"
@@ -50,6 +51,21 @@ void SILInstruction::setDebugScope(const SILDebugScope *DS) {
          "scope belongs to different function");
 
   debugScope = DS;
+}
+
+bool SILInstruction::canSetDebugLocation() const {
+  // A variable-carrying instruction cannot change its scope, since that would
+  // change the scope of the variable. AllocBoxInst always uses the
+  // instruction's scope for the variable's scope, and AllocStackInst and
+  // DebugValueInst only store a separate scope if they don't match when the
+  // instruction is created.
+  // To change the instruction scope without losing the variable, use a
+  // SILCloner to recreate the instruction, or move the variable into a
+  // debug_value instruction.
+  if (auto dvci = DebugVarCarryingInst(const_cast<SILInstruction *>(this)))
+    return !dvci.getVarInfo();
+
+  return true;
 }
 
 //===----------------------------------------------------------------------===//
@@ -404,15 +420,6 @@ OpenPackElementInst::tryGetElementArchetypeSubstitutionMap() const {
           // elements can run, so there is no reason to substitute them.
           if (pack->getNumElements() == 0 ||
               pack->getElementType(0)->is<PackExpansionType>()) {
-            homogeneousScalar = false;
-            return;
-          }
-
-          // Treat single-element packs as non-homogeneous. A loop over one may
-          // initialize memory only because it runs exactly once, which other
-          // passes cannot see once the element type is concrete
-          // (rdar://190731025).
-          if (pack->getNumElements() == 1) {
             homogeneousScalar = false;
             return;
           }
@@ -1073,7 +1080,8 @@ namespace {
     }
 
     bool visitTypeValueInst(const TypeValueInst *RHS) {
-      return true;
+      auto *X = cast<TypeValueInst>(LHS);
+      return X->getParamType() == RHS->getParamType();
     }
   private:
     const SILInstruction *LHS;

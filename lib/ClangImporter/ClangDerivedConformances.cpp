@@ -34,6 +34,7 @@
 #include "clang/AST/Type.h"
 #include "clang/Basic/Specifiers.h"
 #include "clang/Sema/DelayedDiagnostic.h"
+#include "clang/Sema/EnterExpressionEvaluationContext.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Overload.h"
 #include "llvm/ADT/SmallVector.h"
@@ -171,15 +172,15 @@ static ValueDecl *lookupOperator(
   // Look up global operators. We want to do the filtering before import to avoid
   // overly eager imports.
   auto &ctx = decl->getASTContext();
-  auto loader = ctx.getClangModuleLoader();
+  auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
   auto clangDecl = decl->getClangDecl();
   auto *clangModule =
       importer::getClangOwningModule(clangDecl, clangDecl->getASTContext());
-  auto lookupTable = ctx.getClangModuleLoader()->findLookupTable(clangModule);
+  auto lookupTable = importer->findLookupTable(clangModule);
   // Look up operators in the namespace context first.
   for (auto entry : lookupTable->lookupMemberOperators(DeclBaseName(id))) {
     if (isValidClangGlobal(dyn_cast<clang::FunctionDecl>(entry))) {
-      return cast_or_null<ValueDecl>(loader->importDeclDirectly(entry));
+      return cast_or_null<ValueDecl>(importer->importDeclDirectly(entry));
     }
   }
   // Look up operators in the global namespace
@@ -192,7 +193,7 @@ static ValueDecl *lookupOperator(
     if (!decl)
       continue;
     if (isValidClangGlobal(decl)) {
-      return cast_or_null<ValueDecl>(loader->importDeclDirectly(decl));
+      return cast_or_null<ValueDecl>(importer->importDeclDirectly(decl));
     }
   }
 
@@ -886,6 +887,9 @@ static void conformToCxxOptional(ClangImporter::Implementation &impl,
   SmallVector<clang::Expr *, 1> constructExprArgs = {fakeValueRefExpr};
 
   // Instantiate the templated constructor that would accept this fake variable.
+  // The expression is discarded, so don't instantiate any function bodies.
+  clang::EnterExpressionEvaluationContext unevaluated(
+      clangSema, clang::Sema::ExpressionEvaluationContext::Unevaluated);
   clang::Sema::SFINAETrap trap(clangSema);
   auto constructExprResult = clangSema.BuildCXXTypeConstructExpr(
       clangDeclTyInfo, clangDecl->getLocation(), constructExprArgs,
@@ -1571,25 +1575,11 @@ static void conformToCxxSpan(ClangImporter::Implementation &impl,
   else
     impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxMutableSpan});
 
-  // create fake variable for pointer (constructor arg 1)
-  auto fakePointerVarDecl = clang::VarDecl::Create(
-      clangCtx, /*DC*/ clangCtx.getTranslationUnitDecl(),
-      clang::SourceLocation(), clang::SourceLocation(), /*Id*/ nullptr,
-      pointerType, clangCtx.getTrivialTypeSourceInfo(pointerType),
-      clang::StorageClass::SC_None);
-
-  auto fakePointer = createClangDeclRefExpr(clangCtx, fakePointerVarDecl,
-                                            pointerType, clang::VK_LValue);
-
-  // create fake variable for count (constructor arg 2)
-  auto fakeCountVarDecl = clang::VarDecl::Create(
-      clangCtx, /*DC*/ clangCtx.getTranslationUnitDecl(),
-      clang::SourceLocation(), clang::SourceLocation(), /*Id*/ nullptr,
-      sizeType, clangCtx.getTrivialTypeSourceInfo(sizeType),
-      clang::StorageClass::SC_None);
-
-  auto fakeCount = createClangDeclRefExpr(clangCtx, fakeCountVarDecl, sizeType,
-                                         clang::VK_LValue);
+  // Stand-ins for the pointer and count arguments of the constructor.
+  auto *fakePointer = new (clangCtx) clang::OpaqueValueExpr(
+      clangDecl->getLocation(), pointerType, clang::VK_LValue);
+  auto *fakeCount = new (clangCtx) clang::OpaqueValueExpr(
+      clangDecl->getLocation(), sizeType, clang::VK_LValue);
 
   // Use clangSema.BuildCxxTypeConstructExpr to create a CXXTypeConstructExpr,
   // passing constPointer and count
@@ -1598,7 +1588,10 @@ static void conformToCxxSpan(ClangImporter::Implementation &impl,
   auto *clangDeclTyInfo = clangCtx.getTrivialTypeSourceInfo(
       clangCtx.getCanonicalTagType(clangDecl));
 
-  // Instantiate the templated constructor that would accept this fake variable.
+  // Instantiate the templated constructor that would accept these fake values.
+  // The expression is discarded, so don't instantiate any function bodies.
+  clang::EnterExpressionEvaluationContext unevaluated(
+      clangSema, clang::Sema::ExpressionEvaluationContext::Unevaluated);
   auto constructExprResult = clangSema.BuildCXXTypeConstructExpr(
       clangDeclTyInfo, clangDecl->getLocation(), constructExprArgs,
       clangDecl->getLocation(), /*ListInitialization*/ false);

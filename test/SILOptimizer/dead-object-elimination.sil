@@ -6140,3 +6140,65 @@ bb0(%0 : @guaranteed $Klass):
   %r = tuple ()
   return %r : $()
 }
+
+struct AddressOnlyStructWithOptional<T> {
+  var s: String
+  var o: Optional<T>
+}
+
+// The stack location is address-only. It cannot be promoted to SSA values.
+//
+// CHECK-LABEL: sil [ossa] @address_only_payloadless_enum_with_mark_dependence_addr :
+// CHECK:         alloc_stack $Optional<T>
+// CHECK:         inject_enum_addr
+// CHECK:         mark_dependence_addr
+// CHECK-LABEL: } // end sil function 'address_only_payloadless_enum_with_mark_dependence_addr'
+sil [ossa] @address_only_payloadless_enum_with_mark_dependence_addr : $@convention(thin) <T> (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = alloc_stack $Optional<T>
+  inject_enum_addr %1, #Optional.none!enumelt
+  mark_dependence_addr %1 on %0
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @address_only_struct_with_mark_dependence_addr :
+// CHECK:         alloc_stack $AddressOnlyStructWithOptional<T>
+// CHECK:         inject_enum_addr
+// CHECK:         mark_dependence_addr
+// CHECK-LABEL: } // end sil function 'address_only_struct_with_mark_dependence_addr'
+sil [ossa] @address_only_struct_with_mark_dependence_addr : $@convention(thin) <T> (@owned String, @guaranteed Klass) -> () {
+bb0(%0 : @owned $String, %1 : @guaranteed $Klass):
+  %2 = alloc_stack $AddressOnlyStructWithOptional<T>
+  %3 = struct_element_addr %2, #AddressOnlyStructWithOptional.s
+  store %0 to [init] %3
+  %5 = struct_element_addr %2, #AddressOnlyStructWithOptional.o
+  inject_enum_addr %5, #Optional.none!enumelt
+  mark_dependence_addr %2 on %1
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// Address-only, but the accesses can be eliminated without materializing an address-only value.
+//
+// CHECK-LABEL: sil [ossa] @address_only_struct_without_value_materialization :
+// CHECK-NOT:     alloc_stack
+// CHECK:         destroy_value %0
+// CHECK-NOT:     alloc_stack
+// CHECK-LABEL: } // end sil function 'address_only_struct_without_value_materialization'
+sil [ossa] @address_only_struct_without_value_materialization : $@convention(thin) <T> (@owned String) -> () {
+bb0(%0 : @owned $String):
+  %1 = alloc_stack $AddressOnlyStructWithOptional<T>
+  %2 = struct_element_addr %1, #AddressOnlyStructWithOptional.s
+  store %0 to [init] %2
+  %4 = struct_element_addr %1, #AddressOnlyStructWithOptional.o
+  inject_enum_addr %4, #Optional.none!enumelt
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}

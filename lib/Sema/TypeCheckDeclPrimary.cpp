@@ -2744,6 +2744,36 @@ public:
       this->visitBoundVariable(var);
     });
 
+    // A variable that holds a non-escaping function must be a 'let' because
+    // reassignment of the variable could violate lifetime guarantees needed
+    // by the closure's context.
+    if (!isa<ParamDecl>(VD) &&
+        VD->getIntroducer() == VarDecl::Introducer::Var &&
+        VD->isNonEscapingFunction()) {
+      // Matches the %select in the diagnostic.
+      enum class ExecutionSemantics : unsigned {
+        Ordinary,
+        CalledAtMostOnce,
+        CalledOnce,
+      };
+
+      auto *fnType = VD->getInterfaceType()->castTo<AnyFunctionType>();
+      auto semantics = ExecutionSemantics::Ordinary;
+      if (fnType->isCalledOnce())
+        semantics = ExecutionSemantics::CalledOnce;
+      else if (fnType->hasCalledAtMostOnceSemantics())
+        semantics = ExecutionSemantics::CalledAtMostOnce;
+
+      auto diag = VD->diagnose(diag::nonescaping_function_var, VD,
+                               static_cast<unsigned>(semantics));
+      // To preserve source compatibility, this is only a warning until a
+      // future language mode for closures with ordinary execution semantics.
+      if (semantics == ExecutionSemantics::Ordinary)
+        diag.warnUntilLanguageMode(LanguageMode::future);
+      if (auto fixItLoc = getFixItLocForVarToLet(VD); fixItLoc.isValid())
+        diag.fixItReplace(fixItLoc, "let");
+    }
+
     // Reject cases where this is a variable that has storage but it isn't
     // allowed.
     if (VD->hasStorage()) {
@@ -4743,6 +4773,28 @@ void TypeChecker::checkParameterList(ParameterList *params,
 
 void TypeChecker::checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD) {
   // TODO: Reject yields on non-coroutines
+  auto *FD = dyn_cast<FuncDecl>(AFD);
+  if (!FD || !FD->isSingleYieldFunction()) {
+    return;
+  }
+
+  auto &ctx = FD->getASTContext();
+  auto yieldLoc = yields->getSourceRange().Start;
+  if (!ctx.LangOpts.hasFeature(Feature::SingleYieldFunctions)) {
+    ctx.Diags.diagnose(yieldLoc, diag::single_yield_requires_feature);
+    return;
+  }
+
+  if (FD->isOperator()) {
+    ctx.Diags.diagnose(yieldLoc, diag::single_yield_operator);
+    return;
+  }
+
+  if (FD->hasAsync()) {
+    ctx.Diags.diagnose(FD->getAsyncLoc(), diag::single_yield_async_unsupported,
+                       FD->getAttrs().hasAttribute<ReasyncAttr>() ? "reasync"
+                                                                  : "async");
+  }
 }
 
 std::optional<unsigned>

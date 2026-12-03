@@ -2183,13 +2183,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
     auto &ctx = DC->getASTContext();
 
     TypeCheckExprOptions options = TypeCheckExprFlags::IsExprStmt;
-    bool isDiscarded =
-        (!ctx.LangOpts.Playground && !ctx.LangOpts.DebuggerSupport);
-    if (isDiscarded)
-      options |= TypeCheckExprFlags::IsDiscarded;
-
-    auto resultTy =
-        TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
+    TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
 
     // Check for a freestanding macro expansion that produced declarations or
     // code items.
@@ -2207,7 +2201,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
         ctx.Diags.diagnose(CE->getStartLoc(), diag::brace_stmt_suggest_do)
             .fixItInsert(CE->getStartLoc(), "do ");
       }
-    } else if (isDiscarded && resultTy) {
+    } else {
       TypeChecker::checkIgnoredExpr(E);
     }
 
@@ -2289,8 +2283,7 @@ static Expr* constructCallToSuperInit(ConstructorDecl *ctor,
     r = new (Context) TryExpr(SourceLoc(), r, Type(), /*implicit=*/true);
 
   DiagnosticSuppression suppression(ctor->getASTContext().Diags);
-  auto resultTy = TypeChecker::typeCheckExpression(
-      r, ctor, /*contextualInfo=*/{}, TypeCheckExprFlags::IsDiscarded);
+  auto resultTy = TypeChecker::typeCheckExpression(r, ctor, /*contextInfo=*/{});
   if (!resultTy)
     return nullptr;
   

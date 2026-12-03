@@ -19,6 +19,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -3261,8 +3262,10 @@ void SpecializedAttr::getTypeLevelSpecializations(
     // Skip the member if the requirements conflict (e.g. 'T == Int' with
     // 'T: StringProtocol' from its extension) or leave a generic parameter
     // unbound.
-    auto sig = sigWithError.getPointer();
-    if (sigWithError.getInt().contains(
+    //
+    // FIXME: Diagnose something instead of just dropping the error?
+    auto sig = sigWithError.getGenericSignature();
+    if (sigWithError.Errors.contains(
             GenericSignatureErrorFlags::HasInvalidRequirements) ||
         !sig || !llvm::all_of(sig.getGenericParams(), [&](auto param) {
           return sig->isConcreteType(param);
@@ -4104,4 +4107,10 @@ bool swift::hasAttribute(const LangOptions &langOpts,
     return true;
 
   return false;
+}
+
+bool CArrayProjectionAttr::isVisible(const ASTContext &ctx) const {
+  auto *clangLoader = ctx.getClangModuleLoader();
+  return !clangLoader ||
+         clangLoader->getVisibleCArrayProjection() == getProjection();
 }

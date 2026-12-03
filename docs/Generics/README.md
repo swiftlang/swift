@@ -10,11 +10,10 @@ A periodically-updated PDF is available here:
 
 ## Typesetting the PDF
 
-It's written in TeX, so to typeset the PDF yourself, you need a TeX distribution:
+It's written in TeX, so to typeset the PDF yourself, you need a TeX distribution. Either of the following should work:
 
 - [MacTeX](https://www.tug.org/mactex/mactex-download.html): macOS
 - [TeX Live](https://www.tug.org/texlive/): Linux, Windows
-- [MikTeX](https://miktex.org): another alternative for macOS, Linux, Windows
 
 ### Using `make`
 
@@ -48,23 +47,11 @@ pdflatex generics
 
 ## Reading the PDF
 
-The book makes use of internal hyperlinks so it is best to use PDF reader with support for PDF bookmarks and back/forward history:
-
-- Preview.app on macOS fits the bill; you can add Back/Forward buttons to the toolbar with **View** > **Customize Toolbar**.
-- [Skim.app](https://skim-app.sourceforge.io) is a BSD-licensed open source PDF reader for macOS.
-
-The font size and link targets are probably too small for a smartphone display, so I recommend using something bigger.
+The book makes use of internal hyperlinks so it is best to use PDF reader with support for PDF bookmarks and back/forward history. Preview.app on macOS fits the bill; you can add Back/Forward buttons to the toolbar with **View** > **Customize Toolbar**. However, the font size and link targets are probably too small for a smartphone display, so I recommend using something bigger.
 
 ## Current Status
 
-This is a work in progress. The following chapters are still in progress:
-
-- Part II:
-  - Existential Types
-- Part III:
-  - Completion
-
-The following chapters are not yet written:
+This is a work in progress. The following chapters are unfinished:
 
 - Part III:
   - The Property Map
@@ -77,6 +64,6 @@ To cite this book with BibTeX, use something like the following, and please ensu
     @misc{csg,
       title  = "Compiling {S}wift {G}enerics",
       author = "Slava Pestov",
-      url    = "https://download.swift.org/docs/assets/generics.pdf",
+      url    = "https://github.com/swiftlang/swift/tree/main/docs/Generics",
       year   = {2026}
     }

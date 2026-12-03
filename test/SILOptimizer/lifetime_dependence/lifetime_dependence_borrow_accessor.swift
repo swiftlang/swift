@@ -449,6 +449,39 @@ func escapingLocal(_ other: Holder) -> Span<Int> {
   // expected-note @-2 {{this use causes the lifetime-dependent value to escape}}
 }
 
+struct DependentBox<T: ~Escapable>: ~Escapable {
+  var t: T
+
+  @_lifetime(copy t)
+  init(_ t: consuming T) { self.t = t }
+
+  var inner: T {
+    @_lifetime(copy self)
+    borrow { return t }
+  }
+}
+
+// The accessor's address result is within the memory of its @in_guaranteed 'self', so the result depends on 'x', not
+// on 'y'.
+@_lifetime(copy y)
+func escapingAccessorAddressResult<T: ~Escapable>(
+  _ x: borrowing DependentBox<T>, // expected-error {{lifetime-dependent variable 'x' escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of argument 'x'}}
+  _ y: borrowing DependentBox<T>
+) -> T {
+  return x.inner // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+// The same, when 'self' is a local variable.
+@_lifetime(copy y)
+func escapingAccessorAddressResultOfLocal<T: ~Escapable>(
+  _ x: consuming DependentBox<T>, // expected-note {{it depends on the lifetime of argument 'x'}}
+  _ y: borrowing DependentBox<T>
+) -> T {
+  let local = x // expected-error {{lifetime-dependent variable 'local' escapes its scope}}
+  return local.inner // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
 struct Composite: ~Copyable {
   var items: UniqueArray<UniqueArray<Int>>
 

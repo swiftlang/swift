@@ -106,11 +106,11 @@ func inout_sending_returned_no_attr(_ x: inout sending NS, _ y: NS) -> sending N
 @diagnose(RegionIsolationIsolationHistory, as: warning)
 func same_region_opted_in(_ a: inout sending NS, _ b: inout sending NS) {
   a = b // expected-note {{'a' is connected to 'b'}}
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameters 'a' and 'b' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'a' and 'b' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 
 func same_region_no_attr(_ a: inout sending NS, _ b: inout sending NS) {
   a = b
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameters 'a' and 'b' can be potentially accessed from each other at function return risking data races in caller; this is an error in the Swift 6 language mode}} expected-note {{caller function assumes on return that 'a' and 'b' cannot be used to access each other implying sending them to different isolation domains does not risk a data race}}
 
 ////////////////////////////////////////////////////////////////////////////////
 // The same pair for IncompatibleRegionMerge. This one is a stronger assertion
@@ -138,7 +138,7 @@ struct MergeOptedIn {
     // expected-note@+2 {{'b' is connected to 'self.customField' which is accessible to global actor 'MergeCustomActor'-isolated code}}
     // expected-note@+1 {{'a' is connected to 'self.mainField' which is accessible to main actor-isolated code}}
     let b = customField!
-    mergeTwoValues(a, b) // expected-warning {{}}
+    mergeTwoValues(a, b) // expected-warning {{passing arguments to global function 'mergeTwoValues' could allow for references between values exposed to global actor 'MergeCustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   }
 
   // No attribute: the shallow notes that shipped before this change, and no
@@ -151,6 +151,6 @@ struct MergeOptedIn {
     let b = customField!
     // expected-note@+2 {{'a' is exposed to main actor-isolated code}}
     // expected-note@+1 {{'b' is exposed to global actor 'MergeCustomActor'-isolated code}}
-    mergeTwoValues(a, b) // expected-warning {{}}
+    mergeTwoValues(a, b) // expected-warning {{passing arguments to global function 'mergeTwoValues' could allow for references between values exposed to global actor 'MergeCustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   }
 }

@@ -221,9 +221,9 @@ getLibPrespecializedFunctionTypeMetadata(const Metadata *result,
 /// element types. The key does not capture the labels, so the caller must check
 /// the returned candidates against those. Returns nullptr when there are none.
 ///
-/// Each metadata returned is tail-allocated on a complete tuple cache entry the
-/// library emitted, so it can be adopted into the runtime's tuple cache as is.
-/// See the comment on TupleCacheEntry for the layout guarantee that rests on
+/// Each metadata returned is an out of line representation: complete as
+/// emitted, with no cache entry in front of it. See the comment on
+/// TupleCacheEntry for the layout guarantee that rests on
 /// minorVersionWithTupleMetadataMap.
 const PrespecializedMetadataCandidates *
 getLibPrespecializedTupleTypeMetadata(const Metadata *const *elements,

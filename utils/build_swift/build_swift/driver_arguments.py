@@ -57,6 +57,11 @@ def _apply_default_arguments(args):
        args.lldb_build_with_xcode is not None:
         args.build_lldb = True
 
+    # Specifying the path to a compiler dylib implies building and linking
+    # LLDB against it.
+    if args.lldb_link_against_compiler_dylib_at_path:
+        args.build_lldb = True
+
     # Build libc++ if fully static Linux was specified.
     if args.build_linux_static and args.build_libcxx is None:
         args.build_libcxx = True
@@ -226,6 +231,7 @@ def _apply_default_arguments(args):
         args.test_xros = False
         args.test_android = False
         args.test_cmark = False
+        args.test_swift = False
         args.test_swiftpm = False
         args.test_foundation = False
         args.test_swift_driver = False
@@ -538,6 +544,10 @@ def create_argument_parser():
     option('--swift-enable-backtracing', toggle_true,
            default=True,
            help='enable backtracing support')
+    option('--swift-enable-wasm-plugins', toggle_true,
+           default=False,
+           help='build swift-plugin-server with support for Wasm macro '
+                'plugins.')
     option('--swift-runtime-fixed-backtracer-path', store,
            help='if set, provide a fixed path for the Swift backtracer')
 
@@ -800,6 +810,9 @@ def create_argument_parser():
     option('--install-llvm', toggle_true,
            help='install llvm')
 
+    option('--install-swift', toggle_true,
+           help='install swift')
+
     option(['--install-back-deploy-concurrency'],
            toggle_true('install_backdeployconcurrency'),
            help='install back-deployment support libraries for concurrency')
@@ -903,6 +916,10 @@ def create_argument_parser():
            help='build WasmKit')
     option(['--install-wasmkit'], toggle_true('install_wasmkit'),
            help='install SourceKitLSP')
+    option('--wasm-component-tools-path', store_path,
+           help='path to a directory containing the component-embedding tool '
+                'and the component link driver (e.g. a locally built WasmKit '
+                'bin directory) used to build the wasip2/p3 wasi-libc sysroot')
 
     # Emscripten options
 
@@ -1058,6 +1075,16 @@ def create_argument_parser():
     option('--lldb-build-with-cmake', store('lldb_build_with_xcode'),
            const='0',
            help='build LLDB using CMake')
+
+    option('--lldb-link-against-compiler-dylib-at-path', store_path,
+           metavar='PATH',
+           help='path to the Swift compiler dylib (libSwiftCompilerShared). '
+                'Implies --lldb. LLDB is linked against the dylib instead of '
+                'statically linking the LLVM, Clang, and Swift libraries. '
+                'Only the parts of LLVM and Clang that LLDB needs to build '
+                'are built, and Swift is configured but not built. The dylib '
+                'must already exist. This option is not meant to work well '
+                'with other options.')
 
     option('--debug-cmark', store('cmark_build_variant'),
            const='Debug',
@@ -1425,6 +1452,9 @@ def create_argument_parser():
     # -------------------------------------------------------------------------
     in_group('Skip testing specified targets')
 
+    option('--skip-test-swift', toggle_false('test_swift'),
+           help='skip testing swift')
+
     option('--skip-test-ios',
            toggle_false('test_ios'),
            help='skip testing all iOS targets. Equivalent to specifying both '
@@ -1706,14 +1736,6 @@ def create_argument_parser():
            help='skip building zlib')
     option('--skip-build-curl', toggle_false('build_curl'),
            help='skip building curl')
-
-    # We need to list --skip-test-swift explicitly because otherwise argparse
-    # will auto-expand arguments like --skip-test-swift to the only known
-    # argument --skip-test-swiftevolve.
-    # These arguments are forwarded to impl_args in migration.py
-
-    option('--install-swift', toggle_true('impl_install_swift'))
-    option('--skip-test-swift', toggle_true('impl_skip_test_swift'))
 
     # -------------------------------------------------------------------------
     return builder.build()

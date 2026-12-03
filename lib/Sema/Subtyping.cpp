@@ -700,6 +700,7 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
       if (reason)
         return reason;
 
+      // Results are covariant.
       auto result = checkConversion(cache,
                                     lhsFunc->getResult(),
                                     rhsFunc->getResult(),
@@ -714,37 +715,47 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
       // contain any parameter packs, so we may assume their lengths are
       // known.
       if (lhsFunc->getNumParams() != rhsFunc->getNumParams()) {
+        auto &ctx = lhsFunc->getASTContext();
+
         // Handle the "tuple splat" special case.
         if (isSingleTupleParam(rhsParams) &&
             AnyFunctionType::canComposeTuple(lhsParams)) {
           // Implode the left-hand side arguments into a tuple and compare
           // against the right-hand side parameter type.
           auto lhsType = AnyFunctionType::composeTuple(
-              lhsFunc->getASTContext(),
+              ctx,
               lhsParams,
               ParameterFlagHandling::IgnoreNonEmpty);
           auto rhsType = rhsParams[0].getPlainType();
-          auto result = checkConversion(cache, lhsType, rhsType, sig);
+
+          // Parameters are contravariant.
+          auto result = checkConversion(cache, rhsType, lhsType, sig);
           if (result)
             return result | ConflictFlag::FunctionTupleSplat;
 
           // Success.
           break;
-        } else if (isSingleTupleParam(lhsParams) &&
+
+        // In Swift 4 mode, we also accepted a "tuple unsplat" in some
+        // cases; see ConstraintSystem::matchFunctionTypes().
+        } else if (!ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
+                   isSingleTupleParam(lhsParams) &&
                    AnyFunctionType::canComposeTuple(rhsParams)) {
           // Implode the right-hand side parameters into a tuple and
           // compare against the left-hand side argument type.
           auto lhsType = lhsParams[0].getPlainType();
           auto rhsType = AnyFunctionType::composeTuple(
-              lhsFunc->getASTContext(),
+              ctx,
               lhsParams,
               ParameterFlagHandling::IgnoreNonEmpty);
-          auto result = checkConversion(cache, lhsType, rhsType, sig);
+
+          // Parameters are contravariant.
+          auto result = checkConversion(cache, rhsType, lhsType, sig);
           if (result)
             return result | ConflictFlag::FunctionTupleSplat;
 
           // Success.
-
+          break;
         }
 
         // Otherwise, it's a conflict.
@@ -756,10 +767,13 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
         auto lhsParam = lhsParams[i];
         auto rhsParam = rhsParams[i];
 
-        if (lhsParam.isInOut() != rhsParam.isInOut() &&
-            (!lhsParam.getPlainType()->is<TypeVariableType>() ||
-             !lhsParam.getPlainType()->castTo<TypeVariableType>()->getImpl().canBindToInOut())) {
-          return ConflictReason(ConflictFlag::FunctionParamFlags);
+        if (lhsParam.isInOut() != rhsParam.isInOut()) {
+          // Only allow inout mismatch if the argument is a type variable
+          // that can bind to an inout.
+          auto *typeVar = lhsParam.getPlainType()->getAs<TypeVariableType>();
+          if (!typeVar || !typeVar->getImpl().canBindToInOut()) {
+            return ConflictReason(ConflictFlag::FunctionParamFlags);
+          }
         }
 
         if (lhsParam.isVariadic() != rhsParam.isVariadic())
@@ -772,6 +786,7 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
           if (result.has_value() && !*result)
             return ConflictReason(ConflictFlag::FunctionParamType);
         } else {
+          // Parameters are contravariant.
           auto result = checkConversion(cache,
                                         rhsParam.getPlainType(),
                                         lhsParam.getPlainType(),

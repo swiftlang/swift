@@ -154,7 +154,7 @@ bb0(%0 : $*((), ())):
 }
 
 // Ensure no crash while emitting a diagnostic
-sil hidden [ossa] @empty_struct_di : $@convention(thin) () -> @out Empty { // expected-error{{}}
+sil hidden [ossa] @empty_struct_di : $@convention(thin) () -> @out Empty { // expected-error{{property '<unknown>' not initialized by init accessor}}
 bb0(%0 : $*Empty):
   %2 = mark_uninitialized [out] %0
   %3 = tuple ()

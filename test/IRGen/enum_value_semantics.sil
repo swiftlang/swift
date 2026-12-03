@@ -45,8 +45,8 @@ enum MultiPayloadNoEmptyCases {
 }
 
 enum MultiPayloadEmptyPayload {
-  case payload1()
-  case payload2()
+  case payload1(())
+  case payload2(())
   case a
   case b
   case c

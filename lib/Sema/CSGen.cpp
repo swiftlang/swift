@@ -3953,9 +3953,7 @@ static bool generateForEachStmtConstraints(ConstraintSystem &cs,
       expansion, ConstraintLocator::SequenceElementType);
 
   {
-    SyntacticElementTarget target(expansion, dc, CTP_Unused,
-                                  /*contextualType=*/Type(),
-                                  /*isDiscarded=*/false);
+    SyntacticElementTarget target(expansion, dc, CTP_Unused, Type());
 
     if (cs.generateConstraints(target))
       return true;
@@ -3993,9 +3991,7 @@ static bool generateForEachStmtConstraints(ConstraintSystem &cs,
                                  CTP_ForEachSequence);
   cs.setContextualInfo(sequenceExpr, contextInfo);
 
-  auto seqExprTarget =
-      SyntacticElementTarget(sequenceExpr, dc, contextInfo, false);
-
+  auto seqExprTarget = SyntacticElementTarget(sequenceExpr, dc, contextInfo);
   if (cs.generateConstraints(seqExprTarget))
     return true;
 
@@ -4312,8 +4308,7 @@ bool ConstraintSystem::generateConstraints(StmtCondition condition,
 
     case StmtConditionElement::CK_HasSymbol: {
       Expr *symbolExpr = condElement.getHasSymbolInfo()->getSymbolExpr();
-      auto target = SyntacticElementTarget(symbolExpr, dc, CTP_Unused, Type(),
-                                           /*isDiscarded=*/false);
+      auto target = SyntacticElementTarget(symbolExpr, dc, CTP_Unused, Type());
 
       if (generateConstraints(target))
         return true;
@@ -4324,8 +4319,7 @@ bool ConstraintSystem::generateConstraints(StmtCondition condition,
 
     case StmtConditionElement::CK_Boolean: {
       Expr *condExpr = condElement.getBoolean();
-      auto target = SyntacticElementTarget(condExpr, dc, CTP_Condition, boolTy,
-                                           /*isDiscarded=*/false);
+      auto target = SyntacticElementTarget(condExpr, dc, CTP_Condition, boolTy);
 
       if (generateConstraints(target, FreeTypeVariableBinding::Disallow))
         return true;

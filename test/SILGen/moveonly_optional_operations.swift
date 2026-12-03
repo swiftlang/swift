@@ -24,8 +24,8 @@ struct NC: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() } // expected-warning{{function call causes an infinite recursion}}
+    consuming func c3() -> NCAO { c3() } // expected-warning{{function call causes an infinite recursion}}
 }
 
 struct NCAO: ~Copyable {
@@ -35,8 +35,8 @@ struct NCAO: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() } // expected-warning{{function call causes an infinite recursion}}
+    consuming func c3() -> NCAO { c3() } // expected-warning{{function call causes an infinite recursion}}
 }
 
 func borrowingChains(nc: borrowing NC?, // expected-error{{'nc' is borrowed and cannot be consumed}}

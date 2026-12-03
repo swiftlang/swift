@@ -952,7 +952,7 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   IdentifierID usedAdHocWitnessFunctionID;
   GenericSignatureID genericSigID;
   unsigned rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, specialPurpose, inlineStrategy,
+      isWithoutActuallyEscapingThunk, isClosure, specialPurpose, inlineStrategy,
       optimizationMode, perfConstr, subclassScope, hasCReferences,
       markedAsUsed, effect, numAttrs, hasQualifiedOwnership, isWeakImported,
       codeGenerationModel,
@@ -963,7 +963,7 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   ArrayRef<uint64_t> SemanticsIDs;
   SILFunctionLayout::readRecord(
       scratch, rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, specialPurpose, inlineStrategy,
+      isWithoutActuallyEscapingThunk, isClosure, specialPurpose, inlineStrategy,
       optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
       effect, numAttrs, hasQualifiedOwnership, isWeakImported,
       codeGenerationModel,
@@ -1087,6 +1087,10 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     }
 
     fn->setSerializedKind(SerializedKind_t(serializedKind));
+    // A declaration that wasn't created from its SILDeclRef, such as one a
+    // pass looked up by name, doesn't know it is a closure.
+    if (isClosure)
+      fn->setIsClosure();
 
     // If the serialized function comes from the same module, we're merging
     // modules, and can update the linkage directly. This is needed to
@@ -1150,6 +1154,7 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     fn->setSerializedKind(SerializedKind_t(serializedKind));
     fn->setThunk(IsThunk_t(isThunk));
     fn->setWithoutActuallyEscapingThunk(bool(isWithoutActuallyEscapingThunk));
+    fn->setIsClosure(bool(isClosure));
     fn->setInlineStrategy(Inline_t(inlineStrategy));
     fn->setSpecialPurpose(SILFunction::Purpose(specialPurpose));
     fn->setEffectsKind(EffectsKind(effect));
@@ -2068,10 +2073,13 @@ llvm::Error SILDeserializer::readSILInstruction(
                                       ListOfValues.drop_front(I));
     if (!DebugVar)
       return DebugVar.takeError();
-    // The location override is the instruction's own serialized location.
+    // createDebugValue ignores the location override for the variable.
+    // The location override contains the correct deserialized location here,
+    // so pass it through.
     ResultInst = Builder.createDebugValue(
-        Loc, Operands, DebugVar.get().value_or(SILDebugVariable()),
-        UsesMoveableValDebugInfo, HasTrace, /*overrideLoc=*/ false);
+        Builder.getCurrentDebugLocOverride().value_or(Loc), Operands,
+        DebugVar.get().value_or(SILDebugVariable()), UsesMoveableValDebugInfo,
+        HasTrace);
 
     // If the serialized debug_value has a reconstruction block, add it to
     // the worklist. The matching SIL_DEBUG_RECONSTRUCTION_BLOCK records
@@ -2096,8 +2104,12 @@ llvm::Error SILDeserializer::readSILInstruction(
         return MaybeVar.takeError();
       DebugVar = MaybeVar.get();
     }
+    // createAllocBox ignores the location override for the variable.
+    // The location override contains the correct deserialized location here,
+    // so pass it through.
     ResultInst = Builder.createAllocBox(
-        Loc, cast<SILBoxType>(MF->getType(TyID)->getCanonicalType()),
+        Builder.getCurrentDebugLocOverride().value_or(Loc),
+        cast<SILBoxType>(MF->getType(TyID)->getCanonicalType()),
         DebugVar, hasDynamicLifetime, reflection,
         usesMoveableValueDebugInfo,
         /*skipVarDeclAssert*/ false, pointerEscape, inferredImmutable);
@@ -3481,6 +3493,8 @@ llvm::Error SILDeserializer::readSILInstruction(
     ResultInst = Builder.createCopyableToMoveOnlyWrapperAddr(Loc, op);
     break;
   }
+  case SILInstructionKind::ValueToAddressInst:
+    llvm_unreachable("not supported");
   case SILInstructionKind::EndAccessInst: {
     SILValue op = getLocalValue(
         Builder.maybeGetFunction(), ValID,
@@ -4610,7 +4624,7 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
   IdentifierID usedAdHocWitnessFunctionID;
   GenericSignatureID genericSigID;
   unsigned rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, isGlobal, inlineStrategy,
+      isWithoutActuallyEscapingThunk, isClosure, isGlobal, inlineStrategy,
       optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
       effect, numSpecAttrs, hasQualifiedOwnership, isWeakImported,
       codeGenerationModel,
@@ -4620,7 +4634,7 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
   ArrayRef<uint64_t> SemanticsIDs;
   SILFunctionLayout::readRecord(
       scratch, rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, isGlobal, inlineStrategy,
+      isWithoutActuallyEscapingThunk, isClosure, isGlobal, inlineStrategy,
       optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
       effect, numSpecAttrs, hasQualifiedOwnership, isWeakImported,
       codeGenerationModel,

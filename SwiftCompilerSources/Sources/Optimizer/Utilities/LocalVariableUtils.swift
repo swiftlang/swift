@@ -507,6 +507,10 @@ extension LocalVariableAccessWalker: AddressUseVisitor {
     case is BeginApplyInst:
       visit(LocalVariableAccess(.apply, operand))
       return .continueWalk
+    case let apply as ApplyInst:
+      assert(apply.selfAddressOfGuaranteedBorrowAccessorResult! == operand.value)
+      visit(LocalVariableAccess(.apply, operand))
+      return .continueWalk
     case is LoadBorrowInst:
       visit(LocalVariableAccess(.load, operand))
       return .continueWalk
@@ -592,6 +596,11 @@ extension LocalVariableAccessWalker: AddressUseVisitor {
   }
 
   mutating func dependentAddressUse(of operand: Operand, dependentAddress address: Value) -> WalkResult {
+    if let apply = operand.instruction as? ApplyInst {
+      assert(apply.selfAddressOfBorrowMutateAccessorAddressResult! == operand.value)
+      visit(LocalVariableAccess(.apply, operand))
+      return .continueWalk
+    }
     // No other dependent uses can access to memory at this address.
     return .continueWalk
   }

@@ -1,5 +1,5 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
-// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test -swift-version 5 | %FileCheck %s
+// RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test | %FileCheck %s
 // REQUIRES: concurrency
 
 @available(SwiftStdlib 5.1, *)
@@ -16,7 +16,7 @@ public func takesIsolated(_: isolated A) { }
 public func takeClosureWithIsolatedParam(body: (isolated A) async -> Void) { }
 
 // Emit the unnamed parameter when it's isolated, so that we can hop to it.
-// CHECK-LABEL: sil private [ossa] @$s4test0A24ClosureWithIsolatedParamyyFyAA1ACYiYaXEfU_ : $@convention(thin) @async (@sil_isolated @guaranteed A)
+// CHECK-LABEL: sil private [closure] [ossa] @$s4test0A24ClosureWithIsolatedParamyyFyAA1ACYiYaXEfU_ : $@convention(thin) @async (@sil_isolated @guaranteed A)
 // CHECK: bb0(%0 : @guaranteed $A):
 // CHECK: [[COPY:%.*]] = copy_value %0 : $A
 // CHECK-NEXT: [[BORROW:%.*]] = begin_borrow [[COPY]] : $A

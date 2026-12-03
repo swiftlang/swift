@@ -113,6 +113,7 @@ EXPECTED_DEFAULTS = {
     'sourcekitlsp_verify_generated_files': False,
     'sourcekitlsp_lint': False,
     'install_llvm': False,
+    'install_swift': False,
     'install_static_linux_config': False,
     'install_swiftpm': False,
     'install_swiftsyntax': False,
@@ -208,6 +209,7 @@ EXPECTED_DEFAULTS = {
     'enable_experimental_observation': True,
     'enable_experimental_parser_validation': True,
     'swift_enable_backtracing': True,
+    'swift_enable_wasm_plugins': False,
     'enable_synchronization': True,
     'enable_volatile': True,
     'enable_runtime_module': True,
@@ -256,6 +258,7 @@ EXPECTED_DEFAULTS = {
     'lldb_assertions': True,
     'lldb_build_variant': 'RelWithDebInfo',
     'lldb_build_with_xcode': '0',
+    'lldb_link_against_compiler_dylib_at_path': None,
     'llvm_assertions': True,
     'llvm_build_variant': 'RelWithDebInfo',
     'llvm_cmake_options': [],
@@ -278,6 +281,7 @@ EXPECTED_DEFAULTS = {
     'native_clang_tools_path': None,
     'native_llvm_tools_path': None,
     'native_swift_tools_path': None,
+    'wasm_component_tools_path': None,
     'dump_config': False,
     'dump_options': False,
     'reconfigure': False,
@@ -346,6 +350,7 @@ EXPECTED_DEFAULTS = {
     'test_xros_simulator': False,
     'test_playgroundsupport': True,
     'test_cmark': False,
+    'test_swift': False,
     'test_swiftpm': False,
     'test_foundation': False,
     'test_swift_driver': False,
@@ -497,14 +502,6 @@ class IgnoreOption(_BaseOption):
     """Option that should be ignored when generating tests. Instead a test
     should be written manually as the behavior cannot or should not be auto-
     generated.
-    """
-
-    pass
-
-
-class BuildScriptImplOption(_BaseOption):
-    """Option that gets forwarded to build-script-impl by migration.py and is
-    only listed for disambiguation by argparse.
     """
 
     pass
@@ -694,6 +691,7 @@ EXPECTED_OPTIONS = [
     EnableOption('--enable-ubsan'),
     EnableOption('--export-compile-commands'),
     EnableOption('--swift-enable-backtracing'),
+    EnableOption('--swift-enable-wasm-plugins'),
     EnableOption('--enable-synchronization'),
     EnableOption('--enable-volatile'),
     EnableOption('--foundation', dest='build_foundation'),
@@ -715,6 +713,7 @@ EXPECTED_OPTIONS = [
     EnableOption('--sourcekit-lsp-lint',
                  dest='sourcekitlsp_lint'),
     EnableOption('--install-llvm', dest='install_llvm'),
+    EnableOption('--install-swift', dest='install_swift'),
     EnableOption('--install-static-linux-config', dest='install_static_linux_config'),
     EnableOption('--install-swiftsyntax', dest='install_swiftsyntax'),
     EnableOption('--install-swift-testing', dest='install_swift_testing'),
@@ -812,6 +811,7 @@ EXPECTED_OPTIONS = [
     DisableOption('--skip-test-playgroundsupport',
                   dest='test_playgroundsupport'),
     DisableOption('--skip-test-cmark', dest='test_cmark'),
+    DisableOption('--skip-test-swift', dest='test_swift'),
     DisableOption('--skip-test-swiftpm', dest='test_swiftpm'),
     DisableOption('--skip-test-foundation', dest='test_foundation'),
     DisableOption('--skip-test-swift-driver', dest='test_swift_driver'),
@@ -892,6 +892,7 @@ EXPECTED_OPTIONS = [
     PathOption('--host-cxx'),
     PathOption('--host-libtool'),
     PathOption('--host-lipo'),
+    PathOption('--lldb-link-against-compiler-dylib-at-path'),
     PathOption('--install-prefix'),
     PathOption('--install-symroot'),
     PathOption('--install-destdir'),
@@ -899,6 +900,7 @@ EXPECTED_OPTIONS = [
     PathOption('--native-clang-tools-path'),
     PathOption('--native-llvm-tools-path'),
     PathOption('--native-swift-tools-path'),
+    PathOption('--wasm-component-tools-path'),
     PathOption('--symbols-package'),
     PathOption('--cmake-c-launcher'),
     PathOption('--cmake-cxx-launcher'),
@@ -938,10 +940,6 @@ EXPECTED_OPTIONS = [
     UnsupportedOption('--skip-test-optimize-for-size'),
     UnsupportedOption('--skip-test-optimize-none-with-implicit-dynamic'),
     UnsupportedOption('--skip-test-optimized'),
-
-    # Options forwarded to build-script-impl
-    BuildScriptImplOption('--skip-test-swift', dest='impl_skip_test_swift'),
-    BuildScriptImplOption('--install-swift', dest='impl_install_swift'),
 
     # NOTE: LTO flag is a special case that acts both as an option and has
     # valid choices

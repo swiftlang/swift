@@ -1116,14 +1116,9 @@ bb6:
   br bb3
 }
 
-// Make sure the first load in bb1 is not eliminated as we have
-// this unreachable block which will have a liveout of nil.
-// we make this in the context of a loop, because we want to run an
-// optimistic data flow.
-//
 // CHECK-LABEL: sil @load_to_load_loop_with_unreachable_block
 // CHECK: bb1:
-// CHECK: = load
+// CHECK-NOT: load
 // CHECK: cond_br
 sil @load_to_load_loop_with_unreachable_block : $@convention(thin) () -> () {
 bb0:
@@ -1469,3 +1464,104 @@ bb0(%0 : $*B, %1 : $B):
   return %r
 }
 
+
+class CastBase {}
+
+final class CastSibling1 : CastBase {
+  @_hasStorage var x: Int
+}
+
+final class CastSibling2 : CastBase {
+  @_hasStorage var y: Int
+}
+
+final class CastSibling3 : CastBase {
+  @_hasStorage var z: Int32
+}
+
+// Properties of sibling classes with the same field index are different properties, even if the
+// class references are derived from the same root value.
+// CHECK-LABEL: sil @dont_forward_sibling_class_property_same_type :
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
+// CHECK:         load [[X]]
+// CHECK:         [[C2:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling2
+// CHECK:         [[Y:%.*]] = ref_element_addr [[C2]] : $CastSibling2, #CastSibling2.y
+// CHECK:         load [[Y]]
+// CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_same_type'
+sil @dont_forward_sibling_class_property_same_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling2
+  %5 = ref_element_addr %4, #CastSibling2.y
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// CHECK-LABEL: sil @dont_forward_sibling_class_property_different_type :
+// CHECK:         [[C1:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling1
+// CHECK:         [[X:%.*]] = ref_element_addr [[C1]] : $CastSibling1, #CastSibling1.x
+// CHECK:         load [[X]]
+// CHECK:         [[C3:%.*]] = unconditional_checked_cast %0 : $CastBase to CastSibling3
+// CHECK:         [[Z:%.*]] = ref_element_addr [[C3]] : $CastSibling3, #CastSibling3.z
+// CHECK:         load [[Z]]
+// CHECK-LABEL: } // end sil function 'dont_forward_sibling_class_property_different_type'
+sil @dont_forward_sibling_class_property_different_type : $@convention(thin) (@guaranteed CastBase) -> (Int, Int32) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling3
+  %5 = ref_element_addr %4, #CastSibling3.z
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// The same property, accessed via two casts, can be forwarded.
+// CHECK-LABEL: sil @forward_same_class_property_via_casts :
+// CHECK:         load
+// CHECK-NOT:     load
+// CHECK-LABEL: } // end sil function 'forward_same_class_property_via_casts'
+sil @forward_same_class_property_via_casts : $@convention(thin) (@guaranteed CastBase) -> (Int, Int) {
+bb0(%0 : $CastBase):
+  %1 = unconditional_checked_cast %0 to CastSibling1
+  %2 = ref_element_addr %1, #CastSibling1.x
+  %3 = load %2
+  %4 = unconditional_checked_cast %0 to CastSibling1
+  %5 = ref_element_addr %4, #CastSibling1.x
+  %6 = load %5
+  %7 = tuple (%3, %6)
+  return %7
+}
+
+// `destroy_addr` is only handled in OSSA.
+// CHECK-LABEL: sil @dont_handle_destroy_addr_after_store_in_non_ossa :
+// CHECK:         store %0 to %1
+// CHECK-NEXT:    destroy_addr %1
+// CHECK-LABEL: } // end sil function 'dont_handle_destroy_addr_after_store_in_non_ossa'
+sil @dont_handle_destroy_addr_after_store_in_non_ossa : $@convention(thin) (@owned B) -> () {
+bb0(%0 : $B):
+  %1 = alloc_stack $B
+  store %0 to %1
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil @dont_handle_destroy_addr_after_load_in_non_ossa :
+// CHECK:         load %0
+// CHECK:         destroy_addr %0
+// CHECK-LABEL: } // end sil function 'dont_handle_destroy_addr_after_load_in_non_ossa'
+sil @dont_handle_destroy_addr_after_load_in_non_ossa : $@convention(thin) (@in B) -> () {
+bb0(%0 : $*B):
+  %1 = load %0
+  fix_lifetime %1
+  destroy_addr %0
+  %r = tuple ()
+  return %r
+}

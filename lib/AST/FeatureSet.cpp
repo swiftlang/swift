@@ -123,7 +123,6 @@ UNINTERESTING_FEATURE(MemberImportVisibility)
 // ----------------------------------------------------------------------------
 
 UNINTERESTING_FEATURE(StaticAssert)
-UNINTERESTING_FEATURE(NamedOpaqueTypes)
 UNINTERESTING_FEATURE(FlowSensitiveConcurrencyCaptures)
 UNINTERESTING_FEATURE(CodeItemMacros)
 UNINTERESTING_FEATURE(PreambleMacros)
@@ -182,6 +181,17 @@ UNINTERESTING_FEATURE(BuiltinAllocRawTyped)
 UNINTERESTING_FEATURE(BuiltinTypedAllocationID)
 UNINTERESTING_FEATURE(MutateAndConsumeInDeinit)
 UNINTERESTING_FEATURE(Cells)
+
+bool swift::usesFeatureCChar32IsUInt32(const Decl *decl) {
+  auto *TAD = dyn_cast<TypeAliasDecl>(decl);
+  if (!TAD || !TAD->getName().is("CChar32"))
+    return false;
+  if (!TAD->getDeclContext()->isModuleScopeContext() ||
+      !TAD->getModuleContext()->isStdlibModule())
+    return false;
+  auto underlying = TAD->getUnderlyingType();
+  return underlying && !underlying->isUnicodeScalar();
+}
 
 static bool usesFeatureSubscriptParametersWithOwnership(Decl *decl) {
   auto *SD = dyn_cast<SubscriptDecl>(decl);
@@ -514,11 +524,11 @@ UNINTERESTING_FEATURE(AssumeResilientCxxTypes)
 UNINTERESTING_FEATURE(ImportNonPublicCxxMembers)
 UNINTERESTING_FEATURE(ImportCxxMembersLazily)
 UNINTERESTING_FEATURE(ImportUnsafeCxxMethodsAsAlwaysUnsafe)
-UNINTERESTING_FEATURE(LibkernOwnershipConventions)
 UNINTERESTING_FEATURE(ForeignReferenceTypeInheritance)
 UNINTERESTING_FEATURE(ForeignReferenceTypeSubclassing)
 UNINTERESTING_FEATURE(CxxImplementation)
 UNINTERESTING_FEATURE(GenerateBindingsForNoncopyableTypesInCXX)
+UNINTERESTING_FEATURE(CxxExistentialInterop)
 UNINTERESTING_FEATURE(CoroutineAccessorsUnwindOnCallerError)
 UNINTERESTING_FEATURE(AllowRuntimeSymbolDeclarations)
 UNINTERESTING_FEATURE(DistributedActorResignRemoteID)
@@ -553,8 +563,17 @@ static bool usesFeatureCoroutineAccessors(Decl *decl) {
 
 static bool usesFeatureCoroutineFunctions(Decl *decl) {
   if (auto *FD = dyn_cast<FuncDecl>(decl))
-    return FD->isCoroutine() && !isa<AccessorDecl>(FD);
-  
+    return FD->isCoroutine() && !isa<AccessorDecl>(FD) &&
+           !FD->isSingleYieldFunction();
+
+  return false;
+}
+
+static bool usesFeatureSingleYieldFunctions(Decl *decl) {
+  if (auto *FD = dyn_cast<FuncDecl>(decl)) {
+    return FD->isSingleYieldFunction();
+  }
+
   return false;
 }
 

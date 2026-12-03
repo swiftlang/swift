@@ -48,6 +48,7 @@
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/Subsystems.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Driver/CommonArgs.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/InlineCost.h"
@@ -172,6 +173,12 @@ swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx,
   TargetOpts.EmulatedTLS = Clang->getCodeGenOpts().EmulatedTLS;
 
   TargetOpts.MCOptions.AsmVerbose = Opts.VerboseAsm;
+
+  // Follow Clang's policy so that Swift and C objects linked together agree on
+  // whether cross-section DWARF references are relocated.
+  TargetOpts.MCOptions.MachORelocatableDwarf =
+      clang::driver::tools::useMachORelocatableDwarf(Ctx.LangOpts.Target,
+                                                     Opts.DWARFVersion);
 
 #if LLVM_VERSION_MAJOR < 24
   // WebAssembly doesn't support atomics yet, see
@@ -585,16 +592,19 @@ void swift::performLLVMOptimizations(
   // -Xcc -O2): to remove clang.arc.use / clang.arc.noop.use, and to insert
   // the assembly markers Clang leaves to it (recorded in a module flag that
   // Swift itself sets only when optimizing). Run it only if any of these
-  // actually appear and LTO isn't used (LTO runs ObjCARCContract).
-  if (!DisableObjCARCContract &&
+  // actually appear.
+  //
+  // Under LTO, leave it to the link-time code generator, as Clang does:
+  // running it before the link creates objc_claimAutoreleasedReturnValue
+  // bundles that the link-time inliner mishandles.
+  if (!DisableObjCARCContract && !isThinLTO && !isFullLTO &&
       (Opts.shouldOptimize()
            ? !Opts.DisableLLVMOptzns
-           : !isThinLTO && !isFullLTO &&
-                 (Intrinsic::getDeclarationIfExists(
-                      Module, Intrinsic::objc_clang_arc_use) ||
-                  Intrinsic::getDeclarationIfExists(
-                      Module, Intrinsic::objc_clang_arc_noop_use) ||
-                  Module->getModuleFlag(objcarc::getRVMarkerModuleFlagStr()))))
+           : (Intrinsic::getDeclarationIfExists(
+                  Module, Intrinsic::objc_clang_arc_use) ||
+              Intrinsic::getDeclarationIfExists(
+                  Module, Intrinsic::objc_clang_arc_noop_use) ||
+              Module->getModuleFlag(objcarc::getRVMarkerModuleFlagStr()))))
     MPM.addPass(createModuleToFunctionPassAdaptor(ObjCARCContractPass()));
 
   if (Opts.Verify) {
@@ -1606,6 +1616,10 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
   // If we've been provided a SILModule, use it. Otherwise request the lowered
   // SIL for the file or module.
   auto SILMod = std::unique_ptr<SILModule>(desc.SILMod);
+  SWIFT_DEFER {
+    if (SILMod && Ctx.Stats)
+      Ctx.Stats->retainUntilFlushed(std::move(SILMod));
+  };
   if (!SILMod) {
     auto loweringDesc = ASTLoweringDescriptor{desc.Ctx, desc.Conv, desc.SILOpts,
                                               nullptr, std::nullopt};
@@ -1714,14 +1728,16 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
   // Bail out if there are any errors.
   if (Ctx.hadError()) return GeneratedModule::null();
 
-  // Free the memory occupied by the SILModule.
-  // Execute this task in parallel to the embedding of bitcode.
-  auto SILModuleRelease = [&SILMod]() {
-    SILMod.reset(nullptr);
-  };
-  auto Thread = std::thread(SILModuleRelease);
+  // Free the memory occupied by the SILModule, unless the stats
+  // reporter needs it. Execute this task in parallel to embedding the bitcode.
+  std::thread Thread;
+  if (!Ctx.Stats)
+    Thread = std::thread([&SILMod]() { SILMod.reset(nullptr); });
   // Wait for the thread to terminate.
-  SWIFT_DEFER { Thread.join(); };
+  SWIFT_DEFER {
+    if (Thread.joinable())
+      Thread.join();
+  };
 
   embedBitcode(IGM.getModule(), Opts);
 
@@ -1841,6 +1857,11 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
   auto outputFilenames = desc.parallelOutputFilenames;
   auto SILMod = std::unique_ptr<SILModule>(desc.SILMod);
   auto *M = desc.getParentModule();
+  SWIFT_DEFER {
+    auto *Stats = M->getASTContext().Stats;
+    if (SILMod && Stats)
+      Stats->retainUntilFlushed(std::move(SILMod));
+  };
 
   IRGenerator irgen(Opts, *SILMod, desc.CAS);
 
@@ -2090,17 +2111,17 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
   LLVMCodeGenThreads codeGenThreads(&irgen, &DiagMutex, Opts.NumThreads - 1);
   codeGenThreads.startThreads();
 
-  // Free the memory occupied by the SILModule.
-  // Execute this task in parallel to the LLVM compilation.
-  auto SILModuleRelease = [&SILMod]() {
-    SILMod.reset(nullptr);
-  };
-  auto releaseModuleThread = std::thread(SILModuleRelease);
+  // Free the memory occupied by the SILModule, unless the stats reporter
+  // needs it. Execute this task in parallel to the LLVM compilation.
+  std::thread releaseModuleThread;
+  if (!Ctx.Stats)
+    releaseModuleThread = std::thread([&SILMod]() { SILMod.reset(nullptr); });
 
   codeGenThreads.runMainThread();
 
   // Wait for all threads.
-  releaseModuleThread.join();
+  if (releaseModuleThread.joinable())
+    releaseModuleThread.join();
   codeGenThreads.join();
 }
 

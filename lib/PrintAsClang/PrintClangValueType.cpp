@@ -58,8 +58,8 @@ void ClangValueTypePrinter::printMetadataAccessAsVariable(
     ArrayRef<GenericRequirement> genericRequirements, int indent,
     StringRef varName) {
   ClangSyntaxPrinter printer(Context, os);
-  os << std::string(indent, ' ') << "auto " << varName << " = "
-     << cxx_synthesis::getCxxImplNamespaceName() << "::";
+  os.indent(indent) << "auto " << varName << " = "
+                    << cxx_synthesis::getCxxImplNamespaceName() << "::";
   printer.printSwiftTypeMetadataAccessFunctionCall(metadataFuncName,
                                                    genericRequirements);
   os << ";\n";
@@ -83,7 +83,7 @@ printCValueTypeStorageStruct(raw_ostream &os, const NominalTypeDecl *typeDecl,
   os << "struct ";
   printCTypeName(os, typeDecl);
   os << " {\n";
-  os << "  _Alignas(" << layout.alignment << ") ";
+  os << "  SWIFT_ALIGNAS(" << layout.alignment << ") ";
   os << "char _storage[" << layout.size << "];\n";
   os << "};\n\n";
 }
@@ -258,7 +258,7 @@ void ClangValueTypePrinter::printValueTypeDecl(
       "::swift::_impl::ValueTypeStorage::getUninitializedStorage(*this)";
   auto printReferenceCountCall = [&](raw_ostream &os, StringRef function,
                                      StringRef reference, unsigned indent = 4) {
-    os << std::string(indent, ' ');
+    os.indent(indent);
     ClangSyntaxPrinter(Context, os).printSwiftImplQualifier();
     os << function << '(' << reference << ");\n";
   };
@@ -760,6 +760,13 @@ void ClangValueTypePrinter::printClangTypeSwiftGenericTraits(
   // Do not reference unspecialized templates.
   if (isa<clang::ClassTemplateDecl>(typeDecl->getClangDecl()))
     return;
+  // Do not reference anonymous types that can't be named in C++, like the enum
+  // from the C++ expansion of CF_OPTIONS, whose typedef names the underlying
+  // integer type instead of the enum.
+  if (const auto *tagDecl = dyn_cast<clang::TagDecl>(typeDecl->getClangDecl()))
+    if (tagDecl->getDeclName().isEmpty() &&
+        !tagDecl->getTypedefNameForAnonDecl())
+      return;
   auto typeMetadataFunc = irgen::LinkEntity::forTypeMetadataAccessFunction(
       typeDecl->getDeclaredInterfaceType()->getCanonicalType());
   std::string typeMetadataFuncName = typeMetadataFunc.mangleAsString(typeDecl->getASTContext());

@@ -3363,6 +3363,18 @@ getActualSelfAccessKind(uint8_t raw) {
   return std::nullopt;
 }
 
+static std::optional<swift::YieldListKind> getYieldListKind(uint8_t raw) {
+  switch (serialization::YieldListKind(raw)) {
+  case serialization::YieldListKind::None:
+    break;
+  case serialization::YieldListKind::YieldsClause:
+    return swift::YieldListKind::YieldsClause;
+  case serialization::YieldListKind::YieldResult:
+    return swift::YieldListKind::YieldResult;
+  }
+  return std::nullopt;
+}
+
 static std::optional<swift::OpaqueReadOwnership>
 getActualOpaqueReadOwnership(unsigned rawKind) {
   switch (serialization::OpaqueReadOwnership(rawKind)) {
@@ -4539,6 +4551,7 @@ public:
     bool isUserAccessible = false;
     bool isDistributedThunk;
     bool hasSendingResult = false;
+    uint8_t rawYieldListKind = 0;
     ArrayRef<uint64_t> nameAndDependencyIDs;
 
     if (!isAccessor) {
@@ -4559,6 +4572,7 @@ public:
                                           isUserAccessible,
                                           isDistributedThunk,
                                           hasSendingResult,
+                                          rawYieldListKind,
                                           nameAndDependencyIDs);
     } else {
       decls_block::AccessorLayout::readRecord(scratch, contextID, isImplicit,
@@ -4746,12 +4760,20 @@ public:
       SET_OR_RETURN_ERROR(yields, MF.readYieldList());
 
       // Sanity check: non-coroutines should have empty yields and
-      // coroutines shoud have non-empty yields.
-      if (fn->isCoroutine() != !yields.empty())
+      // coroutines should have non-empty yields.
+      bool hasYieldList =
+          rawYieldListKind != uint8_t(serialization::YieldListKind::None);
+      if (hasYieldList == yields.empty()) {
         return MF.diagnoseFatal();
+      }
 
-      if (yields.size())
-        fn->setYields(YieldList::create(ctx, yields));
+      if (hasYieldList) {
+        auto yieldListKind = getYieldListKind(rawYieldListKind);
+        if (!yieldListKind) {
+          return MF.diagnoseFatal();
+        }
+        fn->setYields(YieldList::create(ctx, yields, *yieldListKind));
+      }
     }
 
     SmallVector<LifetimeDependenceInfo, 1> lifetimeDependencies;
@@ -10114,11 +10136,10 @@ void ModuleFile::finishNormalConformance(NormalProtocolConformance *conformance,
         fatal(witnessSubstitutions.takeError());
     }
 
-    // Determine whether we need to enter the actor isolation of the witness.
-    std::optional<ActorIsolation> enterIsolation;
-    if (*rawIDIter++ && witness) {
-      enterIsolation = getActorIsolation(witness);
-    }
+    GenericSignatureID witnessThunkSigID = *rawIDIter++;
+    SubstitutionMapID reqtToWitnessThunkSubsID = *rawIDIter++;
+    GenericSignatureID derivativeSigID = *rawIDIter++;
+    unsigned enterIsolationID = *rawIDIter++;
 
     // Handle opaque witnesses that couldn't be deserialized.
     if (isOpaque) {
@@ -10126,10 +10147,35 @@ void ModuleFile::finishNormalConformance(NormalProtocolConformance *conformance,
       continue;
     }
 
+    // The witness thunk signature.
+    auto witnessThunkSig = getGenericSignatureChecked(witnessThunkSigID);
+    if (!witnessThunkSig)
+      fatal(witnessThunkSig.takeError());
+
+    // Requirement to witness thunk substitutions.
+    auto reqtToWitnessThunkSubs = getSubstitutionMapChecked(reqtToWitnessThunkSubsID);
+    if (!reqtToWitnessThunkSubs)
+      fatal(reqtToWitnessThunkSubs.takeError());
+
+    // The derivative signature for AutoDiff.
+    auto derivativeSig = getGenericSignatureChecked(derivativeSigID);
+    if (!derivativeSig)
+      fatal(derivativeSig.takeError());
+
+    // Determine whether we need to enter the actor isolation of the witness.
+    std::optional<ActorIsolation> enterIsolation;
+    if (enterIsolationID && witness) {
+      enterIsolation = getActorIsolation(witness);
+    }
+
     // Set the witness.
     trySetWitness(
-        Witness::forDeserialized(
-          witness, witnessSubstitutions.get(), enterIsolation));
+        Witness(witness,
+                witnessSubstitutions.get(),
+                witnessThunkSig.get(),
+                reqtToWitnessThunkSubs.get(),
+                derivativeSig.get(),
+                enterIsolation));
   }
   assert(rawIDIter <= rawIDs.end() && "read too much");
 

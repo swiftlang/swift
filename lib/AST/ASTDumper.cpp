@@ -4970,6 +4970,13 @@ public:
     printFoot();
   }
 
+  void visitYieldTypeRepr(YieldTypeRepr *T, Label label) {
+    printCommon("type_yield", label);
+    printFlag(getDumpString(T->getSpecifier()));
+    printRec(T->getBase(), Label::optional("base"));
+    printFoot();
+  }
+
   void visitCompileTimeLiteralTypeRepr(CompileTimeLiteralTypeRepr *T, Label label) {
     printCommon("_const", label);
     printRec(T->getBase(), Label::optional("base"));
@@ -4998,13 +5005,6 @@ public:
   void visitOpaqueReturnTypeRepr(OpaqueReturnTypeRepr *T, Label label) {
     printCommon("type_opaque_return", label);
     printRec(T->getConstraint(), Label::optional("constraint"));
-    printFoot();
-  }
-
-  void visitNamedOpaqueReturnTypeRepr(NamedOpaqueReturnTypeRepr *T,
-                                      Label label) {
-    printCommon("type_named_opaque_return", label);
-    printRec(T->getBase(), Label::optional("base"));
     printFoot();
   }
 
@@ -5741,6 +5741,7 @@ public:
                                     Label label) {
     printCommon(Attr, "synthesized_protocol_attr", label);
     printFlag(Attr->isUnchecked(), "unchecked");
+    printFlag(Attr->isFromConformsTo(), "from_conforms_to");
     if (Writer.isParsable() && isTypeChecked()) {
       printFieldQuoted(declUSR(Attr->getProtocol()),
                        Label::optional("protocol"));

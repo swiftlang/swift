@@ -574,6 +574,14 @@ namespace {
       LoadableClangRecordTypeInfo::initialize(IGF, params, addr, isOutlined);
     }
 
+    void consume(IRGenFunction &IGF, Explosion &explosion,
+                 Atomicity atomicity, SILType T) const override {
+      // Run the deinit synthesized from a destroy operation, if any.
+      if (tryEmitConsumeUsingDeinit(IGF, explosion, T))
+        return;
+      StructTypeInfoBase::consume(IGF, explosion, atomicity, T);
+    }
+
     void addToAggLowering(IRGenModule &, SwiftAggLowering &lowering,
                           Size offset) const override {
       for (const auto &input : AggLoweringInputs) {
@@ -647,11 +655,8 @@ namespace {
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
-                          bool useStructLayouts) const override {
-      if (!useStructLayouts) {
-        return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
-      }
-      assert(false && "Implement proper type layout info in the future");
+                          bool /*useStructLayouts*/) const override {
+      // Address-diversified fields can't be copied field-wise.
       return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
     }
 
@@ -1790,14 +1795,17 @@ private:
 
     assert(sfi == sfe && "more Swift fields than there were Clang fields?");
 
-    auto objectSize = isBaseSubobject ? layout.getDataSize() : layout.getSize();
+    auto objectSize =
+        isBaseSubobject ? layout.getNonVirtualSize() : layout.getSize();
     Size objectTotalStride = Size(objectSize.getQuantity());
     // Unless this is a base subobject of a C++ type, we do not take advantage
     // of tail padding, because that would prevent us from passing the address
     // of the object off to C, which is a pretty likely scenario for imported C
     // types.
     // In C++, fields of a derived class might get placed into tail padding of a
-    // base class, in which case we should not add extra padding here.
+    // base class, in which case we should not add extra padding here. A base
+    // subobject also does not contain its virtual bases, so only pad to its
+    // non-virtual size.
     assert(NextOffset <= SubobjectAdjustment + objectTotalStride);
     assert(SpareBits.size() <= SubobjectAdjustment.getValueInBits() +
                                    objectTotalStride.getValueInBits());
@@ -1858,7 +1866,7 @@ private:
 
     // Round up to an even number of bytes.
     assert(bitBegin % 8 == 0);
-    Size offset = Size(bitBegin / 8);
+    Size offset = SubobjectAdjustment + Size(bitBegin / 8);
     Size byteLength = Size((bitEnd - bitBegin + 7) / 8);
 
     addOpaqueField(offset, byteLength);

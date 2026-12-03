@@ -146,7 +146,16 @@ private extension AllocStackInst {
     // bb1:
     //   %a = unchecked_take_enum_data_addr %enum, #Optional.some
     // ```
-    let builder = Builder(before: take, context)
+    // However, the non-destructive `unchecked_inplace_enum_data_addr` can be located before the store
+    // in the same block. In this case the new store must be placed at the original store, because the
+    // stored value is not available before it, e.g.
+    // ```
+    //   %a = unchecked_inplace_enum_data_addr %enum, #Optional.some
+    //   %e = enum $Optional<T>, #Optional.some, %x
+    //   store %e to %allocstack
+    // ```
+    let isProjectionBeforeStore = take.parentBlock == store.parentBlock && take.dominatesInBlock(store)
+    let builder = Builder(before: isProjectionBeforeStore ? store : take, context)
     let type = take.type.objectType
     let ued = builder.createUncheckedEnumData(enum: store.source, caseIndex: take.caseIndex, resultType: type)
 
@@ -428,7 +437,8 @@ private extension AllocStackInst {
           isCopy: ucca.isCopy)
         context.erase(instruction: ucca)
       case let dv as DebugValueInst:
-        if self.type.isExistential || dv.location.isInlined || dv.debugReconstructionBlock != nil {
+        if self.type.isExistential || dv.debugVariable?.scope?.inlinedCallSite != nil
+            || dv.debugReconstructionBlock != nil {
           // We cannot retype the debug_value of an existential: all debug_values of a variable
           // must have the same type, and there may be other debug_values of the variable in the
           // function, e.g. an `undef` marker which SILGen emits when a variable is consumed.

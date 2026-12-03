@@ -377,10 +377,15 @@ extension _StringGuts {
     // Both a fast-path for single-code-unit graphemes and validation:
     //    treat isolated surrogates as isolated graphemes
     let count = end &- start
-    if start &- end == 1 {
-      return Character(String(self.foreignErrorCorrectedScalar(
-        startingAt: String.Index(_encodedOffset: start)
-      ).0))
+    if count == 1 {
+      // Any surrogate here is automatically invalid, since we don't have room
+      // for its partner. So either we produce a non-surrogate, or we replace
+      // the invalid unpaired surrogate with the replacement character
+      let cu = _getForeignCodeUnit(at: start)
+      if _slowPath(UTF16.isSurrogate(cu)) {
+        return Character(Unicode.Scalar._replacementCharacter)
+      }
+      return Character(Unicode.Scalar(_unchecked: UInt32(cu)))
     }
 
     return withUnsafeTemporaryAllocation(
