@@ -463,6 +463,11 @@ public:
     /// A C++ record that cannot be used as a value because its move
     /// constructor is protected and it has no public copy constructor.
     ProtectedMoveConstructor,
+
+    /// A non-trivial C++ record that is passed in registers because of
+    /// `[[clang::trivial_abi]]`. Swift copies it bytewise and never destroys
+    /// it.
+    TrivialABICxxRecord,
   };
 
   /// Whether a C++ record that Swift copies and destroys field by field is
@@ -473,6 +478,7 @@ public:
   static bool isInheritedByDerivedClasses(Reason reason) {
     switch (reason) {
     case Reason::UnreachableForeignReferenceType:
+    case Reason::TrivialABICxxRecord:
       return true;
     case Reason::ProtectedDestructor:
     case Reason::ProtectedCopyConstructor:

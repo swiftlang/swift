@@ -412,7 +412,8 @@ ERROR(unusable_foreign_type_use, none,
       " and it has no public move constructor|"
       "C++ class %1, which can only be used as a base class"
       " because its move constructor is protected"
-      " and it has no public copy constructor}2",
+      " and it has no public copy constructor|"
+      "C++ type %1, whose 'trivial_abi' attribute is not supported}2",
       (Type, const ValueDecl *, unsigned))
 NOTE(protected_special_member_here, none,
      "%select{destructor|copy constructor|move constructor}0"

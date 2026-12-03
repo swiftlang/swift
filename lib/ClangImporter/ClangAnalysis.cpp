@@ -1484,6 +1484,7 @@ noteUnusableForeignTypeCause(ClangImporter::Implementation &Impl,
   auto getMemberKind = [](Reason reason) -> std::optional<unsigned> {
     switch (reason) {
     case Reason::UnreachableForeignReferenceType:
+    case Reason::TrivialABICxxRecord:
       return std::nullopt;
     case Reason::ProtectedDestructor:
       return 0;

@@ -3680,6 +3680,17 @@ namespace {
                                          "ABI is not yet available in Swift");
           }
           structResult->setIsCxxNonTrivial(isAddressOnly);
+
+          // trivial_abi lets a non-trivial record be passed in registers, so
+          // Swift lowers it as loadable: it copies the bytes without calling
+          // the copy constructor, and never calls the destructor. Reject any
+          // Swift code that would copy or destroy one, even without naming it.
+          // This must happen before the record is marked usable below.
+          if (!isAddressOnly &&
+              cxxRecordDecl->hasAttr<clang::TrivialABIAttr>() &&
+              isNonTrivialCxxRecord(cxxRecordDecl))
+            Impl.UnusableForeignTypes[result] = UnusableForeignType(
+                result, UnusableForeignType::Reason::TrivialABICxxRecord);
         }
 
         SmallVector<std::pair<FuncDecl *, FuncDecl *>, 4> gettersAndSetters;
