@@ -1471,7 +1471,15 @@ namespace {
     // The number of possible values for the extra tag bits that are used.
     // Log2(NumExtraTagValues - 1) + 1 <= ExtraTagBitCount
     unsigned NumExtraTagValues = ~0u;
+    // The number of bytes after the payload that hold the extra tag bits.
+    unsigned ExtraTagByteCount = 0;
     
+    std::optional<unsigned> getFixedExtraTagByteCount() const override {
+      if (TIK < Fixed)
+        return std::nullopt;
+      return ExtraTagByteCount;
+    }
+
     APInt getExtraTagBitConstant(uint64_t value) const {
       ASSERT(ExtraTagTy && "no extra tag type");
       return APInt(ExtraTagTy->getBitWidth(), value);
@@ -7312,6 +7320,7 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
   }
 
   // Create the body type.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     payloadTI.getFixedSize().getValueInBits(),
                     extraTagByteCount);
@@ -7505,6 +7514,7 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
 
   // Create the type. We need enough bits to store the largest payload plus
   // extra tag bits we need.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     CommonSpareBits.size(),
                     extraTagByteCount);

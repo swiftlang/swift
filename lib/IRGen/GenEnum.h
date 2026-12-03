@@ -250,6 +250,13 @@ public:
   /// Emit field names for enum reflection.
   virtual bool isReflectable() const;
 
+  /// The number of extra tag bytes after the payload area of a fixed-layout
+  /// enum with payload cases, or None if the enum has no payload cases or its
+  /// layout is not fixed.
+  virtual std::optional<unsigned> getFixedExtraTagByteCount() const {
+    return std::nullopt;
+  }
+
   /// Return the bits used for discriminators for payload cases.
   ///
   /// These bits are populated in increasing value according to the order of

@@ -649,6 +649,12 @@ private:
   mutable std::optional<std::optional<uint32_t>> _fixedXICount = std::nullopt;
 
   llvm::Value *maxPayloadSize(IRGenFunction &IGF) const;
+
+  /// The number of extra tag bytes after the payload area of a fixed-layout
+  /// multi-payload enum, or None if the enum's layout is not fixed.
+  std::optional<unsigned>
+  fixedMultiPayloadTagByteCount(IRGenModule &IGM) const;
+
   llvm::BasicBlock *testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
                                                          Address addr) const;
 

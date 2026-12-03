@@ -2391,6 +2391,25 @@ llvm::Value *EnumTypeLayoutEntry::maxPayloadSize(IRGenFunction &IGF) const {
   return payloadSize;
 }
 
+std::optional<unsigned>
+EnumTypeLayoutEntry::fixedMultiPayloadTagByteCount(IRGenModule &IGM) const {
+  ASSERT(isMultiPayloadEnum());
+  if (!fixedTypeInfo)
+    return std::nullopt;
+
+  // Take the count from the enum's strategy rather than computing it with
+  // getEnumTagCounts. An enum laid out with fixed layout optimizations uses the
+  // correct computation for 256 and 65,536 tag values, assigning them 1 and 2
+  // bytes respectively, rather than matching the runtime's incorrect
+  // computation, which assigns them 2 and 4 bytes. An enum with a payload type
+  // that is not fixed-size everywhere its layout is known, such as a generic
+  // enum with a payload of type T, uses the runtime's computation even when its
+  // layout is fixed, so the strategy is right either way.
+  auto count = getEnumImplStrategy(IGM, ty).getFixedExtraTagByteCount();
+  ASSERT(count && "fixed-layout enum without a fixed tag byte count");
+  return count;
+}
+
 llvm::Value *EnumTypeLayoutEntry::isBitwiseTakable(IRGenFunction &IGF) const {
   auto &IGM = IGF.IGM;
   auto &Builder = IGF.Builder;
@@ -2443,9 +2462,9 @@ bool EnumTypeLayoutEntry::buildSinglePayloadRefCountString(
   }
 
   if (xiTagValues < numEmptyCases) {
-    if (auto enumTI = getFixedTypeInfo()) {
+    if (getFixedTypeInfo()) {
       extraTagByteCount =
-          ((*enumTI)->getFixedSize() - payloadTI.getFixedSize()).getValue();
+          *getEnumImplStrategy(IGM, ty).getFixedExtraTagByteCount();
     } else {
       extraTagByteCount =
           getEnumTagCounts(payloadTI.getFixedSize().getValue(),
@@ -2655,6 +2674,9 @@ llvm::Value *EnumTypeLayoutEntry::size(IRGenFunction &IGF) const {
   auto &Builder = IGF.Builder;
   auto &ctx = IGM.getLLVMContext();
 
+  if (fixedTypeInfo)
+    return IGM.getSize((*fixedTypeInfo)->getFixedSize());
+
   auto emptyCaseCount = IGM.getInt32(numEmptyCases);
   if (cases.size() == 1 && numEmptyCases == 0) {
     return cases[0]->size(IGF);
@@ -2816,6 +2838,10 @@ EnumTypeLayoutEntry::fixedXICount(IRGenModule &IGM) const {
     return *_fixedXICount;
   assert(!cases.empty());
 
+  if (fixedTypeInfo)
+    return *(_fixedXICount =
+                 (*fixedTypeInfo)->getFixedExtraInhabitantCount(IGM));
+
   if (cases.size() == 1 && numEmptyCases == 0) {
     return cases[0]->fixedXICount(IGM);
   } else if (cases.size() == 1) {
@@ -2862,6 +2888,9 @@ llvm::Value *EnumTypeLayoutEntry::extraInhabitantCount(IRGenFunction &IGF) const
   assert(!cases.empty());
   auto &IGM = IGF.IGM;
   auto &Builder = IGF.Builder;
+
+  if (fixedTypeInfo)
+    return IGM.getInt32((*fixedTypeInfo)->getFixedExtraInhabitantCount(IGM));
 
   if (cases.size() == 1 && numEmptyCases == 0) {
     return cases[0]->extraInhabitantCount(IGF);
@@ -3297,9 +3326,14 @@ EnumTypeLayoutEntry::getMultiPayloadEnumTagByteAddrAndNumBytes(
   auto extraTagBytesAddr =
       Address(Builder.CreateInBoundsGEP(IGM.Int8Ty, valueAddr, payloadSize),
               IGM.Int8Ty, Alignment(1));
+  if (auto fixedTagBytes = fixedMultiPayloadTagByteCount(IGM)) {
+    ASSERT(*fixedTagBytes >= 1 && *fixedTagBytes <= 4 &&
+           "tag stored in payload spare bits");
+    return std::make_pair(extraTagBytesAddr, IGM.getInt32(*fixedTagBytes));
+  }
+
   auto numPayloads = IGM.getInt32(cases.size());
   auto emptyCaseCount = IGM.getInt32(numEmptyCases);
-
   auto truncPayloadSize = Builder.CreateZExtOrTrunc(payloadSize, IGM.Int32Ty);
   auto extraTagInfo =
       getEnumTagBytes(IGF, truncPayloadSize, emptyCaseCount, numPayloads);
