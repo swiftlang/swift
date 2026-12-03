@@ -2102,6 +2102,14 @@ static bool replaceModuleFlagsEntry(llvm::LLVMContext &Ctx,
   llvm_unreachable("Could not replace old linker options entry?");
 }
 
+/// Marks \p var so that linkers drop its section from linked images. The
+/// section is still emitted into object files, where the tools that consume
+/// object files (the frontend itself, swift-autolink-extract) can read it.
+static void excludeFromLinkedImage(llvm::GlobalVariable *var) {
+  var->setMetadata(llvm::LLVMContext::MD_exclude,
+                   llvm::MDNode::get(var->getContext(), {}));
+}
+
 static bool
 doesTargetAutolinkUsingAutolinkExtract(const SwiftTargetInfo &TargetInfo,
                                        const llvm::Triple &Triple) {
@@ -2259,6 +2267,8 @@ void AutolinkKind::writeEntries(llvm::SetVector<llvm::MDNode *, Vector, Set> Ent
                                  EntriesConstant, "_swift1_autolink_entries");
     var->setSection(".swift1_autolink_entries");
     var->setAlignment(llvm::MaybeAlign(IGM.getPointerAlignment().getValue()));
+    // The entries are only read by swift-autolink-extract before linking.
+    excludeFromLinkedImage(var);
 
     disableAddressSanitizer(IGM, var);
     IGM.addUsedGlobal(var);
@@ -2437,6 +2447,9 @@ bool IRGenModule::finalize() {
       llvm_unreachable("Don't know how to emit the module hash for the selected"
                        "object format.");
     }
+    // The hash is only read back from the previous object file, so it has no
+    // use in a linked image.
+    excludeFromLinkedImage(ModuleHash);
     addUsedGlobal(ModuleHash);
   }
   emitLazyPrivateDefinitions();
