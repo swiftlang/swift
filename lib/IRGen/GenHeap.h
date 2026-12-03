@@ -102,7 +102,7 @@ public:
   llvm::Function *getPrivateDestructor() const { return privateDestructor; }
 
   std::optional<uint64_t>
-  computeTypedMallocTypeDescriptor(IRGenModule &IGM) const;
+  computeTypedMallocTypeDescriptor(IRGenModule &IGM, bool isAllocation) const;
 };
 
 class HeapNonFixedOffsets : public NonFixedOffsetsImpl {
@@ -259,9 +259,12 @@ enum class HeapHeaderKind { None, Swift, ObjC };
 
 /// Compute the typed memory descriptor of an allocation laid out as
 /// `fieldTypes`, followed by a union of `tailElementTypes` if it isn't empty.
+/// `isAllocation` says whether the descriptor is for an allocation, as opposed
+/// to a deallocation.
 std::optional<uint64_t>
 computeTypedMallocTypeDescriptor(IRGenModule &IGM, HeapHeaderKind header,
                                  llvm::SmallVectorImpl<SILType> &fieldTypes,
+                                 bool isAllocation,
                                  TypedMemoryCallsiteFlags callsiteFlags =
                                      TypedMemoryCallsiteFlags::FixedSize,
                                  ArrayRef<SILType> tailElementTypes = {});

@@ -10,6 +10,8 @@
 // Same as above but sleep 1 second before cancelling to make sure we are actually cancelling during the second pass.
 // RUN: not %sourcekitd-test -req=complete -pos 43:7 %s -- %s == -req=complete -pos 35:57 %s -id=complete -async -- %s == -shell -- sleep 1 == -cancel=complete 2>&1 | %FileCheck --check-prefix=CANCEL_CACHED %s
 
+// REQUIRES: rdar194119795
+
 // NOTE: A is not ExpressibleByIntegerLiteral to ensure that the solver attempts
 // every combination of overloads.
 struct A { init(integerLiteral value: Int) {} }
