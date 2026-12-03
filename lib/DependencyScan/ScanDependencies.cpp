@@ -41,6 +41,9 @@
 #include "swift/FrontendTool/Dependencies.h"
 #include "swift/Strings.h"
 #include "clang/CAS/IncludeTree.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/StringMap.h"
@@ -1573,6 +1576,21 @@ static llvm::ErrorOr<swiftscan_import_set_t> performModulePrescanImpl(
 }
 } // namespace
 
+std::string
+swift::dependencies::getScannerContextHash(CompilerInstance &instance) {
+  // Include ImplicitModulesValidationKeys in the Swift context hash to
+  // invalidate the serialized scanner cache when they change.
+  const auto &keys = instance.getASTContext()
+                         .getClangModuleLoader()
+                         ->getClangInstance()
+                         .getHeaderSearchOpts()
+                         .ImplicitModulesValidationKeys;
+  auto code = llvm::hash_combine(
+      instance.getInvocation().getModuleScanningHash(),
+      llvm::hash_combine_range(keys.begin(), keys.end()));
+  return llvm::toString(llvm::APInt(64, code), 36, /*Signed=*/false);
+}
+
 bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
   ASTContext &ctx = CI.getASTContext();
   std::string depGraphOutputPath =
@@ -1584,7 +1602,7 @@ bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
   SwiftDependencyScanningService *service =
       ctx.Allocate<SwiftDependencyScanningService>();
   ModuleDependenciesCache cache(CI.getMainModule()->getNameStr().str(),
-                                CI.getInvocation().getModuleScanningHash());
+                                getScannerContextHash(CI));
 
   // Execute scan
   llvm::ErrorOr<swiftscan_dependency_graph_t> dependenciesOrErr =
@@ -1609,9 +1627,8 @@ bool swift::dependencies::prescanDependencies(CompilerInstance &instance) {
   // of a module cache
   SwiftDependencyScanningService *singleUseService =
       Context.Allocate<SwiftDependencyScanningService>();
-  ModuleDependenciesCache cache(
-      instance.getMainModule()->getNameStr().str(),
-      instance.getInvocation().getModuleScanningHash());
+  ModuleDependenciesCache cache(instance.getMainModule()->getNameStr().str(),
+                                getScannerContextHash(instance));
 
   // Execute import prescan, and write JSON output to the output stream
   auto importSetOrErr =
