@@ -1985,7 +1985,7 @@ void destroyClosureContext(IRGenModule &IGM, IRGenFunction &forwarder,
 
   emitDeallocateUninitializedHeapObject(
       forwarder, rawContextPtr, offsets.getSize(), offsets.getAlignMask(),
-      layout->computeTypedMallocTypeDescriptor(IGM));
+      layout->computeTypedMallocTypeDescriptor(IGM, /*isAllocation=*/false));
 }
 
 } // end anonymous namespace
@@ -2904,7 +2904,8 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
         auto descriptor = IGF.IGM.getAddrOfCaptureDescriptor(SILFn, origType,
                                                        substType, subs,
                                                        layout);
-        auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(IGF.IGM);
+        auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(
+            IGF.IGM, /*isAllocation=*/true);
         auto metadata = layout.getPrivateMetadata(
             IGF.IGM, descriptor, maybeDescriptor, "closure", unownedFields,
             /*isStackAllocated=*/true, outType->isNondeinitable());

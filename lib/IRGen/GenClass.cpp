@@ -974,7 +974,7 @@ llvm::Value *irgen::emitClassAllocation(IRGenFunction &IGF, SILType selfType,
         "alloc_ref of a class with @_tailAllocated must use its element "
         "types");
     auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
-        IGF.IGM, selfType, tailElementTypes);
+        IGF.IGM, selfType, /*isAllocation=*/true, tailElementTypes);
 
     val = IGF.emitAllocObjectCall(metadata, size, alignMask, maybeDescriptor,
                                   "reference.new");
@@ -1110,7 +1110,7 @@ void irgen::emitClassDeallocation(IRGenFunction &IGF, SILType selfType,
   auto &classLayout = classTI.getClassLayout(IGF.IGM, selfType,
                                              /*forBackwardDeployment=*/false);
   auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
-      IGF.IGM, selfType, tailElementTypes);
+      IGF.IGM, selfType, /*isAllocation=*/false, tailElementTypes);
   emitDeallocateClassInstance(IGF, selfValue, size, alignMask, maybeDescriptor);
 }
 
@@ -1129,8 +1129,8 @@ void irgen::emitPartialClassDeallocation(IRGenFunction &IGF,
   auto &classTI = IGF.getTypeInfo(selfType).as<ClassTypeInfo>();
   auto &classLayout = classTI.getClassLayout(IGF.IGM, selfType,
                                              /*forBackwardDeployment=*/false);
-  auto maybeDescriptor =
-      classLayout.computeTypedMallocTypeDescriptor(IGF.IGM, selfType);
+  auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
+      IGF.IGM, selfType, /*isAllocation=*/false);
   emitDeallocatePartialClassInstance(IGF, selfValue, metadataValue,
                                      size, alignMask, maybeDescriptor);
 }

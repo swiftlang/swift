@@ -801,7 +801,8 @@ llvm::Constant *HeapLayout::getPrivateMetadata(
 }
 
 std::optional<uint64_t>
-HeapLayout::computeTypedMallocTypeDescriptor(IRGenModule &IGM) const {
+HeapLayout::computeTypedMallocTypeDescriptor(IRGenModule &IGM,
+                                             bool isAllocation) const {
   if (!isAlwaysFixedSize()) {
     return std::nullopt;
   }
@@ -818,7 +819,7 @@ HeapLayout::computeTypedMallocTypeDescriptor(IRGenModule &IGM) const {
   }
 
   return ::computeTypedMallocTypeDescriptor(IGM, HeapHeaderKind::Swift,
-                                            storageEntries);
+                                            storageEntries, isAllocation);
 }
 
 /// Emit a static initializer that makes the runtime initialize the header of
@@ -895,7 +896,8 @@ llvm::Value *IRGenFunction::emitUnmanagedAlloc(
     return IGM.RefCountedNull;
   }
 
-  auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(IGM);
+  auto maybeDescriptor =
+      layout.computeTypedMallocTypeDescriptor(IGM, /*isAllocation=*/true);
   llvm::Value *metadata = layout.getPrivateMetadata(
       IGM, captureDescriptor, maybeDescriptor, name, /*unownedFields=*/{},
       /*isStackAllocated=*/false, trapsOnDestroy);
@@ -1999,7 +2001,8 @@ public:
   const override {
     auto size = layout.emitSize(IGF.IGM);
     auto alignMask = layout.emitAlignMask(IGF.IGM);
-    auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(IGF.IGM);
+    auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(
+        IGF.IGM, /*isAllocation=*/false);
     emitDeallocateUninitializedHeapObject(IGF, box, size, alignMask,
                                           maybeDescriptor);
   }
@@ -2594,7 +2597,7 @@ uint64_t getTypedMemoryDescriptorStableSipHash(StringRef Str) {
 
 std::optional<uint64_t> irgen::computeTypedMallocTypeDescriptor(
     IRGenModule &IGM, HeapHeaderKind header,
-    llvm::SmallVectorImpl<SILType> &fieldTypes,
+    llvm::SmallVectorImpl<SILType> &fieldTypes, bool isAllocation,
     TypedMemoryCallsiteFlags callsiteFlags,
     ArrayRef<SILType> tailElementTypes) {
   if (!IGM.isTypedAllocationAvailable()) {
