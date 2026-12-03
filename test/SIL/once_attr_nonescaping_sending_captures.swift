@@ -5,6 +5,15 @@
 // RUN:   -swift-version 6 \
 // RUN:   -verify
 
+// With opaque values, a closure can be address-lowered before its caller.
+// RUN: %target-swift-frontend %s \
+// RUN:   -target %target-swift-5.1-abi-triple \
+// RUN:   -emit-sil \
+// RUN:   -enable-experimental-feature OnceFunctions \
+// RUN:   -enable-sil-opaque-values \
+// RUN:   -swift-version 6 \
+// RUN:   -verify
+
 // REQUIRES: swift_feature_OnceFunctions
 // REQUIRES: concurrency
 
@@ -246,4 +255,18 @@ func testVarMutatedInClosure() {
   }
 
   useValue(value) // Ok
+}
+
+func returnGeneric<T>(_ f: @once () -> T) -> T { f() }
+
+func testClosureWithIndirectResult() {
+  let ns1 = NS()
+  let ns2 = NS()
+  _ = returnGeneric { // expected-error {{sending 'ns2' risks causing data races}} expected-note {{'ns2' used after being passed as a 'sending' parameter; Later uses could race}}
+    useValue(ns1)
+    sendValue(ns2)
+    return 1
+  }
+  useValue(ns1) // Ok
+  useValue(ns2) // expected-note {{access can happen concurrently}}
 }

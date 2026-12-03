@@ -2383,10 +2383,8 @@ class PartitionOpTranslator {
       if (!trackedValue)
         continue;
 
-      unsigned argIndex = callSite.getSubstCalleeArgIndex(op);
-      assert(argIndex < calleeFn->getArguments().size());
       auto *calleeArg =
-          cast<SILFunctionArgument>(calleeFn->getArgument(argIndex));
+          cast<SILFunctionArgument>(callSite.getCalleeArgument(calleeFn, op));
 
       // Skip explicitly `sending` captures, and the captures that were merged
       // instead of sent.
@@ -2837,7 +2835,7 @@ public:
       // like in a regular closure.
       if (calleeFn) {
         auto *calleeArg = cast<SILFunctionArgument>(
-            calleeFn->getArgument(applySite.getSubstCalleeArgIndex(op)));
+            applySite.getCalleeArgument(calleeFn, op));
         if (!calleeArg->isSending() &&
             !SILIsolationInfo::isInferredSendingClosureCapture(calleeArg)) {
           operandsToMerge.push_back(&op);
