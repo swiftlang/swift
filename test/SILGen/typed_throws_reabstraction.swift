@@ -1,5 +1,6 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen %s | %FileCheck %s
+// RUN: %target-swift-emit-sil %s -sil-verify-all > /dev/null
 func test2() throws { // Not OK
   // The literal closure below is in a generic error context, even though
   // it statically throws `any Error`, leading it to be emitted with an
@@ -63,5 +64,34 @@ func test3<E: Error>(e: E) {
   // CHECK-NEXT: } // end sil function '$s{{.+}}5test31eyx_ts5ErrorRzlFyyxYKcfU_'
   let _: () throws -> Void = { () throws(E) -> Void in
     throw e
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/92312
+struct PayloadError: Error {
+  let code: Int
+  let message: String
+}
+
+func throwsPayload() throws(PayloadError) -> Int { 0 }
+
+func takesGeneric<T>(_ fn: () throws -> T) {}
+
+// The closure's lowered type erases its error to match the type-erased
+// error that its body throws.
+// CHECK-LABEL: sil private [closure] [ossa] @$s{{.+}}5test4yyFSiyAA12PayloadErrorVYKXEfU_ : $@convention(thin) @substituted <τ_0_0> () -> (@out τ_0_0, @error any Error) for <Int> {
+// CHECK:       bb{{[0-9]+}}([[ERR:%.+]] : @owned $PayloadError):
+// CHECK:         [[SLOT:%.+]] = alloc_stack $any Error
+// CHECK-NEXT:    [[BOX:%.+]] = alloc_existential_box $any Error, $PayloadError
+// CHECK-NEXT:    [[ADDR:%.+]] = project_existential_box $PayloadError in [[BOX]]
+// CHECK-NEXT:    store [[BOX]] to [init] [[SLOT]]
+// CHECK-NEXT:    store [[ERR]] to [init] [[ADDR]]
+// CHECK-NEXT:    [[ERASED:%.+]] = load [take] [[SLOT]]
+// CHECK-NEXT:    dealloc_stack [[SLOT]]
+// CHECK-NEXT:    throw [[ERASED]]
+// CHECK:       } // end sil function '$s{{.+}}5test4yyFSiyAA12PayloadErrorVYKXEfU_'
+func test4() {
+  takesGeneric { () throws(PayloadError) -> Int in
+    try throwsPayload()
   }
 }
