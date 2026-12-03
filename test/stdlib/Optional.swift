@@ -2,6 +2,8 @@
 // REQUIRES: executable_test
 // REQUIRES: reflection
 // REQUIRES: swift_feature_Lifetimes
+// XFAIL: swift_test_mode_optimize_none_with_opaque_values
+// (see https://github.com/swiftlang/swift/issues/95002)
 
 import StdlibUnittest
 import Swift
