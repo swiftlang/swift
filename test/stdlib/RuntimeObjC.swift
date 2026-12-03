@@ -4,6 +4,9 @@
 // RUN: %target-build-swift -parse-stdlib -Xfrontend -disable-access-control -module-name a -I %S/Inputs/Mirror/ -Xlinker %t/Mirror.mm.o %s -o %t.out -Xfrontend -disable-deserialization-safety -lswiftCoreGraphics
 // RUN: %target-codesign %t.out
 // RUN: %target-run %t.out
+// RUN: %target-build-swift -parse-stdlib -Xfrontend -disable-access-control -module-name a -I %S/Inputs/Mirror/ -Xlinker %t/Mirror.mm.o %s -o %t.swift4.out -Xfrontend -disable-deserialization-safety -lswiftCoreGraphics -language-mode 4
+// RUN: %target-codesign %t.swift4.out
+// RUN: %target-run %t.swift4.out
 // REQUIRES: executable_test
 // REQUIRES: objc_interop
 
@@ -805,6 +808,7 @@ Reflection.test("NSObject is properly CustomDebugStringConvertible") {
   expectEqual(String(reflecting: objectObjC), objectObjC.debugDescription)
 }
 
+#if swift(<5)
 Reflection.test("NSRange QuickLook") {
   let rng = NSRange(location:Int.min, length:5)
   let ql = PlaygroundQuickLook(reflecting: rng)
@@ -816,6 +820,7 @@ Reflection.test("NSRange QuickLook") {
     expectUnreachable("PlaygroundQuickLook for NSRange did not match Range")
   }
 }
+#endif
 
 class SomeSubclass : SomeClass {}
 

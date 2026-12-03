@@ -1,4 +1,5 @@
 // RUN: %target-run-simple-swiftgyb
+// RUN: %target-run-simple-swiftgyb(-language-mode 4)
 // REQUIRES: executable_test
 // REQUIRES: reflection
 
@@ -401,6 +402,10 @@ if #available(macOS 11.3, iOS 14.5, tvOS 14.5, watchOS 7.4, *) {
 }
 
 %   for (DestinationSelf, _, _, _) in all_range_types:
+%     # Same-type conversions are obsoleted in Swift 5.
+%     if DestinationSelf == Self:
+#if swift(<5)
+%     end
 ${TestSuite}.test("init(${DestinationSelf})/whereBoundIsStrideable")
   .forEach(in: [(0, 0), (1, 2), (10, 20), (Int.min, Int.max)]) {
   (lowerInt, upperInt) in
@@ -429,6 +434,9 @@ ${TestSuite}.test("init(${DestinationSelf})/whereBoundIsStrideable")
       converted.upperBound.value)
   }
 }
+%     if DestinationSelf == Self:
+#endif
+%     end
 %   end
 
 ${TestSuite}.test("lowerBound, upperBound") {
