@@ -552,6 +552,10 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
       collector.add(imported);
   }
 
+  if (auto *structDecl = dyn_cast<StructDecl>(recordDecl))
+    if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
+      collector.add(closureInit);
+
   return result;
 }
 
@@ -846,6 +850,30 @@ ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
   }
 
   return info.synthesizedInits.setElements(SwiftContext, factories);
+}
+
+ConstructorDecl *
+ClangImporter::Implementation::lookupAndImportClosureInit(StructDecl *Struct) {
+  const auto *CXXRecord =
+      dyn_cast<clang::CXXRecordDecl>(Struct->getClangDecl());
+  if (!CXXRecord || !needsClosureConstructor(CXXRecord))
+    return nullptr;
+
+  auto &info = getRecordInfo(Struct);
+  if (info.closureInit.isLoaded())
+    return info.closureInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.closureInit.set(nullptr);
+
+  auto *ctor = SwiftDeclSynthesizer(*this).makeClosureConstructor(Struct);
+  if (!ctor)
+    return nullptr;
+
+  Struct->addMember(ctor);
+  info.closureInit.set(ctor);
+  return ctor;
 }
 
 TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
