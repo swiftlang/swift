@@ -6323,12 +6323,9 @@ void IRGenSILFunction::emitErrorResultVar(CanSILFunctionType FnTy,
   // swifterror in a register.
   if (IGM.ShouldUseSwiftError)
     return;
-  // The shadow variable describes the thrown value as two dereferences of the
-  // error result slot, which is only correct for an 'any Error' pointer. A
-  // typed error is never stored behind that pointer, so don't describe one.
+  // A typed error's slot holds a pointer, as every other caller's does: the
+  // error type's own storage need not be one.
   SILFunctionConventions fnConv(FnTy, IGM.silConv);
-  if (fnConv.isTypedError())
-    return;
   auto ErrorResultSlot = getCalleeErrorResultSlot(
       fnConv.getSILType(ErrorInfo, IGM.getMaximalTypeExpansionContext()),
       fnConv.isTypedError());
