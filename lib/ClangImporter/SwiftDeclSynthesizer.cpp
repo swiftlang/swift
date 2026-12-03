@@ -3430,15 +3430,17 @@ synthesizeFunctionConstructorBody(AbstractFunctionDecl *afd, void *context) {
 
   // Find the constructor:
   // __SwiftFunctionWrapper<...>(closure: (Args...) -> ReturnType).
+  auto wrapperInits =
+      wrapperInstDecl->lookupDirect(DeclBaseName::createConstructor());
   auto wrapperInstCtorIt =
-      llvm::find_if(wrapperInstDecl->getMembers(), [&](Decl *member) -> bool {
+      llvm::find_if(wrapperInits, [&](ValueDecl *member) -> bool {
         if (auto wrapperCtor = dyn_cast<ConstructorDecl>(member)) {
           return wrapperCtor->isMemberwiseInitializer() ==
                  MemberwiseInitKind::Regular;
         }
         return false;
       });
-  ASSERT(wrapperInstCtorIt != wrapperInstDecl->getMembers().end() &&
+  ASSERT(wrapperInstCtorIt != wrapperInits.end() &&
          "expected a constructor of __SwiftFunctionWrapper");
   auto wrapperInstCtor = cast<ConstructorDecl>(*wrapperInstCtorIt);
 

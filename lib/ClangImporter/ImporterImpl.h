@@ -962,9 +962,12 @@ public:
   /// initializer that it returns is a member of \a Struct.
   ConstructorDecl *lookupAndImportZeroInit(StructDecl *Struct);
 
-  /// Synthesize the memberwise initializer of \a Struct, if it gets one, and
-  /// add it to \a Struct's members.
-  void synthesizeMemberwiseInits(StructDecl *Struct);
+  /// Attempt to synthesize and import the memberwise initializer of \a Struct,
+  /// if it gets one.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportMemberwiseInit(StructDecl *Struct);
 
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
@@ -1155,6 +1158,9 @@ public:
 
     /// The init() of a struct that zero-initializes its storage.
     LazyMember<ConstructorDecl> zeroInit;
+
+    /// The memberwise initializer of a struct.
+    LazyMember<ConstructorDecl> memberwiseInit;
 
     RefCountedPtrInfo refCountedPtr;
 
