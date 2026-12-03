@@ -972,6 +972,15 @@ public:
         copyOrInitValueIntoSingleBuffer(SGF, loc, value, isInit, address);
     }
 
+    // With opaque values a let without a buffer binds an object, even when the
+    // value arrives in memory, such as a temporary holding a pack result.
+    // FIXME: Drop this once packs are opaque values.
+    if (value.getType().isAddress() && !SGF.silConv.useLoweredAddresses()) {
+      value = (isInit && value.isPlusOne(SGF)) ? SGF.B.createLoadTake(loc, value)
+                                               : SGF.B.createLoadCopy(loc, value);
+      isInit = true;
+    }
+
     // Otherwise, we bind the value.
     if (isInit) {
       // Disable the rvalue expression cleanup, since the let value

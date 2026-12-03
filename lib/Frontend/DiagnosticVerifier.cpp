@@ -710,16 +710,21 @@ DiagnosticVerifier::parseExpectedFixItRange(StringRef &Str,
 }
 
 /// Before we do anything, check if any of our prefixes are prefixes of later
-/// prefixes. In such a case, we will never actually pattern match the later
-/// prefix. In such a case, crash with a nice error message.
-static void validatePrefixList(ArrayRef<std::string> prefixes) {
-  // Work backwards through the prefix list.
-  while (!prefixes.empty()) {
-    auto target = StringRef(prefixes.front());
-    prefixes = prefixes.drop_front();
+/// prefixes. In such a case, crash with a nice error message: the parser
+/// commits to the first additional prefix that an expectation starts with, so
+/// we will never actually pattern match the later prefix. Repeated equal
+/// prefixes are treated as one.
+static void validatePrefixList(const ArrayRef<std::string> prefixes) {
+  for (auto i : indices(prefixes)) {
+    StringRef p = prefixes[i];
+    auto earlier = prefixes.take_front(i);
+    // Have we seen this exact prefix?
+    if (llvm::is_contained(earlier, p))
+      continue;
 
-    for (auto &p : prefixes) {
-      if (StringRef(p).starts_with(target)) {
+    // Is a previous prefix a prefix of this prefix?
+    for (StringRef target : earlier) {
+      if (p.starts_with(target)) {
         llvm::errs() << "Error! Found a verifier diagnostic additional prefix "
                         "that is a prefix of a later prefix. The later prefix "
                         "will never be pattern matched!\n"
