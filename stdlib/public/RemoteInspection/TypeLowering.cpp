@@ -283,10 +283,10 @@ static bool equalFieldInfos(const std::vector<FieldInfo> &A,
 bool BuiltinTypeInfo::Equals(const TypeInfo &Other) const {
   if (!TypeInfo::Equals(Other))
     return false;
-  auto *O = llvm::dyn_cast<BuiltinTypeInfo>(&Other);
-  if (!O)
-    return false;
-  return getMangledTypeName() == O->getMangledTypeName();
+  // The mangled name is only a label for the type. Descriptors from different
+  // sources spell it differently, for example with and without symbolic
+  // references, so comparing it would make equal layouts differ.
+  return llvm::isa<BuiltinTypeInfo>(&Other);
 }
 
 bool RecordTypeInfo::Equals(const TypeInfo &Other) const {
@@ -521,7 +521,9 @@ bool RecordTypeInfo::readExtraInhabitantIndex(remote::MemoryReader &reader,
 
   case RecordKind::Tuple:
   case RecordKind::Struct: {
-    if (Fields.size() == 0) {
+    // @_rawLayout storage exposes no extra inhabitants even if its fields have
+    // them.
+    if (Fields.size() == 0 || getNumExtraInhabitants() == 0) {
       return true;
     }
     // Tuples and Structs inherit XIs from their most capacious member
@@ -601,6 +603,23 @@ BitMask RecordTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const
     }
   }
   return mask;
+}
+
+FixedLayoutStructTypeInfo::FixedLayoutStructTypeInfo(
+    const BuiltinTypeDescriptorBase &Descriptor,
+    const std::vector<FieldInfo> &Fields, bool HasOpaqueStorage)
+    : RecordTypeInfo(Descriptor.Size, Descriptor.Alignment, Descriptor.Stride,
+                     Descriptor.NumExtraInhabitants, Descriptor.Borrowability,
+                     Descriptor.AddressableForDependencies, RecordKind::Struct,
+                     Fields),
+      HasOpaqueStorage(HasOpaqueStorage) {}
+
+BitMask FixedLayoutStructTypeInfo::getSpareBits(TypeConverter &TC,
+                                                bool &hasAddrOnly) const {
+  // Types annotated with @_rawLayout never have spare bits.
+  if (HasOpaqueStorage)
+    return BitMask::zeroMask(getSize());
+  return RecordTypeInfo::getSpareBits(TC, hasAddrOnly);
 }
 
 ArrayTypeInfo::ArrayTypeInfo(intptr_t size, const TypeRef *elementTR,
@@ -1734,6 +1753,7 @@ void RecordTypeInfoBuilder::addField(const std::string &Name, const TypeRef *TR,
       addField(TI->getSize(), TI->getAlignment(), numExtraInhabitants,
                TI->getBorrowability(), TI->isAddressableForDependencies());
   Fields.push_back({Name, offset, -1, TR, *TI});
+  HasStoredField |= !artificial;
 }
 
 const RecordTypeInfo *RecordTypeInfoBuilder::build() {
@@ -1755,6 +1775,21 @@ const RecordTypeInfo *RecordTypeInfoBuilder::build() {
       Size, Alignment, Stride,
       NumExtraInhabitants, Borrowability, AddressableForDependencies,
       Kind, Fields);
+}
+
+const RecordTypeInfo *RecordTypeInfoBuilder::buildWithFixedLayout(
+    const BuiltinTypeDescriptorBase &Descriptor) {
+  assert(Kind == RecordKind::Struct && "only a struct has a fixed layout");
+  if (Invalid)
+    return nullptr;
+
+  // If the fields don't fit in the descriptor's layout there's something wrong.
+  if (!Descriptor.hasKnownAlignment() || Size > Descriptor.Size ||
+      Alignment > Descriptor.Alignment)
+    return nullptr;
+
+  return TC.makeTypeInfo<FixedLayoutStructTypeInfo>(
+      Descriptor, Fields, /*HasOpaqueStorage=*/!HasStoredField);
 }
 
 const ReferenceTypeInfo *TypeConverter::getReferenceTypeInfo(
@@ -2662,6 +2697,31 @@ class LowerType
     return nullptr;
   }
 
+  /// Whether \p TR is imported from C, whose fields follow C's layout rules
+  /// rather than Swift's.
+  static bool isImportedType(const TypeRef *TR) {
+    Demangler Dem;
+    NodePointer Node = TR->getDemangling(Dem);
+    // The module is the first child of the outermost context.
+    while (Node && Node->getKind() != Node::Kind::Module)
+      Node = Node->getNumChildren() ? Node->getChild(0) : nullptr;
+    return Node && Node->hasText() &&
+           (Node->getText() == MANGLING_MODULE_OBJC ||
+            Node->getText() == MANGLING_MODULE_CLANG_IMPORTER);
+  }
+
+  bool addStructFields(RecordTypeInfoBuilder &Builder, const TypeRef *TR,
+                       FieldDescriptorBase &FD) {
+    std::vector<FieldTypeInfo> Fields;
+    if (!TC.getBuilder().getFieldTypeRefs(TR, FD, ExternalTypeInfo, Fields))
+      return false;
+
+    for (auto Field : Fields)
+      Builder.addField(Field.Name, Field.TR, ExternalTypeInfo,
+                       Field.Artificial);
+    return true;
+  }
+
 public:
   using TypeRefVisitor<LowerType, const TypeInfo *>::visit;
 
@@ -2722,6 +2782,17 @@ public:
         if (auto External = QueryExternalTypeInfoProvider())
           return External;
 
+        // If a Swift struct has both a builtin descriptor and field descriptor,
+        // we should still lower it so we don't lose on its fields on the built
+        // type info.
+        if (FD && !isImportedType(TR)) {
+          RecordTypeInfoBuilder builder(TC, RecordKind::Struct);
+          if (addStructFields(builder, TR, *FD.get()))
+            if (auto *RecordTI =
+                    builder.buildWithFixedLayout(*ImportedTypeDescriptor.get()))
+              return RecordTI;
+        }
+
         return TC.makeTypeInfo<BuiltinTypeInfo>(TC.getBuilder(),
                                                 *ImportedTypeDescriptor.get());
       }
@@ -2751,15 +2822,8 @@ public:
       // Lower the struct's fields using substitutions from the
       // TypeRef to make field types concrete.
       RecordTypeInfoBuilder builder(TC, RecordKind::Struct);
-
-      std::vector<FieldTypeInfo> Fields;
-      if (!TC.getBuilder().getFieldTypeRefs(TR, *FD.get(), ExternalTypeInfo,
-                                            Fields))
+      if (!addStructFields(builder, TR, *FD.get()))
         return nullptr;
-
-      for (auto Field : Fields)
-        builder.addField(Field.Name, Field.TR, ExternalTypeInfo,
-                         Field.Artificial);
       return builder.build();
     }
     case FieldDescriptorKind::Enum:
