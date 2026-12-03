@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift Atomics open source project
 //
-// Copyright (c) 2024 Apple Inc. and the Swift project authors
+// Copyright (c) 2024-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -10,7 +10,90 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Glibc
+#if _pointerBitWidth(_64)
+// struct umutex
+@usableFromInline
+internal typealias umutex = (
+  // lwpid_t owner;
+  Int32,
+
+  // uint32_t flags;
+  UInt32,
+
+  // uint32_t ceilings[2];
+  [2 of UInt32],
+
+  // uintptr_t rb_link;
+  UInt,
+
+  // uint32_t spare[2];
+  [2 of UInt32]
+)
+
+@export(implementation)
+@_transparent
+internal func _umutex() -> umutex {
+  (0, 0, [0, 0], 0, [0, 0])
+}
+#elseif _pointerBitWidth(_32)
+// struct umutex
+@usableFromInline
+internal typealias umutex = (
+  // lwpid_t owner;
+  Int32,
+
+  // uint32_t flags;
+  UInt32,
+
+  // uint32_t ceilings[2];
+  [2 of UInt32],
+
+  // uintptr_t rb_link
+  UInt,
+
+  // uint32_t pad;
+  UInt32,
+
+  // uint32_t spare[2];
+  [2 of UInt32]
+)
+
+@export(implementation)
+@_transparent
+internal func _umutex() -> umutex {
+  (0, 0, [0, 0], 0, 0, [0, 0])
+}
+#else
+#error("Unsupported platform")
+#endif
+
+@export(implementation)
+@_transparent
+internal var UMTX_OP_MUTEX_TRYLOCK: CInt {
+  4
+}
+
+@export(implementation)
+@_transparent
+internal var UMTX_OP_MUTEX_LOCK: CInt {
+  5
+}
+
+@export(implementation)
+@_transparent
+internal var UMTX_OP_MUTEX_UNLOCK: CInt {
+  6
+}
+
+@usableFromInline
+@_extern(c, "_umtx_op")
+internal func _umtx_op(
+  obj: UnsafeMutablePointer<umutex>,
+  op: CInt,
+  val: CUnsignedLong,
+  uaddr: UnsafeRawPointer?,
+  uaddr: UnsafeRawPointer?
+)
 
 @available(SwiftStdlib 6.0, *)
 @frozen
@@ -23,7 +106,7 @@ public struct _MutexHandle: ~Copyable {
   @export(implementation)
   @_transparent
   public init() {
-    value = _Cell(umutex())
+    value = _Cell(_umutex())
   }
 
   @available(SwiftStdlib 6.0, *)
