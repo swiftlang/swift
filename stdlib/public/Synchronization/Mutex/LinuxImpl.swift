@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift Atomics open source project
 //
-// Copyright (c) 2024 Apple Inc. and the Swift project authors
+// Copyright (c) 2024-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -16,13 +16,6 @@
 //===----------------------------------------------------------------------===//
 
 import _SynchronizationShims
-#if canImport(Android)
-import Android
-#elseif canImport(Musl)
-import Musl
-#else
-import Glibc
-#endif
 
 @_extern(c, "llvm.readcyclecounter")
 internal func _readCycleCounter() -> UInt64
@@ -57,9 +50,14 @@ extension Atomic where Value == UInt32 {
 @_staticExclusiveOnly
 public struct _MutexHandle: ~Copyable {
   // Lock word states.
-  @usableFromInline internal static var unlocked:  UInt32 { 0 } // no owner
-  @usableFromInline internal static var locked:    UInt32 { 1 } // held, no waiters parked in kernel
-  @usableFromInline internal static var contended: UInt32 { 2 } // held, at least one waiter parked in kernel
+  @usableFromInline
+  internal static var unlocked:  UInt32 { 0 } // no owner
+
+  @usableFromInline
+  internal static var locked:    UInt32 { 1 } // held, no waiters parked in kernel
+
+  @usableFromInline
+  internal static var contended: UInt32 { 2 } // held, at least one waiter parked in kernel
 
   @usableFromInline
   let storage: Atomic<UInt32>
@@ -233,7 +231,7 @@ extension _MutexHandle {
   @_transparent
   internal borrowing func _tryLock() -> Bool {
     // Do a user space cmpxchg to see if we can easily acquire the lock.
-    return storage.compareExchange(
+    storage.compareExchange(
       expected: Self.unlocked,
       desired: Self.locked,
       successOrdering: .acquiring,
