@@ -787,6 +787,49 @@ ClangImporter::Implementation::lookupAndImportClosureInit(StructDecl *Struct) {
   return ctor;
 }
 
+void ClangImporter::Implementation::declareImplicitConstructors(
+    const clang::CXXRecordDecl *record) {
+  // LLDB can import C++ records without C++ interop (e.g., from DWARF), where
+  // declaring their members can crash Clang's Sema.
+  if (!SwiftContext.LangOpts.EnableCXXInterop)
+    return;
+
+  record = record->getDefinition();
+  if (!record)
+    return;
+
+  bool needsDefaultCtor = record->needsImplicitDefaultConstructor(),
+       hasInheritedCtors = record->hasInheritedConstructor();
+  if ((!needsDefaultCtor && !hasInheritedCtors) ||
+      !importer::canDeclareSpecialMembers(record))
+    return;
+
+  if (needsDefaultCtor) {
+    getClangSema().DeclareImplicitDefaultConstructor(
+        const_cast<clang::CXXRecordDecl *>(record));
+  }
+
+  if (hasInheritedCtors) {
+    // findInheritingConstructor() adds the constructors it declares to the
+    // record, so collect the shadows of the using-declarations before calling
+    // it. (It returns the existing constructor if it has already declared one.)
+    llvm::SmallVector<clang::ConstructorUsingShadowDecl *, 4> shadows;
+    for (auto *member : record->decls())
+      if (auto *shadow = dyn_cast<clang::ConstructorUsingShadowDecl>(member))
+        shadows.push_back(shadow);
+
+    for (auto *shadow : shadows) {
+      auto *baseCtor =
+          dyn_cast<clang::CXXConstructorDecl>(shadow->getTargetDecl());
+      if (!baseCtor || baseCtor->isDeleted() || baseCtor->isCopyConstructor() ||
+          baseCtor->isMoveConstructor())
+        continue;
+      getClangSema().findInheritingConstructor(shadow->getLocation(), baseCtor,
+                                               shadow);
+    }
+  }
+}
+
 /// Whether \a record's C++ default constructor is imported, including an
 /// implicit one that is not declared yet (see declareImplicitConstructors()).
 static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
