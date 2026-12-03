@@ -834,8 +834,8 @@ public:
   llvm::DenseMap<const clang::CXXMethodDecl *, const clang::CXXConstructorDecl *>
       foreignReferenceFactoryToOriginalConstructor;
 
-  /// Accessors and operator functions synthesized around an imported function,
-  /// mapped back to it.
+  /// Accessors, operator functions and function template specialization thunks
+  /// synthesized around an imported function, mapped back to it.
   llvm::DenseMap<const ValueDecl *, ValueDecl *> forwardingSources;
 
   /// The C++ methods built by
@@ -1060,8 +1060,8 @@ public:
     forwardingSources[decl] = source;
   }
   /// The declaration \p decl was synthesized around, whether it is a clone of
-  /// a base class member or an accessor or operator built on an imported
-  /// function.
+  /// a base class member, an accessor or operator built on an imported
+  /// function, or a thunk around a function template specialization.
   ValueDecl *getForwardingSource(const ValueDecl *decl) {
     if (auto *source = forwardingSources.lookup(decl))
       return source;
@@ -1765,6 +1765,16 @@ public:
   /// An existing \c @unsafe attribute is upgraded to \c @unsafe(always) when
   /// needed.
   void markUnsafe(ValueDecl *decl, bool always);
+
+  /// Whether \p method looks like a projection out of 'self' that Swift cannot
+  /// check, and is therefore unsafe. This is the '__<name>Unsafe' rename
+  /// heuristic, except that a method returning a non-escapable value is left
+  /// to the lifetime analysis: Swift checks the dependencies of its result.
+  ///
+  /// Returns the heuristic's reason, so a diagnostic can explain it, or nothing
+  /// when the method is not an unchecked projection.
+  std::optional<importer::CxxUnsafetyReason>
+  isUncheckedCxxProjection(const clang::CXXMethodDecl *method);
 
   /// Create a decl with error type and an "unavailable" attribute on it
   /// with the specified message.

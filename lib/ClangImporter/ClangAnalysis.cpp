@@ -1845,9 +1845,9 @@ void ClangImporter::diagnoseCxxUnsafetyReason(const ValueDecl *decl, Type type,
     }
 
     if (auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(clangDecl)) {
-      if (auto reason =
-              importer::shouldRenameCXXMethodAsUnsafe(method,
-                                                      Impl.SwiftContext)) {
+      // A method returning a non-escapable value is explained by the lifetime
+      // analysis above, if at all, not by the heuristic.
+      if (auto reason = Impl.isUncheckedCxxProjection(method)) {
         diagnoseUnsafetyReason(Impl,
                                HeaderLoc(method->getLocation(), useLoc),
                                {*reason, nullptr});
