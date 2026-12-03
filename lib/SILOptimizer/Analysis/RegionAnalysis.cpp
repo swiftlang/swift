@@ -5138,6 +5138,8 @@ struct SendQueryEvaluator final
     return info->getValueMap().getIsolationRegion(element).isTaskIsolated();
   }
 
+  using Super::getIsolationRegionInfo;
+
   SILIsolationInfo getIsolationRegionInfo(Element element) const {
     return info->getValueMap().getIsolationRegion(element);
   }
@@ -5195,6 +5197,19 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
   if (pending.empty())
     return result;
 
+  // A value that the function hands back to its caller through a `sending`
+  // indirect result is sent as well. A `sending` direct result is sent by the
+  // return itself, and an `inout sending` parameter is checked by the
+  // InOutSendingAtFunctionExit operations.
+  SmallVector<Element, 2> sendingIndirectResultElts;
+  for (auto *arg : fn->getIndirectResults()) {
+    if (!cast<SILFunctionArgument>(arg)->isSending())
+      continue;
+    auto argValue = getValueMap().getTrackableValue(arg);
+    if (!argValue.value.isSendable())
+      sendingIndirectResultElts.push_back(argValue.value.getID());
+  }
+
   unsigned numUnsent = pending.size();
   auto markSent = [&](unsigned index) {
     if (!result.test(index)) {
@@ -5213,13 +5228,45 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
     SendQueryEvaluator eval(workingPartition, this,
                             getSendingOperandToStateMap());
 
+    // Marks the values in the region of \p outElt as sent.
+    auto markSentIfInRegionOf = [&](Element outElt) {
+      if (!workingPartition.isTrackingElement(outElt))
+        return;
+      for (auto [index, elt] : pending) {
+        if (workingPartition.isTrackingElement(elt) &&
+            workingPartition.areElementsInSameRegion(elt, outElt))
+          markSent(index);
+      }
+    };
+
     for (auto &partitionOp : blockState.getPartitionOps()) {
       eval.apply(partitionOp);
       for (auto [index, elt] : pending) {
         if (workingPartition.isSent(elt))
           markSent(index);
       }
+      // A value in the region of an `inout sending` parameter when the
+      // function exits is handed back to the caller.
+      if (partitionOp.getKind() == PartitionOpKind::InOutSendingAtFunctionExit)
+        markSentIfInRegionOf(partitionOp.getOpArg1());
     }
+
+    // A value that the function merges into an actor's region is sent as
+    // well, since the actor can use it after the function returns.
+    for (auto [index, elt] : pending) {
+      if (result.test(index) || !workingPartition.isTrackingElement(elt))
+        continue;
+      auto regionInfo =
+          eval.getIsolationRegionInfo(workingPartition.getRegion(elt));
+      if (regionInfo && regionInfo->isActorIsolated() &&
+          !regionInfo->isUnsafeNonIsolated())
+        markSent(index);
+    }
+
+    if (!block.getTerminator()->isFunctionExiting())
+      continue;
+    for (auto outElt : sendingIndirectResultElts)
+      markSentIfInRegionOf(outElt);
   }
 
   for (auto [index, elt] : pending)

@@ -636,7 +636,9 @@ public:
 
   /// Returns a bit for each of \p values that is set if the value's underlying
   /// tracked value is ever the target of a `send` operation anywhere in this
-  /// function's body.
+  /// function's body, if the function merges it into an actor's region, or if
+  /// the function hands it back to its caller through an `inout sending`
+  /// parameter or a `sending` result.
   ///
   /// This replays the partition-op evaluation over every live block once,
   /// so "sent" here matches what SendNonSendable would report, as

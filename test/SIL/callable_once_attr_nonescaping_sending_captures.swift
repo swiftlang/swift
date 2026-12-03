@@ -270,3 +270,186 @@ func testClosureWithIndirectResult() {
   useValue(ns1) // Ok
   useValue(ns2) // expected-note {{access can happen concurrently}}
 }
+
+// A capture that the closure hands back to its caller through an `inout
+// sending` parameter or a `sending` result is sent.
+
+func handBackInOut(_ f: @callable(once) (inout sending NS) -> Void) {
+  var x = NS()
+  f(&x)
+  Task { [x] in useValue(x) }
+}
+
+func testCaptureHandedBackInOut() {
+  let ns = NS()
+  handBackInOut { $0 = ns } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func handBackResult<T>(_ f: @callable(once) () -> sending T) {
+  let result = f()
+  Task { useGeneric(result) }
+}
+
+func testCaptureHandedBackAsResult() {
+  let ns = NS()
+  handBackResult { ns } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func handBackDirectResult(_ f: @callable(once) () -> sending NS) {
+  let result = f()
+  Task { useValue(result) }
+}
+
+func testCaptureHandedBackAsDirectResult() {
+  let ns = NS()
+  handBackDirectResult { ns } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+// More ways for a closure to hand a capture back to its caller.
+
+struct HandBackError: Error {}
+
+func handBackInOutThrowing(
+  _ f: @callable(once) (inout sending NS) throws -> Void
+) rethrows {
+  var x = NS()
+  try f(&x)
+  Task { [x] in useValue(x) }
+}
+
+func testCaptureHandedBackBeforeThrowing() {
+  let ns = NS()
+  try? handBackInOutThrowing { $0 = ns; throw HandBackError() } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testCaptureHandedBackOnOnePath(_ b: Bool) {
+  let ns = NS()
+  handBackInOut { if b { $0 = ns } } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testCaptureHandedBackThenReplaced() {
+  let ns = NS()
+  handBackInOut { $0 = ns; $0 = NS() }
+  useValue(ns) // Ok (the closure doesn't hand back 'ns')
+}
+
+func testCaptureHandedBackInTuple() {
+  let ns = NS()
+  handBackResult { (ns, 1) } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+final class Wrapper {
+  var value: NS?
+}
+
+func testCaptureHandedBackInFreshValue() {
+  let ns = NS()
+  handBackResult { // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+    let wrapper = Wrapper()
+    wrapper.value = ns
+    return wrapper
+  }
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testCaptureHandedBackInArray() {
+  let ns = NS()
+  // FIXME: The closure hands back 'ns' in the array, so a later use of 'ns'
+  // should be diagnosed. On Darwin, region analysis doesn't merge the elements
+  // of an array literal into the array's region, so `func f(_ ns: NS) ->
+  // sending [NS] { [ns] }` is accepted too (rdar://193244706). Other platforms
+  // diagnose it, so this test doesn't use 'ns' afterwards.
+  handBackResult { [ns] }
+}
+
+func handBackAsyncResult<T>(_ f: @callable(once) () async -> sending T) async {
+  let result = await f()
+  Task { useGeneric(result) }
+}
+
+func testCaptureHandedBackByAsyncClosure() async {
+  let ns = NS()
+  await handBackAsyncResult { ns } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+// A closure can also merge a capture into an actor's region, which the caller
+// can't use concurrently either.
+
+@MainActor final class MainActorBox {
+  static var value: NS?
+}
+
+func runOnMainActor(_ f: @MainActor @callable(once) () -> Void) async { await f() }
+
+func testCaptureMergedIntoMainActorRegion() async {
+  let ns = NS()
+  await runOnMainActor { MainActorBox.value = ns } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a main actor-isolated closure. main actor-isolated uses in closure may race against later nonisolated uses}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+@MainActor func storeOnMainActor(_ ns: NS) {
+  MainActorBox.value = ns
+}
+
+func testCaptureMergedIntoMainActorRegionByCall() async {
+  let ns = NS()
+  await runOnMainActor { storeOnMainActor(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a main actor-isolated closure. main actor-isolated uses in closure may race against later nonisolated uses}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testCaptureReadOnMainActor() async {
+  let ns = NS()
+  await runOnMainActor { print(ns) }
+  useValue(ns) // Ok (the closure doesn't merge 'ns' into the main actor's region)
+}
+
+actor StateActor {
+  var value: NS?
+}
+
+func withIsolatedActor(_ a: StateActor, _ f: @callable(once) (isolated StateActor) -> Void) async {
+  await f(a)
+}
+
+func testCaptureMergedIntoIsolatedParameterRegion(_ a: StateActor) async {
+  let ns = NS()
+  await withIsolatedActor(a) { a in a.value = ns } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a actor-isolated closure. actor-isolated uses in closure may race against later nonisolated uses}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+// A capture that the closure hands back without `sending` stays in the
+// closure's region in the caller.
+
+func handBackNonSendingInOut(_ f: @callable(once) (inout NS) -> Void) {
+  var x = NS()
+  f(&x)
+  // FIXME: 'x' is in the region of 'f' after the call, so sending it should be
+  // diagnosed. This is also accepted for a regular closure
+  // (rdar://193245037).
+  Task { [x] in useValue(x) }
+}
+
+func handBackNonSendingResult(_ f: @callable(once) () -> NS) {
+  let result = f()
+  // FIXME: 'result' is in the region of 'f', so sending it should be
+  // diagnosed. This is also accepted for a regular closure
+  // (rdar://193245037).
+  Task { useValue(result) }
+}
+
+func testCaptureHandedBackWithoutSending() {
+  let ns = NS()
+  handBackNonSendingInOut { $0 = ns }
+  handBackNonSendingResult { ns }
+  useValue(ns)
+}
