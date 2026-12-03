@@ -472,6 +472,8 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   } else if (auto *structDecl = dyn_cast<StructDecl>(recordDecl)) {
     if (auto *closureInit = Impl.lookupAndImportClosureInit(structDecl))
       collector.add(closureInit);
+    for (auto *init : Impl.lookupAndImportUnionFieldInits(structDecl))
+      collector.add(init);
   }
 
   return result;
@@ -741,6 +743,7 @@ ClangImporter::Implementation::lookupAndImportFRTFactories(ClassDecl *Record) {
     return {};
 
   auto &info = getRecordInfo(Record);
+  ASSERT(info.nominal == Record && "FRT factories cached for another type");
   if (info.synthesizedInits.isLoaded())
     return info.synthesizedInits.getElements();
 
@@ -871,14 +874,25 @@ getFieldProperties(ClangImporter::Implementation &Impl, StructDecl *Struct) {
   return properties;
 }
 
-void ClangImporter::Implementation::synthesizeUnionFieldInits(
+llvm::ArrayRef<ValueDecl *>
+ClangImporter::Implementation::lookupAndImportUnionFieldInits(
     StructDecl *Struct) {
   if (!cast<clang::RecordDecl>(Struct->getClangDecl())->isUnion())
-    return;
+    return {};
+
+  auto &info = getRecordInfo(Struct);
+  ASSERT(info.nominal == Struct && "union field inits cached for another type");
+  if (info.synthesizedInits.isLoaded())
+    return info.synthesizedInits.getElements();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return no initializers.
+  info.synthesizedInits.setEmpty();
 
   bool isNonEscapable = Struct->getAttrs().hasAttribute<NonEscapableAttr>();
   SwiftDeclSynthesizer synth{*this};
 
+  SmallVector<ValueDecl *, 4> inits;
   for (auto *field : getFieldProperties(*this, Struct)) {
     if (cast<clang::FieldDecl>(field->getClangDecl())->isBitField())
       continue;
@@ -904,7 +918,10 @@ void ClangImporter::Implementation::synthesizeUnionFieldInits(
         });
 
     applyAvailabilityFloor(ctor);
+    inits.push_back(ctor);
   }
+
+  return info.synthesizedInits.setElements(SwiftContext, inits);
 }
 
 void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
