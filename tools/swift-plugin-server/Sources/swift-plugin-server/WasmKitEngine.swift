@@ -20,6 +20,9 @@ import WasmKitWASI
 typealias DefaultWasmEngine = WasmKitEngine
 
 struct WasmKitEngine: WasmEngine {
+  /// The most bytes a plugin may write in answer to one message.
+  static let defaultOutputLimit = 1 << 30
+
   private let engine: Engine
   private let functions: [String: Function]
   private let stdin: WasmStdioBuffer
@@ -27,9 +30,13 @@ struct WasmKitEngine: WasmEngine {
   private let wasi: WASIBridgeToHost
 
   init(pluginPath: FilePath) throws {
+    try self.init(pluginPath: pluginPath, outputLimit: Self.defaultOutputLimit)
+  }
+
+  init(pluginPath: FilePath, outputLimit: Int) throws {
     let module = try parseWasm(filePath: pluginPath.string)
     let stdin = WasmStdioBuffer(accessMode: .read)
-    let stdout = WasmStdioBuffer(accessMode: .write)
+    let stdout = WasmStdioBuffer(accessMode: .write, writeLimit: outputLimit)
     let wasi = try WASIBridgeToHost(
       fileSystem: .host().withStdio(stdin: stdin, stdout: stdout, stderr: WasmStandardError())
     )
@@ -66,6 +73,11 @@ struct WasmKitEngine: WasmEngine {
 
   func readFromPlugin(into storage: UnsafeMutableRawBufferPointer) throws -> Int {
     self.stdout.take(into: storage)
+  }
+
+  func discardUnreadData() -> Int {
+    _ = self.stdin.discardUnread()
+    return self.stdout.discardUnread()
   }
 
   func shutDown() throws {
