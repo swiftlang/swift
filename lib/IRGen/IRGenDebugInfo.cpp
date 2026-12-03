@@ -1360,7 +1360,7 @@ private:
     for (auto &Member : MemberTypes)
       Members.push_back(createMemberType(Member.DIType, Member.Name,
                                          OffsetInBits, Member.AlignInBits,
-                                         Scope, File, Member.Flags));
+                                         FwdDecl.get(), File, Member.Flags));
 
     llvm::DINodeArray BoundParams = collectGenericParams(Type);
     llvm::DICompositeType *DITy = createStruct(
@@ -1404,9 +1404,9 @@ private:
     SmallVector<llvm::Metadata *, 16> Members;
     for (auto &Member : MemberTypes) {
       unsigned OffsetInBits = 0;
-      auto *member =
-          createMemberType(Member.DIType, Member.Name, OffsetInBits,
-                           Member.AlignInBits, Scope, File, Member.Flags);
+      auto *member = createMemberType(Member.DIType, Member.Name, OffsetInBits,
+                                      Member.AlignInBits, FwdDecl.get(), File,
+                                      Member.Flags);
       Members.push_back(member);
     }
 
@@ -1587,6 +1587,32 @@ private:
     return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
   }
 
+  /// Create the variant part of an enum, with a member for each case in
+  /// \p MemberTypes. Cases can share a base name, which names their members,
+  /// so the members are scoped to the variant part, which has no identifier,
+  /// rather than to the enum (see createMemberType()).
+  llvm::DICompositeType *
+  createVariantPartOfCases(ArrayRef<MemberDIType> MemberTypes,
+                           llvm::DIScope *Scope, llvm::DIFile *File,
+                           unsigned Line, unsigned SizeInBits,
+                           unsigned AlignInBits, llvm::DINode::DIFlags Flags) {
+    llvm::TempDICompositeType MemberScope(
+        DBuilder.createReplaceableCompositeType(
+            llvm::dwarf::DW_TAG_variant_part, "", Scope, File, Line,
+            llvm::dwarf::DW_LANG_Swift, SizeInBits, AlignInBits, Flags));
+    SmallVector<llvm::Metadata *, 16> Members;
+    for (auto &Member : MemberTypes) {
+      unsigned Offset = 0;
+      Members.push_back(createMemberType(Member.DIType, Member.Name, Offset,
+                                         Member.AlignInBits, MemberScope.get(),
+                                         File, Flags));
+    }
+    auto *VPTy = DBuilder.createVariantPart(
+        Scope, {}, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
+        DBuilder.getOrCreateArray(Members), /*UniqueIdentifier=*/"");
+    return DBuilder.replaceTemporary(std::move(MemberScope), VPTy);
+  }
+
   /// If the enum case is indirect, wrap the payload debug type in a
   /// DW_TAG_reference_type to indicate the case stores a pointer to a
   /// heap-allocated box rather than the payload directly.
@@ -1657,17 +1683,8 @@ private:
                                  nullptr);
       }
     }
-    SmallVector<llvm::Metadata *, 16> Members;
-    for (auto &Member : MemberTypes) {
-      unsigned Offset = 0;
-      Members.push_back(createMemberType(Member.DIType, Member.Name, Offset,
-                                         Member.AlignInBits, Scope, File,
-                                         Flags));
-    }
-
-    auto VPTy = DBuilder.createVariantPart(
-        Scope, {}, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
-        DBuilder.getOrCreateArray(Members), /*UniqueIdentifier=*/"");
+    auto *VPTy = createVariantPartOfCases(MemberTypes, Scope, File, Line,
+                                          SizeInBits, AlignInBits, Flags);
 
     llvm::DICompositeType *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
@@ -1718,17 +1735,8 @@ private:
                                  nullptr);
       }
     }
-    SmallVector<llvm::Metadata *, 16> Members;
-    for (auto &Member : MemberTypes) {
-      unsigned Offset = 0;
-      Members.push_back(createMemberType(Member.DIType, Member.Name, Offset,
-                                         Member.AlignInBits, Scope, File,
-                                         Flags));
-    }
-
-    auto VPTy = DBuilder.createVariantPart(Scope, {}, File, Line, SizeInBits,
-                                           AlignInBits, Flags, nullptr,
-                                           DBuilder.getOrCreateArray(Members));
+    auto *VPTy = createVariantPartOfCases(MemberTypes, Scope, File, Line,
+                                          SizeInBits, AlignInBits, Flags);
 
     llvm::DICompositeType *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, nullptr,
@@ -1862,6 +1870,18 @@ private:
     }
   }
 
+  /// A stand-in scope for members created before their struct, which the
+  /// caller must replace with the struct (see createMemberType()).
+  llvm::TempDICompositeType createMemberScope(llvm::DIScope *Scope,
+                                              StringRef Name,
+                                              llvm::DIFile *File, unsigned Line,
+                                              StringRef MangledName) {
+    return llvm::TempDICompositeType(DBuilder.createReplaceableCompositeType(
+        llvm::dwarf::DW_TAG_structure_type, Name, Scope, File, Line,
+        llvm::dwarf::DW_LANG_Swift, 0, 0, llvm::DINode::FlagFwdDecl,
+        MangledName));
+  }
+
   llvm::DIType *createPointerSizedStruct(
       llvm::DIScope *Scope, StringRef Name, llvm::DIType *PointeeTy,
       llvm::DIFile *File, unsigned Line, llvm::DINode::DIFlags Flags,
@@ -1870,13 +1890,15 @@ private:
     unsigned PtrSize =
         CI.getTargetInfo().getPointerWidth(clang::LangAS::Default);
     auto PtrTy = DBuilder.createPointerType(PointeeTy, PtrSize, 0);
+    auto MemberScope = createMemberScope(Scope, Name, File, Line, MangledName);
     llvm::Metadata *Elements[] = {DBuilder.createMemberType(
-        Scope, "ptr", File, 0, PtrSize, 0, 0, Flags, PtrTy)};
-    return DBuilder.createStructType(
+        MemberScope.get(), "ptr", File, 0, PtrSize, 0, 0, Flags, PtrTy)};
+    auto *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, PtrSize, 0, Flags,
         /* DerivedFrom */ nullptr, DBuilder.getOrCreateArray(Elements),
         llvm::dwarf::DW_LANG_Swift, nullptr, MangledName, SpecificationOf,
         NumExtraInhabitants);
+    return DBuilder.replaceTemporary(std::move(MemberScope), DITy);
   }
 
   llvm::DIType *createDoublePointerSizedStruct(
@@ -1884,18 +1906,20 @@ private:
       llvm::DIFile *File, unsigned Line, llvm::DINode::DIFlags Flags,
       StringRef MangledName, uint32_t NumExtraInhabitants = 0) {
     unsigned PtrSize = CI.getTargetInfo().getPointerWidth(clang::LangAS::Default);
+    auto MemberScope = createMemberScope(Scope, Name, File, Line, MangledName);
     llvm::Metadata *Elements[] = {
         DBuilder.createMemberType(
-            Scope, "ptr", File, 0, PtrSize, 0, 0, Flags,
+            MemberScope.get(), "ptr", File, 0, PtrSize, 0, 0, Flags,
             DBuilder.createPointerType(PointeeTy, PtrSize, 0)),
         DBuilder.createMemberType(
-            Scope, "_", File, 0, PtrSize, 0, 0, Flags,
+            MemberScope.get(), "_", File, 0, PtrSize, 0, 0, Flags,
             DBuilder.createPointerType(nullptr, PtrSize, 0))};
-    return DBuilder.createStructType(
+    auto *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, 2 * PtrSize, 0, Flags,
         /* DerivedFrom */ nullptr, DBuilder.getOrCreateArray(Elements),
         llvm::dwarf::DW_LANG_Swift, nullptr, MangledName,
         /*Specification=*/nullptr, NumExtraInhabitants);
+    return DBuilder.replaceTemporary(std::move(MemberScope), DITy);
   }
 
   llvm::DIType *createFixedValueBufferStruct(llvm::DIType *PointeeTy) {
@@ -1918,13 +1942,15 @@ private:
       llvm::DIScope *Scope, StringRef Name, llvm::DIFile *File, unsigned Line,
       unsigned SizeInBits, unsigned AlignInBits, llvm::DINode::DIFlags Flags,
       StringRef MangledName, StringRef MemberName, llvm::DIType *MemberType) {
-    llvm::Metadata *Elements[] = {
-        DBuilder.createMemberType(Scope, MemberName, File, 0, SizeInBits,
-                                  AlignInBits, 0, Flags, MemberType)};
-    return DBuilder.createStructType(
+    auto MemberScope = createMemberScope(Scope, Name, File, Line, MangledName);
+    llvm::Metadata *Elements[] = {DBuilder.createMemberType(
+        MemberScope.get(), MemberName, File, 0, SizeInBits, AlignInBits, 0,
+        Flags, MemberType)};
+    auto *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags,
         /* DerivedFrom */ nullptr, DBuilder.getOrCreateArray(Elements),
         llvm::dwarf::DW_LANG_Swift, nullptr, MangledName, nullptr, 0);
+    return DBuilder.replaceTemporary(std::move(MemberScope), DITy);
   }
 
   llvm::DIType *createFunctionPointer(DebugTypeInfo DbgTy, llvm::DIScope *Scope,
