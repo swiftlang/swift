@@ -157,6 +157,14 @@ namespace {
 
     bool mismatch(TypeBase *lhsType, TypeBase *rhsType,
                   Type sugaredFirstType) {
+      // FIXME: do the right thing when matching tuple and pack types that
+      // contain pack expansions.
+      if (lhsType->is<PackExpansionType>() ||
+          rhsType->is<PackExpansionType>()) {
+        ConcreteConflicts.emplace_back(CanType(lhsType), CanType(rhsType));
+        return true;
+      }
+
       bool lhsAbstract = lhsType->isTypeParameter();
       bool rhsAbstract = rhsType->isTypeParameter();
 
