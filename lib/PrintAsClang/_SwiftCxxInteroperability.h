@@ -440,7 +440,9 @@ public:
   // Unconditional declarations with a static_assert in the copy definition:
   // a C++17 template copy ctor cannot SFINAE away the implicit copy ctor
   // (the deleted implicit copy still wins overload resolution), so the
-  // definition fails loudly instead when Tags contain NonCopyable.
+  // copy definitions fail loudly instead when Tags contain NonCopyable.
+  // Moves are always available and consuming; the source is left
+  // moved-from (uses trap, destruction is benign).
   SWIFT_INLINE_THUNK SwiftExistentialType(
       const SwiftExistentialType &other) noexcept;
   SWIFT_INLINE_THUNK SwiftExistentialType(

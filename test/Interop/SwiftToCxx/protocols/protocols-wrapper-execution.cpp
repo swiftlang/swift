@@ -192,6 +192,24 @@ int main() {
 // CHECK-NEXT: large copy.draw() = 10
 // CHECK-NEXT: large moved.draw() = 10
 
+    // Test 13: Self move-assignment is a no-op, value stays usable.
+    // Exercises the moved-from skip in the destructor at scope end.
+    {
+        auto circle = ProtoDispatch::Circle::init(9);
+        ProtoDispatch::Drawable d(circle);
+        d = std::move(d);
+        printf("self-moved.draw() = %ld\n", d.draw());
+        assert(d.draw() == 81);
+
+        ProtoDispatch::Drawable live(circle);
+        ProtoDispatch::Drawable taker(circle);
+        taker = std::move(live);
+        printf("take.draw() = %ld\n", taker.draw());
+        assert(taker.draw() == 81);
+    }
+// CHECK-NEXT: self-moved.draw() = 81
+// CHECK-NEXT: take.draw() = 81
+
     printf("done\n");
 // CHECK-NEXT: done
     return 0;

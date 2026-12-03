@@ -299,6 +299,9 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_PRIVATE_HELPER\n";
   os << "const ValueWitnessTable *_Nonnull\n";
   os << cls << "::_getVWT() const noexcept {\n";
+  os << "  if (!_type)\n";
+  os << "    _swift_stdlib_reportFatalError(\"fatal error\", 11,\n";
+  os << "        \"cannot use moved-from existential\", 33, 0);\n";
   os << "  auto *vwTableAddr = "
         "reinterpret_cast<ValueWitnessTable **>(_type) - 1;\n";
   os << "#ifdef __arm64e__\n";
@@ -367,6 +370,7 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "SWIFT_INLINE_PRIVATE_HELPER\n";
   os << "void\n";
   os << cls << "::_destroyValue() noexcept {\n";
+  os << "  if (!_type) return;\n";
   os << "  auto *vwt = _getVWT();\n";
   os << "  if (!(vwt->flags & "
      << TargetValueWitnessFlags<uint64_t>::IsNonInline << ")) {\n";
@@ -391,18 +395,26 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "      _buffer, const_cast<void **>(other._buffer), _type);\n";
   os << "}\n\n";
 
-  // Move constructor. Uses copy semantics; C++ move is non-consuming.
+  // Move constructor. Consuming: takes the value, nulls the source.
   os << tmplPrefix;
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
   os << "    " << cls << " &&other) noexcept\n";
   os << "    : Storage(other) {\n";
-  os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
-  os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
   os << "  // _type lives in the payload base; set it before VWT use.\n";
   os << "  _type = other._type;\n";
-  os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
-  os << "      _buffer, other._buffer, _type);\n";
+  os << "  auto *vwt = _getVWT();\n";
+  os << "  if (!(vwt->flags & "
+     << TargetValueWitnessFlags<uint64_t>::IsNonInline << ")) {\n";
+  os << "    vwt->initializeWithTake(\n";
+  os << "        reinterpret_cast<char *>(_buffer),\n";
+  os << "        reinterpret_cast<char *>(other._buffer),\n";
+  os << "        _type);\n";
+  os << "  } else {\n";
+  os << "    _buffer[0] = other._buffer[0];\n";
+  os << "  }\n";
+  os << "  // Mark moved-from; destruction skips it, uses trap.\n";
+  os << "  other._type = nullptr;\n";
   os << "}\n\n";
 
   // Copy assignment
@@ -423,20 +435,28 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  return *this;\n";
   os << "}\n\n";
 
-  // Move assignment (copy semantics)
+  // Move assignment. Consuming: takes the value, nulls the source.
   os << tmplPrefix;
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << " &\n";
   os << cls << "::operator=(\n";
   os << "    " << cls << " &&other) noexcept {\n";
-  os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
-  os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
   os << "  if (this != &other) {\n";
   os << "    _destroyValue();\n";
   os << "    _type = other._type;\n";
-  os << "    _getVWT()->initializeBufferWithCopyOfBuffer(\n";
-  os << "        _buffer, other._buffer, _type);\n";
+  os << "    auto *vwt = _getVWT();\n";
+  os << "    if (!(vwt->flags & "
+     << TargetValueWitnessFlags<uint64_t>::IsNonInline << ")) {\n";
+  os << "      vwt->initializeWithTake(\n";
+  os << "          reinterpret_cast<char *>(_buffer),\n";
+  os << "          reinterpret_cast<char *>(other._buffer),\n";
+  os << "          _type);\n";
+  os << "    } else {\n";
+  os << "      _buffer[0] = other._buffer[0];\n";
+  os << "    }\n";
   os << "    Storage::operator=(other);\n";
+  os << "    // Mark moved-from; destruction skips it, uses trap.\n";
+  os << "    other._type = nullptr;\n";
   os << "  }\n";
   os << "  return *this;\n";
   os << "}\n\n";

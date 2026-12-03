@@ -62,8 +62,10 @@
 
 // CHECK: SwiftExistentialType<Tags...>::SwiftExistentialType(
 // CHECK:     SwiftExistentialType<Tags...> &&other) noexcept
-// CHECK: static_assert(ExistentialTagTraits<Tags...>::IsCopyable,
-// CHECK:   _getVWT()->initializeBufferWithCopyOfBuffer(
+// CHECK:   _type = other._type;
+// CHECK:   auto *vwt = _getVWT();
+// CHECK:   vwt->initializeWithTake(
+// CHECK:   other._type = nullptr;
 // CHECK: }
 
 // CHECK: SwiftExistentialType<Tags...>::operator=(
@@ -76,10 +78,11 @@
 
 // CHECK: SwiftExistentialType<Tags...>::operator=(
 // CHECK:     SwiftExistentialType<Tags...> &&other) noexcept {
-// CHECK: static_assert(ExistentialTagTraits<Tags...>::IsCopyable,
 // CHECK:     _destroyValue();
-// CHECK:     _getVWT()->initializeBufferWithCopyOfBuffer(
+// CHECK:     _type = other._type;
+// CHECK:     vwt->initializeWithTake(
 // CHECK:     Storage::operator=(other);
+// CHECK:     other._type = nullptr;
 // CHECK: }
 
 // CHECK: SwiftExistentialType<Tags...>::~SwiftExistentialType() noexcept {
