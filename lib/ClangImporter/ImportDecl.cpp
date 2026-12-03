@@ -5482,6 +5482,8 @@ namespace {
       auto importedName = Impl.importFullName(clangDecl, Impl.CurrentVersion);
       if (!importedName || importedName.hasCustomName())
         return;
+      // The rename depends only on the heuristic, so that the names a method
+      // is imported under do not change; whether it is unsafe is decided below.
       if (!shouldRenameCXXMethodAsUnsafe(clangDecl, Impl.SwiftContext))
         return;
 
@@ -5495,8 +5497,13 @@ namespace {
       if (currentName == unsafeName)
         return;
 
-      // Keeping the original name means every use has to be acknowledged.
-      Impl.markUnsafe(swiftDecl, /*always=*/true);
+      // Keeping the original name means every use has to be acknowledged. A
+      // non-escapable result's lifetime is checked by Swift, so then this is
+      // only needed if addLifetimeDependencies(), which has already run, found
+      // the method unsafe.
+      if (Impl.isUncheckedCxxProjection(clangDecl) ||
+          swiftDecl->getAttrs().hasAttribute<UnsafeAttr>())
+        Impl.markUnsafe(swiftDecl, /*always=*/true);
 
       // Keeping the original name collides with the same-named safe wrapper
       // that callers are encouraged to hand-write around the '__<name>Unsafe'
@@ -5525,7 +5532,8 @@ namespace {
       // acknowledged with 'unsafe' unless strict memory safety is on; that
       // also keeps existing code that already calls the renamed spelling
       // compiling. It is imported from the same declaration, so it gets the
-      // heuristic's plain '@unsafe', and only the original name is promoted.
+      // same plain '@unsafe' (if any) as the original before its promotion,
+      // and only the original name is promoted.
       if (!stub || stub == swiftDecl)
         return;
 
@@ -10617,7 +10625,7 @@ ClangImporter::Implementation::importSwiftAttrAttributes(Decl *MappedDecl) {
     // is the only place that knows whether the rename applies.
     const auto *CXXMethod = dyn_cast<clang::CXXMethodDecl>(ClangDecl);
     bool importUnsafeHeuristic =
-        CXXMethod && shouldRenameCXXMethodAsUnsafe(CXXMethod, SwiftContext);
+        CXXMethod && isUncheckedCxxProjection(CXXMethod);
 
     if (seenUnsafe || importUnsafeHeuristic) {
       auto attr = new (SwiftContext)
@@ -12079,6 +12087,18 @@ markUnavailable(ValueDecl *decl, StringRef unavailabilityMsgRef) {
   auto ua = AvailableAttr::createUniversallyUnavailable(SwiftContext,
                                                         unavailabilityMsgRef);
   decl->addAttribute(ua);
+}
+
+std::optional<importer::CxxUnsafetyReason>
+ClangImporter::Implementation::isUncheckedCxxProjection(
+    const clang::CXXMethodDecl *method) {
+  auto reason = shouldRenameCXXMethodAsUnsafe(method, SwiftContext);
+  // Swift checks the lifetime of a non-escapable result, so whether such a
+  // method is unsafe is up to addLifetimeDependencies().
+  if (reason && isNonEscapable(SwiftContext.evaluator,
+                               method->getReturnType().getTypePtr(), this))
+    return std::nullopt;
+  return reason;
 }
 
 void ClangImporter::Implementation::markUnsafe(ValueDecl *decl, bool always) {
