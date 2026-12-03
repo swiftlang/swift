@@ -30,6 +30,7 @@
 #include "swift/SILOptimizer/Utils/ConstantFolding.h"
 #include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/Devirtualize.h"
+#include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/LoopUtils.h"
@@ -38,6 +39,7 @@
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
 #include "swift/SILOptimizer/Utils/StackNesting.h"
 #include "swift/SILOptimizer/Utils/VariableNameUtils.h"
+#include "llvm/ADT/StringExtras.h"
 
 using namespace swift;
 
@@ -592,6 +594,29 @@ BridgedDeclContext BridgedPassContext::getOrCreateSynthesizedFileContext(
   return &sourceFile.unbridged()->getOrCreateSynthesizedFile();
 }
 
+BridgedDeclObj BridgedPassContext::createSingleElementEnumCase(
+    BridgedDeclObj elementDecl) {
+  auto *element = elementDecl.getAs<EnumElementDecl>();
+  return {static_cast<Decl *>(EnumCaseDecl::create(SourceLoc(), {element}, element->getParentEnum()))};
+}
+
+BridgedOwnedString BridgedPassContext::mangleWithAutoDiffBranchTracingEnum(
+    BridgedType enumType, SwiftInt argIdx, BridgedFunction vjp,
+    BridgedFunction pullback) const {
+  return BridgedOwnedString(Mangle::mangleAutoDiffSpecializedPullback(
+      pullback.getFunction(), vjp.getFunction(), enumType.unbridged(), argIdx));
+}
+
+BridgedOwnedString BridgedPassContext::mangleAutoDiffBranchTracingEnum(
+    BridgedStringRef prefix, BridgedASTType schema, BridgedFunction vjp,
+    BridgedSourceFile sourceFile) const {
+  return BridgedOwnedString(Mangle::mangleAutoDiffSpecializedBranchTracingEnum(
+      prefix.unbridged(), schema.unbridged()->getCanonicalType(),
+      vjp.getFunction()->getGenericSignature().getCanonicalSignature(),
+      sourceFile.unbridged()->getPrivateDiscriminator(/*createIfMissing=*/true)
+          .str()));
+}
+
 bool BridgedPassContext::enableSimplificationFor(BridgedInstruction inst) const {
   // Fast-path check.
   if (SimplifyInstructionTest.empty() && !SILPassManager::isAnyPassDisabled())
@@ -796,57 +821,55 @@ bool BridgedFunction::isAutodiffSubsetParametersThunk() const {
 }
 
 // See also ASTMangler::mangleAutoDiffGeneratedDeclaration.
-bool BridgedType::isAutodiffBranchTracingEnumInVJP(BridgedFunction vjp) const {
-  assert(vjp.isAutodiffVJP());
-  EnumDecl *ed = unbridged().getEnumDecl();
+bool swift::isAutodiffBranchTracingEnumInVJP(SILType type, SILFunction *vjp) {
+  EnumDecl *ed = type.getEnumDecl();
   if (ed == nullptr)
     return false;
 
   llvm::StringRef edName = ed->getNameStr();
-  if (!edName.starts_with("_AD__"))
+  if (!edName.consume_front("_AD__"))
     return false;
-  if (!llvm::StringRef(edName.data() + 5, edName.size() - 5)
-           .starts_with(MANGLING_PREFIX_STR))
+  if (!edName.consume_front(MANGLING_PREFIX_STR))
     return false;
-
-  // At this point, we know that the type is indeed a branch tracing enum.
-  // Now we need to ensure that it is the enum related to the given VJP.
-
-  std::size_t idx = edName.rfind("__Pred__");
-  assert(idx != std::string::npos);
-
-  // Before "__Pred__", we have "_bbX", where X is a number.
-  // The loop calculates the start position of X.
-  for (; idx != 0 && std::isdigit(edName[idx - 1]); --idx)
-    ;
-
-  assert(std::isdigit(edName[idx]));
-  assert(!std::isdigit(edName[idx - 1]));
 
   // The branch tracing enum decl name has the following components:
   // 1) "_AD__";
   // 2) MANGLING_PREFIX;
   // 3) original function name;
   // 4) "_bb";
-  // 5) X at position idx (see above);
-  // 6) the rest of the enum decl name.
-  // Thus, "_AD__", MANGLING_PREFIX and "_bb" must have total length less than
-  // idx.
-  std::size_t manglingPrefixSize = std::strlen(MANGLING_PREFIX_STR);
-  assert(idx > 5 + manglingPrefixSize + 3);
-  assert(std::string_view(edName.data() + idx - 3, 3) == "_bb");
-  assert(std::string_view(edName.data(), 5 + manglingPrefixSize) == "_AD__$s");
-
-  llvm::StringRef enumOrigFuncName =
-      std::string_view(edName.data() + 5 + manglingPrefixSize,
-                       idx - (5 + manglingPrefixSize + 3));
-
+  // 5) a block number;
+  // 6) "__Pred__" and the derivative configuration.
   Demangle::Context Ctx;
-  if (auto *root = Ctx.demangleSymbolAsNode(vjp.getFunction()->getName()))
-    if (auto *node =
-            root->findByKind(Demangle::Node::Kind::Function, /*maxDepth=*/3))
-      if (mangleNode(node).result() == enumOrigFuncName)
-        return true;
+  auto *root = Ctx.demangleSymbolAsNode(vjp->getName());
+  if (!root)
+    return false;
+  auto *derivative = root->findByKind(Demangle::Node::Kind::AutoDiffFunction,
+                                      /*maxDepth=*/3);
+  if (!derivative)
+    return false;
 
-  return false;
+  // The first child identifies the primal. Searching for a Function node can
+  // miss getters or find a closure's enclosing function.
+  auto primalName = mangleNode(derivative->getFirstChild());
+  if (!primalName.isSuccess() || !edName.consume_front(primalName.result()) ||
+      !edName.consume_front("_bb"))
+    return false;
+
+  // Start just after "_bb" because the generic signature can also contain
+  // "__Pred__".
+  std::size_t idx = edName.find("__Pred__");
+  if (idx == llvm::StringRef::npos || idx == 0)
+    return false;
+
+  // Before "__Pred__", we have "_bbX", where X is a number.
+  // The loop calculates the start position of X.
+  for (; idx != 0 && llvm::isDigit(edName[idx - 1]); --idx)
+    ;
+
+  return idx == 0;
+}
+
+bool BridgedType::isAutodiffBranchTracingEnumInVJP(BridgedFunction vjp) const {
+  assert(vjp.isAutodiffVJP());
+  return swift::isAutodiffBranchTracingEnumInVJP(unbridged(), vjp.getFunction());
 }

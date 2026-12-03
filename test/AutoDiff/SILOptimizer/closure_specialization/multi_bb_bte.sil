@@ -1,7 +1,7 @@
 /// Multi basic block VJP, pullback accepting branch tracing enum argument.
 
-// RUN: %target-sil-opt -sil-print-types -test-runner %s -o /dev/null 2>&1 | %FileCheck %s --check-prefixes=TRUNNER
-// RUN: %target-sil-opt -sil-print-types -autodiff-closure-specialization -sil-combine %s -o - | %FileCheck %s --check-prefixes=COMBINE,CHECK
+// RUN: %target-sil-opt -enable-sil-verify-all -sil-print-types -test-runner %s -o /dev/null 2>&1 | %FileCheck %s --check-prefixes=TRUNNER
+// RUN: %target-sil-opt -enable-sil-verify-all -sil-print-types -autodiff-closure-specialization -sil-combine %s -o - | %FileCheck %s --check-prefixes=COMBINE,CHECK
 
 
 sil_stage canonical
@@ -300,42 +300,48 @@ bb0(%0 : $Class):
   // TRUNNER-NEXT:    closuresInBTE = [
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]], %[[#]]) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk:  %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          adapters: [
+  // TRUNNER-NEXT:            %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          ]
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #0 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> Float, %[[#]] : $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]], %[[#]]) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk:  %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          adapters: [
+  // TRUNNER-NEXT:            %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          ]
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #0 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> Float, %[[#]] : $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Class.TangentVector) -> (Float, Optional<Float>.TangentVector) to $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> Float, %[[#]] : $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Class.TangentVector) -> (Float, Optional<Float>.TangentVector) to $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> Float, %[[#]] : $@callee_guaranteed (Class.TangentVector) -> (Float, Optional<Float>.TangentVector))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]], %[[#]]) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> (Float, Float)) (%[[#]], %[[#]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0.bb1
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]], %[[#]]) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk:  %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          adapters: [
+  // TRUNNER-NEXT:            %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          ]
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> Float) (%[[#]], %[[#]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0.bb2
@@ -350,36 +356,36 @@ bb0(%0 : $Class):
   // TRUNNER-NEXT:  non-specialized BTE 0: enum _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb0(((Float) -> Float, (Class.TangentVector) -> (Float, Optional<Float>.TangentVector)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 0: enum _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1 {
+  // TRUNNER-NEXT:  specialized BTE 0: enum _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_2141104eeda01f0bc4809ce61f748c56 {
   // TRUNNER-NEXT:    case bb0(((Float, Float), ()))
   // TRUNNER-NEXT:  }
   // TRUNNER-NEXT:  non-specialized BTE 1: enum _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb0(((Float) -> Float, (Class.TangentVector) -> (Float, Optional<Float>.TangentVector)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 1: enum _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1 {
+  // TRUNNER-NEXT:  specialized BTE 1: enum _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_cf00dfec404d42b2fa62b682af607696 {
   // TRUNNER-NEXT:    case bb0(((Float, Float), ()))
   // TRUNNER-NEXT:  }
   // TRUNNER-NEXT:  non-specialized BTE 2: enum _AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0, (Float) -> Float))
   // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0, (Float) -> (Float, Float)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 2: enum _AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1 {
-  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float)))
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float)))
+  // TRUNNER-NEXT:  specialized BTE 2: enum _AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_db827fef139725c50617a5503dd3bd39 {
+  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_cf00dfec404d42b2fa62b682af607696, (Float, Float)))
+  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_2141104eeda01f0bc4809ce61f748c56, (Float, Float)))
   // TRUNNER-NEXT:  }
   // TRUNNER-EMPTY:
 
   //=========== Test specialized branch tracing enum args in VJP ===========//
   specify_test "autodiff_specialize_bte_arg_in_vjp_bb"
   // TRUNNER-LABEL: Specialized BTE arguments of basic blocks in VJP $s4test5ClassV6methodSfyFTJrSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1
+  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_db827fef139725c50617a5503dd3bd39
   // TRUNNER-EMPTY:
 
   //=========== Test specialized branch tracing enum payload args in pullback ===========//
   specify_test "autodiff_specialize_payload_arg_in_pb_bb"
   // TRUNNER-LABEL: Specialized BTE payload arguments of basic blocks in pullback $s4test5ClassV6methodSfyFTJpSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb1 : $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float))
-  // TRUNNER-NEXT:  %[[#]] = argument of bb2 : $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float))
+  // TRUNNER-NEXT:  %[[#]] = argument of bb1 : $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_cf00dfec404d42b2fa62b682af607696, (Float, Float))
+  // TRUNNER-NEXT:  %[[#]] = argument of bb2 : $(predecessor: _AD__$s4test5ClassV6methodSfyF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_2141104eeda01f0bc4809ce61f748c56, (Float, Float))
   // TRUNNER-EMPTY:
 
   // CHECK:         sil private [ossa] @$s4test5ClassV6methodSfyFTJpSpSr073$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktk1_l5FZSf_L6SfcfU_S2fAES2fTf1nnEE_n : $@convention(thin) (Float, @owned _AD__$s4test5ClassV6methodSfyF_bb3__Pred__src_0_wrt_0, Float, Float, Float, Float) -> Class.TangentVector {
@@ -623,49 +629,51 @@ bb0(%0 : $Float):
   // TRUNNER-NEXT:    closuresInBTE = [
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #0 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> (Float, Float), %[[#]] : $@callee_guaranteed (Float) -> (Float, Float))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #0 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> (Float, Float), %[[#]] : $@callee_guaranteed (Float) -> (Float, Float))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> (Float, Float), %[[#]] : $@callee_guaranteed (Float) -> (Float, Float))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple (%[[#]] : $@callee_guaranteed (Float) -> (Float, Float), %[[#]] : $@callee_guaranteed (Float) -> (Float, Float))
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0.bb0
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> (Float, Float), @callee_guaranteed (Float) -> (Float, Float)) (%[[#]], %[[#]], %[[#]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0.bb1
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:      %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> (Float, Float) to $@callee_guaranteed (Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk: nil
+  // TRUNNER-NEXT:          adapters: []
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #2 of %[[#]] = tuple $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> (Float, Float), @callee_guaranteed (Float) -> (Float, Float)) (%[[#]], %[[#]], %[[#]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0.bb1
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:      ClosureInBTE(
   // TRUNNER-NEXT:        closure:   %[[#]] = partial_apply [callee_guaranteed] %[[#]](%0, %[[#]]) : $@convention(thin) (Float, Float, Float) -> (Float, Float)
-  // TRUNNER-NEXT:        subsetThunk:  %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          adapters: [
+  // TRUNNER-NEXT:            %[[#]] = partial_apply [callee_guaranteed] %[[#]](%[[#]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> Float
+  // TRUNNER-NEXT:          ]
   // TRUNNER-NEXT:        optionalWrapper: nil
   // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> Float) (%[[#]], %[[#]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0.bb2
@@ -680,36 +688,36 @@ bb0(%0 : $Float):
   // TRUNNER-NEXT:  non-specialized BTE 0: enum _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb0(((Float) -> (Float, Float), (Float) -> (Float, Float)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 0: enum _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1 {
+  // TRUNNER-NEXT:  specialized BTE 0: enum _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_967fdc8119d8bb4804d7b43ff7b42cb6 {
   // TRUNNER-NEXT:    case bb0(((), ()))
   // TRUNNER-NEXT:  }
   // TRUNNER-NEXT:  non-specialized BTE 1: enum _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb0(((Float) -> (Float, Float), (Float) -> (Float, Float)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 1: enum _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1 {
+  // TRUNNER-NEXT:  specialized BTE 1: enum _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_84a0af7cafcc8d86a09caf2b3a9d1776 {
   // TRUNNER-NEXT:    case bb0(((), ()))
   // TRUNNER-NEXT:  }
   // TRUNNER-NEXT:  non-specialized BTE 2: enum _AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0 {
   // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0, (Float) -> Float))
   // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0, (Float) -> (Float, Float), (Float) -> (Float, Float)))
   // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 2: enum _AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_2 {
-  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float)))
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1, (), ()))
+  // TRUNNER-NEXT:  specialized BTE 2: enum _AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_2_54c750d35f08da91fc12ac335b2e48f8 {
+  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_84a0af7cafcc8d86a09caf2b3a9d1776, (Float, Float)))
+  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_967fdc8119d8bb4804d7b43ff7b42cb6, (), ()))
   // TRUNNER-NEXT:  }
   // TRUNNER-EMPTY:
 
   //=========== Test specialized branch tracing enum args in VJP ===========//
   specify_test "autodiff_specialize_bte_arg_in_vjp_bb"
   // TRUNNER-LABEL: Specialized BTE arguments of basic blocks in VJP $s4test14cond_tuple_varyS2fFTJrSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_2
+  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0_spec_bb2_1_bb1_1_2_54c750d35f08da91fc12ac335b2e48f8
   // TRUNNER-EMPTY:
 
   //=========== Test specialized branch tracing enum payload args in pullback ===========//
   specify_test "autodiff_specialize_payload_arg_in_pb_bb"
   // TRUNNER-LABEL: Specialized BTE payload arguments of basic blocks in pullback $s4test14cond_tuple_varyS2fFTJpSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb1 : $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1, (Float, Float))
-  // TRUNNER-NEXT:  %[[#]] = argument of bb2 : $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1, (), ())
+  // TRUNNER-NEXT:  %[[#]] = argument of bb1 : $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb2__Pred__src_0_wrt_0_spec_bb0_0_1_84a0af7cafcc8d86a09caf2b3a9d1776, (Float, Float))
+  // TRUNNER-NEXT:  %[[#]] = argument of bb2 : $(predecessor: _AD__$s4test14cond_tuple_varyS2fF_bb1__Pred__src_0_wrt_0_spec_bb0_0_1_967fdc8119d8bb4804d7b43ff7b42cb6, (), ())
   // TRUNNER-EMPTY:
 
   // CHECK:         sil private [ossa] @$s4test14cond_tuple_varyS2fFTJpSpSr067$sSf16_DifferentiationE7_vjpAdd3lhs3rhsSf5value_Sf_SftSfc8pullbacktl1_m5FZSf_M6SfcfU_0ef1_g4E12_i16Subtract3lhs3rhsk1_l1_mnl1_mo1_mP2U_ACTf1nnccc_n : $@convention(thin) (Float, @owned _AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0) -> Float {
@@ -822,12 +830,6 @@ bb3(%44 : @owned $_AD__$s4test14cond_tuple_varyS2fF_bb3__Pred__src_0_wrt_0, %45 
 ///   }
 /// }
 
-enum _AD__$s5throw8throwing5inputS2f_tKF_bb0__Pred__src_0_wrt_0 {
-}
-
-enum _AD__$s5throw8catching5inputS2f_tF_bb0__Pred__src_0_wrt_0 {
-}
-
 enum _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0 {
   case bb0(())
 }
@@ -840,6 +842,8 @@ enum _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0 {
   case bb0(())
 }
 
+// The compiler generates one-element labeled tuples here. Add () as a second
+// field so the SIL parser accepts their declarations.
 enum _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0 {
   case bb5((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0, ()))
   case bb3((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0, ()))
@@ -851,87 +855,59 @@ enum _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0 {
 }
 
 // pullback of throwing(input:)
-sil private @$s5throw8throwing5inputS2f_tKFTJpSpSr : $@convention(thin) (Float) -> Float {
+sil private [ossa] @$s5throw8throwing5inputS2f_tKFTJpSpSr : $@convention(thin) (Float) -> Float {
 [global: ]
 bb0(%0 : $Float):
   return %0
 } // end sil function '$s5throw8throwing5inputS2f_tKFTJpSpSr'
 
 // reverse-mode derivative of catching(input:)
-sil hidden @$s5throw8catching5inputS2f_tFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
+sil hidden [ossa] @$s5throw8catching5inputS2f_tFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
 [global: ]
 bb0(%0 : $Float):
+  // Inlining throwing(input:) removed the error constructor from the VJP.
+  // Both incoming paths to the pullback's optional switch still need the same layout.
   specify_test "autodiff_get_specialization_info"
   // TRUNNER-LABEL: Run getAutoDiffSpecializationInfo for VJP $s5throw8catching5inputS2f_tFTJrSpSr: autodiffSpecializationInfo = (
   // TRUNNER-NEXT:    pullback = $s5throw8catching5inputS2f_tFTJpSpSr
   // TRUNNER-NEXT:    closuresInBTE = [
   // TRUNNER-NEXT:      ClosureInBTE(
-  // TRUNNER-NEXT:        closure:   %[[#]] = thin_to_thick_function %[[#]] : $@convention(thin) (Float) -> Float to $@callee_guaranteed (Float) -> Float
-  // TRUNNER-NEXT:        subsetThunk: nil
-  // TRUNNER-NEXT:        optionalWrapper: %[[#]] = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %[[#]] : $@callee_guaranteed (Float) -> Float
-  // TRUNNER-NEXT:        useInPayload: operand #1 of   %[[#]] = tuple $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<@callee_guaranteed (Float) -> Float>) (%[[#]], %[[#]])
+  // TRUNNER-NEXT:        closure: %[[#THROWING:]] = thin_to_thick_function
+  // TRUNNER-NEXT:        adapters: []
+  // TRUNNER-NEXT:        optionalWrapper: %[[#WRAPPED:]] = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %[[#THROWING]] :
+  // TRUNNER-NEXT:        useInPayload: operand #1 of %[[#]] = tuple $(predecessor: {{.*}}, Optional<@callee_guaranteed (Float) -> Float>) (%[[#]], %[[#WRAPPED]])
   // TRUNNER-NEXT:        enumCase: $_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0.bb1
   // TRUNNER-NEXT:      ){{$}}
   // TRUNNER-NEXT:    ]{{$}}
-  // TRUNNER-NEXT:  ){{$}}
-  // TRUNNER-EMPTY:
 
-  //=========== Test specialized branch tracing enums ===========//
   specify_test "autodiff_specialize_branch_tracing_enums"
-  // TRUNNER-LABEL: Specialized branch tracing enum dict for VJP $s5throw8catching5inputS2f_tFTJrSpSr contains 5 elements:
-  // TRUNNER-NEXT:  non-specialized BTE 0: enum _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0 {
-  // TRUNNER-NEXT:    case bb0(())
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 0: enum _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0_spec {
-  // TRUNNER-NEXT:    case bb0(())
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  non-specialized BTE 1: enum _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0 {
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<(Float) -> Float>))
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 1: enum _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1 {
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0_spec, ()?))
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  non-specialized BTE 2: enum _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0 {
-  // TRUNNER-NEXT:    case bb0(())
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 2: enum _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0_spec {
-  // TRUNNER-NEXT:    case bb0(())
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  non-specialized BTE 3: enum _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0 {
-  // TRUNNER-NEXT:    case bb5((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0, ()))
-  // TRUNNER-NEXT:    case bb3((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0, ()))
-  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0, ()))
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  specialized BTE 3: enum _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec {
-  // TRUNNER-NEXT:    case bb5((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0_spec, ()))
-  // TRUNNER-NEXT:    case bb3((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0_spec, ()))
-  // TRUNNER-NEXT:    case bb2((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1, ()))
-  // TRUNNER-NEXT:  }
-  // TRUNNER-NEXT:  non-specialized BTE 4: enum _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0 {
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<(Float) -> Float>))
-  // TRUNNER-NEXT:  }
-  /// Note: the VJP does not contain code for the error path (when we have `Optional.none!enumelt` instead of `Optional.some!enumelt`)
-  /// since this code path was eliminated by optimizer as unreachable. So, the corresponding enum case is not specialized since it's not used.
-  // TRUNNER-NEXT:  specialized BTE 4: enum _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0_spec {
-  // TRUNNER-NEXT:    case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0_spec, Optional<@callee_guaranteed (Float) -> Float>))
-  // TRUNNER-NEXT:  }
-  // TRUNNER-EMPTY:
+  // TRUNNER-LABEL: Specialized branch tracing enum dict for VJP $s5throw8catching5inputS2f_tFTJrSpSr contains 3 elements:
+  // TRUNNER:      specialized BTE 0: enum _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1_ea09aa6f6026b6f94a4317cd1411d694 {
+  // TRUNNER-NEXT:   case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, ()?))
+  // TRUNNER:      specialized BTE 1: enum _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec_42a97111fd05f61bd13dd886551d097d {
+  // TRUNNER:      specialized BTE 2: enum _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0_spec_bb1_1_7e61a1749973d7661cd22fa98443dfed {
+  // TRUNNER-NEXT:   case bb1((predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, ()?))
 
-  //=========== Test specialized branch tracing enum args in VJP ===========//
   specify_test "autodiff_specialize_bte_arg_in_vjp_bb"
   // TRUNNER-LABEL: Specialized BTE arguments of basic blocks in VJP $s5throw8catching5inputS2f_tFTJrSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec
-  // TRUNNER-EMPTY:
+  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec_42a97111fd05f61bd13dd886551d097d
 
-  //=========== Test specialized branch tracing enum payload args in pullback ===========//
   specify_test "autodiff_specialize_payload_arg_in_pb_bb"
   // TRUNNER-LABEL: Specialized BTE payload arguments of basic blocks in pullback $s5throw8catching5inputS2f_tFTJpSpSr:
-  // TRUNNER-NEXT:  %[[#]] = argument of bb1 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0_spec, ())
-  // TRUNNER-NEXT:  %[[#]] = argument of bb2 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0_spec, ())
-  // TRUNNER-NEXT:  %[[#]] = argument of bb3 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1, ())
-  // TRUNNER-NEXT:  %[[#]] = argument of bb4 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0_spec, Optional<()>)
+  // TRUNNER:       %[[#]] = argument of bb4 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<()>)
   // TRUNNER-NEXT:  %[[#]] = argument of bb5 : $()
-  // TRUNNER-EMPTY:
+
+  // CHECK:           {{^}}// reverse-mode derivative of catching(input:)
+  // CHECK-LABEL:     {{^}}sil hidden [ossa] @$s5throw8catching5inputS2f_tFTJrSpSr :
+  // CHECK:             %[[#PRESENT:]] = enum $Optional<()>, #Optional.some!enumelt, %[[#]] : $()
+  // CHECK-NEXT:        %[[#PAYLOAD:]] = tuple $(predecessor: {{.*}}, Optional<()>) (%[[#]], %[[#PRESENT]])
+  // CHECK-NEXT:        enum {{.*}}_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1_ea09aa6f6026b6f94a4317cd1411d694.bb1!enumelt, %[[#PAYLOAD]] :
+  // CHECK:           bb{{[0-9]+}}(%[[#PRIMAL:]] : $Float, %[[#TAPE:]] : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec_42a97111fd05f61bd13dd886551d097d):
+  // CHECK:             // function_ref specialized pullback of catching(input:)
+  // CHECK-NEXT:        %[[#CATCH_PB:]] = function_ref @$s5throw8catching5inputS2f_tFTJpSpSr00156_36$s5throw8catching5inputS2f_tFTJrSpSr$s4main95_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec_42a97111fd05f61bd13dd886551d097dOD_rHAFGdpEefeTf1nb_n :
+  // CHECK-NEXT:        %[[#BOUND:]] = partial_apply [callee_guaranteed] %[[#CATCH_PB]](%[[#TAPE]])
+  // CHECK-NEXT:        %[[#RESULT:]] = tuple (%[[#PRIMAL]] : $Float, %[[#BOUND]] : $@callee_guaranteed (Float) -> Float)
+  // CHECK-NEXT:        return %[[#RESULT]]
 
   %2 = struct_extract %0, #Float._value
   %3 = float_literal $Builtin.FPIEEE32, 0x3F800000 // 1
@@ -944,7 +920,7 @@ bb1:
   // function_ref pullback of throwing(input:)
   %10 = function_ref @$s5throw8throwing5inputS2f_tKFTJpSpSr : $@convention(thin) (Float) -> Float
   %11 = thin_to_thick_function %10 to $@callee_guaranteed (Float) -> Float
-  %12 = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %11
+  %12 = enum $Optional<@callee_guaranteed (Float) -> Float>, #Optional.some!enumelt, %11, forwarding: @owned
   %13 = tuple $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<@callee_guaranteed (Float) -> Float>) (%7, %12)
   %14 = enum $_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0, #_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0.bb1!enumelt, %13
   %15 = tuple $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0, ()) (%14, %5)
@@ -959,7 +935,7 @@ bb2:
   %22 = enum $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0, #_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0.bb3!enumelt, %21
   br bb3(%20, %22)
 
-bb3(%24 : $Float, %25 : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0):
+bb3(%24 : $Float, %25 : @owned $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0):
   // function_ref pullback of catching(input:)
   %26 = function_ref @$s5throw8catching5inputS2f_tFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0) -> Float
   %27 = partial_apply [callee_guaranteed] %26(%25) : $@convention(thin) (Float, @owned _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0) -> Float
@@ -967,47 +943,66 @@ bb3(%24 : $Float, %25 : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt
   return %28
 } // end sil function '$s5throw8catching5inputS2f_tFTJrSpSr'
 
+// CHECK:           {{^}}// specialized pullback of catching(input:)
+// CHECK-LABEL:     {{^}}sil private [ossa] @$s5throw8catching5inputS2f_tFTJpSpSr00156_36$s5throw8catching5inputS2f_tFTJrSpSr$s4main95_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0_spec_42a97111fd05f61bd13dd886551d097dOD_rHAFGdpEefeTf1nb_n :
+// CHECK:           bb0(%[[#SEED:]] : $Float,
+// CHECK:             %[[#ZERO_BITS:]] = float_literal $Builtin.FPIEEE32, 0x0{{ }}
+// CHECK-NEXT:        %[[#ZERO:]] = struct $Float (%[[#ZERO_BITS]] : $Builtin.FPIEEE32)
+// CHECK:             %[[#ERROR_PAYLOAD:]] = unchecked_enum_data {{.*}}_AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0_spec_bb1_1_7e61a1749973d7661cd22fa98443dfed.bb1!enumelt
+// CHECK-NEXT:        br [[JOIN:bb[0-9]+]](%[[#ERROR_PAYLOAD]] :
+// CHECK:             %[[#SUCCESS_PAYLOAD:]] = unchecked_enum_data {{.*}}_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0_spec_bb1_1_ea09aa6f6026b6f94a4317cd1411d694.bb1!enumelt
+// CHECK-NEXT:        br [[JOIN]](%[[#SUCCESS_PAYLOAD]] :
+// CHECK:           [[JOIN]](%[[#SHARED:]] : $(predecessor: {{.*}}, Optional<()>)):
+// CHECK-NEXT:        %[[#OPTIONAL:]] = tuple_extract %[[#SHARED]] : {{.*}}, 1
+// CHECK-NEXT:        switch_enum %[[#OPTIONAL]] : $Optional<()>, case #Optional.some!enumelt: [[SOME:bb[0-9]+]], case #Optional.none!enumelt: [[NONE:bb[0-9]+]]
+// CHECK:           [[SOME]](%[[#]] : $()):
+// CHECK-NEXT:        // function_ref pullback of throwing(input:)
+// CHECK-NEXT:        %[[#THROW_PB:]] = function_ref @$s5throw8throwing5inputS2f_tKFTJpSpSr :
+// CHECK-NEXT:        %[[#]] = apply %[[#THROW_PB]](%[[#SEED]]) : $@convention(thin) (Float) -> Float
+// CHECK:           [[NONE]]:
+// CHECK-NEXT:        br bb{{[0-9]+}}(%[[#ZERO]] : $Float)
+
 // pullback of catching(input:)
-sil private @$s5throw8catching5inputS2f_tFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0) -> Float {
+sil private [ossa] @$s5throw8catching5inputS2f_tFTJpSpSr : $@convention(thin) (Float, @owned _AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0) -> Float {
 [%0: read v**.c*.v**, write v**.c*.v**, copy v**.c*.v**, destroy v**.c*.v**]
 [%1: noescape v**, read v**.c*.v**, write v**.c*.v**, copy v**.c*.v**, destroy v**.c*.v**]
 [global: read,write,copy,destroy,allocate,deinit_barrier]
-bb0(%0 : $Float, %1 : $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0):
+bb0(%0 : $Float, %1 : @owned $_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0):
   %2 = float_literal $Builtin.FPIEEE32, 0x0 // 0
   %3 = struct $Float (%2)
   switch_enum %1, case #_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0.bb5!enumelt: bb1, case #_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0.bb3!enumelt: bb2, case #_AD__$s5throw8catching5inputS2f_tF_bb4__Pred__src_0_wrt_0.bb2!enumelt: bb3
 
-bb1(%7 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0, ())):
-  %8 = tuple_extract %7, 0
+bb1(%7 : @owned $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0, ())):
+  (%8, %9) = destructure_tuple %7
   %10 = unchecked_enum_data %8, #_AD__$s5throw8catching5inputS2f_tF_bb5__Pred__src_0_wrt_0.bb1!enumelt
   br bb4(%10)
 
 bb2(%12 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb3__Pred__src_0_wrt_0, ())):
   br bb8(%3)
 
-bb3(%15 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0, ())):
-  %16 = tuple_extract %15, 0
+bb3(%15 : @owned $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0, ())):
+  (%16, %17) = destructure_tuple %15
   %18 = unchecked_enum_data %16, #_AD__$s5throw8catching5inputS2f_tF_bb2__Pred__src_0_wrt_0.bb1!enumelt
   br bb4(%18)
 
-bb4(%20 : $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<@callee_guaranteed (Float) -> Float>)):
-  %21 = tuple_extract %20, 1
-  switch_enum %21, case #Optional.some!enumelt: bb5, case #Optional.none!enumelt: bb6
+bb4(%20 : @owned $(predecessor: _AD__$s5throw8catching5inputS2f_tF_bb1__Pred__src_0_wrt_0, Optional<@callee_guaranteed (Float) -> Float>)):
+  (%21, %22) = destructure_tuple %20
+  switch_enum %22, case #Optional.some!enumelt: bb5, case #Optional.none!enumelt: bb6
 
-bb5(%23 : $@callee_guaranteed (Float) -> Float):
-  %24 = apply %23(%0) : $@callee_guaranteed (Float) -> Float
-  release_value %1
-  %26 = struct_extract %24, #Float._value
-  %27 = builtin "fadd_FPIEEE32"(%26, %2) : $Builtin.FPIEEE32
-  %28 = struct $Float (%27)
-  br bb7(%28)
+bb5(%24 : @owned $@callee_guaranteed (Float) -> Float):
+  %25 = apply %24(%0) : $@callee_guaranteed (Float) -> Float
+  destroy_value %24
+  %27 = struct_extract %25, #Float._value
+  %28 = builtin "fadd_FPIEEE32"(%27, %2) : $Builtin.FPIEEE32
+  %29 = struct $Float (%28)
+  br bb7(%29)
 
 bb6:
   br bb7(%3)
 
-bb7(%33 : $Float):
-  br bb8(%33)
+bb7(%34 : $Float):
+  br bb8(%34)
 
-bb8(%36 : $Float):
-  return %36
+bb8(%37 : $Float):
+  return %37
 } // end sil function '$s5throw8catching5inputS2f_tFTJpSpSr'
