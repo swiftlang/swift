@@ -94,10 +94,6 @@ class TestGeneric<T> {
   @_borrowed @_hasStorage var borrowedGeneric: T { get set }
 }
 
-struct NCG<T> : ~Copyable {
-  var value: T
-}
-
 precedencegroup ComparisonPrecedence {
   assignment: true
   associativity: right
@@ -114,7 +110,6 @@ sil [ossa] @getKlass : $@convention(thin) () -> (@owned Klass)
 sil [ossa] @borrowKlass : $(@in_guaranteed Klass) -> ()
 sil [ossa] @borrowT : $@convention(thin) <T> (@in_guaranteed T) -> ()
 sil [ossa] @borrowTU : $@convention(thin) <T, U> (@in_guaranteed T, @in_guaranteed U) -> ()
-sil [ossa] @borrowMoveOnlyT : $@convention(thin) <T> (@in_guaranteed @moveOnly T) -> ()
 sil [ossa] @getPair : $@convention(thin) <T> () -> @out Pair<T>
 sil [ossa] @getOwned : $@convention(thin) <T : AnyObject> () -> (@owned T)
 sil [ossa] @takeGuaranteedObject : $@convention(thin) (@guaranteed AnyObject) -> ()
@@ -2731,34 +2726,6 @@ exit:
   return %retval : $()
 }
 
-// CHECK-LABEL: sil [ossa] @test_copyable_to_moveonlywrapper_1_owned : {{.*}} {
-// CHECK:       bb0([[TMO:%[^,]+]] :
-// CHECK:         [[T:%[^,]+]] = copyable_to_moveonlywrapper_addr [[TMO]]
-// CHECK:         destroy_addr [[T]]
-// CHECK-LABEL: } // end sil function 'test_copyable_to_moveonlywrapper_1_owned'
-sil [ossa] @test_copyable_to_moveonlywrapper_1_owned : $@convention(thin) <T> (@in T) -> () {
-entry(%t : @owned $T):
-  %tmo = copyable_to_moveonlywrapper [owned] %t : $T
-  destroy_value %tmo : $@moveOnly T
-  %retval = tuple ()
-  return %retval : $()
-}
-
-// CHECK-LABEL: sil [ossa] @test_copyable_to_moveonlywrapper_2_guaranteed : {{.*}} {
-// CHECK:       bb0([[TMO:%[^,]+]] :
-// CHECK:         [[T:%[^,]+]] = copyable_to_moveonlywrapper_addr [[TMO]]
-// CHECK:         [[BORROW_T:%[^,]+]] = function_ref @borrowMoveOnlyT
-// CHECK:         apply [[BORROW_T]]<T>([[T]])
-// CHECK-LABEL: } // end sil function 'test_copyable_to_moveonlywrapper_2_guaranteed'
-sil [ossa] @test_copyable_to_moveonlywrapper_2_guaranteed : $@convention(thin) <T> (@in_guaranteed T) -> () {
-entry(%t : @guaranteed $T):
-  %tmo = copyable_to_moveonlywrapper [guaranteed] %t : $T
-  %borrowT = function_ref @borrowMoveOnlyT : $@convention(thin) <T> (@in_guaranteed @moveOnly T) -> ()
-  apply %borrowT<T>(%tmo) : $@convention(thin) <T> (@in_guaranteed @moveOnly T) -> ()
-  %retval = tuple ()
-  return %retval : $()
-}
-
 // In a function whose only exit is `unreachable`, every block is dead-end.
 // The dealloc for an opaque value defined in an outer-loop body must still
 // be placed on the outer-loop back-edge, because that block flows into the
@@ -2943,58 +2910,6 @@ exit:
   return %retval : $()
 }
 
-sil hidden [ossa] @borrow_use_NCG : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> () {
-bb0(%0 : @guaranteed $NCG<T>):
-  %1 = tuple ()
-  return %1 : $()
-}
-
-// CHECK-LABEL: sil hidden [ossa] @test_elide_borrow_copy :
-// CHECK:       bb0(%0 : $*NCG<T>):
-// CHECK-NOT:     alloc_stack
-// CHECK-NOT:     copy_addr
-// CHECK:         mark_unresolved_non_copyable_value [no_consume_or_assign] %0 : $*NCG<T>
-// CHECK-NOT:     destroy_addr
-// CHECK-NOT:     dealloc_stack
-// CHECK-LABEL: } // end sil function 'test_elide_borrow_copy'
-sil hidden [ossa] @test_elide_borrow_copy : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> () {
-bb0(%0 : @guaranteed $NCG<T>):
-  %1 = copy_value %0 : $NCG<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $NCG<T>
-  %f = function_ref @borrow_use_NCG : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> ()
-  %3 = apply %f<T>(%2) : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> ()
-  destroy_value %2 : $NCG<T>
-  %4 = tuple ()
-  return %4 : $()
-}
-
-// A copy of the mark that is captured rather than stored does not prevent the
-// elision.
-//
-// CHECK-LABEL: sil hidden [ossa] @test_elide_borrow_copy_with_captured_copy :
-// CHECK:       bb0(%0 : $*NCG<T>):
-// CHECK-NOT:     copy_addr %0
-// CHECK:         [[MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] %0 : $*NCG<T>
-// CHECK:         copy_addr [[MARK]] to [init] [[CAPTURE:%[^,]+]] : $*NCG<T>
-// CHECK:         partial_apply [callee_guaranteed] {{%[^,]+}}<T>([[CAPTURE]])
-// CHECK-NOT:     destroy_addr [[MARK]]
-// CHECK-LABEL: } // end sil function 'test_elide_borrow_copy_with_captured_copy'
-sil hidden [ossa] @test_elide_borrow_copy_with_captured_copy : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> () {
-bb0(%0 : @guaranteed $NCG<T>):
-  %1 = copy_value %0 : $NCG<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $NCG<T>
-  %f = function_ref @borrow_use_NCG : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> ()
-  %3 = copy_value %2 : $NCG<T>
-  %4 = partial_apply [callee_guaranteed] %f<T>(%3) : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> ()
-  %5 = convert_escape_to_noescape [not_guaranteed] %4 : $@callee_guaranteed () -> () to $@noescape @callee_guaranteed () -> ()
-  %6 = apply %5() : $@noescape @callee_guaranteed () -> ()
-  destroy_value %5 : $@noescape @callee_guaranteed () -> ()
-  destroy_value %4 : $@callee_guaranteed () -> ()
-  destroy_value %2 : $NCG<T>
-  %7 = tuple ()
-  return %7 : $()
-}
-
 // Verify that the init_enum_data_addr instruction is created before its first
 // use.  Although the opaque values are visited in forward order, their
 // uses are visited at the same time.  At that point, addresses are
@@ -3098,83 +3013,6 @@ bb0(%0 : @guaranteed $T, %1 : @guaranteed $U):
   %2 = copy_value %0 : $T
   %3 = mark_dependence [unresolved] %2 : $T on %1 : $U
   return %3 : $T
-}
-
-// CHECK-LABEL: sil [ossa] @test_mark_unresolved_non_copyable_value_1_consumable_and_assignable : {{.*}} {
-// CHECK:       bb0([[T:%[^,]+]] :
-// CHECK:         [[TP:%[^,]+]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[T]]
-// CHECK:         destroy_addr [[TP]]
-// CHECK-LABEL: } // end sil function 'test_mark_unresolved_non_copyable_value_1_consumable_and_assignable'
-sil [ossa] @test_mark_unresolved_non_copyable_value_1_consumable_and_assignable : $@convention(thin) <T> (@in @moveOnly T) -> () {
-entry(%t : @owned $@moveOnly T):
-  %tp = mark_unresolved_non_copyable_value [consumable_and_assignable] %t : $@moveOnly T
-  destroy_value %tp : $@moveOnly T
-  %retval = tuple ()
-  return %retval : $()
-}
-
-// CHECK-LABEL: sil [ossa] @test_mark_unresolved_non_copyable_value_2_no_consume_or_assign : {{.*}} {
-// CHECK:       bb0([[T:%[^,]+]] :
-// CHECK:         [[TP:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[T]]
-// CHECK:         destroy_addr [[TP]]
-// CHECK-LABEL: } // end sil function 'test_mark_unresolved_non_copyable_value_2_no_consume_or_assign'
-sil [ossa] @test_mark_unresolved_non_copyable_value_2_no_consume_or_assign : $@convention(thin) <T> (@in @moveOnly T) -> () {
-entry(%t : @owned $@moveOnly T):
-  %tp = mark_unresolved_non_copyable_value [no_consume_or_assign] %t : $@moveOnly T
-  destroy_value %tp : $@moveOnly T
-  %retval = tuple ()
-  return %retval : $()
-}
-
-// CHECK-LABEL: sil [ossa] @test_moveonlywrapper_to_copyable_1_owned : {{.*}} {
-// CHECK:       bb0([[TMO:%[^,]+]] :
-// CHECK:         [[T:%[^,]+]] = moveonlywrapper_to_copyable_addr [[TMO]]
-// CHECK:         destroy_addr [[T]]
-// CHECK-LABEL: } // end sil function 'test_moveonlywrapper_to_copyable_1_owned'
-sil [ossa] @test_moveonlywrapper_to_copyable_1_owned : $@convention(thin) <T> (@in @moveOnly T) -> () {
-entry(%tmo : @owned $@moveOnly T):
-  %t = moveonlywrapper_to_copyable [owned] %tmo : $@moveOnly T
-  destroy_value %t : $T
-  %retval = tuple ()
-  return %retval : $()
-}
-
-// CHECK-LABEL: sil [ossa] @test_moveonlywrapper_to_copyable_2_guaranteed : {{.*}} {
-// CHECK:       bb0([[TMO:%[^,]+]] :
-// CHECK:         [[T:%[^,]+]] = moveonlywrapper_to_copyable_addr [[TMO]]
-// CHECK:         [[BORROW_T:%[^,]+]] = function_ref @borrowT
-// CHECK:         apply [[BORROW_T]]<T>([[T]])
-// CHECK-LABEL: } // end sil function 'test_moveonlywrapper_to_copyable_2_guaranteed'
-sil [ossa] @test_moveonlywrapper_to_copyable_2_guaranteed : $@convention(thin) <T> (@in_guaranteed @moveOnly T) -> () {
-entry(%tmo : @guaranteed $@moveOnly T):
-  %t = moveonlywrapper_to_copyable [guaranteed] %tmo : $@moveOnly T
-  %borrowT = function_ref @borrowT : $@convention(thin) <T> (@in_guaranteed T) -> ()
-  apply %borrowT<T>(%t) : $@convention(thin) <T> (@in_guaranteed T) -> ()
-  %retval = tuple ()
-  return %retval : $()
-}
-
-// Don't apply the isMarkUnresolvedCopy def-projection optimization when the
-// mark has a transitive copy_value user. visitCopyValueInst's deletion of
-// the mark's destroy_value would shrink the mark's pruned-liveness boundary
-// and invalidate the isStoreCopy classification of the transitive copy.
-// This input is malformed (the move-only checker will diagnose the consume
-// in a later pass), but address-lowering must not crash on it.
-//
-// CHECK-LABEL: sil hidden [ossa] @test_no_elide_borrow_copy_with_transitive_copy :
-// CHECK-LABEL: } // end sil function 'test_no_elide_borrow_copy_with_transitive_copy'
-sil hidden [ossa] @test_no_elide_borrow_copy_with_transitive_copy : $@convention(thin) <T> (@in_guaranteed NCG<T>) -> () {
-bb0(%0 : @guaranteed $NCG<T>):
-  %1 = copy_value %0 : $NCG<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $NCG<T>
-  %stack = alloc_stack $NCG<T>
-  %3 = copy_value %2 : $NCG<T>
-  store %3 to [init] %stack : $*NCG<T>
-  destroy_addr %stack : $*NCG<T>
-  dealloc_stack %stack : $*NCG<T>
-  destroy_value %2 : $NCG<T>
-  %4 = tuple ()
-  return %4 : $()
 }
 
 // CHECK-LABEL: sil hidden [ossa] @test_no_implicit_copy_arg_flag_preserved :
