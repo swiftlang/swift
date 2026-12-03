@@ -4012,12 +4012,12 @@ getCXXConstructorResultConvention(const clang::NamedDecl *decl) {
   return std::nullopt;
 }
 
-/// Shared result logic for CF-typedef returns. `isPlusOneResult` is the
+/// Shared result logic for CF-typedef returns. `isConventionallyPlusOne` is the
 /// caller-specific +1 inference: ObjC method family or C create rule.
 static ResultConvention
 getCFPointeeResultConvention(const TypeLowering &tl, ASTContext &ctx,
                              const clang::NamedDecl *decl,
-                             bool isPlusOneResult) {
+                             bool isConventionallyPlusOne) {
   // Trust the explicit attributes.
   if (decl->hasAttr<clang::CFReturnsRetainedAttr>())
     return ResultConvention::Owned;
@@ -4028,7 +4028,7 @@ getCFPointeeResultConvention(const TypeLowering &tl, ASTContext &ctx,
                : ResultConvention::Autoreleased;
 
   // Otherwise, infer +1 from the method family (ObjC) or the create rule (C).
-  if (isPlusOneResult)
+  if (isConventionallyPlusOne)
     return ResultConvention::Owned;
 
   if (tl.getLoweredType().isForeignReferenceType()) {
