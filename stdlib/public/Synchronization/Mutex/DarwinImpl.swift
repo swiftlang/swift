@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift Atomics open source project
 //
-// Copyright (c) 2024 Apple Inc. and the Swift project authors
+// Copyright (c) 2024-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -10,7 +10,22 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Darwin
+@usableFromInline
+internal typealias os_unfair_lock = UInt32
+
+@usableFromInline
+@_extern(c, "os_unfair_lock_lock")
+internal func os_unfair_lock_lock(_: UnsafeMutablePointer<os_unfair_lock>)
+
+@usableFromInline
+@_extern(c, "os_unfair_lock_unlock")
+internal func os_unfair_lock_unlock(_: UnsafeMutablePointer<os_unfair_lock>)
+
+@usableFromInline
+@_extern(c, "os_unfair_lock_trylock")
+internal func os_unfair_lock_trylock(
+  _: UnsafeMutablePointer<os_unfair_lock>
+) -> Bool
 
 @available(SwiftStdlib 5.0, *)
 @backDeployed(before: SwiftStdlib 6.0)

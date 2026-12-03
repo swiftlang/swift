@@ -166,7 +166,6 @@ target_include_directories(swiftSynchronization INTERFACE
 
 target_link_libraries(swiftSynchronization PRIVATE
   swiftCore
-  $<$<PLATFORM_ID:Darwin>:swiftDarwin>
   $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>)
 
 if(WIN32 AND CMAKE_SYSTEM_PROCESSOR STREQUAL i686)
