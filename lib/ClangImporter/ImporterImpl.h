@@ -936,8 +936,7 @@ public:
   ///
   /// This function is idempotent, and if successful, ensures the synthesized
   /// factories that it returns are members of \a Record.
-  llvm::ArrayRef<ValueDecl *>
-  lookupAndImportSynthesizedFactories(ClassDecl *Record);
+  llvm::ArrayRef<ValueDecl *> lookupAndImportFRTFactories(ClassDecl *Record);
 
   /// Attempt to synthesize and import the initializer of a std::function that
   /// takes a Swift closure.
