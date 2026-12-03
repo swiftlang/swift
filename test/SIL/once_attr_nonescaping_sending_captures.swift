@@ -114,7 +114,7 @@ actor A {
 
 func testIsolationCrossingCallAlwaysSends(_ a: A) async {
   let ns = NS()
-  await a.run { // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  await a.run { // expected-error {{sending value of non-Sendable type '@once () -> ()' risks causing data races}} expected-note {{sending value of non-Sendable type '@once () -> ()' to actor-isolated instance method 'run' risks causing data races between actor-isolated and local nonisolated uses}}
     useValue(ns) // never sent
   }
 
@@ -208,7 +208,7 @@ func testReabstractedEscapingClosure() {
 
 func testGenericParameterCapture<T>(_ value: T) {
   calledExactlyOnce {
-    useGeneric(value) // expected-error {{sending 'value' risks causing data races}} expected-note {{'value' is captured by a nonisolated closure. nonisolated uses in closure may race against code in the current isolation context}}
+    useGeneric(value) // Ok (nothing is sent in the closure)
   }
 
   useGeneric(value)
@@ -242,8 +242,7 @@ func testNoncopyableRefAndUndo() {
 
 func testNoncopyableRefAndUndoBorrowed(v: borrowing NCS) {
   calledExactlyOnce {
-    v.test() // expected-error {{sending 'v' risks causing data races}}
-    // expected-note@-1 {{'v' is captured by a nonisolated closure. nonisolated uses in closure may race against code in the current isolation context}}
+    v.test() // Ok (nothing is sent in the closure)
   }
 
   _ = v
@@ -272,6 +271,29 @@ func testClosureWithIndirectResult() {
   }
   useValue(ns1) // Ok
   useValue(ns2) // expected-note {{access can happen concurrently}}
+}
+
+func checkExactlyOnce(_ condition: @autoclosure @once () -> Bool) { _ = condition() }
+
+func testParameterCapturedByAutoclosure(_ ns: NS) {
+  checkExactlyOnce(ns === ns) // Ok (nothing is sent in the autoclosure)
+}
+
+func sendAndCheck(_ ns: sending NS) -> Bool { true }
+
+func testLocalSentByAutoclosure() {
+  let ns = NS()
+  // FIXME: The captures of an autoclosure aren't inferred to be `sending`, so
+  // it can't send them, just like a regular autoclosure (rdar://193244820).
+  checkExactlyOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is passed as a 'sending' parameter; Uses in callee may race with code in the current isolation context}}
+}
+
+extension NS {
+  func testSelfCapture() {
+    calledExactlyOnce { useValue(self) } // Ok (nothing is sent in the closure)
+    useValue(self)
+  }
 }
 
 // A capture that the closure hands back to its caller through an `inout
@@ -308,6 +330,26 @@ func handBackDirectResult(_ f: @once () -> sending NS) {
 func testCaptureHandedBackAsDirectResult() {
   let ns = NS()
   handBackDirectResult { ns } // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testNestedClosuresDontSendCapture() {
+  let ns = NS()
+  calledExactlyOnce {
+    calledExactlyOnce {
+      useValue(ns)
+    }
+  }
+  useValue(ns) // Ok (nothing is sent in either closure)
+}
+
+func testNestedClosureSendsCapture() {
+  let ns = NS()
+  calledExactlyOnce { // expected-error {{sending 'ns' risks causing data races}} expected-note {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+    calledExactlyOnce {
+      sendValue(ns)
+    }
+  }
   useValue(ns) // expected-note {{access can happen concurrently}}
 }
 

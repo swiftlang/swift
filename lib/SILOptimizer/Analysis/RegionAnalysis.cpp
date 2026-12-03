@@ -703,9 +703,9 @@ static bool canFunctionArgumentBeSent(SILFunctionArgument *arg) {
       if (declRef.isAsyncLetClosure)
         return true;
 
-      // The captures of non-escaping at-most-once closures that are inferred
-      // to be `sending` can be sent.
-      if (SILIsolationInfo::isInferredSendingClosureCapture(arg))
+      // The captures of non-escaping noncopyable closures that can be
+      // inferred to be `sending` can be sent.
+      if (SILIsolationInfo::canInferSendingForClosureCapture(arg))
         return true;
     }
   }
@@ -2355,80 +2355,188 @@ class PartitionOpTranslator {
     partialApplyReachabilityDataflow.propagateReachability();
   }
 
-  /// The argument is a non-escaping at-most-once value,
-  /// if it's a closure, attempt to undo send of it's implicitly
-  /// sending captures if the values weren't actually sent in the
-  /// body of the closure.
+  /// Returns the definition of the closure \p pai's callee, or nullptr if
+  /// it's unknown or only a declaration.
+  static SILFunction *getCalleeDefinition(PartialApplyInst *pai) {
+    auto *calleeFn = pai->getCalleeFunction();
+    if (!calleeFn || !calleeFn->isDefinition())
+      return nullptr;
+    return calleeFn;
+  }
+
+  /// Returns a bit for each argument operand of \p pai that is sent, or
+  /// std::nullopt if the body needs to be analyzed but isn't available.
+  std::optional<llvm::SmallBitVector>
+  getSentCapturesOfNoncopyableClosure(PartialApplyInst *pai, bool analyzeBody) {
+    ApplySite callSite(pai);
+    auto captures = callSite.getArgumentOperands();
+    llvm::SmallBitVector sent(captures.size());
+
+    SmallVector<unsigned, 4> capturesToAnalyze;
+    for (auto [index, op] : llvm::enumerate(captures)) {
+      if (!tryToTrackValue(op.get()))
+        continue;
+      if (callSite.isSending(op))
+        sent.set(index);
+      else if (analyzeBody)
+        capturesToAnalyze.push_back(index);
+    }
+    if (capturesToAnalyze.empty())
+      return sent;
+
+    auto *calleeFn = getCalleeDefinition(pai);
+    if (!calleeFn)
+      return std::nullopt;
+
+    // A capture that can't be inferred to be `sending` isn't disconnected in
+    // the body, so the body can't send it.
+    SmallVector<unsigned, 4> inferableCaptures;
+    SmallVector<SILValue, 4> calleeArgs;
+    for (unsigned index : capturesToAnalyze) {
+      auto *calleeArg = cast<SILFunctionArgument>(
+          callSite.getCalleeArgument(calleeFn, captures[index]));
+      if (!SILIsolationInfo::canInferSendingForClosureCapture(calleeArg))
+        continue;
+      inferableCaptures.push_back(index);
+      calleeArgs.push_back(calleeArg);
+    }
+    if (inferableCaptures.empty())
+      return sent;
+
+    // If the body can't be analyzed, conservatively send all of the captures
+    // that can be inferred to be `sending`.
+    PostOrderFunctionInfo calleePOFI(calleeFn);
+    RegionAnalysisFunctionInfo calleeInfo(calleeFn, &calleePOFI);
+    if (!calleeInfo.isSupportedFunction()) {
+      for (unsigned index : inferableCaptures)
+        sent.set(index);
+      return sent;
+    }
+
+    auto sentArgs = calleeInfo.wereValuesEverSent(calleeArgs);
+    for (auto [argIndex, index] : llvm::enumerate(inferableCaptures)) {
+      if (sentArgs.test(argIndex))
+        sent.set(index);
+    }
+    return sent;
+  }
+
+  /// How translateSILPartialApply translates a partial_apply.
+  enum class PartialApplyKind {
+    /// A Sendable closure that isn't global actor isolated, which isn't
+    /// tracked.
+    Untracked,
+    /// The closure of an async let.
+    AsyncLetBegin,
+    /// A reabstraction thunk.
+    ReabstractionThunk,
+    /// An isolated closure, which sends all of its captures when it's formed.
+    Isolated,
+    /// Any other closure.
+    Nonisolated,
+  };
+
+  /// Classifies how translateSILPartialApply translates \p pai. If \p pai is
+  /// an isolated closure, sets \p isolation to its isolation.
+  static PartialApplyKind classifyPartialApply(PartialApplyInst *pai,
+                                               SILIsolationInfo &isolation) {
+    // If our partial apply is Sendable and not global actor isolated, we will
+    // have emitted an earlier warning in Sema. If we have a
+    // global-actor-isolated partial_apply, we can be looser and can use region
+    // isolation since we know that the Sendable closure will be executed
+    // serially due to the closure having to run on the global actor queue
+    // meaning that we do not have to worry about the Sendable closure being run
+    // concurrency.
+    if (pai->getFunctionType()->isSendableType()) {
+      auto isolationInfo = SILIsolationInfo::get(pai);
+      if (!isolationInfo || !isolationInfo.hasActorIsolation() ||
+          !isolationInfo.getActorIsolation().isGlobalActor())
+        return PartialApplyKind::Untracked;
+    }
+
+    // NOTE: If it is an async_let, then the closure itself will be Sendable. We
+    // treat passing in a value into the async Sendable closure as sending
+    // it into the closure.
+    if (isAsyncLetBeginPartialApply(pai))
+      return PartialApplyKind::AsyncLetBegin;
+
+    if (auto *calleeFn = pai->getCalleeFunction();
+        calleeFn && calleeFn->isThunk() == IsReabstractionThunk)
+      return PartialApplyKind::ReabstractionThunk;
+
+    if (auto isolationInfo = SILIsolationInfo::get(pai);
+        isolationInfo && !isolationInfo.isDisconnected()) {
+      isolation = isolationInfo;
+      return PartialApplyKind::Isolated;
+    }
+    return PartialApplyKind::Nonisolated;
+  }
+
+  /// \p argument is a non-escaping noncopyable value. If it's an isolated
+  /// closure, which sends all of its captures when it's formed (see
+  /// translateIsolatedPartialApply), undo the send of the captures that can be
+  /// inferred to be `sending` but that its body doesn't actually send.
   ///
   /// The body can tie those captures to each other, to a parameter of the
-  /// closure, or to its result. So, like the captures of any other closure,
-  /// they are merged with each other and with the other non-sending arguments
-  /// and results of the call, \p nonSendingOperands and \p nonSendingResults.
-  void tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(
-      Operand *calledAtMostOnceSemanticsArgument,
-      ArrayRef<Operand *> nonSendingOperands,
+  /// closure, or to its result. So, like the captures of a nonisolated
+  /// noncopyable closure, which are merged into the closure's region, they are
+  /// merged with each other and with the other non-sending arguments and
+  /// results of the call, \p nonSendingOperands and \p nonSendingResults.
+  void tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
+      Operand *argument, ArrayRef<Operand *> nonSendingOperands,
       ArrayRef<SILValue> nonSendingResults) {
     // Dig up partial_apply that represents the closure.
-    auto *pai =
-        getUnderlyingPartialApply(calledAtMostOnceSemanticsArgument->get());
+    auto *pai = getUnderlyingPartialApply(argument->get());
     if (!pai || !pai->hasCalledAtMostOnceSemantics())
       return;
 
-    auto *calleeFn = pai->getCalleeFunction();
+    // If the closure is nonisolated then it only sends the captures that its
+    // body sends (see translateSILNoncopyablePartialApply).
+    SILIsolationInfo isolation;
+    if (classifyPartialApply(pai, isolation) != PartialApplyKind::Isolated)
+      return;
+
+    auto *calleeFn = getCalleeDefinition(pai);
     if (!calleeFn)
       return;
 
-    PostOrderFunctionInfo calleePOFI(calleeFn);
-    RegionAnalysisFunctionInfo calleeInfo(calleeFn, &calleePOFI);
-
-    if (!calleeInfo.isSupportedFunction())
+    auto sentCaptures =
+        getSentCapturesOfNoncopyableClosure(pai, /*analyzeBody=*/true);
+    if (!sentCaptures)
       return;
 
     ApplySite callSite(pai);
-    SmallVector<std::pair<Operand *, TrackableValue>, 4> captures;
-    SmallVector<SILValue, 4> calleeArgs;
-    for (auto &op : pai->getArgumentOperands()) {
-      auto trackedValue = tryToTrackValue(op.get());
-      if (!trackedValue)
-        continue;
-
-      auto *calleeArg =
-          cast<SILFunctionArgument>(callSite.getCalleeArgument(calleeFn, op));
-
-      // Skip explicitly `sending` captures, and the captures that were merged
-      // instead of sent.
-      if (!SILIsolationInfo::isInferredSendingClosureCapture(calleeArg))
-        continue;
-
-      captures.push_back({&op, trackedValue->value});
-      calleeArgs.push_back(calleeArg);
-    }
-    if (calleeArgs.empty())
-      return;
-
-    auto sentArgs = calleeInfo.wereValuesEverSent(calleeArgs);
     SmallVector<Operand *, 4> unsentCaptures;
-    for (auto [index, capture] : llvm::enumerate(captures)) {
-      if (sentArgs.test(index))
+    for (auto [index, op] : llvm::enumerate(callSite.getArgumentOperands())) {
+      if (sentCaptures->test(index))
         continue;
-      builder.addUndoSend(capture.second,
-                          calledAtMostOnceSemanticsArgument->getUser());
-      if (capture.second.isNonSendable())
-        unsentCaptures.push_back(capture.first);
+
+      // The other captures stay sent, like the captures of any other isolated
+      // closure.
+      if (!SILIsolationInfo::canInferSendingForClosureCapture(
+              cast<SILFunctionArgument>(
+                  callSite.getCalleeArgument(calleeFn, op))))
+        continue;
+
+      auto trackedValue = tryToTrackValue(op.get());
+      if (!trackedValue || trackedValue->value.isSendable())
+        continue;
+      builder.addUndoSend(trackedValue->value, argument->getUser());
+      unsentCaptures.push_back(&op);
     }
     if (unsentCaptures.empty())
       return;
 
     // The other non-sending arguments and results of the call are already in
     // the closure's region, so merge into any one of them. If there are none,
-    // don't merge into the closure's region, which can be actor-isolated.
+    // don't merge into the closure's region, which is actor-isolated.
     auto isNonSendable = [&](SILValue value) {
       auto trackedValue = tryToTrackValue(value);
       return trackedValue && trackedValue->value.isNonSendable();
     };
     SILValue dest;
     for (Operand *op : nonSendingOperands) {
-      if (op != calledAtMostOnceSemanticsArgument && isNonSendable(op->get())) {
+      if (op != argument && isNonSendable(op->get())) {
         dest = op->get();
         break;
       }
@@ -2867,68 +2975,30 @@ public:
       builder.addAssignFresh(lookupResult->value);
   }
 
-  void translateSILNoEscapeCalledAtMostOncePartialApply(PartialApplyInst *pai) {
-    ApplySite applySite(pai);
-    REGIONBASEDISOLATION_LOG(
-        llvm::dbgs()
-        << "Translating non-escaping at-most-once Partial Apply!\n");
+  void translateSILNoncopyablePartialApply(PartialApplyInst *pai) {
+    REGIONBASEDISOLATION_LOG(llvm::dbgs()
+                             << "Translating noncopyable Partial Apply!\n");
 
-    auto *calleeFn = pai->getCalleeFunction();
-    if (calleeFn && !calleeFn->isDefinition())
-      calleeFn = nullptr;
+    // A noncopyable closure sends its explicitly `sending` captures when
+    // it's formed. A nonescaping closure also sends the captures that its body
+    // sends (or it sends all of its non-Sendable captures if the body can't be
+    // analyzed). The remaining captures are merged into the closure's region.
+    auto sentCaptures = getSentCapturesOfNoncopyableClosure(
+        pai, /*analyzeBody=*/isNoEscapePartialApply(pai));
 
-    SmallVector<Operand *> operandsToMerge;
-    for (auto &op : applySite.getArgumentOperands()) {
+    SmallVector<Operand *, 8> operandsToMerge;
+    for (auto [index, op] :
+         llvm::enumerate(ApplySite(pai).getArgumentOperands())) {
       auto lookupResult = tryToTrackValue(op.get());
       if (!lookupResult)
         continue;
 
-      // A capture that the closure lists without `sending` is merged just
-      // like in a regular closure.
-      if (calleeFn) {
-        auto *calleeArg = cast<SILFunctionArgument>(
-            applySite.getCalleeArgument(calleeFn, op));
-        if (!calleeArg->isSending() &&
-            !SILIsolationInfo::isInferredSendingClosureCapture(calleeArg)) {
-          operandsToMerge.push_back(&op);
-          continue;
-        }
+      if (sentCaptures && !sentCaptures->test(index)) {
+        operandsToMerge.push_back(&op);
+        continue;
       }
-
-      // All of the other non-Sendable captures are sent. This would be undone
-      // after the call if the value is not actually sent in the body.
       builder.addRequire(*lookupResult);
       builder.addSend(lookupResult->value, &op);
-    }
-
-    SmallVector<SILValue, 8> directResults;
-    getApplyResults(pai, directResults);
-    translateSILMultiAssign(
-        directResults,
-        ArrayRef<Operand *>(), // No indirect results for a partial_apply.
-        operandsToMerge, RegionMergeReason::NonisolatedClosure);
-  }
-
-  void translateSILCalledAtMostOncePartialApply(PartialApplyInst *pai) {
-    ApplySite applySite(pai);
-    REGIONBASEDISOLATION_LOG(llvm::dbgs()
-                             << "Translating at-most-once Partial Apply!\n");
-
-    SmallVector<Operand *> operandsToMerge;
-    for (auto &op : applySite.getArgumentOperands()) {
-      auto lookupResult = tryToTrackValue(op.get());
-      if (!lookupResult)
-        continue;
-
-      auto info = applySite.getParamInfoForOperand(op);
-      // If this is an argument to a `sending` parameter, let's mark it as sent.
-      if (info.hasOption(SILParameterInfo::Flag::Sending)) {
-        builder.addRequire(*lookupResult);
-        builder.addSend(lookupResult->value, &op);
-      } else {
-        // Otherwise, it would have to be merged just like in a regular closure.
-        operandsToMerge.push_back(&op);
-      }
     }
 
     SmallVector<SILValue, 8> directResults;
@@ -2976,55 +3046,30 @@ public:
   }
 
   void translateSILPartialApply(PartialApplyInst *pai) {
-    // First check if our partial apply is Sendable and not global actor
-    // isolated. In such a case, we will have emitted an earlier warning in Sema
-    // and can return early. If we have a global-actor-isolated partial_apply,
-    // we can be looser and can use region isolation since we know that the
-    // Sendable closure will be executed serially due to the closure having to
-    // run on the global actor queue meaning that we do not have to worry about
-    // the Sendable closure being run concurrency.
-    if (pai->getFunctionType()->isSendableType()) {
-      auto isolationInfo = SILIsolationInfo::get(pai);
-      if (!isolationInfo || !isolationInfo.hasActorIsolation() ||
-          !isolationInfo.getActorIsolation().isGlobalActor())
-        return;
-    }
+    SILIsolationInfo isolation;
+    switch (classifyPartialApply(pai, isolation)) {
+    case PartialApplyKind::Untracked:
+      return;
 
-    // Then check if our partial_apply is fed into an async let begin. If so,
-    // handle it especially.
-    //
-    // NOTE: If it is an async_let, then the closure itself will be Sendable. We
-    // treat passing in a value into the async Sendable closure as sending
-    // it into the closure.
-    if (isAsyncLetBeginPartialApply(pai)) {
+    case PartialApplyKind::AsyncLetBegin:
       return translateSILPartialApplyAsyncLetBegin(pai);
+
+    // Just do an assign of all of the operands to the result of the
+    // partial_apply.
+    case PartialApplyKind::ReabstractionThunk:
+      return translateSILAssignDirect(pai, pai->getAllOperands());
+
+    case PartialApplyKind::Isolated:
+      return translateIsolatedPartialApply(pai, isolation);
+
+    case PartialApplyKind::Nonisolated:
+      break;
     }
 
-    // See if we have a reabstraction thunk. In such a case, just do an assign
-    // of all of the operands to the result of the partial_apply.
-    if (auto *calleeFn = pai->getCalleeFunction()) {
-      if (calleeFn->isThunk() == IsReabstractionThunk) {
-        return translateSILAssignDirect(pai, pai->getAllOperands());
-      }
-    }
-
-    if (auto isolationRegionInfo = SILIsolationInfo::get(pai);
-        isolationRegionInfo && !isolationRegionInfo.isDisconnected()) {
-      return translateIsolatedPartialApply(pai, isolationRegionInfo);
-    }
-
-    // at-most-once closures are allowed to have `sending` captures
-    // which need special handling.
-    if (pai->hasCalledAtMostOnceSemantics()) {
-      // no-escaping closures treat non-Sendable captures that are inferred to
-      // be `sending` as individually sent and undo if the values were never
-      // actually sent in the body.
-      if (isNoEscapePartialApply(pai)) {
-        return translateSILNoEscapeCalledAtMostOncePartialApply(pai);
-      }
-
-      return translateSILCalledAtMostOncePartialApply(pai);
-    }
+    // Noncopyable closures are allowed to send their captures, which needs
+    // special handling.
+    if (pai->hasCalledAtMostOnceSemantics())
+      return translateSILNoncopyablePartialApply(pai);
 
     SmallVector<SILValue, 8> directResults;
     getApplyResults(pai, directResults);
@@ -3069,7 +3114,7 @@ public:
     // For non-self parameters, gather all of the sending parameters and
     // gather our non-sending parameters.
     SmallVector<Operand *, 8> nonSendingParameters;
-    // Non-escaping at-most-once closures require a post-call undo
+    // Isolated non-escaping noncopyable closures require a post-call undo
     // of their un-sent captures.
     SmallVector<Operand *, 2> nonescapingCalledAtMostOnceArguments;
     SmallVector<Operand *, 8> sendingIndirectResults;
@@ -3093,7 +3138,7 @@ public:
       if (!fas.isSending(op)) {
         auto argumentType = op.get()->getType();
 
-        // Non-escaping at-most-once closures require special
+        // Isolated non-escaping noncopyable closures require special
         // handling to undo send of non-Sendable captures that
         // weren't sent in the body.
         if (argumentType.hasCalledAtMostOnceSemantics() &&
@@ -3136,12 +3181,12 @@ public:
       }
 
       // Attempt to undo send of captures that weren't sent in the body of
-      // a non-escaping at-most-once closure.
+      // an isolated non-escaping noncopyable closure.
       ArrayRef<SILValue> nonSendingResults;
       if (!type->hasSendingResult())
         nonSendingResults = applyResults;
       for (Operand *op : nonescapingCalledAtMostOnceArguments) {
-        tryUndoSendOfValuesCapturedByNonescapingCalledAtMostOnceClosure(
+        tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
             op, nonSendingParameters, nonSendingResults);
       }
     };
@@ -4166,11 +4211,11 @@ CONSTANT_TRANSLATION(DereferenceBorrowAddrInst, LookThrough)
 CONSTANT_TRANSLATION(CopyAddrInst, Store)
 CONSTANT_TRANSLATION(ExplicitCopyAddrInst, Store)
 // `assign` is ordinarily lowered away by DI before this pass but
-// non-escaping at-most-once and `async let` bodies require analysis
-// as part of the use (calls for at-most-once and `await` for
-// `async let`) to determine whether sends of captures have to be undone
-// and that can happen before DI run on the closure and so `assign` has
-// to be treated as a `store`.
+// non-escaping noncopyable closure and `async let` bodies require analysis
+// (when a noncopyable closure is formed or called, and at the `await` for
+// `async let`) to determine which captures are sent and that can happen
+// before DI run on the closure and so `assign` has to be treated as a
+// `store`.
 CONSTANT_TRANSLATION(AssignInst, Store)
 CONSTANT_TRANSLATION(StoreInst, Store)
 CONSTANT_TRANSLATION(StoreWeakInst, Store)
