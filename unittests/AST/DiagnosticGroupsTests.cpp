@@ -151,4 +151,83 @@ TEST(DiagnosticGroups, OverrideBehaviorLimitations) {
   }
 }
 
+TEST(DiagnosticGroups, AuditRules) {
+  // Nothing is audited by default.
+  {
+    DiagnosticState state;
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+  }
+
+  // A rule targeting a group applies to the group and its subgroups only.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true, DiagGroupID::PerformanceHints)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+  }
+
+  // The last rule affecting a group wins.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true, DiagGroupID::PerformanceHints),
+        WarningGroupAuditRule(false, DiagGroupID::HeapAllocation)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::ExistentialType));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+
+    rules = {WarningGroupAuditRule(false, DiagGroupID::PerformanceHints),
+             WarningGroupAuditRule(true, DiagGroupID::HeapAllocation)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+  }
+
+  // A rule without a group applies to all groups.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::DynamicExclusivity));
+  }
+}
+
+TEST(DiagnosticGroups, GlobalRulesSkipDefaultIgnoredGroups) {
+  // `DynamicExclusivity` is ignored by default.
+  const auto behaviorOf = [](const DiagnosticState &state, DiagGroupID id) {
+    return state.getWarningGroupBehaviorControlMap().getValue(id);
+  };
+
+  // A global rule does not override default-ignored groups.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupBehaviorRule, 4> rules = {
+        WarningGroupBehaviorRule(WarningGroupBehavior::AsError)};
+    state.setWarningGroupControlRules(rules);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DynamicExclusivity),
+              WarningGroupBehavior::Ignored);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DeprecatedDeclaration),
+              WarningGroupBehavior::AsError);
+  }
+
+  // A rule explicitly targeting the group does.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupBehaviorRule, 4> rules = {
+        WarningGroupBehaviorRule(WarningGroupBehavior::AsError,
+                                 DiagGroupID::DynamicExclusivity)};
+    state.setWarningGroupControlRules(rules);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DynamicExclusivity),
+              WarningGroupBehavior::AsError);
+  }
+}
+
 } // end anonymous namespace

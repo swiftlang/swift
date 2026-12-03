@@ -48,6 +48,9 @@ private:
 
 /// Describes a rule how to treat a warning group or all warnings.
 using WarningGroupBehaviorRule = WarningGroupRule<WarningGroupBehavior>;
+
+/// Describes a rule specifying whether a warning group is audited.
+using WarningGroupAuditRule = WarningGroupRule<bool>;
 } // end namespace swift
 
 #endif // SWIFT_BASIC_WARNINGBEHAVIORRULE_H
