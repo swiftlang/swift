@@ -626,8 +626,45 @@ namespace swift {
                                          ArrayRef<DiagnosticArgument> Args);
   };
 
-  using WarningGroupBehaviorMap =
-      llvm::MapVector<swift::DiagGroupID, WarningGroupBehaviorRule>;
+  /// An insertion-ordered mapping from `DiagGroupID` identifiers to
+  /// `WarningGroupRule<ValueType>` values.
+  template <typename ValueType>
+  class WarningGroupMap {
+    llvm::MapVector<swift::DiagGroupID, WarningGroupRule<ValueType>> map;
+
+  public:
+    /// Set the value for a group, replacing any existing rule.
+    void set(DiagGroupID groupID, ValueType value) {
+      map.insert_or_assign(groupID, WarningGroupRule<ValueType>(value, groupID));
+    }
+
+    /// Whether a rule exists for the given group.
+    bool contains(DiagGroupID groupID) const { return map.contains(groupID); }
+
+    /// The value configured for the given group, if any.
+    std::optional<ValueType> getValue(DiagGroupID groupID) const {
+      auto it = map.find(groupID);
+      if (it == map.end())
+        return std::nullopt;
+      return it->second.getValue();
+    }
+
+    /// The number of rules in the map.
+    size_t size() const { return map.size(); }
+
+    /// Pointers to all rules, in insertion order.
+    std::vector<const WarningGroupRule<ValueType> *> getRuleRefArray() const {
+      std::vector<const WarningGroupRule<ValueType> *> ruleRefArray;
+      ruleRefArray.reserve(map.size());
+      for (const auto &rule : map)
+        ruleRefArray.push_back(&rule.second);
+      return ruleRefArray;
+    }
+
+    void swap(WarningGroupMap &other) { std::swap(map, other.map); }
+  };
+
+  using WarningGroupBehaviorMap = WarningGroupMap<WarningGroupBehavior>;
 
   /// Class to track, map, and remap diagnostic severity and fatality
   ///
@@ -727,8 +764,7 @@ namespace swift {
     /// Add an individual command-line warning group behavior
     void addWarningGroupControl(const DiagGroupID &groupID,
                                 WarningGroupBehavior behavior) {
-      warningGroupBehaviorMap.insert_or_assign(
-          groupID, WarningGroupBehaviorRule(behavior, groupID));
+      warningGroupBehaviorMap.set(groupID, behavior);
     }
 
     const WarningGroupBehaviorMap&
@@ -738,11 +774,7 @@ namespace swift {
 
     const std::vector<const WarningGroupBehaviorRule*>
     getWarningGroupBehaviorControlRefArray() const {
-      std::vector<const WarningGroupBehaviorRule*> ruleRefArray;
-      ruleRefArray.reserve(warningGroupBehaviorMap.size());
-      for (const auto &rule: warningGroupBehaviorMap)
-        ruleRefArray.push_back(&rule.second);
-      return ruleRefArray;
+      return warningGroupBehaviorMap.getRuleRefArray();
     }
 
     void resetHadAnyError() {
@@ -767,7 +799,7 @@ namespace swift {
       std::swap(suppressWarnings, other.suppressWarnings);
       std::swap(suppressNotes, other.suppressNotes);
       std::swap(suppressRemarks, other.suppressRemarks);
-      std::swap(warningGroupBehaviorMap, other.warningGroupBehaviorMap);
+      warningGroupBehaviorMap.swap(other.warningGroupBehaviorMap);
       std::swap(fatalErrorOccurred, other.fatalErrorOccurred);
       std::swap(anyErrorOccurred, other.anyErrorOccurred);
       std::swap(previousBehavior, other.previousBehavior);

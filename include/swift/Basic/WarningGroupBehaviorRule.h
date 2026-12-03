@@ -24,14 +24,16 @@
 
 namespace swift {
 
-/// Describes a rule how to treat a warning group or all warnings.
-class WarningGroupBehaviorRule {
+/// Describes a rule specifying a value to apply to a warning group or to all
+/// warnings.
+template <typename ValueType>
+class WarningGroupRule {
 public:
-  WarningGroupBehaviorRule(WarningGroupBehavior behavior,
-                           std::optional<DiagGroupID> targetGroup = std::nullopt)
-    : behavior(behavior), targetGroup(targetGroup) {}
+  WarningGroupRule(ValueType value,
+                   std::optional<DiagGroupID> targetGroup = std::nullopt)
+    : value(value), targetGroup(targetGroup) {}
 
-  WarningGroupBehavior getBehavior() const { return behavior; }
+  ValueType getValue() const { return value; }
 
   bool hasGroup() const { return targetGroup.has_value(); }
   DiagGroupID getGroup() const {
@@ -40,9 +42,12 @@ public:
   }
 
 private:
-  WarningGroupBehavior behavior;
+  ValueType value;
   std::optional<DiagGroupID> targetGroup;
 };
+
+/// Describes a rule how to treat a warning group or all warnings.
+using WarningGroupBehaviorRule = WarningGroupRule<WarningGroupBehavior>;
 } // end namespace swift
 
 #endif // SWIFT_BASIC_WARNINGBEHAVIORRULE_H
