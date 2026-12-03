@@ -886,17 +886,6 @@ ClangImporter::Implementation::lookupAndImportClosureInit(StructDecl *Struct) {
   return ctor;
 }
 
-/// Whether \a record's C++ default constructor is imported, including an
-/// implicit one that is not declared yet (see declareImplicitConstructors()).
-static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
-  if (!record->hasDefaultConstructor())
-    return false;
-  if (!record->ctors().empty())
-    return true;
-  return record->needsImplicitDefaultConstructor() &&
-         importer::canDeclareSpecialMembers(record);
-}
-
 /// Mark \a fd, which returns a non-escapable value, as unsafe, and cache an
 /// immortal lifetime dependence for its result. This also prevents the
 /// implicit single-parameter lifetime-dependence inference from running for it.
@@ -991,9 +980,13 @@ ClangImporter::Implementation::lookupAndImportZeroInit(StructDecl *Struct) {
 
   bool needsEmptyInitializer = true;
   if (cxxRecord && SwiftContext.LangOpts.EnableCXXInterop) {
+    // Clang has declared a default constructor (possibly a constructor
+    // template) iff it has one that it does not still need to declare.
+    declareImplicitConstructors(cxxRecord);
+    bool hasDeclaredDefaultCtor = cxxRecord->hasDefaultConstructor() &&
+                                  !cxxRecord->needsImplicitDefaultConstructor();
     needsEmptyInitializer = cxxRecord->isCompleteDefinition() &&
-                            !cxxRecord->isAbstract() &&
-                            !hasImportedDefaultConstructor(cxxRecord);
+                            !cxxRecord->isAbstract() && !hasDeclaredDefaultCtor;
   }
 
   // TODO: builtin "zeroInitializer" does not work with non-escapable
