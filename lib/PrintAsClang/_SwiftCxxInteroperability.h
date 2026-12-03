@@ -402,6 +402,8 @@ protected:
 
 /// C++ wrapper for a Swift opaque existential container.
 /// Layout: [value buffer: 3 words][type metadata][witness tables...]
+/// Covers plain Swift protocol existentials only; error existentials,
+/// metatypes, and Objective-C protocol existentials use different layouts.
 template <typename... Tags>
 class SwiftExistentialType : public SwiftExistentialBase<
                                  SwiftExistentialType<Tags...>,
@@ -515,15 +517,21 @@ public:
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       const SwiftClassExistentialType &other) noexcept
       : SwiftClassPayload(other), Storage(other) {
+    static_assert(Traits::IsCopyable,
+        "copying a ~Copyable existential; Tags contain NonCopyable");
     _retainClassValue(_value);
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       SwiftClassExistentialType &&other) noexcept
       : SwiftClassPayload(other), Storage(other) {
+    static_assert(Traits::IsCopyable,
+        "moving a ~Copyable existential; Tags contain NonCopyable");
     other._value = nullptr;
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType &
   operator=(const SwiftClassExistentialType &other) noexcept {
+    static_assert(Traits::IsCopyable,
+        "copying a ~Copyable existential; Tags contain NonCopyable");
     if (this != &other) {
       auto *old = _value;
       _value = other._value;
@@ -535,6 +543,8 @@ public:
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType &
   operator=(SwiftClassExistentialType &&other) noexcept {
+    static_assert(Traits::IsCopyable,
+        "moving a ~Copyable existential; Tags contain NonCopyable");
     if (this != &other) {
       _releaseClassValue(_value);
       _value = other._value;
@@ -548,7 +558,18 @@ public:
   }
 
   /// Implicit conversion to Any (repacks from class-bound to opaque layout).
-  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
+  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept {
+    SwiftExistentialType<> result(
+        typename SwiftExistentialType<>::uninit_t{});
+    if (!_value)
+      _swift_stdlib_reportFatalError("fatal error", 11,
+          "cannot convert null class existential to Any", 44, 0);
+    result._type = swift_getObjectType(
+        reinterpret_cast<void *>(_value));
+    result._buffer[0] = reinterpret_cast<void *>(_value);
+    _retainClassValue(_value);
+    return result;
+  }
 
 protected:
   struct uninit_t {};
@@ -565,11 +586,17 @@ protected:
 
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _projectValue() const noexcept {
+    if (!_value)
+      _swift_stdlib_reportFatalError("fatal error", 11,
+          "cannot project null class existential", 37, 0);
     return reinterpret_cast<void *_Nonnull>(_value);
   }
 
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _getType() const noexcept {
+    if (!_value)
+      _swift_stdlib_reportFatalError("fatal error", 11,
+          "cannot get type of null class existential", 41, 0);
     return swift_getObjectType(
         reinterpret_cast<void *_Nonnull>(_value));
   }
