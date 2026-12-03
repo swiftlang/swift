@@ -1445,9 +1445,13 @@ private:
       Members.push_back(member);
     }
 
+    llvm::DINodeArray Annotations = nullptr;
+    if (auto *CD = dyn_cast<ClassDecl>(Decl))
+      Annotations = getClassAnnotations(CD);
     llvm::DICompositeType *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, DerivedFrom,
-        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID);
+        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID,
+        /*Specification=*/nullptr, /*NumExtraInhabitants=*/0, Annotations);
 
     if (auto SuperClassTy = UnsubstitutedType->getSuperclass()) {
       auto SuperClassDbgTy = DebugTypeInfo::getFromTypeInfo(
@@ -2063,6 +2067,26 @@ private:
     return llvm::MDNode::get(IGM.getLLVMContext(), Ops);
   }
 
+  /// Annotate what kind of class \p Decl is, which its DIE does not otherwise
+  /// say.
+  llvm::DINodeArray getClassAnnotations(ClassDecl *Decl) {
+    // Foreign reference types are mangled like C structs, so nothing else
+    // tells the debugger that their values are references.
+    if (Decl->isForeignReferenceType())
+      return DBuilder.getOrCreateArray(
+          {createFlagAnnotation("swift.ForeignReferenceType")});
+    // A CF type is a pointer to a struct in the Clang debug info, so nothing
+    // else tells the debugger that it is imported as a class.
+    if (Decl->getForeignClassKind() == ClassDecl::ForeignKind::CFType)
+      return DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
+    // Instances of this class are reference counted by the Objective-C
+    // runtime.
+    if (Decl->getObjectModel() == ReferenceCounting::ObjC)
+      return DBuilder.getOrCreateArray(
+          {createFlagAnnotation("swift.ObjCClass")});
+    return nullptr;
+  }
+
   llvm::DICompositeType *
   createStruct(llvm::DIScope *Scope, StringRef Name, llvm::DIFile *File,
                unsigned Line, unsigned SizeInBits, unsigned AlignInBits,
@@ -2328,17 +2352,7 @@ private:
       }
 
       unsigned FwdDeclLine = 0;
-      llvm::DINodeArray Annotations = nullptr;
-      // Foreign reference types are mangled like C structs, so nothing else
-      // tells the debugger that their values are references.
-      if (Decl->isForeignReferenceType()) {
-        Annotations = DBuilder.getOrCreateArray(
-            {createFlagAnnotation("swift.ForeignReferenceType")});
-      } else if (Decl->getForeignClassKind() ==
-                 ClassDecl::ForeignKind::CFType) {
-        Annotations =
-            DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
-      }
+      llvm::DINodeArray Annotations = getClassAnnotations(Decl);
       if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
         if (ClassTy->isSpecialized())
           return createSpecializedStructOrClassType(
