@@ -980,6 +980,23 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
   if (decls.size() < 2)
     return;
 
+  // A C array projection that isn't visible in this compilation is shadowed by
+  // its counterpart if that one is visible, even if access control would let
+  // it through. Hidden storage always loses to the modern projection it backs.
+  for (auto decl : decls) {
+    auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!attr || attr->isVisible(decl->getASTContext()))
+      continue;
+    auto *counterpart = attr->getCounterpart();
+    if (!counterpart || !llvm::is_contained(decls, counterpart))
+      continue;
+    auto *counterpartAttr =
+        counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (attr->getProjection() == CArrayProjection::HiddenStorage ||
+        (counterpartAttr && counterpartAttr->isVisible(decl->getASTContext())))
+      shadowed.insert(decl);
+  }
+
   llvm::TinyPtrVector<ValueDecl *> typeDecls;
 
   // Categorize all of the declarations based on their overload signatures.
