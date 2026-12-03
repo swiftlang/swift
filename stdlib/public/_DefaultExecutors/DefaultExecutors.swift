@@ -14,12 +14,20 @@
 // A `public import` that isn't `@_exported`: a program that loads this module
 // doesn't see the names of `PlatformExecutors` unless it imports it too.
 @_spi(ExperimentalCustomExecutors) public import PlatformExecutors
+#if ExperimentalIO
+// For the default operation scheduler that this module will provide. Until it
+// does, nothing in its interface uses `AsyncIO`, so the import is internal.
+internal import AsyncIO
+#endif
 
 /// The main and default executors of this platform.
 ///
 /// The executors come from `PlatformExecutors` and are platform specific:
 /// - Win32 executors on Windows,
 /// - a pthreads based executor on Linux, Android and FreeBSD.
+///
+/// With the experimental I/O, the module depends on `AsyncIO` too, for the
+/// default operation scheduler that it will provide.
 ///
 /// SILGen installs them at the `async` entry point of a program that loads
 /// this module, unless the program declares its own `DefaultExecutorFactory`.

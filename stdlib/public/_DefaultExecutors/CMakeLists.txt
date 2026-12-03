@@ -20,7 +20,8 @@
 # The executors are the ones of `PlatformExecutors`, which the module depends
 # on, so it only compiles `DefaultExecutors.swift`. On the platforms that don't
 # have `PlatformExecutors`, the factory is the cooperative executor of
-# `_Concurrency`.
+# `_Concurrency`. With the experimental I/O, the module also depends on
+# `AsyncIO`, for the default operation scheduler that it will provide.
 set(swift_default_executors_compile_flags
   -swift-version 6
   -package-name swift-platform-executors
@@ -30,13 +31,21 @@ set(swift_default_executors_compile_flags
   -enable-upcoming-feature NonisolatedNonsendingByDefault
   -strict-memory-safety
   -Xfrontend -import-module -Xfrontend _Concurrency)
+set(swift_default_executors_module_depends PlatformExecutors _Concurrency)
+set(swift_default_executors_link_libraries swiftCore swiftPlatformExecutors)
+if(SWIFT_ENABLE_ASYNC_IO)
+  # The same condition as the `ExperimentalIO` trait of the package.
+  list(APPEND swift_default_executors_compile_flags -D ExperimentalIO)
+  list(APPEND swift_default_executors_module_depends AsyncIO)
+  list(APPEND swift_default_executors_link_libraries swiftAsyncIO)
+endif()
 
 add_swift_target_library(swift_DefaultExecutors ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   DefaultExecutors.swift
 
-  SWIFT_MODULE_DEPENDS PlatformExecutors _Concurrency
+  SWIFT_MODULE_DEPENDS ${swift_default_executors_module_depends}
 
-  LINK_LIBRARIES swiftCore swiftPlatformExecutors
+  LINK_LIBRARIES ${swift_default_executors_link_libraries}
 
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
