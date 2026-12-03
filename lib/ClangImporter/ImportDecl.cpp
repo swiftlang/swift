@@ -3400,7 +3400,6 @@ namespace {
 
         recordInfo.hasMemberwiseInitializer = hasMemberwiseInitializer;
         recordInfo.hasZeroInitializableStorage = hasZeroInitializableStorage;
-        Impl.synthesizeZeroInit(structResult);
         Impl.synthesizeMemberwiseInits(structResult);
       }
 
@@ -12242,6 +12241,7 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     else if (auto *structDecl = dyn_cast<StructDecl>(swiftDecl)) {
       (void)Impl.lookupAndImportClosureInit(structDecl);
       (void)Impl.lookupAndImportUnionFieldInits(structDecl);
+      (void)Impl.lookupAndImportZeroInit(structDecl);
     }
   }
 }
