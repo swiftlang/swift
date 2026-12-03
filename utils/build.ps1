@@ -110,6 +110,11 @@ The version number of the Windows SDK to be used.
 Overrides the value resolved by the Visual Studio command prompt.
 If no such Windows SDK is installed, it will be downloaded from nuget.
 
+.PARAMETER VCToolsVersion
+The version of the MSVC toolset to be used, for example "14.44".
+Overrides the default toolset of the Visual Studio installation. The toolset
+and its ATL component must be installed; they are not downloaded.
+
 .PARAMETER WindowsSDKArchitectures
 An array of architectures for which the Windows Swift SDK should be built.
 Default: @("X64","X86","ARM64")
@@ -223,6 +228,8 @@ param
   [switch] $Windows = $false,
   [ValidatePattern("^\d+\.\d+\.\d+(?:-\w+)?")]
   [string] $WinSDKVersion = "",
+  [ValidatePattern("^(\d+(\.\d+)+)?$")]
+  [string] $VCToolsVersion = "",
   [string[]] $WindowsSDKArchitectures = @("X64","X86","Arm64"),
   [ValidateSet("dynamic", "static")]
   [string[]] $WindowsSDKLinkModes = @("dynamic", "static"),
@@ -1766,10 +1773,24 @@ function Invoke-VsDevShell([Hashtable] $Platform) {
   } elseif ($WinSDKVersion) {
     $DevCmdArguments += " -winsdk=$WinSDKVersion"
   }
+  if ($VCToolsVersion) {
+    $DevCmdArguments += " -vcvars_ver=$VCToolsVersion"
+  }
 
   # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
   Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
   Enter-VsDevShell -VsInstallPath $VSInstallRoot -SkipAutomaticLocation -DevCmdArguments $DevCmdArguments
+
+  if ($VCToolsVersion) {
+    # The developer command prompt leaves the environment without a toolset
+    # when the requested one is not installed, instead of failing.
+    if (-not $env:VCToolsVersion -or -not $env:VCToolsVersion.StartsWith($VCToolsVersion)) {
+      throw "MSVC toolset $VCToolsVersion is not installed in '$VSInstallRoot'."
+    }
+    if (-not (Test-Path "${env:VCToolsInstallDir}atlmfc\include\atlbase.h")) {
+      throw "ATL is not installed for the MSVC toolset $env:VCToolsVersion in '$VSInstallRoot'."
+    }
+  }
 
   if ($CustomWinSDKRoot) {
     # Using a non-installed Windows SDK. Setup environment variables manually.
