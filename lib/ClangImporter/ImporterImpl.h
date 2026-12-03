@@ -955,9 +955,12 @@ public:
   llvm::ArrayRef<ValueDecl *>
   lookupAndImportUnionFieldInits(StructDecl *Struct);
 
-  /// Synthesize the init() of \a Struct that zero-initializes its storage, if
-  /// it needs one, and add it to \a Struct's members.
-  void synthesizeZeroInit(StructDecl *Struct);
+  /// Attempt to synthesize and import the init() of \a Struct that
+  /// zero-initializes its storage, if it needs one.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportZeroInit(StructDecl *Struct);
 
   /// Synthesize the memberwise initializer of \a Struct, if it gets one, and
   /// add it to \a Struct's members.
@@ -1149,6 +1152,9 @@ public:
 
     /// The initializer of a std::function that takes a Swift closure.
     LazyMember<ConstructorDecl> closureInit;
+
+    /// The init() of a struct that zero-initializes its storage.
+    LazyMember<ConstructorDecl> zeroInit;
 
     RefCountedPtrInfo refCountedPtr;
 
