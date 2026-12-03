@@ -6834,6 +6834,22 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
           break;
         }
       }
+
+      // Cxx namespaces and their members reside in the Clang header module,
+      // which clients can't name. Like any other Clang declaration, name the
+      // module that declares it instead.
+      if (Mod->isClangBridgingHeaderImportModule()) {
+        if (auto *owningModule = ClangDecl->getOwningModule()) {
+          auto *ClangModule = owningModule->getTopLevelModule();
+          if (ModuleDecl *DeclaringModule =
+                  Mod->getASTContext()
+                      .getClangModuleLoader()
+                      ->getWrapperForModule(ClangModule)) {
+            Mod = DeclaringModule;
+            ExportedModuleName = ClangModule->ExportAsModule;
+          }
+        }
+      }
     }
 
     if (Options.MapCrossImportOverlaysToDeclaringModule) {
