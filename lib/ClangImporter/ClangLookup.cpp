@@ -561,6 +561,8 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
       collector.add(closureInit);
     for (auto *init : Impl.lookupAndImportUnionFieldInits(structDecl))
       collector.add(init);
+    if (auto *zeroInit = Impl.lookupAndImportZeroInit(structDecl))
+      collector.add(zeroInit);
   }
 
   return result;
@@ -974,8 +976,17 @@ ClangImporter::Implementation::lookupAndImportUnionFieldInits(
   return info.synthesizedInits.setElements(SwiftContext, inits);
 }
 
-void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
+ConstructorDecl *
+ClangImporter::Implementation::lookupAndImportZeroInit(StructDecl *Struct) {
   auto *record = cast<clang::RecordDecl>(Struct->getClangDecl());
+  auto &info = getRecordInfo(record);
+  if (info.zeroInit.isLoaded())
+    return info.zeroInit.get();
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+  info.zeroInit.set(nullptr);
+
   auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
 
   bool needsEmptyInitializer = true;
@@ -987,10 +998,9 @@ void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
 
   // TODO: builtin "zeroInitializer" does not work with non-escapable
   // types yet. Don't generate an initializer.
-  if (!getRecordInfo(record).hasZeroInitializableStorage ||
-      !needsEmptyInitializer ||
+  if (!info.hasZeroInitializableStorage || !needsEmptyInitializer ||
       Struct->getAttrs().hasAttribute<NonEscapableAttr>())
-    return;
+    return nullptr;
 
   // Add default constructor for the struct if compiling in C mode.
   // If we're compiling for C++:
@@ -1016,6 +1026,8 @@ void ClangImporter::Implementation::synthesizeZeroInit(StructDecl *Struct) {
   }
 
   Struct->addMember(defaultCtor);
+  info.zeroInit.set(defaultCtor);
+  return defaultCtor;
 }
 
 void ClangImporter::Implementation::synthesizeMemberwiseInits(
