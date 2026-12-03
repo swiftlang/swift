@@ -126,6 +126,9 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
         
     case 1: {
       assert(AACI->getErrorBB());
+      // A split continuation delivers the error into a buffer.
+      if (AACI->isSplitContinuation())
+        return;
       auto &C = AACI->getFunction()->getASTContext();
       auto errorTy = C.getErrorExistentialType();
       auto errorSILTy = SILType::getPrimitiveObjectType(errorTy);

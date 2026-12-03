@@ -272,6 +272,8 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         case BuiltinValueKind::GetSplitContinuationAddr:
         case BuiltinValueKind::ResumeThrowingContinuationReturning:
         case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
+        case BuiltinValueKind::InitializeContinuationResult:
+        case BuiltinValueKind::InitializeContinuationUnboxedError:
         case BuiltinValueKind::GenericAdd:
         case BuiltinValueKind::GenericFAdd:
         case BuiltinValueKind::GenericAnd:
@@ -305,6 +307,12 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         case BuiltinValueKind::TaskPushDeadline:
         case BuiltinValueKind::TaskCancellationShieldPush:
         case BuiltinValueKind::TaskCancellationShieldPop:
+          callVisitUse(op);
+          continue;
+        // The continuation keeps the addresses of its result and error
+        // buffers, and its resumer writes the result or error there.
+        case BuiltinValueKind::CreateSplitContinuation:
+          recordEscape(op);
           callVisitUse(op);
           continue;
         default:
