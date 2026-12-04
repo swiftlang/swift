@@ -218,6 +218,10 @@ class ForwardingDiagnosticConsumer : public DiagnosticConsumer {
 public:
   ForwardingDiagnosticConsumer(DiagnosticEngine &Target);
   void handleDiagnostic(SourceManager &SM, const DiagnosticInfo &Info) override;
+
+  /// Suppressed diagnostics are forwarded to the target engine's consumers,
+  /// each of which decides for itself whether to accept them.
+  bool acceptsSuppressedDiagnostics() const override { return true; }
 };
 
 /// DiagnosticConsumer that funnels diagnostics in certain files to
@@ -371,6 +375,10 @@ private:
 
 public:
   void handleDiagnostic(SourceManager &SM, const DiagnosticInfo &Info) override;
+
+  /// Suppressed diagnostics are passed on to the subconsumers, each of which
+  /// decides for itself whether to accept them.
+  bool acceptsSuppressedDiagnostics() const override { return true; }
 
   bool finishProcessing() override;
 
