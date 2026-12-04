@@ -533,9 +533,9 @@ private struct MultiDefResolver {
   }
 
   mutating func legalizeAvailability() {
-    typealias PartialAvailability = (inst: Instruction, avail: [Availability], range: StateIndexSpace.IndexRange)
-    var partialDestroys: [PartialAvailability] = []
-    var destroysBeforeInit: [PartialAvailability] = []
+    // Events before which whatever is still initialized must be destroyed, with the availability of their elements.
+    // A destroy among them is replaced by those destroys.
+    var destroyBefore: [(kind: EventList.Kind, avail: ArraySlice<Availability>)] = []
     let immutableLeaves = root.immutableLeaves()
 
     // Do a first pass over blocks, collecting any needed partial destroys for a second step.
@@ -567,7 +567,7 @@ private struct MultiDefResolver {
             LifetimeResolutionMarker.markLetReinit(of: op.value, before: op.instruction, context)
           }
 
-          let nontrivial = range.filter { space.hasAddress($0) && !space.leafType($0).isTrivial(in: function) }
+          let nontrivial = range.filter(needsDestroy)
           if nontrivial.isEmpty {
             // Nothing needs to be destroyed, but LetPropertyLowering relies on knowing the initializations.
             makeDef(op.instruction, initialization: summary == .no)
@@ -581,11 +581,11 @@ private struct MultiDefResolver {
             makeDef(op.instruction, initialization: true)
           case .yes:
             if !makeDef(op.instruction, initialization: false) {
-              destroysBeforeInit.append((op.instruction, current, range))
+              destroyBefore.append((kind, current[range]))
             }
           default:
             // Only some fields are available, so destroy those first to make this a full initialization.
-            destroysBeforeInit.append((op.instruction, current, range))
+            destroyBefore.append((kind, current[range]))
             makeDef(op.instruction, initialization: true)
           }
         case let .superInit(op):
@@ -594,7 +594,7 @@ private struct MultiDefResolver {
             LifetimeResolutionMarker.markLetReinit(of: op.value, before: op.instruction, context)
           }
 
-        case let .end(op) where root.mode == .derivedClassSelf:
+        case let .destroy(op) where root.mode == .derivedClassSelf:
           let holdsReference = current[space.index(of: .reference)!]
           let superInitialized = current[space.index(of: .superclass)!]
           if holdsReference == .no {
@@ -605,14 +605,14 @@ private struct MultiDefResolver {
             // FIXME: a stored property consumed after `super.init` and not reinitialized must be diagnosed.
             break
           } else {
-            partialDestroys.append((op.instruction, current, range))
+            destroyBefore.append((kind, current[range]))
             didDelete = true
           }
 
-        case let .end(op):
+        case let .destroy(op):
           assert(summary != .unknown, "missing information!")
 
-          // If fully available, this lifetime ending instruction can stay as-is.
+          // If fully available, this destroy can stay as-is.
           if summary == .yes {
             break
           }
@@ -626,8 +626,14 @@ private struct MultiDefResolver {
           }
 
           // Otherwise, it's partially available. It will be replaced with partial destroys later.
-          partialDestroys.append((op.instruction, current, range))
+          destroyBefore.append((kind, current[range]))
           didDelete = true
+
+        case .dealloc:
+          assert(summary != .unknown, "missing information!")
+          if range.contains(where: { current[$0] != .no && needsDestroy($0) }) {
+            destroyBefore.append((kind, current[range]))
+          }
 
         default:
           break
@@ -648,44 +654,38 @@ private struct MultiDefResolver {
     }
 
     // Step 2: insert partial destroys where needed.
-    if partialDestroys.isEmpty && destroysBeforeInit.isEmpty {
+    if destroyBefore.isEmpty {
       return
     }
 
-    // Only fields that are conditionally initialized where they must be destroyed need a runtime test.
-    var conditionalLeaves = Set<Int>()
-    for (_, avail, range) in partialDestroys + destroysBeforeInit {
-      conditionalLeaves.formUnion(range.filter { avail[$0] == .partial })
-    }
+    let controlVar = ControlVariable(for: root, context)
+    var replacedDestroys: [EventList.Event] = []
 
-    var controlVar: ControlVariable? = nil
-    if !conditionalLeaves.isEmpty {
-      controlVar = ControlVariable(for: root, context)
-    }
-
-    for (destroy, avail, range) in partialDestroys {
-      switch root.mode {
-      case .rootClassSelf:
-        endInstanceLifetime(at: destroy, avail, controlVar)
-      case .derivedClassSelf:
-        endDerivedSelfLifetime(at: destroy, avail, controlVar)
-      case .storage:
-        destroyAvailableElements(avail, range, before: destroy, controlVar)
-
-        // Everything in range is now uninitialized.
-        controlVar?.update(range, initialized: false, before: destroy)
-        context.erase(instruction: destroy)
+    for (kind, avail) in destroyBefore {
+      let inst = kind.inst
+      switch kind {
+      case .destroy where root.mode == .rootClassSelf:
+        endInstanceLifetime(at: inst, avail, controlVar)
+      case .destroy where root.mode == .derivedClassSelf:
+        endDerivedSelfLifetime(at: inst, avail, controlVar)
+      case .destroy:
+        // Replaced by destroys of the available elements. It stays until the control variable is updated before it.
+        destroyAvailableElements(avail, before: inst, controlVar)
+        replacedDestroys.append((kind, avail.indices))
+      case .dealloc(let deallocBox as DeallocBoxInst):
+        // The box's contents are projected anew, as the borrow it was projected from has ended.
+        let address = Builder(before: inst, context).createProjectBox(box: deallocBox.operand.value, fieldIndex: 0)
+        destroyAvailableElements(avail, before: inst, controlVar, from: address)
+      default:
+        destroyAvailableElements(avail, before: inst, controlVar)
       }
     }
 
-    for (def, avail, range) in destroysBeforeInit {
-      destroyAvailableElements(avail, range, before: def, controlVar)
-    }
-
-    if let controlVar {
-      trackControlVariable(controlVar, conditionalLeaves)
+    if controlVar.isCreated {
+      emitControlVariableUpdates(controlVar, additionalEvents: replacedDestroys)
       root.convertToDynamic(context)
     }
+    replacedDestroys.forEach { context.erase(instruction: $0.kind.inst) }
   }
 
   // Converts a def into an initialization or assignment of its destination.
@@ -706,7 +706,7 @@ private struct MultiDefResolver {
       copyAddr.set(isInitializationOfDestination: initialization, context)
     case let tupleAddrConstructor as TupleAddrConstructorInst:
       tupleAddrConstructor.set(isInitializationOfDestination: initialization, context)
-    case is FullApplySite:
+    case is FullApplySite, is InjectEnumAddrInst:
       return initialization
     case let builtin as BuiltinInst where builtin.id == .PrepareInitialization:
       return initialization
@@ -717,24 +717,19 @@ private struct MultiDefResolver {
     return true
   }
 
-  // Keep the control variable's bits in sync with the availability of the fields at each event.
-  // This must happen after any partial destroys are inserted, so a def's bits are only set after
-  // the fields it overwrites have been tested.
-  func trackControlVariable(_ controlVar: ControlVariable, _ conditionalLeaves: Set<Int>) {
-    for block in function.blocks {
-      guard let events = state[block]?.events else { continue }
-
-      for (kind, range) in events.list where range.contains(where: conditionalLeaves.contains) {
-        switch kind {
-        case .def, .superInit:
-          controlVar.update(range, initialized: true, before: kind.inst)
-        case .take, .end:
-          controlVar.update(range, initialized: false, before: kind.inst)
-        case .root:
-          break  // Initialized upon creation.
-        case .use, .liveness:
-          break
-        }
+  // Updates the control variable's tested bits at each event, including `additionalEvents` that are in no event list.
+  func emitControlVariableUpdates(_ controlVar: ControlVariable, additionalEvents: [EventList.Event]) {
+    let events = function.blocks.flatMap { state[$0]?.events?.list ?? [] } + additionalEvents
+    for (kind, range) in events where range.contains(where: controlVar.testedBits.contains) {
+      switch kind {
+      case .def, .superInit:
+        controlVar.update(range, initialized: true, before: kind.inst)
+      case .take, .destroy:
+        controlVar.update(range, initialized: false, before: kind.inst)
+      case .root:
+        break  // Initialized upon creation.
+      case .use, .liveness, .dealloc:
+        break
       }
     }
   }
@@ -742,15 +737,14 @@ private struct MultiDefResolver {
   // Ends the lifetime of a class instance that may not be fully initialized at `destroy`. Unless all of its
   // stored properties turn out to be initialized, in which case the destroy runs its deinit, the initialized
   // ones are destroyed and the instance is deallocated without running its deinit.
-  func endInstanceLifetime(at destroy: Instruction, _ avail: [Availability], _ controlVar: ControlVariable?) {
+  func endInstanceLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
+                           _ controlVar: ControlVariable) {
     let instance = destroy.operands[0].value
     let partialLeaves = space.fieldRange.filter { avail[$0] == .partial }
     var deallocPoint = destroy
     var deallocAvail = avail
 
     if !partialLeaves.isEmpty && space.fieldRange.allSatisfy({ avail[$0] != .no }) {
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
-
       //   keep:    destroy_value instance
       //   dealloc: <destroy fields>; dealloc_partial_ref instance
       let allInitialized = controlVar.testAll(partialLeaves, before: destroy)
@@ -764,36 +758,41 @@ private struct MultiDefResolver {
       }
     }
 
-    destroyAvailableElements(deallocAvail, space.fieldRange, before: deallocPoint, controlVar)
+    destroyAvailableElements(deallocAvail[space.fieldRange], before: deallocPoint, controlVar)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let metatype = builder.createMetatype(ofInstanceType: instance.type.canonicalType, representation: .thick)
     builder.createDeallocPartialRef(instance, metatype: metatype)
     context.erase(instruction: destroy)
   }
 
+  // Whether an initialized element of the memory must be destroyed.
+  func needsDestroy(_ leaf: Int) -> Bool {
+    space.hasAddress(leaf) && !space.leafType(leaf).isTrivial(in: function)
+  }
+
   // Destroys only the available elements of partially available memory, testing the control variable
   // for elements that are only conditionally available.
-  func destroyAvailableElements(_ current: [Availability], _ range: EventList.IndexRange, before inst: Instruction,
-                                _ controlVar: ControlVariable?) {
+  func destroyAvailableElements(_ current: ArraySlice<Availability>, before inst: Instruction,
+                                _ controlVar: ControlVariable, from address: Value? = nil) {
+    let address = address ?? root.address
     log("destroying available elements before \(inst)")
 
-    for leaf in range where space.hasAddress(leaf) {
-      if current[leaf] == .no || space.leafType(leaf).isTrivial(in: function) {
+    for leaf in current.indices where needsDestroy(leaf) {
+      if current[leaf] == .no {
         continue
       }
 
       if current[leaf] == .yes {
         let builder = Builder(before: inst, context)
-        space.withElementAddress(forIndex: leaf, from: root.address, builder) { builder.createDestroyAddr(address: $0) }
+        space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
         continue
       }
 
       assert(current[leaf] == .partial)
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
 
       let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
       let builder = Builder(before: initialized, location: inst.location, context)
-      space.withElementAddress(forIndex: leaf, from: root.address, builder) { builder.createDestroyAddr(address: $0) }
+      space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
     }
   }
 
@@ -801,7 +800,8 @@ private struct MultiDefResolver {
   // instance, or hold one whose superclass part isn't initialized. A failed `super.init` already released the
   // instance. Otherwise, before `super.init`, the initialized stored properties are destroyed and the instance is
   // deallocated without running its deinit, as `super.init` initializes the parts the deinit needs.
-  func endDerivedSelfLifetime(at destroy: Instruction, _ avail: [Availability], _ controlVar: ControlVariable?) {
+  func endDerivedSelfLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
+                              _ controlVar: ControlVariable) {
     let reference = space.index(of: .reference)!
     let superclass = space.index(of: .superclass)!
     var deallocPoint = destroy
@@ -810,7 +810,6 @@ private struct MultiDefResolver {
     //   holds:  <the rest>
     //   empty:  nothing
     if avail[reference] == .partial {
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
       (deallocPoint, _) = context.splitIntoDiamond(before: destroy, on: controlVar.test(reference, before: destroy))
     }
 
@@ -822,7 +821,6 @@ private struct MultiDefResolver {
       context.erase(instruction: destroy)
       return
     case .partial:
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
       let superInitialized = controlVar.test(superclass, before: deallocPoint)
       let (keep, dealloc) = context.splitIntoDiamond(before: deallocPoint, on: superInitialized)
       Builder(before: keep, location: destroy.location, context).createDestroyAddr(address: root.address)
@@ -831,7 +829,7 @@ private struct MultiDefResolver {
       break
     }
 
-    destroyAvailableElements(avail, space.fieldRange, before: deallocPoint, controlVar)
+    destroyAvailableElements(avail[space.fieldRange], before: deallocPoint, controlVar)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let instance = builder.createLoad(fromAddress: root.address, ownership: .take)
     let metatype = builder.createMetatype(ofInstanceType: space.instanceType.canonicalType, representation: .thick)
@@ -942,7 +940,7 @@ private struct MultiDefResolver {
         addUse(.superInit(operand), superclass)
         addUse(.take(operand, .own), reference)
       case .destroy, .deallocate:
-        addUse(.end(operand), space.wholeRange)
+        addUse(.destroy(operand), space.wholeRange)
       case .ignored:
         break
       case .unknown:
@@ -951,10 +949,15 @@ private struct MultiDefResolver {
       return .continueWalk
     }
 
+    mutating func deallocation(_ dealloc: Instruction) -> WalkResult {
+      addUse(.dealloc(dealloc), space.wholeRange)
+      return .continueWalk
+    }
+
     mutating func instanceUse(_ use: Operand) -> WalkResult {
       // A value loaded from memory holding `self` doesn't end the lifetime of the instance.
       if use.instruction is DestroyValueInst && space.mode == .rootClassSelf {
-        addUse(.end(use), space.instanceRange)
+        addUse(.destroy(use), space.instanceRange)
       } else {
         addUse(.liveness(use.instruction), space.instanceRange)
       }
@@ -1030,10 +1033,12 @@ private struct MultiDefResolver {
         addUse(.def(operand), range(of: operand))
       case let builtin as BuiltinInst where builtin.id == .PrepareInitialization:
         addUse(.def(operand), range(of: operand))
+      case let inject as InjectEnumAddrInst where !inject.element.hasAssociatedValues:
+        addUse(.def(operand), range(of: operand))
       case is DestroyAddrInst:
-        addUse(.end(operand), range(of: operand))
+        addUse(.destroy(operand), range(of: operand))
       case is DeallocStackInst:
-        break
+        break  // Visited as a deallocation of the root.
       default:
         addLiveness(operand)
       }
@@ -1077,8 +1082,6 @@ private struct MultiDefResolver {
             addFunctionExits(range)
           }
         }
-      case is StoreBorrowInst:
-        addUse(.def(operand), range)
       default:
         addLiveness(operand)
       }
@@ -1108,12 +1111,26 @@ private struct MultiDefResolver {
     }
 
     mutating func escapingAddressUse(of operand: Operand) -> WalkResult {
-      if operand.instruction is MarkDependenceInstruction {
+      if let markDep = operand.instruction as? MarkDependenceInst,
+         isAutoreleasingWriteback(markDep, into: operand.value) {
+        addLiveness(operand)
+      } else if operand.instruction is MarkDependenceInstruction {
         addFunctionExits(range(of: operand))
       } else {
         addLiveness(operand)
       }
       return .continueWalk
+    }
+
+    // The writeback of an `AutoreleasingUnsafeMutablePointer` argument stores a freshly retained reference into
+    // the memory it depends on. That dependence only orders the retain before the destroy of the old value; the
+    // reference itself never needs the memory to stay initialized.
+    private func isAutoreleasingWriteback(_ markDep: MarkDependenceInst, into address: Value) -> Bool {
+      guard let copy = markDep.value as? CopyValueInst, copy.fromValue is UnmanagedToRefInst,
+            let use = markDep.uses.singleUse, let store = use.instruction as? StoringInstruction else {
+        return false
+      }
+      return use == store.sourceOperand && store.destination == address
     }
 
     mutating func scopeEndingAddressUse(of operand: Operand) -> WalkResult {
@@ -1258,7 +1275,8 @@ private struct MultiDefResolver {
       case take(Operand, Demand)        // The demand summarizes the kinds of users of this operand's instruction.
       case def(Operand)
       case superInit(Operand) // `self` passed to `super.init`, which initializes the superclass part of the instance.
-      case end(Operand)       // An instruction representing the point at which the operand's lifetime has ended.
+      case destroy(Operand)   // Destroys whatever of the operand is still initialized.
+      case dealloc(Instruction) // The deallocation of the storage, which must be uninitialized there.
       case liveness(Instruction)       // A non-specific liveness use.
 
       var inst: Instruction {
@@ -1268,7 +1286,8 @@ private struct MultiDefResolver {
         case let .take(op, _): op.instruction
         case let .def(op): op.instruction
         case let .superInit(op): op.instruction
-        case let .end(op): op.instruction
+        case let .destroy(op): op.instruction
+        case let .dealloc(inst): inst
         case let .liveness(inst): inst
         }
       }
@@ -1279,7 +1298,7 @@ private struct MultiDefResolver {
         case let .use(_, dem): dem
         case let .take(_, dem): dem
         case .def, .superInit, .root: .nothing
-        case .end: .nothing  // Demand analysis ignores lifetime ends.
+        case .destroy, .dealloc: .nothing  // Demand analysis ignores lifetime ends.
         case .liveness: .all
         }
       }
@@ -1298,7 +1317,7 @@ private struct MultiDefResolver {
         switch self {
         case .def, .superInit: .yes
         case .root(_, initialized: true): .yes  // A root that starts initialized is a def.
-        case .root, .take, .end: .no    // these leave the operand uninitialized.
+        case .root, .take, .destroy, .dealloc: .no    // these leave the operand uninitialized.
         case .use: .unknown       // doesn't change the state
         case .liveness: .unknown
         }
@@ -1307,7 +1326,7 @@ private struct MultiDefResolver {
       // What prior availability does this event overwrite?
       var availKill: Availability {
         switch self {
-        case .def, .superInit, .root, .take, .end: .partial    // Overwrites all availability.
+        case .def, .superInit, .root, .take, .destroy, .dealloc: .partial    // Overwrites all availability.
         case .use, .liveness: .unknown
         }
       }
@@ -1320,7 +1339,8 @@ private struct MultiDefResolver {
         case .root: "root"
         case .def: "def"
         case .superInit: "super.init"
-        case .end: "end"
+        case .destroy: "destroy"
+        case .dealloc: "dealloc"
         case .liveness: "liveness"
         }
 
@@ -1424,30 +1444,45 @@ private extension MutableCollection {
 }
 
 /// A "control" variable: a bit vector in memory, represented as an integer, tracking whether each field of a
-/// root is dynamically initialized. Bit `i` corresponds to element `i` of the root's StateIndexSpace.
-private struct ControlVariable {
-  let address: Value
-  let intType: Type
-  let numBits: Int
-  let context: FunctionPassContext
+/// root is dynamically initialized. Bit `i` corresponds to element `i` of the root's StateIndexSpace. Its memory is
+/// only created once a bit is first tested.
+private final class ControlVariable {
+  private let root: ResolvableRoot
+  private let intType: Type
+  private let numBits: Int
+  private let context: FunctionPassContext
+  private var memory: Value? = nil
+
+  /// The bits tested so far, which are the only ones that must track the availability of their elements.
+  private(set) var testedBits = Set<Int>()
+
+  /// Whether updates have been emitted, after which no bit may be tested for the first time.
+  private var hasUpdates = false
+
+  var isCreated: Bool { memory != nil }
 
   init(for root: ResolvableRoot, _ context: FunctionPassContext) {
-    let space = root.space
-    let numBits = space.count
+    self.root = root
+    self.numBits = root.space.count
+    self.intType = context.getBuiltinIntegerType(bitWidth: numBits)
+    self.context = context
+  }
+
+  private var address: Value {
+    if let memory {
+      return memory
+    }
     guard numBits <= UInt.bitWidth else {
       fatalError("TODO: control variable with more than \(UInt.bitWidth) bits")
     }
     let function = root.address.parentFunction
-    self.intType = context.getBuiltinIntegerType(bitWidth: numBits)
-    self.numBits = numBits
-    self.context = context
 
     // Use an auto-generated location so the alloc_stack doesn't look like the storage of a user variable.
     let loc = function.location.asAutoGenerated
 
     // Create the control variable as the first instruction in the function so that it dominates all exits.
     let entryBuilder = Builder(before: function.entryBlock.instructions.first!, location: loc, context)
-    self.address = entryBuilder.createAllocStack(intType)
+    let address = entryBuilder.createAllocStack(intType)
 
     // Initialize it at the root, which may be within a loop. An argument's root is the function entry.
     let initBuilder: Builder
@@ -1456,7 +1491,7 @@ private struct ControlVariable {
     } else {
       initBuilder = entryBuilder
     }
-    let initial = initBuilder.createIntegerLiteral(Self.mask(of: space.initiallyInitialized), type: intType)
+    let initial = initBuilder.createIntegerLiteral(Self.mask(of: root.space.initiallyInitialized), type: intType)
     initBuilder.createStore(source: initial, destination: address, ownership: .trivial)
 
     // Deallocate before each function exit.
@@ -1464,6 +1499,8 @@ private struct ControlVariable {
       let exitBuilder = Builder(before: block.terminator, location: loc, context)
       exitBuilder.createDeallocStack(address)
     }
+    memory = address
+    return address
   }
 
   private static func mask(of range: Range<Int>) -> UInt {
@@ -1478,6 +1515,8 @@ private struct ControlVariable {
 
   /// Sets or clears the bits for `range`, just before `inst`.
   func update(_ range: Range<Int>, initialized: Bool, before inst: Instruction) {
+    precondition(isCreated, "updating a control variable that is never tested")
+    hasUpdates = true
     let builder = builder(before: inst)
     let allBits = Self.mask(of: 0..<numBits)
     let bits = Self.mask(of: range)
@@ -1500,6 +1539,8 @@ private struct ControlVariable {
     if bits.count == 1 {
       return test(bits[0], before: inst)
     }
+    precondition(!hasUpdates || testedBits.isSuperset(of: bits), "testing a bit that no update tracks")
+    testedBits.formUnion(bits)
     let builder = builder(before: inst)
     let value = builder.createLoad(fromAddress: address, ownership: .trivial)
     let mask = builder.createIntegerLiteral(bits.reduce(0) { $0 | Self.mask(of: $1..<($1 + 1)) }, type: intType)
@@ -1512,6 +1553,8 @@ private struct ControlVariable {
 
   /// Returns a `Builtin.Int1` that is true iff `bit` is set, computed just before `inst`.
   func test(_ bit: Int, before inst: Instruction) -> Value {
+    precondition(!hasUpdates || testedBits.contains(bit), "testing a bit that no update tracks")
+    testedBits.insert(bit)
     let builder = builder(before: inst)
     let value = builder.createLoad(fromAddress: address, ownership: .trivial)
     if numBits == 1 {
