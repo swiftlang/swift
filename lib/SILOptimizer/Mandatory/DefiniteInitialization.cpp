@@ -1203,9 +1203,9 @@ void LifetimeChecker::doIt() {
   // before their lifetime ends.
   if (TheMemory.isOut() &&
       !TheMemory.getType().isEmptyTuple(TheMemory.getFunction())) {
-    auto diagnoseMissingInit = [&]() {
+    auto diagnoseMissingInit = [&](unsigned elementIdx) {
       std::string propertyName;
-      TheMemory.getPathStringToElement(0, propertyName);
+      TheMemory.getPathStringToElement(elementIdx, propertyName);
       diagnose(Module, F.getLocation(),
                diag::ivar_not_initialized_by_init_accessor,
                StringRef("'" + propertyName + "'"));
@@ -1214,7 +1214,7 @@ void LifetimeChecker::doIt() {
 
     // No uses means that there was no initialization.
     if (Uses.empty()) {
-      diagnoseMissingInit();
+      diagnoseMissingInit(0);
       return;
     }
 
@@ -1235,8 +1235,11 @@ void LifetimeChecker::doIt() {
         continue;
       }
 
-      if (!isInitializedAtUse(DIMemoryUse(terminator, DIUseKind::Load, 0, 1)))
-        diagnoseMissingInit();
+      // getAnyUninitializedMemberAtInst(Inst, FirstElt, NumElts)
+      int firstUndefElement = getAnyUninitializedMemberAtInst(
+          terminator, 0, TheMemory.getNumElements());
+      if (firstUndefElement >= 0)
+        diagnoseMissingInit(firstUndefElement);
 
       ++returnBB;
     }
