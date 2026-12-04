@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace llvm {
+class PrefixMapper;
 class StringRef;
 class raw_fd_ostream;
 namespace vfs{
@@ -61,11 +62,11 @@ gatherConstValuesForModule(const std::unordered_set<std::string> &Protocols,
 bool writeAsJSONToFile(const std::vector<ConstValueTypeInfo> &ConstValueInfos,
                        llvm::raw_ostream &OS, bool Compact = false);
 
-/// Remap prefix-mapped paths in const values JSON output. Scans for
+/// Remap the prefix-mapped source file paths in the const values JSON
+/// \p Input with \p Mapper, and write the result to \p OS.
 /// Returns true on error.
-bool remapConstValuesJSON(
-    llvm::StringRef Input, llvm::raw_ostream &OS,
-    llvm::ArrayRef<std::pair<std::string, std::string>> PrefixMap);
+bool remapConstValuesJSON(llvm::StringRef Input, llvm::raw_ostream &OS,
+                          const llvm::PrefixMapper &Mapper);
 } // namespace swift
 
 #endif

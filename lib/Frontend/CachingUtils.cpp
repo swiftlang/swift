@@ -167,9 +167,9 @@ static llvm::vfs::OutputConfig getOutputConfig(file_types::ID Type) {
 
 static bool replayCachedCompilerOutputsImpl(
     ArrayRef<CacheInputEntry> Inputs, ObjectStore &CAS, DiagnosticEngine &Diag,
-    const FrontendOptions &Opts, CachingDiagnosticsProcessor &CDP,
-    OutputBackend &Backend, bool CacheRemarks,
-    bool UseCASBackend, bool WriteOutputHashXAttr) {
+    const FrontendOptions &Opts, const CASOptions &CASOpts,
+    CachingDiagnosticsProcessor &CDP, OutputBackend &Backend,
+    bool UseCASBackend) {
   bool CanReplayAllOutput = true;
   struct OutputEntry {
     std::string Path;
@@ -295,7 +295,7 @@ static bool replayCachedCompilerOutputsImpl(
       return false;
     }
 
-    if (CacheRemarks)
+    if (CASOpts.EnableCachingRemarks)
       Diag.diagnose(SourceLoc(), diag::replay_output, "<cached-diagnostics>",
                     DiagnosticsOutput->Proxy.getID().toString());
   }
@@ -331,14 +331,15 @@ static bool replayCachedCompilerOutputsImpl(
         }
       } else if (Output.Kind == file_types::ID::TY_Dependencies) {
         if (emitMakeDependenciesFromSerializedBuffer(
-                Output.Proxy.getData(), *File, Opts, Output.Input, Diag)) {
+                Output.Proxy.getData(), *File, Opts,
+                CASOpts.CacheReplayPrefixMapper, Output.Input, Diag)) {
           Diag.diagnose(SourceLoc(), diag::cache_replay_failed,
                         "failed to emit dependency file");
           return false;
         }
       } else if (Output.Kind == file_types::ID::TY_ConstValues) {
         if (remapConstValuesJSON(Output.Proxy.getData(), *File,
-                                 Opts.CacheReplayPrefixMap)) {
+                                 CASOpts.CacheReplayPrefixMapper)) {
           Diag.diagnose(SourceLoc(), diag::cache_replay_failed,
                         "failed to remap const values file");
           return false;
@@ -352,13 +353,14 @@ static bool replayCachedCompilerOutputsImpl(
         continue;
       }
     }
-    if (WriteOutputHashXAttr && Output.Kind == file_types::ID::TY_Object) {
+    if (CASOpts.WriteOutputHashXAttr &&
+        Output.Kind == file_types::ID::TY_Object) {
       if (auto E = llvm::cas::writeCASHashXAttr(
               CAS.getID(Output.Proxy.getRef()), Output.Path))
         Diag.diagnose(SourceLoc(), diag::error_cas, "writing output hash xattr",
                       toString(std::move(E)));
     }
-    if (CacheRemarks)
+    if (CASOpts.EnableCachingRemarks)
       Diag.diagnose(SourceLoc(), diag::replay_output, Output.Path,
                     Output.Proxy.getID().toString());
   }
@@ -366,11 +368,12 @@ static bool replayCachedCompilerOutputsImpl(
   return true;
 }
 
-bool replayCachedCompilerOutputs(
-    ObjectStore &CAS, ActionCache &Cache, ObjectRef BaseKey,
-    DiagnosticEngine &Diag, const FrontendOptions &Opts,
-    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend,
-    bool WriteOutputHashXAttr) {
+bool replayCachedCompilerOutputs(ObjectStore &CAS, ActionCache &Cache,
+                                 ObjectRef BaseKey, DiagnosticEngine &Diag,
+                                 const FrontendOptions &Opts,
+                                 const CASOptions &CASOpts,
+                                 CachingDiagnosticsProcessor &CDP,
+                                 bool UseCASBackend) {
   // Compute all the inputs need replay.
   llvm::SmallVector<CacheInputEntry> Inputs;
   auto AllInputs = Opts.InputsAndOutputs.getAllInputs();
@@ -395,13 +398,13 @@ bool replayCachedCompilerOutputs(
     }
 
     if (!*OutputRef) {
-      if (CacheRemarks)
+      if (CASOpts.EnableCachingRemarks)
         Diag.diagnose(SourceLoc(), diag::output_cache_miss, InputPath,
                       OutID.toString());
       return std::nullopt;
     }
 
-    if (CacheRemarks)
+    if (CASOpts.EnableCachingRemarks)
       Diag.diagnose(SourceLoc(), diag::output_cache_hit, InputPath,
                     OutID.toString());
 
@@ -428,21 +431,18 @@ bool replayCachedCompilerOutputs(
 
   // Use on disk output backend directly here to write to disk.
   llvm::vfs::OnDiskOutputBackend Backend;
-  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CDP, Backend,
-                                         CacheRemarks, UseCASBackend,
-                                         WriteOutputHashXAttr);
+  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CASOpts, CDP,
+                                         Backend, UseCASBackend);
 }
 
 bool replayCachedCompilerOutputsForInput(
     ObjectStore &CAS, ObjectRef OutputRef, const InputFile &Input,
-    unsigned InputIndex, DiagnosticEngine &Diag,
-    OutputBackend &OutBackend, const FrontendOptions &Opts,
-    CachingDiagnosticsProcessor &CDP, bool CacheRemarks, bool UseCASBackend,
-    bool WriteOutputHashXAttr) {
+    unsigned InputIndex, DiagnosticEngine &Diag, OutputBackend &OutBackend,
+    const FrontendOptions &Opts, const CASOptions &CASOpts,
+    CachingDiagnosticsProcessor &CDP, bool UseCASBackend) {
   llvm::SmallVector<CacheInputEntry> Inputs = {{Input, InputIndex, OutputRef}};
-  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CDP,
-                                         OutBackend, CacheRemarks,
-                                         UseCASBackend, WriteOutputHashXAttr);
+  return replayCachedCompilerOutputsImpl(Inputs, CAS, Diag, Opts, CASOpts, CDP,
+                                         OutBackend, UseCASBackend);
 }
 
 std::unique_ptr<llvm::MemoryBuffer>

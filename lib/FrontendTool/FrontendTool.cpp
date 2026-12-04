@@ -737,7 +737,7 @@ static bool writeConstValues(CompilerInstance &Instance,
         }
         remapConstValuesJSON(
             Buffer, OS,
-            Instance.getInvocation().getFrontendOptions().CacheReplayPrefixMap);
+            Instance.getInvocation().getCASOptions().CacheReplayPrefixMapper);
         return false;
       });
 }
@@ -1598,10 +1598,9 @@ static bool tryReplayCompilerResults(CompilerInstance &Instance) {
   bool replayed = replayCachedCompilerOutputs(
       Instance.getObjectStore(), Instance.getActionCache(),
       *Instance.getCompilerBaseKey(), Instance.getDiags(),
-      Instance.getInvocation().getFrontendOptions(), *CDP,
-      Instance.getInvocation().getCASOptions().EnableCachingRemarks,
-      Instance.getInvocation().getIRGenOptions().UseCASBackend,
-      Instance.getInvocation().getCASOptions().WriteOutputHashXAttr);
+      Instance.getInvocation().getFrontendOptions(),
+      Instance.getInvocation().getCASOptions(), *CDP,
+      Instance.getInvocation().getIRGenOptions().UseCASBackend);
 
   // If we didn't replay successfully, re-start capture.
   if (!replayed)
