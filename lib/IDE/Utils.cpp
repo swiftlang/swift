@@ -1009,12 +1009,12 @@ Expr *swift::ide::getBase(ArrayRef<Expr *> ExprStack) {
   }
   Expr *Base = nullptr;
 
-  if (auto DSE = dyn_cast_or_null<DotSyntaxCallExpr>(ParentE))
+  // Check the current expression first: a member or subscript reference can
+  // itself be the base of a parent call, like `foo.prop` in `foo.prop.map()`.
+  if (auto LE = dyn_cast<LookupExpr>(CurrentE))
+    Base = LE->getBase();
+  else if (auto DSE = dyn_cast_or_null<DotSyntaxCallExpr>(ParentE))
     Base = DSE->getBase();
-  else if (auto MRE = dyn_cast<MemberRefExpr>(CurrentE))
-    Base = MRE->getBase();
-  else if (auto SE = dyn_cast<SubscriptExpr>(CurrentE))
-    Base = SE->getBase();
 
   // Look through curry thunks
   if (auto ACE = dyn_cast_or_null<AutoClosureExpr>(Base))
@@ -1068,10 +1068,17 @@ bool swift::ide::isDeclOverridable(ValueDecl *D) {
   return true;
 }
 
-bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(Expr *)> getType) {
-  if (!isDeclOverridable(D))
+/// Whether \p BaseTy is `AnyObject` or `AnyObject.Type`, possibly opened.
+static bool isAnyObjectBase(Type BaseTy) {
+  if (!BaseTy)
     return false;
+  BaseTy = BaseTy->getWithoutSpecifierType()->getMetatypeInstanceType();
+  if (auto OpenedTy = BaseTy->getAs<ExistentialArchetypeType>())
+    BaseTy = OpenedTy->getExistentialType()->getMetatypeInstanceType();
+  return BaseTy->isAnyObject();
+}
 
+bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(Expr *)> getType) {
   Base = Base->getSemanticsProvidingExpr();
 
   // super.method()
@@ -1085,6 +1092,15 @@ bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(
   // `SomeType.staticOrClassMethod()` spelled directly, so this must be a ref
   // to this exact decl.
   if (isa<TypeExpr>(Base))
+    return false;
+
+  // Members looked up on `AnyObject` or `AnyObject.Type` are always dispatched
+  // dynamically, even if the declaration found by lookup is final or static:
+  // it is only one of possibly many unrelated declarations with that selector.
+  if (isAnyObjectBase(getType(Base)))
+    return true;
+
+  if (!isDeclOverridable(D))
     return false;
 
   // `type(of: foo).staticOrClassMethod()`. A static method may be "dynamic"
