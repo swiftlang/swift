@@ -2621,9 +2621,18 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
       visitor(&builtin->getAllOperands()[0]);
       return;
 
-    // These consume values out of their second operand.
-    case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
+    // The await of a split continuation writes the value or the error into
+    // its second or third operand.
     case BuiltinValueKind::GetSplitContinuationAddr:
+      visitor(&builtin->getAllOperands()[1]);
+      visitor(&builtin->getAllOperands()[2]);
+      return;
+
+    // These consume values out of their second operand.
+    case BuiltinValueKind::InitializeContinuationResult:
+    case BuiltinValueKind::InitializeContinuationError:
+    case BuiltinValueKind::InitializeContinuationUnboxedError:
+    case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationThrowing:
       visitor(&builtin->getAllOperands()[1]);

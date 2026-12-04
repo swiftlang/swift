@@ -1161,48 +1161,63 @@ SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_continuation_throwingResumeWithError(AsyncTask *continuation,
                                                 /* +1 */ SwiftError *error);
 
-/// Opaque handle to a split continuation, returned by
-/// swift_continuation_createSplit and consumed by the other
-/// swift_continuation_*Split entry points.
+/// Opaque handle to a split continuation: NumWords_SplitContinuation words,
+/// aligned to Alignment_SplitContinuation, that the compiler allocates in the
+/// frame of the function that creates the continuation.
 struct SplitContinuation;
 
-/// Create a *split* continuation for a result of the given type.
-///
-/// Unlike swift_continuation_init, this does not bind the continuation to the
-/// current task or touch the task's execution state. It allocates the
-/// continuation's ContinuationAsyncContext (state Pending) and result storage
-/// sized for the resultType, and returns the split continuation.
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
-SplitContinuation *
-swift_continuation_createSplit(const Metadata *resultType);
+/// Opaque handle to the record of a cancellation handler:
+/// NumWords_TaskCancellationHandler words, aligned to
+/// Alignment_TaskCancellationHandler, that the compiler allocates in the frame
+/// of the function that installs the handler.
+struct TaskCancellationHandlerRecord;
 
-/// Await a split continuation from the current task.
+/// Opaque handle to the record of a priority escalation handler:
+/// NumWords_TaskEscalationHandler words, aligned to
+/// Alignment_TaskEscalationHandler, that the compiler allocates in the frame of
+/// the function that installs the handler.
+struct TaskEscalationHandlerRecord;
+
+/// Initialize a *split* continuation in `continuation`. Unlike
+/// swift_continuation_init, this doesn't bind it to the current task. The
+/// continuation and the buffers must stay valid until the await consumes the
+/// result or error.
+///
+/// A split continuation expects an unboxed error: see
+/// ContinuationUnboxedErrorTypeMinimum. `error` is null for an error type
+/// without storage. `errorType` is null on a platform where no code compiled
+/// before typed errors can resume the continuation, so the runtime never has to
+/// unbox an error. The runtime ignores unknown `options`.
+///
+/// Only `ResumeContext` and the context's `Parent`, `ResumeParent`,
+/// `ErrorType`, `ErrorResult` and `NormalResult` are ABI.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_continuation_initSplit(SplitContinuation *continuation,
+                                  OpaqueValue *result, OpaqueValue *error,
+                                  const Metadata *errorType,
+                                  TaskOptionRecord *options);
+
+/// Await a split continuation from the current task, with the handlers whose
+/// records are passed installed while it is suspended. If it was already
+/// resumed, no handler runs.
+///
+/// A record is a buffer in the waiting frame, or null for no such handler. The
+/// compiler stores the handler at WordOffset_TaskCancellationHandlerFunction or
+/// WordOffset_TaskEscalationHandlerFunction. The buffers must stay valid until
+/// the await resumes.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_continuation_awaitSplit(SplitContinuation *continuation);
+void swift_continuation_awaitSplit(
+    SplitContinuation *continuation,
+    TaskCancellationHandlerRecord *cancellationRecord,
+    TaskEscalationHandlerRecord *escalationRecord);
 
-/// Destroy a split continuation created by swift_continuation_createSplit,
-/// after its result has been consumed by the await.  Frees the context and its
-/// result storage.
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
-void swift_continuation_destroySplit(SplitContinuation *continuation);
-
-/// Resume a continuation, offering the current thread to run the resumed task
-/// instead of enqueuing it.
-///
-/// `continuation` may be a normal continuation or a split continuation.
-/// If `error` is null, the continuation returns `result`, which is moved into
-/// the continuation; otherwise it throws `error`, and `result` is destroyed.
-/// Both are passed at +1.
-///
-/// If the executors passed match the awaiting task, the task runs on the
-/// current thread before this returns; otherwise it is enqueued.
+/// Resume a normal or split continuation whose result or error the compiler
+/// has already stored. If the executors match the awaiting task, it runs on
+/// this thread before this returns; otherwise it is enqueued.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_continuation_resumeOnExecutors(AsyncTask *continuation,
-                                          /* +1 */ OpaqueValue *result,
-                                          /* +1 */ SwiftError *error,
                                           SerialExecutorRef serialExecutor,
-                                          TaskExecutorRef taskExecutor,
-                                          const Metadata *resultType);
+                                          TaskExecutorRef taskExecutor);
 
 /// SPI helper to log a misuse of a `CheckedContinuation` to the appropriate places in the OS.
 extern "C" SWIFT_CC(swift)
