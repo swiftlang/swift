@@ -613,6 +613,11 @@ extension Unicode {
 
 @available(SwiftStdlib 5.9, *)
 extension Unicode._CharacterRecognizer: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   public static func ==(left: Self, right: Self) -> Bool {
     left._previous == right._previous && left._state == right._state
   }

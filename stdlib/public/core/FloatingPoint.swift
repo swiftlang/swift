@@ -1267,6 +1267,11 @@ public enum FloatingPointSign: Int, Sendable {
     }
   }
 
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - a: A value to compare.
+  ///   - b: Another value to compare.
   @_transparent
   @inlinable
   public static func ==(a: FloatingPointSign, b: FloatingPointSign) -> Bool {

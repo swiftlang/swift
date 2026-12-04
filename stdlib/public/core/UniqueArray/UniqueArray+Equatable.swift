@@ -18,6 +18,12 @@ extension UniqueArray where Element: ~Copyable {
 }
 
 extension UniqueArray: Equatable where Element: Equatable & ~Copyable {
+  /// Returns a Boolean value that indicates whether two arrays contain the same
+  /// elements in the same order.
+  ///
+  /// - Parameters:
+  ///   - left: A unique array to compare.
+  ///   - right: Another unique array to compare.
   @export(implementation)
   public static func ==(
     left: borrowing Self,

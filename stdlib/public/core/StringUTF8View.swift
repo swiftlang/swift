@@ -159,6 +159,13 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(before: i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable @inline(__always)
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     let i = _guts.ensureMatchingEncoding(i)
@@ -172,6 +179,19 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable @inline(__always)
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -197,6 +217,13 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(i, offsetBy: n, limitedBy: limit)
   }
 
+  /// Returns the distance between two indices.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - j: Another valid index of the collection. If `j` is equal to `i`, the
+  ///       result is zero.
+  /// - Returns: The distance between `i` and `j`.
   @inlinable @inline(__always)
   public func distance(from i: Index, to j: Index) -> Int {
     let i = _guts.ensureMatchingEncoding(i)
@@ -509,6 +536,10 @@ extension String.UTF8View: CustomReflectable {
 extension String.UTF8View {
   public typealias SubSequence = Substring.UTF8View
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> String.UTF8View.SubSequence {
