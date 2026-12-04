@@ -44,10 +44,7 @@ func implicitlyUnwrapped(b: Base, d: Derived, dd: DerivedFromDerived) {
   let _: UnsafeMutablePointer<CInt> = b.iuoMethod()
   let _: UnsafeMutablePointer<CInt> = d.iuoMethod()
   let _: UnsafeMutablePointer<CInt> = dd.iuoMethod()
-}
 
-func implicitlyUnwrappedSubscript(b: inout Base, d: inout Derived,
-                                  dd: inout DerivedFromDerived) {
   let _: UnsafeMutablePointer<CInt> = b[0]
   let _: UnsafeMutablePointer<CInt> = d[0]
   let _: UnsafeMutablePointer<CInt> = dd[0]

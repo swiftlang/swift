@@ -50,7 +50,8 @@ v[unit] = unit
 let _: Overloaded.Unit = u[unit] // expected-error {{cannot use mutating getter on immutable value: 'u' is a 'let' constant}}
 u[unit] = val // expected-error {{cannot convert value of type 'Overloaded.Unit' to expected argument type}}
 
-u[unit] = unit // expected-error {{failed to produce diagnostic}}
+u[unit] = unit // expected-error {{cannot assign value of type 'Overloaded.Unit' to subscript of type 'UnsafeMutablePointer<CChar>'}}
+               // expected-error@-1 {{cannot convert value of type 'Overloaded.Unit' to expected argument type 'Overloaded.GetCharPtr'}}
                // FIXME: ^this should complain about 'u' being a 'let' constant
 
 let _: Bool = v[Overloaded.Bogus()]
@@ -62,8 +63,7 @@ var CharPtr = v[Overloaded.GetCharPtr()]
 var ConstCharPtr = v[Overloaded.GetConstCharPtr()]
 
 CharPtr = v[CharPtr]
-CharPtr = u[CharPtr] // expected-error {{cannot use mutating getter on immutable value}}
-                     // FIXME: ^ this should be allowed
+CharPtr = u[CharPtr]
 ConstCharPtr = v[ConstCharPtr]
 ConstCharPtr = u[ConstCharPtr]
 
