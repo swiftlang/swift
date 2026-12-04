@@ -229,6 +229,18 @@ func closureCaptureVar() {
   b = nil
 }
 
+func closureCaptureNoncopyable() {
+  let b: NoncopyableBase? = NoncopyableBase(id: "")
+  let c = { f(b?.view) }
+  c()
+}
+
+func closureCaptureNoncopyableDefer() {
+  let b: NoncopyableBase? = NoncopyableBase(id: "")
+  defer { f(b?.view) }
+  f(nil)
+}
+
 struct ImplicitSelf {
   var opt: Base?
   let letOpt: Base?
