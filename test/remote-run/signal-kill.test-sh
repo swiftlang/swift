@@ -1,0 +1,34 @@
+REQUIRES: rsync
+UNSUPPORTED: OS=windows-msvc
+
+# Exit status 128 + the signal number.
+RUN: not --crash %debug-remote-run sh -c 'exit 139'
+
+# The "Killed by signal" message from ssh.
+RUN: not --crash %debug-remote-run sh -c 'echo "Killed by signal 11." >&2; exit 255'
+
+# Exit status 255 without an ssh failure message.
+RUN: not --crash %debug-remote-run sh -c 'echo "Fatal error: boom" >&2; exit 255'
+
+# ssh failures with status 255.
+RUN: not %debug-remote-run sh -c 'echo "banner exchange: Connection to 127.0.0.1 port 22: invalid format" >&2; exit 255' 2>%t.banner.txt
+RUN: %FileCheck -check-prefix CHECK-BANNER %s < %t.banner.txt
+
+RUN: not %debug-remote-run sh -c 'echo "client_loop: send disconnect: Broken pipe" >&2; exit 255' 2>%t.loop.txt
+RUN: %FileCheck -check-prefix CHECK-LOOP %s < %t.loop.txt
+
+RUN: not %debug-remote-run sh -c 'echo "Timeout, server 127.0.0.1 not responding." >&2; exit 255' 2>%t.timeout.txt
+RUN: %FileCheck -check-prefix CHECK-TIMEOUT %s < %t.timeout.txt
+
+RUN: not %debug-remote-run sh -c 'echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2; exit 255' 2>%t.refused.txt
+RUN: %FileCheck -check-prefix CHECK-REFUSED %s < %t.refused.txt
+
+# Retried failures count as ssh failures once the retries run out.
+RUN: not %debug-remote-run sh -c 'echo "Connection to localhost closed by remote host." >&2; exit 255' 2>%t.closed.txt
+RUN: %FileCheck -check-prefix CHECK-CLOSED %s < %t.closed.txt
+
+CHECK-BANNER: {{^banner exchange: Connection to 127.0.0.1 port 22: invalid format$}}
+CHECK-LOOP: {{^client_loop: send disconnect: Broken pipe$}}
+CHECK-TIMEOUT: {{^Timeout, server 127.0.0.1 not responding.$}}
+CHECK-REFUSED: {{^ssh: connect to host 127.0.0.1 port 22: Connection refused$}}
+CHECK-CLOSED: {{^Connection to localhost closed by remote host.$}}
