@@ -588,11 +588,8 @@ public:
       addAsyncFunctionPointer(SILDeclRef(AFD));
     }
 
-    auto *accessor = dyn_cast<AccessorDecl>(AFD);
-    if (accessor &&
-        requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
-        accessor->getASTContext().SILOpts.CoroutineAccessorsUseYieldOnce2) {
-      addCoroFunctionPointer(SILDeclRef(accessor));
+    if (SILDeclRef(AFD).isCalleeAllocatedCoroutine()) {
+      addCoroFunctionPointer(SILDeclRef(AFD));
     }
 
     // Skip non objc compatible methods or non-public methods.
@@ -910,13 +907,8 @@ public:
               llvm::dyn_cast_or_null<AbstractFunctionDecl>(declRef.getDecl());
           if (decl && decl->hasBody()) {
             Visitor.addFunction(declRef);
-            auto *accessor = dyn_cast<AccessorDecl>(decl);
-            if (accessor &&
-                requiresFeatureCoroutineAccessors(
-                    accessor->getAccessorKind()) &&
-                accessor->getASTContext()
-                    .SILOpts.CoroutineAccessorsUseYieldOnce2) {
-              Visitor.addCoroFunctionPointer(SILDeclRef(accessor));
+            if (SILDeclRef(decl).isCalleeAllocatedCoroutine()) {
+              Visitor.addCoroFunctionPointer(SILDeclRef(decl));
             }
           }
         }
