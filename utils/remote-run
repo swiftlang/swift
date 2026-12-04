@@ -23,7 +23,8 @@ import shutil
 def quote(arg):
     return repr(arg)
 
-def _exit_propagating_remote_signal(returncode, stdout, stderr):
+def _exit_propagating_remote_signal(returncode, stdout, stderr,
+                                    propagate_signal=True):
     """Exit so that `not --crash` (and similar) can recognize a signal-killed
     remote command as a crash.
 
@@ -51,14 +52,12 @@ def _exit_propagating_remote_signal(returncode, stdout, stderr):
          by signal (possibly silently, e.g. dispatch_assert_queue traps
          with SWIFT_BACKTRACE=enable=no).
     Otherwise, plain sys.exit.
+
+    Pass `propagate_signal=False` for the commands that prepare the remote
+    machine (`rm`, `mkdir`). They are never the command under test.
     """
-    signal_killed = False
-    if returncode is not None and 128 < returncode <= 159:
-        signal_killed = True
-    elif stderr and re.search(r'Killed by signal \d+', stderr):
-        signal_killed = True
-    elif returncode == 255 and not _stderr_looks_like_ssh_failure(stderr):
-        signal_killed = True
+    signal_killed = (propagate_signal and
+                     _was_killed_by_signal(returncode, stderr))
     if signal_killed:
         try:
             # When piped (e.g. under a lit `… 2>&1 | FileCheck` pipeline),
@@ -89,12 +88,30 @@ _SSH_FAILURE_PATTERNS = (
     'kex_exchange_identification',
     'ssh: connect to host',
     'Operation not permitted',
+    # "banner exchange: Connection to HOST port N: invalid format"
+    'banner exchange',
+    # "client_loop: send disconnect: Broken pipe"
+    'client_loop:',
+    # "Timeout, server HOST not responding."
+    'Timeout, server',
 )
 
 def _stderr_looks_like_ssh_failure(stderr):
     if not stderr:
         return False
-    return any(p in stderr for p in _SSH_FAILURE_PATTERNS)
+    # A failure that is worth retrying is an ssh failure too.
+    return (any(p in stderr for p in _SSH_FAILURE_PATTERNS) or
+            CommandRunner.should_remote_command_retry(stderr))
+
+def _was_killed_by_signal(returncode, stderr):
+    if returncode is not None and 128 < returncode <= 159:
+        return True
+    if stderr and re.search(r'Killed by signal \d+', stderr):
+        return True
+    return returncode == 255 and not _stderr_looks_like_ssh_failure(stderr)
+
+# How many times to try an ssh or rsync command that fails transiently.
+_MAX_SSH_ATTEMPTS = 3
 
 class CommandRunner(object):
     def __init__(self):
@@ -118,7 +135,8 @@ class CommandRunner(object):
             mkdir_command = ['/bin/mkdir', '-p'] + directories
             result = self.run_remote(mkdir_command)
             if result is not None:
-                _exit_propagating_remote_signal(*result)
+                _exit_propagating_remote_signal(*result,
+                                                propagate_signal=False)
 
     def send(self, input_prefix, remote_prefix, local_to_remote_files):
         # Prepare the remote directory structure.
@@ -148,6 +166,11 @@ class CommandRunner(object):
         if "kex_exchange_identification: Connection closed by remote host" in stderr:
             return True
 
+        # ssh sends this when the connection isn't set up correctly. It happens
+        # before ssh has sent the command, so attempting again is safe.
+        if re.search(r"banner exchange: .*: invalid format", stderr):
+            return True
+
         if "rsync error: unexplained error" in stderr:
             return True
 
@@ -161,7 +184,7 @@ class CommandRunner(object):
         attempt = 1
         remote_proc = None
 
-        while attempt <= 3:
+        while attempt <= _MAX_SSH_ATTEMPTS:
             remote_proc = self.popen(
                 remote_invocation,
                 stdin=subprocess.PIPE,
@@ -180,7 +203,10 @@ class CommandRunner(object):
             print(stdout, end='')
 
             # This is a transient and random error, and if this occurs, we should simply retry our ssh command.
-            if self.should_remote_command_retry(stderr):
+            # ssh fails with status 255. We don't retry a command that actually fails.
+            if (remote_proc.returncode == 255 and
+                    attempt < _MAX_SSH_ATTEMPTS and
+                    self.should_remote_command_retry(stderr)):
                 attempt += 1
                 continue
 
@@ -193,14 +219,11 @@ class CommandRunner(object):
                 # Nothing went wrong. Return
                 return
 
-        if attempt > 3 and remote_proc is not None:
-            return (remote_proc.returncode, stdout, stderr)
-
     def run_rsync(self, invocation, sources):
         attempt = 1
         rsync_proc = None
 
-        while attempt <= 3:
+        while attempt <= _MAX_SSH_ATTEMPTS:
             rsync_proc = self.popen(
                 invocation,
                 stdin=subprocess.PIPE,
@@ -222,7 +245,8 @@ class CommandRunner(object):
             print(stdout, end='')
 
             # This is a transient and random error, and if this occurs, we should simply retry our ssh command.
-            if self.should_remote_command_retry(stderr):
+            if (attempt < _MAX_SSH_ATTEMPTS and
+                    self.should_remote_command_retry(stderr)):
                 attempt += 1
                 continue
 
@@ -237,9 +261,6 @@ class CommandRunner(object):
             else:
                 # Nothing went wrong. Return
                 return
-
-        if attempt > 3 and rsync_proc is not None:
-            sys.exit(rsync_proc.returncode)
 
     def run_rsync_to(self, prefix, sources, dest):
         self.run_rsync(self.rsync_to_invocation(prefix, dest), sources)
@@ -557,7 +578,7 @@ def main():
     if args.output_prefix:
         result = runner.run_remote(['/bin/rm', '-rf', output_dir])
         if result is not None:
-            _exit_propagating_remote_signal(*result)
+            _exit_propagating_remote_signal(*result, propagate_signal=False)
 
     dirs = set()
     for output in path_set.outputs:
