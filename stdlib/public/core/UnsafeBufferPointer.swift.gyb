@@ -330,6 +330,13 @@ extension Unsafe${Mutable}BufferPointer where Element: ~Copyable {
     i = result.partialValue
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @_transparent
   @_preInverseGenerics
   public func index(_ i: Int, offsetBy n: Int) -> Int {
@@ -344,6 +351,19 @@ extension Unsafe${Mutable}BufferPointer where Element: ~Copyable {
     return result.partialValue
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   @_preInverseGenerics
   public func index(_ i: Int, offsetBy n: Int, limitedBy limit: Int) -> Int? {
