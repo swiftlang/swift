@@ -89,15 +89,18 @@ struct FunctionPassContext : MutatingContext {
 
   /// Rewrite `kpi`'s pattern so it no longer depends on the instruction's
   /// substitution map, specializing the accessor thunks of any computed
-  /// component. Returns true if `kpi` was replaced, in which case the original
+  /// component. If `kpi` was replaced, returns the replacement; the original
   /// instruction has been erased.
-  func specializeKeyPathInst(_ kpi: KeyPathInst) -> Bool {
+  func specializeKeyPathInst(_ kpi: KeyPathInst) -> KeyPathInst? {
+    // The replacement is inserted in place of `kpi`.
+    let previous = kpi.previous
+    let block = kpi.parentBlock
     if bridgedPassContext.specializeKeyPathInst(kpi.bridged) {
       notifyInstructionsChanged()
       notifyCallsChanged()
-      return true
+      return (previous?.next ?? block.instructions.first) as! KeyPathInst
     }
-    return false
+    return nil
   }
 
   func specializeApplies(in function: Function, isMandatory: Bool) -> Bool {
