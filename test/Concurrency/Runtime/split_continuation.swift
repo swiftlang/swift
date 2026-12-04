@@ -13,6 +13,33 @@ import Synchronization
 struct TestError: Error {}
 struct DifferentError: Error {}
 
+struct PayloadError: Error {
+  let code: Int
+}
+
+#if canImport(Darwin)
+/// Throws `error` boxed, as a resume compiled before typed errors does.
+func resumeThrowingBoxed<Success, Failure: Error>(
+  _ continuation: consuming Continuation<Success, Failure>,
+  _ error: any Error
+) {
+  let raw = unsafeBitCast(UnsafeContinuation(continuation), to: UnsafeRawPointer.self)
+  _throwingResumeWithError(raw, error)
+}
+
+@_silgen_name("swift_continuation_throwingResumeWithError")
+func _throwingResumeWithError(_ continuation: UnsafeRawPointer, _ error: __owned any Error)
+
+class BaseError: Error {}
+final class DerivedError: BaseError {}
+#endif
+
+final class ClassError: Error {
+  let code: Int
+  init(code: Int) { self.code = code }
+  deinit { print("ClassError(\(code)).deinit") }
+}
+
 struct UniqueResource: ~Copyable {
   let value: Int
   init(_ value: Int) { self.value = value }
@@ -273,7 +300,7 @@ actor Elsewhere {
 
     // MARK: - Handlers installed on the await.
 
-    tests.test("only the inline escalation call runs when nothing happens") {
+    tests.test("no handler runs when the continuation was already resumed") {
       let cancelled = Box(false)
       let escalations = Box<[[TaskPriority]]>([])
       let value = await withContinuation(of: Int.self, throwing: Never.self) {
@@ -285,11 +312,9 @@ actor Elsewhere {
           onPriorityEscalated: { old, new in escalations.modify { $0.append([old, new]) } })
       }
       expectEqual(5, value)
+      // The wait doesn't suspend, so neither handler runs.
       expectFalse(cancelled.value)
-      // The escalation handler is always called once, with the current
-      // priority, even if the continuation was already resumed.
-      let current = Task.currentPriority
-      expectEqual([[current, current]], escalations.value)
+      expectEqual([], escalations.value)
     }
 
     tests.test("cancellation handler runs once while suspended and can resume") {
@@ -387,12 +412,15 @@ actor Elsewhere {
         await withContinuation(of: Int.self, throwing: Never.self) {
           (continuation: consuming Continuation<Int, Never>,
            waiter: consuming ContinuationWaiter<Int, Never>) in
-          continuation.resume(returning: 22)
-          return await waiter.wait(onCancel: { reason.value = $0 })
+          let holder = ContinuationHolder(continuation)
+          return await waiter.wait(onCancel: {
+            reason.value = $0
+            holder.resumeFromDetachedTask(returning: 22, executorPreference: executor)
+          })
         }
       }
       task.cancel(reason: .deadlineExpired)
-      executor.runNextJob()
+      executor.runNextJobs(count: 3)
       expectEqual(22, await task.value)
       expectEqual(.deadlineExpired, reason.value)
     }
@@ -487,7 +515,148 @@ actor Elsewhere {
       expectEqual(14, value)
     }
 
-    // MARK: - The body's own result and error type are independent.
+    // MARK: - Typed errors.
+
+    tests.test("a typed error with a payload is thrown unboxed") {
+      do throws(PayloadError) {
+        _ = try await withContinuation(of: Int.self, throwing: PayloadError.self) {
+          (continuation: consuming Continuation<Int, PayloadError>,
+           waiter: consuming ContinuationWaiter<Int, PayloadError>)
+          async throws(PayloadError) -> Int in
+          continuation.resume(throwing: PayloadError(code: 42))
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(42, error.code)
+      }
+    }
+
+    tests.test("a typed error thrown after the await is thrown unboxed") {
+      do throws(PayloadError) {
+        _ = try await withContinuation(of: Int.self, throwing: PayloadError.self) {
+          (continuation: consuming Continuation<Int, PayloadError>,
+           waiter: consuming ContinuationWaiter<Int, PayloadError>)
+          async throws(PayloadError) -> Int in
+          let holder = ContinuationHolder(continuation)
+          Task.detached {
+            holder.take().resume(throwing: PayloadError(code: 43))
+          }
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(43, error.code)
+      }
+    }
+
+    tests.test("a class error is thrown once and released once") {
+      do throws(ClassError) {
+        _ = try await withContinuation(of: Int.self, throwing: ClassError.self) {
+          (continuation: consuming Continuation<Int, ClassError>,
+           waiter: consuming ContinuationWaiter<Int, ClassError>)
+          async throws(ClassError) -> Int in
+          continuation.resume(throwing: ClassError(code: 44))
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(44, error.code)
+      }
+      // CHECK: ClassError(44).deinit
+    }
+
+#if canImport(Darwin)
+    // Code compiled before typed errors throws the error boxed, and the runtime
+    // unboxes it into the error buffer.
+    tests.test("a boxed error is unboxed into a concrete Failure") {
+      do throws(PayloadError) {
+        _ = try await withContinuation(of: Int.self, throwing: PayloadError.self) {
+          (continuation: consuming Continuation<Int, PayloadError>,
+           waiter: consuming ContinuationWaiter<Int, PayloadError>)
+          async throws(PayloadError) -> Int in
+          resumeThrowingBoxed(continuation, PayloadError(code: 45))
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(45, error.code)
+      }
+    }
+
+    tests.test("a boxed error is unboxed into any Error") {
+      do {
+        _ = try await withContinuation(of: Int.self, throwing: (any Error).self) {
+          (continuation: consuming Continuation<Int, any Error>,
+           waiter: consuming ContinuationWaiter<Int, any Error>) in
+          resumeThrowingBoxed(continuation, PayloadError(code: 46))
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(46, (error as? PayloadError)?.code)
+      }
+    }
+
+    tests.test("a boxed class error is released once") {
+      weak var released: ClassError?
+      do throws(ClassError) {
+        let thrown = ClassError(code: 48)
+        released = thrown
+        _ = try await withContinuation(of: Int.self, throwing: ClassError.self) {
+          (continuation: consuming Continuation<Int, ClassError>,
+           waiter: consuming ContinuationWaiter<Int, ClassError>)
+          async throws(ClassError) -> Int in
+          resumeThrowingBoxed(continuation, thrown)
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectEqual(48, error.code)
+      }
+      expectNil(released)
+    }
+
+    tests.test("a boxed subclass error is unboxed into a class Failure") {
+      do throws(BaseError) {
+        _ = try await withContinuation(of: Int.self, throwing: BaseError.self) {
+          (continuation: consuming Continuation<Int, BaseError>,
+           waiter: consuming ContinuationWaiter<Int, BaseError>)
+          async throws(BaseError) -> Int in
+          resumeThrowingBoxed(continuation, DerivedError())
+          return try await waiter.wait()
+        }
+        expectUnreachable("wait() should have thrown")
+      } catch {
+        expectTrue(error is DerivedError)
+      }
+    }
+#endif
+
+    // A normal continuation throws a typed error boxed.
+    tests.test("a normal continuation throws a typed error") {
+      do throws(PayloadError) {
+        _ = try await withContinuation(of: Int.self, throwing: PayloadError.self) {
+          (continuation: consuming Continuation<Int, PayloadError>) in
+          continuation.resume(throwing: PayloadError(code: 49))
+        }
+        expectUnreachable("withContinuation should have thrown")
+      } catch {
+        expectEqual(49, error.code)
+      }
+    }
+
+    tests.test("a normal continuation throws any Error") {
+      do {
+        _ = try await withContinuation(of: Int.self, throwing: (any Error).self) {
+          (continuation: consuming Continuation<Int, any Error>) in
+          continuation.resume(throwing: PayloadError(code: 50))
+        }
+        expectUnreachable("withContinuation should have thrown")
+      } catch {
+        expectEqual(50, (error as? PayloadError)?.code)
+      }
+    }
 
     tests.test("the body can return a different type than Success") {
       let value = await withContinuation(of: Int.self, throwing: Never.self) {
@@ -649,14 +818,17 @@ actor Elsewhere {
         await withContinuation(of: Int.self, throwing: Never.self) {
           (continuation: consuming Continuation<Int, Never>,
            waiter: consuming ContinuationWaiter<Int, Never>) in
-          continuation.resume(returning: 1)
+          let holder = ContinuationHolder(continuation)
           return await waiter.wait(
             onCancel: { _ in },
-            onPriorityEscalated: { old, new in escalations.modify { $0.append([old, new]) } })
+            onPriorityEscalated: { old, new in
+              escalations.modify { $0.append([old, new]) }
+              holder.resumeFromDetachedTask(returning: 1, executorPreference: executor)
+            })
         }
       }
       task.escalatePriority(to: .medium)
-      executor.runNextJob()
+      executor.runNextJobs(count: 3)
       expectEqual(1, await task.value)
       expectEqual(1, escalations.value.count)
       expectEqual(escalations.value.first?[0], escalations.value.first?[1])
@@ -669,13 +841,16 @@ actor Elsewhere {
         await withContinuation(of: Int.self, throwing: Never.self) {
           (continuation: consuming Continuation<Int, Never>,
            waiter: consuming ContinuationWaiter<Int, Never>) in
-          continuation.resume(returning: 2)
+          let holder = ContinuationHolder(continuation)
           return await waiter.wait(
-            onPriorityEscalated: { old, new in escalations.modify { $0.append([old, new]) } })
+            onPriorityEscalated: { old, new in
+              escalations.modify { $0.append([old, new]) }
+              holder.resumeFromDetachedTask(returning: 2, executorPreference: executor)
+            })
         }
       }
       task.escalatePriority(to: .medium)
-      executor.runNextJob()
+      executor.runNextJobs(count: 3)
       expectEqual(2, await task.value)
       expectEqual(1, escalations.value.count)
       expectEqual(escalations.value.first?[0], escalations.value.first?[1])

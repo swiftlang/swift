@@ -172,6 +172,7 @@ extension AddressUseVisitor {
       // Builtins that cannot load a nontrivial value.
       case .TSanInoutAccess, .ResumeThrowingContinuationReturning,
            .ResumeNonThrowingContinuationReturning, .GetSplitContinuationAddr,
+           .InitializeContinuationResult, .InitializeContinuationUnboxedError,
            .GenericAdd, .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
            .GenericFDiv, .GenericMul, .GenericFMul, .GenericSDiv,
            .GenericExactSDiv, .GenericShl, .GenericSRem, .GenericSub,

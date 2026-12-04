@@ -575,13 +575,28 @@ BUILTIN_SIL_OPERATION(WithUnsafeContinuation, "withUnsafeContinuation", Special)
 /// the continuation is resumed.
 BUILTIN_SIL_OPERATION(WithUnsafeThrowingContinuation, "withUnsafeThrowingContinuation", Special)
 
-/// awaitSplitThrowingContinuation<T> :
-///   (Builtin.RawUnsafeContinuation) async throws -> sending T
+/// withSplitContinuation<T: ~Copyable, F: Error, R: ~Copyable, E: Error> :
+///   (T.Type, F.Type, nonisolated(nonsending) (Builtin.RawUnsafeContinuation)
+///    async throws(E) -> R) async throws(E) -> R
+///
+/// Create a split continuation for a result of type T or an error of type F,
+/// pass it to the given function, and destroy it when the function returns.
+/// SILGen allocates the result and error buffers with an alloc_stack around
+/// the call, so createSplitContinuation and destroySplitContinuation are only
+/// a scope in SIL.
+BUILTIN_SIL_OPERATION(WithSplitContinuation, "withSplitContinuation", Special)
+
+/// awaitSplitThrowingContinuation<T: ~Copyable, F: Error> :
+///   (Builtin.RawUnsafeContinuation, F.Type, ((UInt8) -> ())?,
+///    ((UInt8, UInt8) -> ())?) async throws(F) -> sending T
 ///
 /// Await a *split* continuation (created by createSplitContinuation and
 /// possibly resumed from another function/thread), binding the resume-point to
-/// the current function. Returns a value of type T, or throws an error, when the
-/// continuation is resumed.
+/// the current function. Returns a value of type T, or throws an error of type
+/// F, when the continuation is resumed. The error is never boxed.
+///
+/// The cancellation and priority escalation handlers that aren't nil are
+/// installed for the duration of the suspension.
 BUILTIN_SIL_OPERATION(AwaitSplitThrowingContinuation, "awaitSplitThrowingContinuation", Special)
 
 /// Force the current task to be rescheduled on the specified actor.
@@ -901,24 +916,66 @@ BUILTIN_MISC_OPERATION(ResumeThrowingContinuationReturning,
 BUILTIN_MISC_OPERATION(ResumeThrowingContinuationThrowing,
                        "resumeThrowingContinuationThrowing", "", Special)
 
-/// Create a split continuation for a result of type T. The continuation it
-/// returns is shared by both halves of a split continuation and must be
+/// initializeContinuationResult<T: ~Copyable> :
+///   (Builtin.RawUnsafeContinuation, __owned T) -> ()
+///
+/// Store the result of a continuation without resuming it.
+BUILTIN_MISC_OPERATION(InitializeContinuationResult,
+                       "initializeContinuationResult", "", Special)
+
+/// initializeContinuationError :
+///   (Builtin.RawUnsafeContinuation, __owned any Error) -> ()
+///
+/// Store the error a normal continuation throws without resuming it.
+BUILTIN_MISC_OPERATION(InitializeContinuationError,
+                       "initializeContinuationError", "", Special)
+
+/// initializeContinuationUnboxedError<F: Error> :
+///   (Builtin.RawUnsafeContinuation, __owned F) -> ()
+///
+/// Move the error a continuation with an unboxed error throws into its error
+/// buffer, and record that it threw, without resuming it.
+BUILTIN_MISC_OPERATION(InitializeContinuationUnboxedError,
+                       "initializeContinuationUnboxedError", "", Special)
+
+/// continuationHasUnboxedError : (Builtin.RawUnsafeContinuation) -> Builtin.Int1
+///
+/// Whether a continuation expects an unboxed error rather than a box.
+BUILTIN_MISC_OPERATION(ContinuationHasUnboxedError,
+                       "continuationHasUnboxedError", "", Special)
+
+/// createSplitContinuation<T: ~Copyable, F: Error> :
+///   (inout T, inout F) -> Builtin.RawUnsafeContinuation
+///
+/// Create a split continuation whose result or error is written to the given
+/// buffers. Only SILGen emits it, for withSplitContinuation. The continuation
+/// it returns is shared by both halves of a split continuation and must be
 /// awaited (awaitSplitThrowingContinuation) and resumed exactly once, then
-/// destroyed when the creating scope returns.
+/// destroyed.
+///
+/// IRGen allocates NumWords_SplitContinuation words for the continuation in the
+/// current frame, and has the runtime initialize them.
 BUILTIN_MISC_OPERATION(CreateSplitContinuation,
                        "createSplitContinuation", "", Special)
 
 
+/// getSplitContinuationAddr<T: ~Copyable, F: Error> :
+///   (Builtin.RawUnsafeContinuation, inout T, inout F, ((UInt8) -> ())?,
+///    ((UInt8, UInt8) -> ())?) -> Builtin.RawUnsafeContinuation
+///
 /// Bind a split continuation, created elsewhere by
-/// createSplitContinuation, to the *current* function: the second operand is
-/// the address of the buffer in this frame that receives the resumed value.
+/// createSplitContinuation, to the *current* function: the second and third
+/// operands are the addresses that receive the resumed value or the thrown
+/// error. The await moves the value or error there from the buffers of the
+/// creator, so they can be the final destination of the value or error.
 BUILTIN_MISC_OPERATION(GetSplitContinuationAddr,
                        "getSplitContinuationAddr", "", Special)
 
-/// Destroy a split continuation created by createSplitContinuation,
-/// after its result has been consumed by the await.
-///
 /// destroySplitContinuation : (Builtin.RawUnsafeContinuation) -> ()
+///
+/// Destroy a split continuation created by createSplitContinuation,
+/// after its result has been consumed by the await. IRGen ends the storage's
+/// lifetime.
 BUILTIN_MISC_OPERATION(DestroySplitContinuation,
                        "destroySplitContinuation", "", Special)
 

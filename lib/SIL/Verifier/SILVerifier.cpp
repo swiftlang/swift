@@ -6742,15 +6742,13 @@ public:
   void checkAwaitAsyncContinuationInst(AwaitAsyncContinuationInst *AACI) {
     // The operand may either be a GetAsyncContinuation* or a
     // `getSplitContinuationAddr` builtin, which binds a continuation created
-    // elsewhere to this function. The latter form always delivers the value into a
-    // resume buffer, so it behaves as the address form, and its throwing-ness
-    // is carried by the presence of an error successor rather than by the
-    // instruction.
-    auto *splitGet = dyn_cast<BuiltinInst>(AACI->getOperand());
-    if (splitGet &&
-        splitGet->getBuiltinInfo().ID !=
-            BuiltinValueKind::GetSplitContinuationAddr)
-      splitGet = nullptr;
+    // elsewhere to this function. The latter form always delivers the value and
+    // the error into buffers, so it behaves as the address form and its error
+    // successor takes no argument. Its throwing-ness is carried by the presence
+    // of an error successor rather than by the instruction.
+    auto *splitGet = AACI->isSplitContinuation()
+                         ? cast<BuiltinInst>(AACI->getOperand())
+                         : nullptr;
     auto cont = dyn_cast<GetAsyncContinuationInstBase>(AACI->getOperand());
     require(cont || splitGet,
             "can only await the result of a get_async_continuation instruction "
@@ -6760,14 +6758,26 @@ public:
     auto &C = AACI->getFunction()->getASTContext();
 
     if (splitGet) {
-      require(splitGet->getArguments().size() == 2,
-              "getSplitContinuationAddr takes two operands");
+      require(splitGet->getArguments().size() == 5,
+              "getSplitContinuationAddr takes five operands");
       require(splitGet->getArguments()[0]->getType()
                   .is<BuiltinRawUnsafeContinuationType>(),
               "getSplitContinuationAddr's first operand must be a "
               "Builtin.RawUnsafeContinuation");
       require(splitGet->getArguments()[1]->getType().isAddress(),
               "getSplitContinuationAddr's resume buffer must be an address");
+      require(splitGet->getArguments()[2]->getType().isAddress(),
+              "getSplitContinuationAddr's error buffer must be an address");
+      auto isOptionalFunction = [](SILValue handler) {
+        auto object = handler->getType().getOptionalObjectType();
+        return object && object.is<SILFunctionType>();
+      };
+      require(isOptionalFunction(splitGet->getArguments()[3]),
+              "getSplitContinuationAddr's cancellation handler must be an "
+              "optional function");
+      require(isOptionalFunction(splitGet->getArguments()[4]),
+              "getSplitContinuationAddr's escalation handler must be an "
+              "optional function");
     }
 
     // The shape of the successors depends on the continuation instruction being
@@ -6777,7 +6787,10 @@ public:
               "must have an error successor if and only if the continuation is throwing");
     }
     bool throws = splitGet ? (bool)AACI->getErrorBB() : cont->throws();
-    if (throws) {
+    if (throws && splitGet) {
+      require(AACI->getErrorBB()->getNumArguments() == 0,
+              "error successor of a split continuation must take no arguments");
+    } else if (throws) {
       require(AACI->getErrorBB()->getNumArguments() == 1,
               "error successor must take one argument");
       auto arg = AACI->getErrorBB()->getArgument(0);

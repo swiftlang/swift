@@ -4059,7 +4059,6 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::CanBeObjCClass:
   case BuiltinValueKind::CopyArray:
   case BuiltinValueKind::CreateAsyncTask:
-  case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::CreateTaskGroup:
   case BuiltinValueKind::CreateTaskGroupWithFlags:
   case BuiltinValueKind::DeallocRawTyped:
@@ -4073,6 +4072,7 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::IsOptionalType:
   case BuiltinValueKind::IsPOD:
   case BuiltinValueKind::IsSameMetatype:
+  case BuiltinValueKind::ContinuationHasUnboxedError:
   case BuiltinValueKind::Sizeof:
   case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
   case BuiltinValueKind::Strideof:
@@ -4083,6 +4083,7 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::TypedAllocationID:
   // The existential is always a boxed `any Error`.
   case BuiltinValueKind::ErrorInMain:
+  case BuiltinValueKind::InitializeContinuationError:
   case BuiltinValueKind::ResumeThrowingContinuationThrowing:
   case BuiltinValueKind::UnexpectedError:
   case BuiltinValueKind::WillThrow:
@@ -4101,8 +4102,11 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
 
   case BuiltinValueKind::AddTaskLocalValue:
   case BuiltinValueKind::AddressOfRawLayout:
+  case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::GetEnumTag:
   case BuiltinValueKind::GetSplitContinuationAddr:
+  case BuiltinValueKind::InitializeContinuationResult:
+  case BuiltinValueKind::InitializeContinuationUnboxedError:
   case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
   case BuiltinValueKind::ResumeThrowingContinuationReturning:
   case BuiltinValueKind::TaskLocalValuePush:
