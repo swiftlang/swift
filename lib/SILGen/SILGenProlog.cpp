@@ -1793,6 +1793,36 @@ static void emitIndirectErrorParameter(SILGenFunction &SGF,
   SGF.IndirectErrorResult = SGF.F.begin()->createFunctionArgument(errorSILType, var);
 }
 
+/// Returns the abstraction pattern for the error thrown by the function being
+/// emitted, which must agree with the one type lowering used to form the
+/// function's SIL error result.
+///
+/// \param typeContext The specialized type context of a closure, if any.
+/// \param errorType The interface type of the error the function throws.
+/// If a non-throwing closure is being emitted under a throwing pattern, this
+/// is set to the error type of its SIL error result.
+static std::optional<AbstractionPattern>
+getOrigThrownErrorType(const std::optional<FunctionTypeInfo> &typeContext,
+                       CanGenericSignature genericSig,
+                       std::optional<Type> &errorType) {
+  // A function other than a closure is lowered against its own type. So is a
+  // closure under a C function type, which cannot describe a Swift error.
+  // FIXME: A closure under an opaque pattern also takes this path, but type
+  // lowering throws its error indirectly.
+  if (!typeContext || typeContext->OrigType.isClangType() ||
+      typeContext->OrigType.isTypeParameterOrOpaqueArchetype()) {
+    if (!errorType)
+      return std::nullopt;
+    return AbstractionPattern(genericSig, (*errorType)->getCanonicalType());
+  }
+
+  // Otherwise, the closure is lowered against its contextual function type.
+  auto origErrorType = typeContext->OrigType.getFunctionThrownErrorType();
+  if (origErrorType && !errorType)
+    errorType = origErrorType->getEffectiveThrownErrorType();
+  return origErrorType;
+}
+
 uint16_t SILGenFunction::emitBasicProlog(
     DeclContext *DC, ParameterList *paramList, ParamDecl *selfParam,
     Type resultType, std::optional<Type> errorType, SourceLoc throwsLoc,
@@ -1813,16 +1843,8 @@ uint16_t SILGenFunction::emitBasicProlog(
   
   emitIndirectResultParameters(*this, resultType, origResultType, DC);
 
-  std::optional<AbstractionPattern> origErrorType;
-  if (origClosureType && !origClosureType->isTypeParameterOrOpaqueArchetype() &&
-      !origClosureType->isClangType()) {
-    origErrorType = origClosureType->getFunctionThrownErrorType();
-    if (origErrorType && !errorType)
-      errorType = origErrorType->getEffectiveThrownErrorType();
-  } else if (errorType) {
-    origErrorType = AbstractionPattern(genericSig.getCanonicalSignature(),
-                                       (*errorType)->getCanonicalType());
-  }
+  auto origErrorType = getOrigThrownErrorType(
+      TypeContext, genericSig.getCanonicalSignature(), errorType);
 
   if (origErrorType && errorType &&
       F.getConventions().hasIndirectSILErrorResults()) {
