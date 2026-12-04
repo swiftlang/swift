@@ -95,8 +95,8 @@ private extension AllocStackInst {
     return true
   }
 
-  /// Returns the unique enum case index among all `init_enum_data_addr` and
-  /// `unchecked_take_enum_data_addr` users, or nil if there are multiple
+  /// Returns the unique enum case index among all `init_enum_data_addr`,
+  /// `unchecked_take_enum_data_addr` and `inject_enum_addr` users, or nil if there are multiple
   /// different case indices.
   private func getUniqueCaseIndex() -> Int? {
     var caseIndex: Int? = nil
@@ -107,6 +107,9 @@ private extension AllocStackInst {
         idx = ieda.caseIndex
       case let uteda as UncheckedEnumDataAddrInstBase where uteda.enum == use.value:
         idx = uteda.caseIndex
+      case let inject as InjectEnumAddrInst:
+        // This includes payload-less cases, which cannot be reconstructed from the payload.
+        idx = inject.caseIndex
       default:
         continue
       }

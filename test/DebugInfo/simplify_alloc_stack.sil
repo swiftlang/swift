@@ -126,6 +126,31 @@ bb3:
   return %r : $()
 }
 
+// When a payload-less case is injected on another path, the enum cannot be
+// reconstructed from the payload. The debug_value must be killed.
+// CHECK-LABEL: sil [ossa] @expand_enum_with_payloadless_case :
+// CHECK:         alloc_stack $Int
+// CHECK:         debug_value undef : $Optional<Int>, var, name "x"
+// CHECK-NOT:     transform
+// CHECK:       } // end sil function 'expand_enum_with_payloadless_case'
+sil [ossa] @expand_enum_with_payloadless_case : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = alloc_stack $Optional<Int>, var, name "x"
+  cond_br undef, bb1, bb2
+bb1:
+  %2 = init_enum_data_addr %1 : $*Optional<Int>, #Optional.some!enumelt
+  store %0 to [trivial] %2 : $*Int
+  inject_enum_addr %1 : $*Optional<Int>, #Optional.some!enumelt
+  br bb3
+bb2:
+  inject_enum_addr %1 : $*Optional<Int>, #Optional.none!enumelt
+  br bb3
+bb3:
+  dealloc_stack %1 : $*Optional<Int>
+  %r = tuple ()
+  return %r : $()
+}
+
 // When an existential alloc_stack is replaced by its concrete type, the
 // existential value cannot be recreated from a reconstruction block.
 // Debug values which have a reconstruction block are killed as unsalvageable.
