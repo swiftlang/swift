@@ -2475,8 +2475,17 @@ private:
   /// Given an element of an inner pack that we're emitting into,
   /// return a fake ParamInfo for it.
   ParamInfo getInnerPackElementSlot(SILType elementTy) {
-    auto convention =
-      getScalarConventionForPackConvention(getInnerPackConvention());
+    return getPackElementSlot(elementTy, getInnerPackConvention());
+  }
+
+  ParamInfo getPackElementSlot(SILType elementTy,
+                               ParameterConvention packConvention) {
+    auto convention = getScalarConventionForPackConvention(packConvention);
+    // Pack elements are always passed by address.
+    // FIXME: Drop this once packs are opaque values.
+    if (!SGF.silConv.useLoweredAddresses())
+      return ParamInfo(IndirectSlot(SGF.emitTemporaryAllocation(Loc, elementTy)),
+                       convention);
     return ParamInfo(IndirectSlot(elementTy), convention);
   }
 
@@ -2795,8 +2804,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
     if (!outerParam.isOrigPackExpansion()) {
       // Fake up a lowered parameter as if we could pass just this
       // component.
-      ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-        getScalarConventionForPackConvention(innerPackParam.getConvention()));
+      ParamInfo innerComponentParam =
+          getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
       ManagedValue innerArg = expandSingleInnerIndirect(innerOrigPatternType,
                                                         innerSubstType,
@@ -2893,8 +2902,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
 
       // Otherwise, claim the next pack component and process it.
       } else {
-        ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-          getScalarConventionForPackConvention(innerPackParam.getConvention()));
+        ParamInfo innerComponentParam =
+            getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
         ManagedValue outer = outerParam.projectPackComponent(SGF, Loc);
         ManagedValue inner =
@@ -4874,8 +4883,8 @@ void ResultPlanner::planExpandedIntoDirect(AbstractionPattern innerOrigType,
   // use the indirect path for the tuple and then add a load operation,
   // because we can't do pack loops on scalar tuples in SIL.
   if (innerSubstType->containsPackExpansionType()) {
-    auto temporary =
-      SGF.emitTemporaryAllocation(Loc, outerTupleTy.getObjectType());
+    auto temporary = SGF.emitTemporaryAllocation(
+        Loc, SGF.F.mapTypeIntoEnvironment(outerTupleTy.getObjectType()));
     expandInnerTupleOuterIndirect(innerOrigType, innerSubstType,
                                   outerOrigType, outerSubstType,
                                   ManagedValue::forLValue(temporary));
