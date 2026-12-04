@@ -656,8 +656,13 @@ Added: _$ss7UInt128V15Synchronization19AtomicRepresentableACMc
 // protocol witness table for Swift.UInt128 : Synchronization.AtomicRepresentable in Synchronization
 Added: _$ss7UInt128V15Synchronization19AtomicRepresentableACWP
 
-// Synchronization._MutexHandle.value.read : Synchronization._Cell<__C.os_unfair_lock_s>
-Added: _$s15Synchronization12_MutexHandleV5valueAA5_CellVySo16os_unfair_lock_sVGvr
+// Note: This used to be '_$s15Synchronization12_MutexHandleV5valueAA5_CellVySo16os_unfair_lock_sVGvr'
+//       but we got rid of the 'Darwin' overlay dependency meaning we could no
+//       longer reference the C module's 'os_unfair_lock' type. Technically
+//       speaking, this is an ABI break, but this symbol should never be invoked
+//       so we should be safe.
+// Synchronization._MutexHandle.value.read : Synchronization._Cell<Swift.UInt32>
+Added: _$s15Synchronization12_MutexHandleV5valueAA5_CellVys6UInt32VGvr
 
 // type metadata accessor for Synchronization._MutexHandle
 Added: _$s15Synchronization12_MutexHandleVMa
