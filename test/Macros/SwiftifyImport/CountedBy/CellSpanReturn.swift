@@ -10,7 +10,7 @@
 // RUN: %diff %t%{fs-sep}expansions.out %t%{fs-sep}expansions.expected
 
 //--- test.swift
-// Passing refAvailability opts into Span<[Const]Cell<T>> return values. It is empty without
+// Passing refAvailability opts into Span<[Const]MutableCell<T>> return values. It is empty without
 // availability info.
 @_SwiftifyImport(.countedBy(pointer: .return, count: "len"), .lifetimeDependence(dependsOn: .param(1), pointer: .return, type: .borrow),
                  refAvailability: "")
@@ -51,21 +51,21 @@ public func rawSpan(_ a: borrowing CInt, _ size: CInt) -> UnsafeMutableRawPointe
 }
 
 public func use(_ x: CInt) {
-  let s: Span<Cell<CInt>> = mutableSpan(x, 1)
+  let s: Span<MutableCell<CInt>> = mutableSpan(x, 1)
   s[0].value = 1
-  let c: Span<ConstCell<CInt>> = constSpan(x, 1)
+  let c: Span<Cell<CInt>> = constSpan(x, 1)
   _ = c[0].value
 }
 
 //--- expansions.expected
 @__swiftmacro_4test11mutableSpan15_SwiftifyImportfMp_.swift
 ------------------------------
-// Passing refAvailability opts into Span<[Const]Cell<T>> return values. It is empty without
+// Passing refAvailability opts into Span<[Const]MutableCell<T>> return values. It is empty without
 // availability info.
 /// This is an auto-generated wrapper for safer interop
 @_alwaysEmitIntoClient @inline(always) @_lifetime(borrow a) @_disfavoredOverload
-public func mutableSpan(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::Cell<CInt>> {
-    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(unsafe mutableSpan(a, len)).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(len)), copying: ())
+public func mutableSpan(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::MutableCell<CInt>> {
+    return unsafe _swiftifyOverrideLifetime(Span<Swift::MutableCell<CInt>>(_unsafeStart: UnsafeRawPointer(unsafe mutableSpan(a, len)).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(len)), copying: ())
 }
 ------------------------------
 @__swiftmacro_4test9constSpan15_SwiftifyImportfMp_.swift
@@ -73,33 +73,33 @@ public func mutableSpan(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<
 // refAvailability replaces spanAvailability.
 /// This is an auto-generated wrapper for safer interop
 @_alwaysEmitIntoClient @inline(always) @available(macOS 10.14.4, iOS 12.2, *) @_lifetime(borrow a) @_disfavoredOverload
-public func constSpan(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::ConstCell<CInt>> {
-    return unsafe _swiftifyOverrideLifetime(Span<Swift::ConstCell<CInt>>(_unsafeStart: UnsafeRawPointer(unsafe constSpan(a, len)).assumingMemoryBound(to: Swift::ConstCell<CInt>.self), count: Int(len)), copying: ())
+public func constSpan(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::Cell<CInt>> {
+    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(unsafe constSpan(a, len)).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(len)), copying: ())
 }
 ------------------------------
 @__swiftmacro_4test8nullable15_SwiftifyImportfMp_.swift
 ------------------------------
 /// This is an auto-generated wrapper for safer interop
 @_alwaysEmitIntoClient @inline(always) @_lifetime(borrow a) @_disfavoredOverload
-public func nullable(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::Cell<CInt>>? {
+public func nullable(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::MutableCell<CInt>>? {
     let _resultValue = unsafe nullable(a, len)
     if unsafe _resultValue == nil {
       return nil
     }
-    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(len)), copying: ())
+    return unsafe _swiftifyOverrideLifetime(Span<Swift::MutableCell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(len)), copying: ())
 }
 ------------------------------
 @__swiftmacro_4test15nullUnspecified15_SwiftifyImportfMp_.swift
 ------------------------------
 /// This is an auto-generated wrapper for safer interop
 @_alwaysEmitIntoClient @inline(always) @_lifetime(borrow a) @_disfavoredOverload
-public func nullUnspecified(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::ConstCell<CInt>> {
+public func nullUnspecified(_ a: borrowing @_addressable CInt, _ len: CInt) -> Span<Swift::Cell<CInt>> {
     let _resultValue: UnsafePointer<CInt>? = unsafe nullUnspecified(a, len)
     if unsafe _resultValue == nil {
       precondition(len == 0, "counted_by may only be null if count is 0 (unlike counted_by_or_null)")
-      return Span<Swift::ConstCell<CInt>>()
+      return Span<Swift::Cell<CInt>>()
     }
-    return unsafe _swiftifyOverrideLifetime(Span<Swift::ConstCell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::ConstCell<CInt>.self), count: Int(len)), copying: ())
+    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(len)), copying: ())
 }
 ------------------------------
 @__swiftmacro_4test12noDependence15_SwiftifyImportfMp_.swift

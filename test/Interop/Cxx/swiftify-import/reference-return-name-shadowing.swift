@@ -21,6 +21,7 @@ module Shadowing {
 
 struct Cell { int x; };
 struct ConstCell { int x; };
+struct MutableCell { int x; };
 template <class T> struct Ref { T t; };
 using IntRef = Ref<int>;
 struct Swift { int x; };
@@ -37,10 +38,10 @@ func test(_ x: inout CInt) {
   // of scope rather than until its last use. The 'do' ends it before 'x' is
   // read again below.
   do {
-    let r: Swift::Ref<Swift::Cell<CInt>> = pick(&x)
+    let r: Swift::Ref<Swift::MutableCell<CInt>> = pick(&x)
     r.value.value = 3
   }
-  let c: Swift::Ref<Swift::ConstCell<CInt>> = constPick(x)
+  let c: Swift::Ref<Swift::Cell<CInt>> = constPick(x)
   _ = c.value.value
 }
 
