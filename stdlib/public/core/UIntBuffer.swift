@@ -111,6 +111,10 @@ extension _UIntBuffer: Collection {
     return UInt8(truncatingIfNeeded: Element.bitWidth)
   }
   
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter i: The position of the element to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   @inlinable
   public subscript(i: Index) -> Element {
     @inline(__always)
@@ -131,6 +135,13 @@ extension _UIntBuffer: BidirectionalCollection {
 extension _UIntBuffer: RandomAccessCollection {
   public typealias Indices = DefaultIndices<_UIntBuffer>
   
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   @inline(__always)
   public func index(_ i: Index, offsetBy n: Int) -> Index {
@@ -138,6 +149,13 @@ extension _UIntBuffer: RandomAccessCollection {
     return Index(bitOffset: UInt8(truncatingIfNeeded: x))
   }
 
+  /// Returns the distance between two indices.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - j: Another valid index of the collection. If `j` is equal to `i`, the
+  ///       result is zero.
+  /// - Returns: The distance between `i` and `j`.
   @inlinable
   @inline(__always)
   public func distance(from i: Index, to j: Index) -> Int {

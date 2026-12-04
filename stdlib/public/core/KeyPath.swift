@@ -273,6 +273,11 @@ extension AnyKeyPath: Hashable {
     }
   }
   
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - a: A value to compare.
+  ///   - b: Another value to compare.
   public static func ==(a: AnyKeyPath, b: AnyKeyPath) -> Bool {
     // Fast-path identical objects
     if a === b {
