@@ -14,9 +14,6 @@
 
 // REQUIRES: executable_test
 
-// Init accessors are not fully supported yet under SIL opaque values
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
-
 //--- Types.swift
 
 // 'facade' has a synthesized 'nil' default (it is Optional); it subsumes

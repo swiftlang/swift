@@ -279,6 +279,8 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
   SILValue accessorRef =
       SGF.emitGlobalFunctionRef(loc, SGF.getAccessorDeclRef(accessor));
   auto fnType = accessorRef->getType().castTo<SILFunctionType>();
+  SILFunctionConventions fnConv(fnType,
+                                SILAddressConventions::forFunction(SGF.F));
 
   auto emitFieldReference = [&](VarDecl *field, bool forInit = false) {
     auto fieldTy =
@@ -287,15 +289,19 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
                                          fieldTy.getAddressType());
   };
 
-  // First, let's emit all of the indirect results.
-  for (auto *property : accessor->getInitializedProperties()) {
-    arguments.push_back(emitFieldReference(property, /*forInit=*/true));
-  }
+  // Project the fields in the `initializes` list, in result order.
+  SmallVector<SILValue> initializedFieldAddrs;
+  for (auto *property : accessor->getInitializedProperties())
+    initializedFieldAddrs.push_back(
+        emitFieldReference(property, /*forInit=*/true));
+
+  // With lowered addresses, emit indirect @out results first.
+  if (fnConv.useLoweredAddresses())
+    arguments.append(initializedFieldAddrs.begin(),
+                     initializedFieldAddrs.end());
 
   // `initialValue`
   {
-    SILFunctionConventions fnConv(
-        fnType, SILAddressConventions::forFunction(SGF.F));
     auto startArgIdx = fnConv.getSILArgIndexOfFirstParam();
 
     SmallVector<ManagedValue> initialValues;
@@ -330,7 +336,33 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
     }
   }
 
-  (void)SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+  auto *apply =
+      SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+
+  // Under opaque values, store the directly-returned results
+  // into `initializes` fields of `self`.
+  if (!fnConv.useLoweredAddresses()) {
+    SILValue result = apply;
+    SmallVector<SILValue> results;
+    switch (initializedFieldAddrs.size()) {
+    case 0:
+      break;
+    case 1:
+      results.push_back(result);
+      break;
+    default: {
+      ASSERT(result->getType().is<TupleType>());
+      auto *dti = SGF.B.createDestructureTuple(loc, result);
+      llvm::append_range(results, dti->getAllResults());
+      break;
+    }
+    }
+    ASSERT(results.size() == initializedFieldAddrs.size());
+    for (auto [value, fieldAddr] :
+         llvm::zip_equal(results, initializedFieldAddrs))
+      SGF.B.emitStoreValueOperation(loc, value, fieldAddr,
+                                    StoreOwnershipQualifier::Init);
+  }
 }
 
 static SubstitutionMap getSubstitutionsForPropertyInitializer(
