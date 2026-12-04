@@ -17,7 +17,6 @@
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_ValueGenerics
 // UNSUPPORTED: use_os_stdlib
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
 // END.
 //
 //===----------------------------------------------------------------------===//
