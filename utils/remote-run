@@ -222,6 +222,7 @@ class CommandRunner(object):
     def run_rsync(self, invocation, sources):
         attempt = 1
         rsync_proc = None
+        sources = '\n'.join(sources)
 
         while attempt <= _MAX_SSH_ATTEMPTS:
             rsync_proc = self.popen(
@@ -234,7 +235,6 @@ class CommandRunner(object):
             if self.dry_run:
                 return
 
-            sources = '\n'.join(sources)
             if self.verbose:
                 print(sources, file=sys.stderr)
             stdout, stderr = rsync_proc.communicate(sources.encode('utf-8'))
