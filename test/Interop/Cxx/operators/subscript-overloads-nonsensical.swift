@@ -37,7 +37,7 @@ struct FooBar {
 
   Foo *operator[](Ptr i) { static Foo f; return &f; }
   Bar *operator[](Ptr i) const { static Bar b; return &b; }
-  // CHECK: subscript(i: Ptr) -> UnsafeMutablePointer<Bar>! { get nonmutating set }
+  // CHECK: subscript(i: Ptr) -> UnsafeMutablePointer<Bar>! { get }
 
   Foo &operator[](Ref i) { static Foo f; return f; }
   Bar &operator[](Ref i) const { static Bar b; return b; }
@@ -62,10 +62,10 @@ fbu[Val()] = Foo()      // expected-error {{no exact matches in call to subscrip
 fbu[Val()] = Bar()      // expected-error {{no exact matches in call to subscript}}
 
 let fbvp: UnsafeMutablePointer<Bar>? = fbv[Ptr()]
-fbv[Ptr()] = fbvp!
+fbv[Ptr()] = fbvp! // expected-error {{cannot assign through subscript: subscript is get-only}}
 
 let fbup: UnsafeMutablePointer<Bar>? = fbu[Ptr()]
-fbu[Ptr()] = fbup!
+fbu[Ptr()] = fbup! // expected-error {{cannot assign through subscript: subscript is get-only}}
 
 let _: Bar = fbv[Ref()]
 fbv[Ref()] = Bar()

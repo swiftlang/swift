@@ -1066,6 +1066,13 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
     ASSERT((CXXGetter || CXXSetter) &&
            "subscript should have at least getter or setter");
 
+    // A setter writes through the pointer or reference it returns, with the
+    // getter's element type. Without a getter, a returned pointer would be the
+    // element itself, and assigning to it would have no effect, so it is a
+    // getter instead.
+    if (!CXXGetter && CXXSetter.method->getReturnType()->isAnyPointerType())
+      std::swap(CXXGetter, CXXSetter);
+
     if (CXXGetter && CXXSetter) {
       // The getter and setter have the same argument types, and neither of them
       // are volatile or r-value ref qualified (since we skip those overloads),

@@ -214,12 +214,13 @@ func test(
 import CArrays
 
 func testOldAvailability(_ index: OldSubIndex, _ result: inout OldSubResult) {
-  // expected-note@-1 3 {{add '@available' attribute to enclosing global function}}
+  // expected-note@-1 4 {{add '@available' attribute to enclosing global function}}
   _ = index[nil]
   // expected-error@-1 {{'subscript(_:)' is only available in}} expected-note@-1 {{add 'if #available' version check}}
   // expected-error@-2 {{getter for 'subscript(_:)' is only available in}} expected-note@-2 {{add 'if #available' version check}}
   _ = result[0]
   // expected-error@-1 {{'subscript(_:)' is only available in}} expected-note@-1 {{add 'if #available' version check}}
+  // expected-error@-2 {{getter for 'subscript(_:)' is only available in}} expected-note@-2 {{add 'if #available' version check}}
 }
 
 func testOperatorAvailability(
