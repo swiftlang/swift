@@ -36,6 +36,8 @@
 using namespace swift;
 
 const DiagnosticKind DiagnosticKindExpansion = DiagnosticKind((int)DiagnosticKind::Note + 1);
+const DiagnosticKind DiagnosticKindSuppressedWarning = DiagnosticKind((int)DiagnosticKind::Note + 2);
+const DiagnosticKind DiagnosticKindSuppressedNote = DiagnosticKind((int)DiagnosticKind::Note + 3);
 
 /// Indicates that the source location the buffer was derived from was invalid
 /// (i.e. would be printed as \c <unknown>:0 ).
@@ -52,6 +54,20 @@ struct ExpectedCheckMatchStartParser {
       : MatchStart(MatchStart) {}
 
   bool tryParseClassification() {
+    if (MatchStart.starts_with("suppressed-note")) {
+      ClassificationStartLoc = MatchStart.data();
+      ExpectedClassification = DiagnosticKindSuppressedNote;
+      MatchStart = MatchStart.substr(strlen("suppressed-note"));
+      return true;
+    }
+
+    if (MatchStart.starts_with("suppressed-warning")) {
+      ClassificationStartLoc = MatchStart.data();
+      ExpectedClassification = DiagnosticKindSuppressedWarning;
+      MatchStart = MatchStart.substr(strlen("suppressed-warning"));
+      return true;
+    }
+
     if (MatchStart.starts_with("note")) {
       ClassificationStartLoc = MatchStart.data();
       ExpectedClassification = DiagnosticKind::Note;
@@ -293,6 +309,10 @@ static std::string getDiagKindString(DiagnosticKind Kind) {
     return "remark";
   case DiagnosticKindExpansion:
     return "expansion";
+  case DiagnosticKindSuppressedWarning:
+    return "suppressed-warning";
+  case DiagnosticKindSuppressedNote:
+    return "suppressed-note";
   }
 
   llvm_unreachable("Unhandled DiagKind in switch.");
@@ -1274,7 +1294,8 @@ unsigned DiagnosticVerifier::parseExpectedDiagInfo(
 
     auto ChildNote = Expected.ExpectedChildNotes.begin();
     while (ChildNote != Expected.ExpectedChildNotes.end()) {
-      if (ChildNote->Classification != DiagnosticKind::Note) {
+      if (ChildNote->Classification != DiagnosticKind::Note &&
+          ChildNote->Classification != DiagnosticKindSuppressedNote) {
         addError(ChildNote->ClassificationStart,
                  "only notes allowed in child diagnostics block");
         ChildNote = Expected.ExpectedChildNotes.erase(ChildNote);
@@ -2113,16 +2134,21 @@ void DiagnosticVerifier::printRemainingDiagnostics() const {
       SMKind = llvm::SourceMgr::DK_Error;
       break;
     case DiagnosticKind::Warning:
+    case DiagnosticKindSuppressedWarning:
       SMKind = llvm::SourceMgr::DK_Warning;
       break;
 
     case DiagnosticKind::Note:
+    case DiagnosticKindSuppressedNote:
       SMKind = llvm::SourceMgr::DK_Note;
       break;
 
     case DiagnosticKind::Remark:
       SMKind = llvm::SourceMgr::DK_Remark;
       break;
+
+    case DiagnosticKindExpansion:
+      llvm_unreachable("captured diagnostics are never expansions");
     }
 
     auto message =
@@ -2207,11 +2233,22 @@ static void createDiagnosticInfo(const DiagnosticInfo &Info,
     }
   }
 
+  // Suppressed warnings and notes get their own classifications so that
+  // expectations of them don't match unsuppressed diagnostics and vice versa.
+  DiagnosticKind Classification = Info.Kind;
+  if (Info.IsSuppressed) {
+    if (Classification == DiagnosticKind::Warning)
+      Classification = DiagnosticKindSuppressedWarning;
+    else if (Classification == DiagnosticKind::Note)
+      Classification = DiagnosticKindSuppressedNote;
+  }
+
   DiagLoc loc(DiagSM, VerifierSM, Info.Loc);
   const size_t Idx = Out.size();
   Out.emplace_back(
-      message, loc.bufferID, Info.Kind, loc.sourceLoc, loc.line, loc.column,
-      fixIts, llvm::sys::path::stem(Info.getCategoryDocumentationURL()).str(),
+      message, loc.bufferID, Classification, loc.sourceLoc, loc.line,
+      loc.column, fixIts,
+      llvm::sys::path::stem(Info.getCategoryDocumentationURL()).str(),
       std::move(groupNames), Idx, ParentID, !ChildNotes.empty());
 
   for (const DiagnosticInfo *ChildInfo : ChildNotes) {
