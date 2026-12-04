@@ -341,6 +341,7 @@ def update_single_repository(pool_args: UpdateArguments):
 
         cross_repo = False
         checkout_target = None
+        checked_out_by_revision = False
         if pool_args.tag:
             checkout_target = confirm_tag_in_repo(repo_path, pool_args.tag, repo_name)
         elif pool_args.scheme_name:
@@ -483,6 +484,12 @@ def update_single_repository(pool_args: UpdateArguments):
                     Git.run(
                         repo_path, ["checkout", revision], echo=verbose, prefix=prefix
                     )
+                    checked_out_by_revision = True
+                    print(
+                        prefix
+                        + f"Warning: could not check out '{checkout_target}' "
+                        "as a branch; using a detached HEAD."
+                    )
                 except Exception:
                     raise
 
@@ -499,6 +506,15 @@ def update_single_repository(pool_args: UpdateArguments):
             echo=verbose,
             prefix=prefix,
         )
+
+        if checkout_target and checked_out_by_revision and not cross_repo:
+            full_target = full_target_name(repo_path, "origin", checkout_target)
+            Git.run(
+                repo_path,
+                ["checkout", "--detach", full_target],
+                echo=verbose,
+                prefix=prefix,
+            )
 
         # If we were asked to reset to the specified branch, do the hard
         # reset and return.
@@ -534,7 +550,7 @@ def update_single_repository(pool_args: UpdateArguments):
         # http://stackoverflow.com/a/30209750/125349
         if not cross_repo and not detached_head:
             Git.run(repo_path, ["rebase", "FETCH_HEAD"], echo=verbose, prefix=prefix)
-        elif detached_head and verbose:
+        elif detached_head and verbose and not checked_out_by_revision:
             print(
                 prefix + "Detached HEAD; probably checked out a tag. No need "
                 "to rebase."
@@ -1208,7 +1224,8 @@ def restart_script():
 
 def full_target_name(repo_path: Path, remote: str, target: str) -> str:
     branch, _, _ = Git.run(repo_path, ["branch", "--list", target], fatal=True)
-    branch = branch.replace("* ", "")
+    if branch.startswith(("* ", "+ ")):
+        branch = branch[2:]
     if branch == target:
         name = "%s/%s" % (remote, target)
         return name
