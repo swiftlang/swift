@@ -39,6 +39,26 @@ static bool isVariableOrResult(MarkUninitializedInst *MUI) {
   return MUI->isVar() || MUI->isOut();
 }
 
+/// Under opaque values, an init accessor's epilog loads each local [out] slot
+/// and returns its value, either directly or as an element of a tuple.
+static bool isLoadForLocalOutReturn(LoadInst *LI) {
+  Operand *use = LI->getSingleUse();
+  if (!use)
+    return false;
+  SILInstruction *user = use->getUser();
+  if (isa<ReturnInst>(user))
+    return true;
+  if (auto *tuple = dyn_cast<TupleInst>(user)) {
+    Operand *tupleUse = tuple->getSingleUse();
+    if (!tupleUse)
+      return false;
+    SILInstruction *tupleUser = tupleUse->getUser();
+    if (isa<ReturnInst>(tupleUser))
+      return true;
+  }
+  return false;
+}
+
 static void gatherDestroysOfContainer(const DIMemoryObjectInfo &memoryInfo,
                                       DIElementUseInfo &useInfo) {
   auto *uninitMemory = memoryInfo.getUninitializedValue();
@@ -854,6 +874,10 @@ void ElementUseCollector::collectUses(SILValue Pointer, unsigned BaseEltNo) {
 
     // Loads are a use of the value.
     if (isa<LoadInst>(User)) {
+      // Under opaque values, the epilog loads each local [out] slot
+      // to return it, which isn't a user-visible use of the property.
+      if (TheMemory.isOut() && isLoadForLocalOutReturn(cast<LoadInst>(User)))
+        continue;
       addElementUses(BaseEltNo, PointeeType, User, DIUseKind::Load);
       continue;
     }
