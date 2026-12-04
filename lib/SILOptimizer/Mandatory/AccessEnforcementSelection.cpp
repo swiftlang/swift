@@ -940,6 +940,10 @@ SourceAccess AccessEnforcementSelection::getSourceAccess(SILValue address) {
   if (auto *ddi = dyn_cast<DropDeinitInst>(address))
     return getSourceAccess(ddi->getOperand());
 
+  // Recurse through value_to_address.
+  if (auto *vta = dyn_cast<ValueToAddressInst>(address))
+    return getSourceAccess(vta->getOperand());
+
   // Recurse through moveonlywrapper_to_copyable_box.
   if (auto *m = dyn_cast<MoveOnlyWrapperToCopyableBoxInst>(address))
     return getAccessKindForBox(m->getOperand());
