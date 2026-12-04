@@ -2583,7 +2583,7 @@ function Build-CMakeProject {
         Add-LinkerFlagsDefine $Defines @("/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF")
         Add-SharedLinkerFlagsDefine $Defines @("/MANIFEST:NO")
         Add-KeyValueIfNew $Defines CMAKE_USER_MAKE_RULES_OVERRIDE `
-          "$SourceCache\swift\utils\windows-clang-overrides.cmake"
+          "$SourceCache\swift\utils\windows-build\windows-clang-overrides.cmake"
 
         if ($DebugInfo) {
           if ($UseASM -or $UseC -or $UseCXX) {
@@ -2698,7 +2698,7 @@ function Build-CMakeProject {
             Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS ($AndroidLinkerFlags + @("-Xlinker", "--gc-sections"))
             Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $AndroidLinkerFlags
             Add-KeyValueIfNew $Defines SWIFT_ANDROID_LD_PATH $ld
-            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\android-overrides.cmake"
+            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\windows-build\android-overrides.cmake"
           } else {
             # Clang Runtime explicitly sets linker flags for every target,
             # making the `add_link_options()` approach via
