@@ -307,8 +307,16 @@ extension ApplySite {
   @discardableResult
   func replace(withCallTo callee: Function, arguments newArguments: [Value],
                _ context: some MutatingContext) -> ApplySite {
+    let calleeRef = Builder(before: self, context).createFunctionRef(callee)
+    return replace(withCallee: calleeRef, arguments: newArguments, context)
+  }
+
+  /// Replaces this apply with an apply of the function value `calleeRef`, taking all other properties
+  /// from the original apply. Returns the new apply.
+  @discardableResult
+  func replace(withCallee calleeRef: Value, arguments newArguments: [Value],
+               _ context: some MutatingContext) -> ApplySite {
     let builder = Builder(before: self, context)
-    let calleeRef = builder.createFunctionRef(callee)
 
     // Preserve any per-argument SILLocations stored on the original apply.
     // The bridged Builder factories silently drop the locations when the
@@ -317,10 +325,15 @@ extension ApplySite {
     // count-match guard.
     switch self {
     case let applyInst as ApplyInst:
+      // The new callee can have an error result although the original one has none, for example
+      // the operand of a `thin_to_thick_function` which converts a throwing function to a
+      // non-throwing one. An `apply` can only call such a function if it's non-throwing.
+      let calleeHasErrorResult =
+        FunctionConvention(for: calleeRef.type.canonicalType, in: parentFunction).errorResult != nil
       let newApply = builder.createApply(function: calleeRef,
                                          applyInst.substitutionMap,
                                          arguments: newArguments,
-                                         isNonThrowing: applyInst.isNonThrowing,
+                                         isNonThrowing: applyInst.isNonThrowing || calleeHasErrorResult,
                                          isNonAsync: applyInst.isNonAsync,
                                          specializationInfo: applyInst.specializationInfo,
                                          argumentLocationsFrom: self)
