@@ -3207,7 +3207,10 @@ void PatternMatchEmission::
 emitAddressOnlyInitialization(VarDecl *dest, SILValue value) {
   auto found = Temporaries.find(dest);
   assert(found != Temporaries.end());
-  if (SGF.useLoweredAddresses()) {
+  // With opaque values the source is an object, except when this case is
+  // itself the destination of an earlier fallthrough: its variable then lives
+  // in a temporary, so the source is that temporary's address.
+  if (SGF.useLoweredAddresses() || value->getType().isAddress()) {
     SGF.B.createCopyAddr(dest, value, found->second, IsNotTake,
                          IsInitialization);
     return;
