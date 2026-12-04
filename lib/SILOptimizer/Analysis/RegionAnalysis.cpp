@@ -347,6 +347,7 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::BeginAccessInst:
   case SILInstructionKind::BeginCOWMutationInst:
   case SILInstructionKind::BeginDeallocRefInst:
+  case SILInstructionKind::BorrowedFromInst:
   case SILInstructionKind::BridgeObjectToRefInst:
   case SILInstructionKind::CopyValueInst:
   case SILInstructionKind::CopyableToMoveOnlyWrapperAddrInst:
@@ -3764,7 +3765,7 @@ public:
       return;
 
     case TranslationSemantics::LookThrough:
-      assert(inst->getNumRealOperands() == 1);
+      assert(inst->getNumRealOperands() == 1 || isa<BorrowedFromInst>(inst));
       assert((isStaticallyLookThroughInst(inst) ||
               isLookThroughIfOperandAndResultNonSendable(inst)) &&
              "Out of sync... should return true for one of these categories!");
