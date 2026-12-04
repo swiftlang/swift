@@ -93,6 +93,11 @@ struct TwoFields {
   var i : Builtin.Int64
 }
 
+struct TwoInts {
+  var a : Int
+  var b : Int
+}
+
 struct NonTrivialStruct {
   var val:Klass
 }
@@ -6201,4 +6206,68 @@ bb0(%0 : @owned $String):
   dealloc_stack %1
   %r = tuple ()
   return %r
+}
+
+// CHECK-LABEL: sil [ossa] @load_of_zero_init :
+// CHECK-NOT:     alloc_stack
+// CHECK:         [[Z:%.*]] = builtin "zeroInitializer"() : $Int
+// CHECK:         return [[Z]]
+// CHECK-LABEL: } // end sil function 'load_of_zero_init'
+sil [ossa] @load_of_zero_init : $@convention(thin) () -> Int {
+bb0:
+  %0 = alloc_stack $Int
+  %1 = builtin "zeroInitializer"(%0 : $*Int) : $()
+  %2 = load [trivial] %0
+  dealloc_stack %0
+  return %2
+}
+
+// CHECK-LABEL: sil [ossa] @load_of_projected_zero_init :
+// CHECK-NOT:     alloc_stack
+// CHECK:         [[Z:%.*]] = builtin "zeroInitializer"() : $Int
+// CHECK:         [[S1:%.*]] = struct $TwoInts ([[Z]], %{{[0-9]+}})
+// CHECK:         ([[A:%.*]], {{%.*}}) = destructure_struct [[S1]]
+// CHECK:         [[S2:%.*]] = struct $TwoInts ([[A]], %0)
+// CHECK:         return [[S2]]
+// CHECK-LABEL: } // end sil function 'load_of_projected_zero_init'
+sil [ossa] @load_of_projected_zero_init : $@convention(thin) (Int) -> TwoInts {
+bb0(%0 : $Int):
+  %1 = alloc_stack $TwoInts
+  %2 = struct_element_addr %1, #TwoInts.a
+  %3 = builtin "zeroInitializer"(%2 : $*Int) : $()
+  %4 = struct_element_addr %1, #TwoInts.b
+  store %0 to [trivial] %4
+  %6 = load [trivial] %1
+  dealloc_stack %1
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @store_after_zero_init :
+// CHECK-NOT:     alloc_stack
+// CHECK:         return %0
+// CHECK-LABEL: } // end sil function 'store_after_zero_init'
+sil [ossa] @store_after_zero_init : $@convention(thin) (Int) -> Int {
+bb0(%0 : $Int):
+  %1 = alloc_stack $Int
+  %2 = builtin "zeroInitializer"(%1 : $*Int) : $()
+  store %0 to [trivial] %1
+  %4 = load [trivial] %1
+  dealloc_stack %1
+  return %4
+}
+
+// Non-trivial: cannot be rewritten, so the alloc_stack must not be removed if there is a load.
+//
+// CHECK-LABEL: sil [ossa] @load_of_non_trivial_zero_init :
+// CHECK:         alloc_stack
+// CHECK:         builtin "zeroInitializer"
+// CHECK:         load [take]
+// CHECK-LABEL: } // end sil function 'load_of_non_trivial_zero_init'
+sil [ossa] @load_of_non_trivial_zero_init : $@convention(thin) () -> @owned Optional<Kl> {
+bb0:
+  %0 = alloc_stack $Optional<Kl>
+  %1 = builtin "zeroInitializer"(%0 : $*Optional<Kl>) : $()
+  %2 = load [take] %0
+  dealloc_stack %0
+  return %2
 }

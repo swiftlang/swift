@@ -462,7 +462,19 @@ private struct UseCollector : AddressDefUseWalker {
 
     case let builtin as BuiltinInst:
       switch builtin.id {
-      case .ZeroInitializer, .PrepareInitialization:
+      case .ZeroInitializer:
+        // The address form of `zeroInitializer` is a store of a zero value.
+        let f = builtin.parentFunction
+        guard let projectionPath = address.value.storageProjectionPath,
+              builtin.valueType.isTrivial(in: f)
+        else {
+          // A store which we cannot rewrite. That's fine as long as there are no loads.
+          hasTrivialStoresToUnknownStorage = true
+          return .continueWalk
+        }
+        accessTree.append((projectionPath, .store(builtin)))
+        return .continueWalk
+      case .PrepareInitialization:
         return .continueWalk
       case .AddressOfRawLayout:
         for user in builtin.users {
@@ -1186,6 +1198,21 @@ extension InjectEnumAddrInst: StoreLikeInstruction {
   func materializeValue(_ context: FunctionPassContext) -> Value {
     let builder = Builder(before: self, context)
     return builder.createEnum(caseIndex: caseIndex, payload: nil, enumType: valueType)
+  }
+}
+
+// The address form of `builtin "zeroInitializer"`, which is only recorded for trivial types.
+extension BuiltinInst: StoreLikeInstruction {
+  var valueType: Type {
+    assert(id == .ZeroInitializer && arguments.count == 1)
+    return arguments[0].type.objectType
+  }
+  var needDestroy: Bool { false }
+  var storeOwnership: StoreInst.StoreOwnership { .trivial }
+
+  func materializeValue(_ context: FunctionPassContext) -> Value {
+    let builder = Builder(before: self, context)
+    return builder.createBuiltin(name: "zeroInitializer", type: valueType, arguments: [])
   }
 }
 
