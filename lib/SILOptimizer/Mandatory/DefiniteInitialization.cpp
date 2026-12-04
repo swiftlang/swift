@@ -1937,12 +1937,20 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
   // the error.
   bool SuperInitDone, FailedSelfUse, FullyUninitialized;
 
+  auto Inst = Use.Inst;
+
   if (isInitializedAtUse(Use, &SuperInitDone, &FailedSelfUse,
                          &FullyUninitialized)) {
+    // In a delegating init, we may have a remaining assign_or_init use with no
+    // specified setter, which is an invalid re-initialization which we must
+    // diagnose.
+    if (auto *AOI = dyn_cast<AssignOrInitInst>(Inst);
+        AOI && isa<SILUndef>(AOI->getSetter()) && shouldEmitError(AOI))
+      diagnose(Module, AOI->getLoc(),
+               diag::immutable_property_already_initialized,
+               AOI->getPropertyName());
     return;
   }
-
-  auto Inst = Use.Inst;
 
   if (FailedSelfUse) {
     emitSelfConsumedDiagnostic(Inst);
