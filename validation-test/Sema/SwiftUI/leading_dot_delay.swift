@@ -3,9 +3,6 @@
 // REQUIRES: objc_interop
 // REQUIRES: OS=macosx
 
-// FIXME: The first expression ends up in salvage with the old deployment
-// target.
-
 import SwiftUI
 
 struct Folder: Identifiable {
@@ -13,13 +10,14 @@ struct Folder: Identifiable {
   var name: String
 }
 
-struct FolderView: View {
+struct FolderView: View { // expected-salvage-note {{add '@available' attribute to enclosing struct}}
   let folderList: [Folder]
   var currentFolder: String
 
-  var body: some View {  // expected-salvage-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  var body: some View { // expected-salvage-note {{add '@available' attribute to enclosing property}}
     ForEach(folderList) { folder in
-      Text(folder.name).foregroundStyle(
+      Text(folder.name).foregroundStyle( // expected-salvage-error {{'foregroundStyle' is only available in macOS 14.0 or newer}}
+        // expected-salvage-note@-1 {{add 'if #available' version check}}
         folder.id == currentFolder ? .blue : .secondary)
     }
   }
@@ -49,13 +47,14 @@ struct Horse {}
 
 struct Hay {}
 
-func emptyPlaceholder(_ text: Text, _ flag: Bool, _ color: Color,
+func emptyPlaceholder(_ text: Text, _ flag: Bool, _ color: Color, // expected-salvage-note {{add '@available' attribute to enclosing global function}}
                       _ barn: Barn<(hay: Hay, horses: [Horse])>) -> some View {
-  return AnyView( // expected-salvage-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  return AnyView(
     VStack() {
-      text.foregroundStyle(flag ? .secondary : color)
+      text.foregroundStyle(flag ? .secondary : color) // expected-salvage-error {{'foregroundStyle' is only available in macOS 14.0 or newer}}
+      // expected-salvage-note@-1 {{add 'if #available' version check}}
 
-      if case let .animal((hay, _)) = barn {  // expected-nosalvage-warning {{immutable value 'hay' was never used; consider replacing with '_' or removing it}}
+      if case let .animal((hay, _)) = barn {  // expected-warning {{immutable value 'hay' was never used; consider replacing with '_' or removing it}}
         EmptyView()
       } else {
         EmptyView()
