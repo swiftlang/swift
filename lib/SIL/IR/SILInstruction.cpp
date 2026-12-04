@@ -1089,7 +1089,8 @@ namespace {
     }
 
     bool visitTypeValueInst(const TypeValueInst *RHS) {
-      return true;
+      auto *X = cast<TypeValueInst>(LHS);
+      return X->getParamType() == RHS->getParamType();
     }
   private:
     const SILInstruction *LHS;
