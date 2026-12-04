@@ -6066,6 +6066,13 @@ public:
     return ExistentialType::get(getDeclaredInterfaceType());
   }
 
+  /// Returns the existential type for this protocol that suppresses all
+  /// invertible protocols, e.g. `any P & ~Copyable & ~Escapable`.
+  ///
+  /// Unlike `any P`, it doesn't imply Copyable or Escapable if this protocol
+  /// suppresses them, so it only requires conformance to this protocol.
+  Type getDeclaredExistentialTypeWithoutDefaults() const;
+
   /// Walk this protocol and all of the protocols inherited by this protocol,
   /// transitively, invoking the callback function for each protocol.
   ///
