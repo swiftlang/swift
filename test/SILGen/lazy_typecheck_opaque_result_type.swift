@@ -2,9 +2,9 @@
 // RUN: split-file %s %t
 // RUN: %target-swift-frontend -emit-module %t/Library.swift -parse-as-library -module-name Library -enable-library-evolution -emit-module-path %t/Library.swiftmodule
 // RUN: %target-swift-frontend -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t
-// RUN: %target-swift-frontend -emit-silgen -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t | %FileCheck %s --check-prefixes CHECK,CHECK-PRIMARY,CHECK-COMMON
-// RUN: %target-swift-frontend -emit-silgen %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t | %FileCheck %s --check-prefixes CHECK,CHECK-WHOLE-MODULE,CHECK-COMMON
-// RUN: %target-swift-frontend -emit-silgen -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t -experimental-lazy-typecheck | %FileCheck %s --check-prefixes CHECK,CHECK-PRIMARY,CHECK-COMMON
+// RUN: %target-swift-frontend -emit-silgen -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t | %FileCheck %s --check-prefixes CHECK,CHECK-FRAGILE,CHECK-PRIMARY,CHECK-COMMON
+// RUN: %target-swift-frontend -emit-silgen %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t | %FileCheck %s --check-prefixes CHECK,CHECK-FRAGILE,CHECK-WHOLE-MODULE,CHECK-COMMON
+// RUN: %target-swift-frontend -emit-silgen -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t -enable-library-evolution -experimental-lazy-typecheck | %FileCheck %s --check-prefixes CHECK,CHECK-RESILIENT,CHECK-PRIMARY,CHECK-COMMON
 // RUN: %target-swift-frontend -emit-silgen -primary-file %t/Primary.swift %t/Other.swift -parse-as-library -module-name Test -I %t -experimental-skip-non-inlinable-function-bodies | %FileCheck %s --check-prefixes CHECK-SKIP,CHECK-COMMON
 
 //--- Library.swift
@@ -25,6 +25,21 @@ public func returnsLibraryStruct() -> some P {
   return LibraryStruct()
 }
 
+@frozen public struct Wrapper<Content: P>: P {
+  @usableFromInline var content: Content
+
+  @inlinable public init(_ content: Content) {
+    self.content = content
+  }
+}
+
+extension P {
+  @available(SwiftStdlib 5.5, *)
+  @inlinable public func wrapped() -> some P {
+    return Wrapper(self)
+  }
+}
+
 //--- Other.swift
 
 import Library
@@ -33,6 +48,11 @@ struct OtherStruct: P {}
 
 @available(SwiftStdlib 5.5, *)
 public func returnsOtherStruct() -> some P {
+  return OtherStruct()
+}
+
+@available(SwiftStdlib 5.5, *)
+public func returnsOtherStructForWrapping() -> some P {
   return OtherStruct()
 }
 
@@ -65,9 +85,11 @@ public struct S {
   private var privatePrimaryStruct: PrimaryStruct
 
   public var computedVarReturningPrimaryStruct: some P {
-    // CHECK-LABEL: sil{{.*}} @$s4Test1SV33computedVarReturningPrimaryStructQrvg : $@convention(method) (S) -> @out @_opaqueReturnTypeOf("$s4Test1SV33computedVarReturningPrimaryStructQrvp", 0) __ {
-    // CHECK:       bb0(%0 : $*PrimaryStruct, %1 : $S):
-    // CHECK:       } // end sil function '$s4Test1SV33computedVarReturningPrimaryStructQrvg'
+    // CHECK-FRAGILE-LABEL:   sil{{.*}} @$s4Test1SV33computedVarReturningPrimaryStructQrvg : $@convention(method) (S) -> @out @_opaqueReturnTypeOf("$s4Test1SV33computedVarReturningPrimaryStructQrvp", 0) __ {
+    // CHECK-RESILIENT-LABEL: sil{{.*}} @$s4Test1SV33computedVarReturningPrimaryStructQrvg : $@convention(method) (@in_guaranteed S) -> @out @_opaqueReturnTypeOf("$s4Test1SV33computedVarReturningPrimaryStructQrvp", 0) __ {
+    // CHECK-FRAGILE:         bb0(%0 : $*PrimaryStruct, %1 : $S):
+    // CHECK-RESILIENT:       bb0(%0 : $*PrimaryStruct, %1 : $*S):
+    // CHECK:                 } // end sil function '$s4Test1SV33computedVarReturningPrimaryStructQrvg'
     get { privatePrimaryStruct }
 
     // CHECK-LABEL: sil{{.*}} @$s4Test1SV33computedVarReturningPrimaryStructQrvs : $@convention(method) (@in @_opaqueReturnTypeOf("$s4Test1SV33computedVarReturningPrimaryStructQrvp", 0) __, @inout S) -> () {
@@ -77,9 +99,11 @@ public struct S {
   }
 
   public subscript(subscriptReturningPrimaryStruct: Void) -> some P {
-    // CHECK-LABEL: sil{{.*}} @$s4Test1SVyQryt_tcig : $@convention(method) (S) -> @out @_opaqueReturnTypeOf("$s4Test1SVyQryt_tcip", 0) __ {
-    // CHECK:       bb0(%0 : $*PrimaryStruct, %1 : $S):
-    // CHECK:       } // end sil function '$s4Test1SVyQryt_tcig'
+    // CHECK-FRAGILE-LABEL:   sil{{.*}} @$s4Test1SVyQryt_tcig : $@convention(method) (S) -> @out @_opaqueReturnTypeOf("$s4Test1SVyQryt_tcip", 0) __ {
+    // CHECK-RESILIENT-LABEL: sil{{.*}} @$s4Test1SVyQryt_tcig : $@convention(method) (@in_guaranteed S) -> @out @_opaqueReturnTypeOf("$s4Test1SVyQryt_tcip", 0) __ {
+    // CHECK-FRAGILE:         bb0(%0 : $*PrimaryStruct, %1 : $S):
+    // CHECK-RESILIENT:       bb0(%0 : $*PrimaryStruct, %1 : $*S):
+    // CHECK:                 } // end sil function '$s4Test1SVyQryt_tcig'
     get { privatePrimaryStruct }
     // CHECK-LABEL: sil{{.*}} @$s4Test1SVyQryt_tcis : $@convention(method) (@in @_opaqueReturnTypeOf("$s4Test1SVyQryt_tcip", 0) __, @inout S) -> () {
     // CHECK:       bb0(%0 : $*PrimaryStruct, %1 : $*S):
@@ -89,7 +113,8 @@ public struct S {
 }
 
 // CHECK-COMMON-LABEL:  sil{{.*}} @$s4Test024inlinableReturnsResultOfC13PrimaryStructQryF : $@convention(thin) @substituted <τ_0_0> () -> @out τ_0_0 for <@_opaqueReturnTypeOf("$s4Test024inlinableReturnsResultOfC13PrimaryStructQryF", 0) __> {
-// CHECK:               bb0(%0 : $*PrimaryStruct):
+// CHECK-FRAGILE:       bb0(%0 : $*PrimaryStruct):
+// CHECK-RESILIENT:     bb0(%0 : $*@_opaqueReturnTypeOf("$s4Test20returnsPrimaryStructQryF", 0) __):
 // CHECK-SKIP:          bb0(%0 : $*@_opaqueReturnTypeOf("$s4Test20returnsPrimaryStructQryF", 0) __):
 // CHECK-COMMON:        } // end sil function '$s4Test024inlinableReturnsResultOfC13PrimaryStructQryF'
 @available(SwiftStdlib 5.5, *)
@@ -137,4 +162,21 @@ public func returnsResultOfReturnsLibraryStruct() -> some P {
 @available(SwiftStdlib 5.5, *)
 public func returnsResulfOfInlinableReturnsLibraryStruct() -> some P {
   return inlinableReturnsLibraryStruct()
+}
+
+// Make sure we consistently use the indirect opaque result type for a secondary. For an
+// inlinable imported module we can reference it directly.
+// CHECK-LABEL:         sil{{.*}} @$s4Test52discardsWrappedResultOfReturnsOtherStructForWrappingyyF : $@convention(thin) () -> () {
+// CHECK-PRIMARY:       alloc_stack $Wrapper<Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>>
+// CHECK-PRIMARY:       alloc_stack $Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>
+// CHECK-PRIMARY:       alloc_stack $@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __
+// CHECK-PRIMARY:       apply {{%.*}}<Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>>(
+// CHECK-WHOLE-MODULE:  alloc_stack $Wrapper<Wrapper<OtherStruct>>
+// CHECK-WHOLE-MODULE:  alloc_stack $Wrapper<OtherStruct>
+// CHECK-WHOLE-MODULE:  alloc_stack $OtherStruct
+// CHECK-WHOLE-MODULE:  apply {{%.*}}<Wrapper<OtherStruct>>(
+// CHECK:               } // end sil function '$s4Test52discardsWrappedResultOfReturnsOtherStructForWrappingyyF'
+@available(SwiftStdlib 5.5, *)
+public func discardsWrappedResultOfReturnsOtherStructForWrapping() {
+  _ = returnsOtherStructForWrapping().wrapped().wrapped()
 }
