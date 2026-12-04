@@ -1,5 +1,7 @@
-// RUN: %target-sil-opt -copy-to-borrow-optimization %s | %FileCheck %s
-// RUN: %target-sil-opt -compute-side-effects -copy-to-borrow-optimization %s | %FileCheck %s --check-prefix=EFFECTS
+// RUN: %target-sil-opt -enable-experimental-feature Lifetimes -copy-to-borrow-optimization %s | %FileCheck %s
+// RUN: %target-sil-opt -enable-experimental-feature Lifetimes -compute-side-effects -copy-to-borrow-optimization %s | %FileCheck %s --check-prefix=EFFECTS
+
+// REQUIRES: swift_feature_Lifetimes
 
 sil_stage canonical
 
@@ -22,6 +24,7 @@ sil @get_owned_obj : $@convention(thin) () -> @owned Builtin.NativeObject
 sil @unreachable_guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> MyNever
 sil @inout_user : $@convention(thin) (@inout FakeOptional<NativeObjectPair>) -> ()
 sil @get_native_object : $@convention(thin) () -> @owned Builtin.NativeObject
+sil @deinit_barrier : $@convention(thin) () -> ()
 sil [ossa] @get_enum : $@convention(thin) () -> @owned EnumA
 
 struct NativeObjectPair {
@@ -108,7 +111,30 @@ struct MyArray {
 
 sil @getKlass : $@convention(thin) () -> @owned Klass
 sil @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+sil @inout_klass_user : $@convention(thin) (@inout Klass) -> ()
+// Same as `guaranteed_klass_user`, but it's known to not write to memory.
+sil @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> () {
+[global:]
+}
+// Same as `guaranteed_user`, but it's known to not write to memory.
+sil @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> () {
+[global:]
+}
+sil @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+[global:]
+}
+sil @get_field_address : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer {
+[global:]
+}
+sil @readonly_two_inner_user : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> () {
+[global:]
+}
+sil @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer {
+[global: read]
+}
 sil @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+sil @guaranteed_pair_user : $@convention(thin) (@guaranteed NativeObjectPair) -> ()
+sil @use_two_ints_and_klass : $@convention(thin) (@guaranteed TwoIntsAndKlass) -> ()
 sil @guaranteed_fakeoptional_klass_user : $@convention(thin) (@guaranteed FakeOptional<Klass>) -> ()
 sil @guaranteed_fakeoptional_classlet_user : $@convention(thin) (@guaranteed FakeOptional<ClassLet>) -> ()
 sil @closure : $@convention(thin) (@inout_aliasable Klass) -> ()
@@ -120,6 +146,12 @@ sil @useC : $@convention(thin) (@guaranteed C) -> () {
 
 struct MyInt {
   var value: Builtin.Int32
+}
+
+struct TwoIntsAndKlass {
+  var i: Builtin.Int32
+  var j: Builtin.Int32
+  var k: Klass
 }
 
 struct StructWithDataAndOwner {
@@ -976,8 +1008,15 @@ bb0(%0 : $*NativeObjectPair, %1 : @guaranteed $Builtin.NativeObject):
   return %9999 : $()
 }
 
+// The write (= the `begin_access [modify]`) is only on one path. Therefore the copy is moved
+// to just before the write.
+//
 // CHECK-LABEL: sil [ossa] @inout_argument_never_written_to_begin_access_2a : $@convention(thin) (@inout NativeObjectPair, @guaranteed Builtin.NativeObject) -> () {
-// CHECK: load [copy]
+// CHECK:         [[B:%.*]] = load_borrow %2
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    begin_access
 // CHECK: } // end sil function 'inout_argument_never_written_to_begin_access_2a'
 sil [ossa] @inout_argument_never_written_to_begin_access_2a : $@convention(thin) (@inout NativeObjectPair, @guaranteed Builtin.NativeObject) -> () {
 bb0(%0 : $*NativeObjectPair, %1 : @guaranteed $Builtin.NativeObject):
@@ -1743,6 +1782,25 @@ bb0(%0 : @guaranteed $C):
   return %retval : $()
 }
 
+// CHECK-LABEL: sil [ossa] @store_borrow_with_vector_base_addr :
+// CHECK:         load_borrow %0
+// CHECK:         store_borrow
+// CHECK-LABEL: } // end sil function 'store_borrow_with_vector_base_addr'
+sil [ossa] @store_borrow_with_vector_base_addr : $@convention(thin) (@in_guaranteed InlineArray<2, C>, Builtin.Word) -> @owned C {
+bb0(%0 : $*InlineArray<2, C>, %1 : $Builtin.Word):
+  %2 = load [copy] %0
+  %3 = alloc_stack $InlineArray<2, C>
+  %4 = store_borrow %2 to %3
+  %5 = struct_element_addr %4, #InlineArray._storage
+  %6 = vector_base_addr %5
+  %7 = index_addr [projection] %6, %1
+  %8 = load [copy] %7
+  end_borrow %4
+  destroy_value %2
+  dealloc_stack %3
+  return %8
+}
+
 // The borrow scope of the load's base is extended to cover the lifetime of the `load_borrow`.
 //
 // CHECK-LABEL: sil [ossa] @load_extends_borrow_scope :
@@ -2146,7 +2204,9 @@ bb3:
 }
 
 // CHECK-LABEL: sil [ossa] @dead_end_loop :
-// CHECK:         %1 = load [copy] %0
+// CHECK:         %1 = load_borrow %0
+// CHECK:       bb1:
+// CHECK-NEXT:    %3 = copy_value %1
 // CHECK:       } // end sil function 'dead_end_loop'
 sil [ossa] @dead_end_loop : $@convention(thin) (@inout Klass) -> () {
 bb0(%0 : $*Klass):
@@ -2199,13 +2259,11 @@ bb0(%0 : @guaranteed $Container):
   return %9 : $()
 }
 
-// Same as above, but the address of the base `load_borrow` is mutable. The `destroy_value` of the
-// loaded value may write to it, therefore its borrow scope cannot be extended.
-//
-// CHECK-LABEL: sil [ossa] @dont_extend_load_borrow_scope_over_may_write :
-// CHECK:         load [copy]
-// CHECK:       } // end sil function 'dont_extend_load_borrow_scope_over_may_write'
-sil [ossa] @dont_extend_load_borrow_scope_over_may_write : $@convention(thin) (@guaranteed Container) -> () {
+// CHECK-LABEL: sil [ossa] @extend_load_borrow_scope_over_end_borrow :
+// CHECK:         load_borrow
+// CHECK:         load_borrow
+// CHECK:       } // end sil function 'extend_load_borrow_scope_over_end_borrow'
+sil [ossa] @extend_load_borrow_scope_over_end_borrow : $@convention(thin) (@guaranteed Container) -> () {
 bb0(%0 : @guaranteed $Container):
   %1 = ref_element_addr %0 : $Container, #Container.b
   %2 = load_borrow %1 : $*Base
@@ -2315,6 +2373,102 @@ bb0(%0 : @owned $S):
   destroy_addr %4
   dealloc_stack %4
   return %0
+}
+
+// The outer scope of the copied `struct` is not found by `lookThroughForwardingInstructions`, because
+// the `struct` has multiple operands.
+// CHECK-LABEL: sil [ossa] @extend_outer_scope_of_multi_operand_struct :
+// CHECK:         [[LB:%.*]] = load_borrow %0
+// CHECK:         [[SB:%.*]] = store_borrow
+// CHECK:         apply undef([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       } // end sil function 'extend_outer_scope_of_multi_operand_struct'
+sil [ossa] @extend_outer_scope_of_multi_operand_struct : $@convention(thin) (@in_guaranteed Klass, Builtin.Int32) -> () {
+bb0(%0 : $*Klass, %1 : $Builtin.Int32):
+  %2 = load_borrow %0
+  %3 = struct $StructWithDataAndOwner (%1, %2)
+  %4 = copy_value %3
+  %5 = alloc_stack $StructWithDataAndOwner
+  store %4 to [init] %5
+  end_borrow %2
+  %8 = apply undef(%5) : $@convention(thin) (@in_guaranteed StructWithDataAndOwner) -> ()
+  destroy_addr %5
+  dealloc_stack %5
+  %11 = tuple ()
+  return %11
+}
+
+// The copied `struct` has two borrow introducers. The `end_borrow` of the `store_borrow` must be
+// inserted before the moved `end_borrow`s of both outer scopes.
+// CHECK-LABEL: sil [ossa] @extend_outer_scopes_of_multiple_borrow_introducers :
+// CHECK:         [[LB1:%.*]] = load_borrow %0
+// CHECK:         [[LB2:%.*]] = load_borrow %1
+// CHECK:         [[SB:%.*]] = store_borrow
+// CHECK:         apply undef([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB2]]
+// CHECK-NEXT:    end_borrow [[LB1]]
+// CHECK:       } // end sil function 'extend_outer_scopes_of_multiple_borrow_introducers'
+sil [ossa] @extend_outer_scopes_of_multiple_borrow_introducers : $@convention(thin) (@in_guaranteed Builtin.NativeObject, @in_guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : $*Builtin.NativeObject, %1 : $*Builtin.NativeObject):
+  %2 = load_borrow %0
+  %3 = load_borrow %1
+  %4 = struct $NativeObjectPair (%2, %3)
+  %5 = copy_value %4
+  %6 = alloc_stack $NativeObjectPair
+  store %5 to [init] %6
+  end_borrow %3
+  end_borrow %2
+  %10 = apply undef(%6) : $@convention(thin) (@in_guaranteed NativeObjectPair) -> ()
+  destroy_addr %6
+  dealloc_stack %6
+  %13 = tuple ()
+  return %13
+}
+
+// The scope of the outer `load_borrow` encloses the scope of the inner `load_borrow`, because the inner
+// address is projected from the outer reference. Both scopes are extended over the `destroy_addr` in the
+// dead-end block and the `end_borrow` of the `store_borrow` must be inserted before both of them.
+// CHECK-LABEL: sil [ossa] @extend_enclosing_scope_of_load_borrow :
+// CHECK:         [[LB1:%.*]] = load_borrow %0
+// CHECK:         [[LB2:%.*]] = load_borrow
+// CHECK:         [[SB:%.*]] = store_borrow [[LB2]]
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB2]]
+// CHECK-NEXT:    end_borrow [[LB1]]
+// CHECK-NEXT:    dealloc_stack
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'extend_enclosing_scope_of_load_borrow'
+sil [ossa] @extend_enclosing_scope_of_load_borrow : $@convention(thin) (@in_guaranteed Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %1 : $Builtin.Int1):
+  %2 = load_borrow %0
+  %3 = ref_element_addr %2, #Klass.base
+  %4 = load_borrow %3
+  %5 = copy_value %4
+  %6 = alloc_stack $Klass
+  store %5 to [init] %6
+  %8 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %9 = apply %8(%6) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_addr %6
+  dealloc_stack %6
+  end_borrow %4
+  end_borrow %2
+  %15 = tuple ()
+  return %15
+
+bb2:
+  end_borrow %4
+  end_borrow %2
+  destroy_addr %6
+  dealloc_stack %6
+  unreachable
 }
 
 // CHECK-LABEL: sil [ossa] @remove_copy_of_forwarded_borrow :
@@ -3087,4 +3241,2978 @@ bb0(%0 : $*AccessorNT, %1 : @owned $C):
   dealloc_stack %3
   %10 = tuple ()
   return %10
+}
+
+// The apply of `guaranteed_klass_user` may write to `%1`. But it's only on one path.
+// Therefore the copy can be moved to just before the write.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_before_write :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK:         [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:         apply %{{[0-9]+}}([[C]])
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    br bb3
+// CHECK:       } // end sil function 'shorten_liverange_before_write'
+sil [ossa] @shorten_liverange_before_write : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.aVar
+  %3 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %3
+  br bb3
+
+bb2:
+  destroy_value %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// Not optimized: the loaded value is still needed in a successor of the block which contains
+// the write.
+//
+// CHECK-LABEL: sil [ossa] @dont_shorten_liverange_if_used_in_successor :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_shorten_liverange_if_used_in_successor'
+sil [ossa] @dont_shorten_liverange_if_used_in_successor : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.aVar
+  %2 = begin_access [read] [dynamic] [no_nested_conflict] %1
+  %3 = load [copy] %2
+  end_access %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  destroy_value %3
+  %9999 = tuple()
+  return %9999
+}
+
+// Not optimized: the `store_borrow` scope - which is an inner borrow scope of the loaded value -
+// extends beyond the write.
+//
+// CHECK-LABEL: sil [ossa] @dont_shorten_liverange_with_inner_borrow_scope :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:         store_borrow [[C]]
+// CHECK:       } // end sil function 'dont_shorten_liverange_with_inner_borrow_scope'
+sil [ossa] @dont_shorten_liverange_with_inner_borrow_scope : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.aVar
+  %3 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %s = alloc_stack $Klass
+  %sb = store_borrow %3 to %s
+  %f = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  apply %f(%sb) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  end_borrow %sb
+  dealloc_stack %s
+  destroy_value %3
+  br bb3
+
+bb2:
+  destroy_value %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// CHECK-LABEL: sil [ossa] @load_copy_to_borrow_with_liverange_splitting :
+// CHECK:         %2 = load_borrow %1
+// CHECK:         %3 = begin_borrow %2
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    [[C:%.*]] = copy_value %2
+// CHECK-NEXT:    [[BB:%.*]] = begin_borrow [[C]]
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    end_borrow [[BB]]
+// CHECK-NEXT:    [[S:%.*]] = struct $NonTrivialStruct ([[C]])
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       } // end sil function 'load_copy_to_borrow_with_liverange_splitting'
+sil [ossa] @load_copy_to_borrow_with_liverange_splitting : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = begin_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  apply undef() : $@convention(thin) () -> ()
+  end_borrow %3
+  %10 = struct $NonTrivialStruct (%2)
+  destroy_value %10
+  br bb3
+
+bb3:
+  return undef : $()
+}
+
+
+// The write is located in the load's block. Therefore _all_ lifetime ends of the loaded value are
+// after the write and the liverange cannot be shortened.
+//
+// CHECK-LABEL: sil [ossa] @dont_shorten_liverange_if_write_dominates_all_ends :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_shorten_liverange_if_write_dominates_all_ends'
+sil [ossa] @dont_shorten_liverange_if_write_dominates_all_ends : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  apply undef() : $@convention(thin) () -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The write is in a loop, which means that it's also "before" all lifetime ends of the loaded value.
+//
+// CHECK-LABEL: sil [ossa] @dont_shorten_liverange_with_write_in_loop :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_shorten_liverange_with_write_in_loop'
+sil [ossa] @dont_shorten_liverange_with_write_in_loop : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  br bb1
+
+bb1:
+  cond_br undef, bb2, bb3
+
+bb2:
+  apply undef() : $@convention(thin) () -> ()
+  br bb1
+
+bb3:
+  destroy_value %2
+  br bb4
+
+bb4:
+  %9999 = tuple()
+  return %9999
+}
+
+// Only borrow scopes which are directly derived from the load can be split.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_nested_borrow_scope :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_nested_borrow_scope'
+sil [ossa] @dont_split_liverange_with_nested_borrow_scope : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = begin_borrow %2
+  %4 = begin_borrow %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  end_borrow %4
+  end_borrow %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  end_borrow %4
+  end_borrow %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// A `store_borrow` scope of the loaded value cannot be split.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_store_borrow_scope :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_store_borrow_scope'
+sil [ossa] @dont_split_liverange_with_store_borrow_scope : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = alloc_stack $Klass
+  %4 = store_borrow %2 to %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  end_borrow %4
+  dealloc_stack %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  end_borrow %4
+  dealloc_stack %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The loaded value escapes, so its uses cannot be enumerated reliably.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_escaping_use :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_escaping_use'
+sil [ossa] @dont_split_liverange_with_escaping_use : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = ref_to_unmanaged %2 : $Klass to $@sil_unmanaged Klass
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The `struct` is inside the shortened liverange, but its result is used beyond the liverange exit.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_forwarded_value :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_forwarded_value'
+sil [ossa] @dont_split_liverange_with_forwarded_value : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = struct $NonTrivialStruct (%2)
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %3
+  br bb3
+
+bb2:
+  destroy_value %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// Same as above, but with multiple forwarded results.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_destructured_values :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_destructured_values'
+sil [ossa] @dont_split_liverange_with_destructured_values : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.aLetTuple
+  %2 = load [copy] %1
+  (%3, %4) = destructure_tuple %2 : $(Klass, Klass)
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %3
+  destroy_value %4
+  br bb3
+
+bb2:
+  destroy_value %3
+  destroy_value %4
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The `store` is inside the shortened liverange, but the stack location is used beyond the
+// liverange exit.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_store_to_stack :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_store_to_stack'
+sil [ossa] @dont_split_liverange_with_store_to_stack : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = alloc_stack $Klass
+  store %2 to [init] %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_addr %3
+  dealloc_stack %3
+  br bb3
+
+bb2:
+  destroy_addr %3
+  dealloc_stack %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The `store` of the loaded value to a stack location is converted to a `store_borrow`.
+//
+// CHECK-LABEL: sil [ossa] @load_copy_with_store_to_stack :
+// CHECK:         [[B:%.*]] = load_borrow %0
+// CHECK:         [[SB:%.*]] = store_borrow [[B]] to %2
+// CHECK:         apply %{{[0-9]+}}([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    dealloc_stack %2
+// CHECK:       } // end sil function 'load_copy_with_store_to_stack'
+sil [ossa] @load_copy_with_store_to_stack : $@convention(thin) (@in_guaranteed Klass) -> () {
+bb0(%0 : $*Klass):
+  %2 = load [copy] %0
+  %3 = alloc_stack $Klass
+  store %2 to [init] %3
+  %f = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %3
+  dealloc_stack %3
+  %9999 = tuple()
+  return %9999
+}
+
+// The on-stack closure is only destroyed after the `destroy_addr`. That doesn't access the captured
+// stack location and therefore doesn't prevent the optimization.
+//
+// CHECK-LABEL: sil [ossa] @load_copy_with_store_to_stack_captured_by_closure :
+// CHECK:         [[B:%.*]] = load_borrow %0
+// CHECK:         [[SB:%.*]] = store_borrow [[B]] to %2
+// CHECK:         [[PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] %{{[0-9]+}}([[SB]])
+// CHECK:         apply [[PA]]()
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value [[PA]]
+// CHECK:       } // end sil function 'load_copy_with_store_to_stack_captured_by_closure'
+sil [ossa] @load_copy_with_store_to_stack_captured_by_closure : $@convention(thin) (@in_guaranteed Klass) -> () {
+bb0(%0 : $*Klass):
+  %2 = load [copy] %0
+  %3 = alloc_stack $Klass
+  store %2 to [init] %3
+  %f = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %pa = partial_apply [callee_guaranteed] [on_stack] %f(%3) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  apply %pa() : $@noescape @callee_guaranteed () -> ()
+  destroy_addr %3
+  destroy_value %pa
+  dealloc_stack %3
+  %9999 = tuple()
+  return %9999
+}
+
+// The `store` and all uses of the stack location are inside the shortened liverange.
+//
+// CHECK-LABEL: sil [ossa] @split_liverange_with_store_to_stack :
+// CHECK:         [[B:%.*]] = load_borrow %0
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    store %1 to [assign] %0
+// CHECK:       bb2:
+// CHECK:         [[SB:%.*]] = store_borrow [[B]] to
+// CHECK:         end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    dealloc_stack
+// CHECK:       } // end sil function 'split_liverange_with_store_to_stack'
+sil [ossa] @split_liverange_with_store_to_stack : $@convention(thin) (@inout Klass, @owned Klass) -> () {
+bb0(%0 : $*Klass, %1 : @owned $Klass):
+  %2 = load [copy] %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  store %1 to [assign] %0
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %1
+  %3 = alloc_stack $Klass
+  store %2 to [init] %3
+  %f = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %3
+  dealloc_stack %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The `destroy_value` of the first field is outside of the overwritten blocks, but it's not an end
+// of the loaded value's liverange. The only real end is in the overwritten block bb1.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_decomposed_end_not_at_liverange_end :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_optimize_decomposed_end_not_at_liverange_end'
+sil [ossa] @dont_optimize_decomposed_end_not_at_liverange_end : $@convention(thin) (@inout NativeObjectPair, @owned NativeObjectPair) -> () {
+bb0(%0 : $*NativeObjectPair, %1 : @owned $NativeObjectPair):
+  %2 = load [copy] %0
+  (%3, %4) = destructure_struct %2
+  destroy_value %3
+  br bb1
+
+bb1:
+  store %1 to [assign] %0
+  destroy_value %4
+  %9999 = tuple()
+  return %9999
+}
+
+// The `switch_enum` ends the lifetime of the copy in the trivial-payload case `bb2` without a destroy.
+// The new borrow scope needs an `end_borrow` there - but not at the begin of the non-trivial case `bb1`.
+//
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_value_with_switch_enum :
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    switch_enum [[B]]
+// CHECK:       bb1([[P:%.*]] : @guaranteed $Klass):
+// CHECK-NOT:     end_borrow
+// CHECK:         apply %{{[0-9]+}}([[P]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb2({{.*}} : $MyInt):
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_value_with_switch_enum'
+sil [ossa] @remove_copy_of_owned_value_with_switch_enum : $@convention(thin) (@owned MultiPayload) -> () {
+bb0(%0 : @owned $MultiPayload):
+  %1 = copy_value %0
+  switch_enum %1, case #MultiPayload.a!enumelt: bb1, case #MultiPayload.b!enumelt: bb2
+bb1(%2 : @owned $Klass):
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb3
+bb2(%3 : $MyInt):
+  br bb3
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// The stack location is taken by the `copy_addr [take]`. This cannot be done from a `store_borrow`.
+//
+// CHECK-LABEL: sil [ossa] @dont_convert_store_to_stack_with_take :
+// CHECK:         copy_value %0
+// CHECK:         store %{{[0-9]+}} to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_to_stack_with_take'
+sil [ossa] @dont_convert_store_to_stack_with_take : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = copy_value %0
+  %2 = alloc_stack $Klass
+  store %1 to [init] %2
+  %3 = alloc_stack $Klass
+  copy_addr [take] %2 to [init] %3
+  destroy_addr %3
+  dealloc_stack %3
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// A forwarding instruction with more than one owned operand is not supported.
+//
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_with_two_owned_struct_operands :
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK:         struct $NativeObjectPair ([[C]], %1)
+// CHECK:       } // end sil function 'dont_remove_copy_with_two_owned_struct_operands'
+sil [ossa] @dont_remove_copy_with_two_owned_struct_operands : $@convention(thin) (@guaranteed Builtin.NativeObject, @owned Builtin.NativeObject) -> () {
+bb0(%0 : @guaranteed $Builtin.NativeObject, %1 : @owned $Builtin.NativeObject):
+  %2 = copy_value %0
+  %3 = struct $NativeObjectPair (%2, %1)
+  %f = function_ref @guaranteed_pair_user : $@convention(thin) (@guaranteed NativeObjectPair) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed NativeObjectPair) -> ()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// Trivial operands of a forwarding instruction don't count as owned operands.
+//
+// CHECK-LABEL: sil [ossa] @remove_copy_with_trivial_struct_operands :
+// CHECK-NOT:     copy_value
+// CHECK:         struct $TwoIntsAndKlass (%1, %1, %0)
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'remove_copy_with_trivial_struct_operands'
+sil [ossa] @remove_copy_with_trivial_struct_operands : $@convention(thin) (@guaranteed Klass, Builtin.Int32) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : $Builtin.Int32):
+  %2 = copy_value %0
+  %3 = struct $TwoIntsAndKlass (%1, %1, %2)
+  %f = function_ref @use_two_ints_and_klass : $@convention(thin) (@guaranteed TwoIntsAndKlass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed TwoIntsAndKlass) -> ()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// The reborrow phi in the exit block bb4 cannot be re-created when splitting the liverange.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_reborrow_in_exit_block :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_reborrow_in_exit_block'
+sil [ossa] @dont_split_liverange_with_reborrow_in_exit_block : $@convention(thin) (@inout Klass, @owned Klass) -> () {
+bb0(%0 : $*Klass, %1 : @owned $Klass):
+  %2 = load [copy] %0
+  %3 = begin_borrow %2
+  cond_br undef, bb1, bb4
+bb1:
+  cond_br undef, bb2, bb5
+bb2:
+  br bb3(%3)
+bb5:
+  br bb3(%3)
+bb3(%4 : @reborrow $Klass):
+  %5 = borrowed %4 from (%2)
+  store %1 to [assign] %0
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%5) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %5
+  destroy_value %2
+  br bb6
+bb4:
+  end_borrow %3
+  destroy_value %2
+  destroy_value %1
+  br bb6
+bb6:
+  %r = tuple ()
+  return %r
+}
+
+// The write in bb1 also invalidates the memory in bb1's successors bb3 and bb4.
+// Only the lifetime end in bb2 can be converted to an `end_borrow`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_write_propagated_to_successors :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb3:
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb4:
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       } // end sil function 'shorten_liverange_with_write_propagated_to_successors'
+sil [ossa] @shorten_liverange_with_write_propagated_to_successors : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  cond_br undef, bb3, bb4
+
+bb2:
+  destroy_value %2
+  br bb5
+
+bb3:
+  destroy_value %2
+  br bb5
+
+bb4:
+  destroy_value %2
+  br bb5
+
+bb5:
+  %9999 = tuple()
+  return %9999
+}
+
+// Two writes on different paths result in two exits of the shortened liverange.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_multiple_exits :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C1:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [[C1]]
+// CHECK:       bb3:
+// CHECK-NEXT:    [[C2:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [[C2]]
+// CHECK:       bb4:
+// CHECK:         apply %{{[0-9]+}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_multiple_exits'
+sil [ossa] @shorten_liverange_with_multiple_exits : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb5
+
+bb2:
+  cond_br undef, bb3, bb4
+
+bb3:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb5
+
+bb4:
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb5
+
+bb5:
+  %9999 = tuple()
+  return %9999
+}
+
+// The use in the exit block bb1 must be re-written to the new `copy_value`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_use_in_write_block :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    apply %{{[0-9]+}}([[C]])
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_use_in_write_block'
+sil [ossa] @shorten_liverange_with_use_in_write_block : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  apply %f(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The uses within the shortened liverange keep using the `load_borrow`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_use_in_clean_block :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:         apply %{{[0-9]+}}([[B]])
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb2:
+// CHECK-NEXT:    apply %{{[0-9]+}}([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_use_in_clean_block'
+sil [ossa] @shorten_liverange_with_use_in_clean_block : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  apply %f(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The inner borrow scope ends before the liverange exit and therefore doesn't need to be split.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_borrow_scope_ending_before_exit :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK-NEXT:    [[IB:%.*]] = begin_borrow [[B]]
+// CHECK:         end_borrow [[IB]]
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NOT:     begin_borrow
+// CHECK:       } // end sil function 'shorten_liverange_with_borrow_scope_ending_before_exit'
+sil [ossa] @shorten_liverange_with_borrow_scope_ending_before_exit : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = begin_borrow %2
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// Two borrow scopes of the loaded value, both of which need to be split.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_two_borrow_scopes :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK-NEXT:    [[IB1:%.*]] = begin_borrow [[B]]
+// CHECK-NEXT:    [[IB2:%.*]] = begin_borrow [[B]]
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[IB1]]
+// CHECK-NEXT:    end_borrow [[IB2]]
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    [[NB1:%.*]] = begin_borrow [[C]]
+// CHECK-NEXT:    [[NB2:%.*]] = begin_borrow [[C]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    end_borrow [[NB1]]
+// CHECK-NEXT:    end_borrow [[NB2]]
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[IB1]]
+// CHECK-NEXT:    end_borrow [[IB2]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_two_borrow_scopes'
+sil [ossa] @shorten_liverange_with_two_borrow_scopes : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = begin_borrow %2
+  %4 = begin_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  end_borrow %3
+  end_borrow %4
+  destroy_value %2
+  br bb3
+
+bb2:
+  end_borrow %3
+  end_borrow %4
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The split borrow scope needs a reborrow phi-argument in the block where it ends.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_reborrow_phi :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK-NEXT:    [[IB:%.*]] = begin_borrow [[B]]
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[IB]]
+// CHECK-NEXT:    [[C1:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    [[NB1:%.*]] = begin_borrow [[C1]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    br bb5([[C1]], [[NB1]])
+// CHECK:       bb3:
+// CHECK-NEXT:    end_borrow [[IB]]
+// CHECK-NEXT:    [[C2:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    [[NB2:%.*]] = begin_borrow [[C2]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    br bb5([[C2]], [[NB2]])
+// CHECK:       bb4:
+// CHECK-NEXT:    end_borrow [[IB]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb5([[A1:%.*]] : @owned $Klass, [[A2:%.*]] : @reborrow $Klass):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed [[A2]] from ([[A1]])
+// CHECK:         end_borrow [[BF]]
+// CHECK-NEXT:    destroy_value [[A1]]
+// CHECK:       } // end sil function 'shorten_liverange_with_reborrow_phi'
+sil [ossa] @shorten_liverange_with_reborrow_phi : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  %3 = begin_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  br bb5
+
+bb2:
+  cond_br undef, bb3, bb4
+
+bb3:
+  apply undef() : $@convention(thin) () -> ()
+  br bb5
+
+bb4:
+  end_borrow %3
+  destroy_value %2
+  br bb6
+
+bb5:
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %3
+  destroy_value %2
+  br bb6
+
+bb6:
+  %9999 = tuple()
+  return %9999
+}
+
+// A `switch_enum` in the shortened liverange: the non-payload case block needs an `end_borrow`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_switch_enum :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb2:
+// CHECK-NEXT:    switch_enum [[B]]
+// CHECK:       bb3:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb4(%{{[0-9]+}} : @guaranteed $Klass):
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_switch_enum'
+sil [ossa] @shorten_liverange_with_switch_enum : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.anOptionalLet
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb5
+
+bb2:
+  switch_enum %2 : $FakeOptional<Klass>, case #FakeOptional.none!enumelt: bb3, case #FakeOptional.some!enumelt: bb4
+
+bb3:
+  br bb5
+
+bb4(%3 : @owned $Klass):
+  destroy_value %3
+  br bb5
+
+bb5:
+  %9999 = tuple()
+  return %9999
+}
+
+// An `unchecked_enum_data` which ends the lifetime without a `destroy_value`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_unchecked_enum_data :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb2:
+// CHECK-NEXT:    unchecked_enum_data [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_unchecked_enum_data'
+sil [ossa] @shorten_liverange_with_unchecked_enum_data : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.anOptionalLet
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  %3 = unchecked_enum_data %2 : $FakeOptional<Klass>, #FakeOptional.some!enumelt
+  destroy_value %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The forwarded value is completely inside the shortened liverange.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_forwarded_value_in_range :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb2:
+// CHECK-NEXT:    struct $NonTrivialStruct ([[B]])
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_forwarded_value_in_range'
+sil [ossa] @shorten_liverange_with_forwarded_value_in_range : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb3
+
+bb2:
+  %3 = struct $NonTrivialStruct (%2)
+  destroy_value %3
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The borrow scope of the load's base must be extended over the shortened liverange - and not
+// over the original liverange of the `load [copy]`.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_and_extend_base_borrow_scope :
+// CHECK:         [[OUTER:%.*]] = load_borrow %1
+// CHECK:         [[INNER:%.*]] = load_borrow %3
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[INNER]]
+// CHECK-NEXT:    end_borrow [[INNER]]
+// CHECK-NEXT:    end_borrow [[OUTER]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[INNER]]
+// CHECK-NEXT:    end_borrow [[OUTER]]
+// CHECK:       } // end sil function 'shorten_liverange_and_extend_base_borrow_scope'
+sil [ossa] @shorten_liverange_and_extend_base_borrow_scope : $@convention(thin) (@guaranteed Container) -> () {
+bb0(%0 : @guaranteed $Container):
+  %1 = ref_element_addr [immutable] %0, #Container.b
+  %2 = load_borrow %1
+  %3 = ref_element_addr %2, #Base.c
+  %4 = load [copy] %3
+  end_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %4
+  br bb3
+
+bb2:
+  destroy_value %4
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+// The load is in a loop header and the write is after the loop.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_in_loop :
+// CHECK:       bb1:
+// CHECK-NEXT:    [[B:%.*]] = load_borrow %1
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb3:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       } // end sil function 'shorten_liverange_in_loop'
+sil [ossa] @shorten_liverange_in_loop : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  br bb1
+
+bb1:
+  %2 = load [copy] %1
+  cond_br undef, bb2, bb3
+
+bb2:
+  destroy_value %2
+  br bb1
+
+bb3:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value %2
+  br bb4
+
+bb4:
+  %9999 = tuple()
+  return %9999
+}
+
+// The liverange exit is a dead-end block.
+//
+// CHECK-LABEL: sil [ossa] @shorten_liverange_with_dead_end_exit :
+// CHECK:         [[B:%.*]] = load_borrow %1
+// CHECK:       bb1:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    apply undef
+// CHECK-NEXT:    destroy_value [dead_end] [[C]]
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       } // end sil function 'shorten_liverange_with_dead_end_exit'
+sil [ossa] @shorten_liverange_with_dead_end_exit : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  apply undef() : $@convention(thin) () -> ()
+  destroy_value [dead_end] %2
+  unreachable
+
+bb2:
+  destroy_value %2
+  %9999 = tuple()
+  return %9999
+}
+
+// The borrow scope of the copy's source must be extended over the `switch_enum`'s
+// non-payload case block, which ends the copy's liverange without a `destroy_value`.
+//
+// CHECK-LABEL: sil [ossa] @remove_copy_extend_scope_over_switch_enum_exit :
+// CHECK:         [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    switch_enum [[B]]
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK:       bb2(%{{[0-9]+}} : @guaranteed $Klass):
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NOT:     copy_value
+// CHECK:       } // end sil function 'remove_copy_extend_scope_over_switch_enum_exit'
+sil [ossa] @remove_copy_extend_scope_over_switch_enum_exit : $@convention(thin) (@owned FakeOptional<Klass>) -> () {
+bb0(%0 : @owned $FakeOptional<Klass>):
+  %1 = begin_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  switch_enum %2 : $FakeOptional<Klass>, case #FakeOptional.none!enumelt: bb1, case #FakeOptional.some!enumelt: bb2
+
+bb1:
+  br bb3
+
+bb2(%3 : @owned $Klass):
+  destroy_value %3
+  br bb3
+
+bb3:
+  destroy_value %0
+  %9999 = tuple()
+  return %9999
+}
+
+// The `switch_enum` payload argument %2 is forwarded from the inner borrow scope of %1. It cannot be
+// re-created in the liverange exit block bb2, in which it is used after the write.
+//
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_forwarded_guaranteed_value :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_forwarded_guaranteed_value'
+sil [ossa] @dont_split_liverange_with_forwarded_guaranteed_value : $@convention(thin) (@guaranteed ClassLet) -> () {
+bb0(%0 : @guaranteed $ClassLet):
+  %1 = ref_element_addr %0, #ClassLet.anOptionalLet
+  %2 = load [copy] %1
+  %3 = begin_borrow [lexical] %2
+  switch_enum %3 : $FakeOptional<Klass>, case #FakeOptional.none!enumelt: bb1, case #FakeOptional.some!enumelt: bb2
+
+bb1:
+  end_borrow %3
+  destroy_value %2
+  br bb3
+
+bb2(%4 : @guaranteed $Klass):
+  apply undef() : $@convention(thin) () -> ()
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %9999 = tuple()
+  return %9999
+}
+
+
+// Two overlapping `load [copy]`s from potentially aliasing memory. Once the first load is replaced,
+// its `destroy_value` becomes an `end_borrow`, which must not block the second load.
+// When the second load is analyzed, the first `load_borrow` begins _before_ it. So alias analysis must
+// prove that `end_borrow %4` cannot invalidate %3. This is possible because %3 is a class field of
+// a function argument (see `two_overlapping_loads_from_raw_pointers` for the opposite case).
+//
+// CHECK-LABEL: sil [ossa] @two_overlapping_loads :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow
+// CHECK:         end_borrow
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_overlapping_loads'
+sil [ossa] @two_overlapping_loads : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass):
+  %2 = ref_element_addr %0, #Klass.base
+  %3 = ref_element_addr %1, #Klass.base
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Nested lifetimes: the second load ends inside the liverange of the first load. In the first
+// iteration the first load is blocked by `destroy_value %5`. Only after the second load is replaced -
+// and `destroy_value %5` became an `end_borrow` - the first load can be optimized in a second iteration.
+//
+// CHECK-LABEL: sil [ossa] @two_nested_loads :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L2]]
+// CHECK:         end_borrow [[L1]]
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_nested_loads'
+sil [ossa] @two_nested_loads : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass):
+  %2 = ref_element_addr %0, #Klass.base
+  %3 = ref_element_addr %1, #Klass.base
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// In the first iteration the load is blocked by `destroy_value %3`. After the `copy_value` is removed,
+// the load can be optimized in a second iteration.
+//
+// CHECK-LABEL: sil [ossa] @load_after_copy_removal :
+// CHECK:         [[L:%.*]] = load_borrow %{{.*}}
+// CHECK-NOT:     copy_value
+// CHECK:         apply %{{.*}}([[L]], %1)
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_after_copy_removal'
+sil [ossa] @load_after_copy_removal : $@convention(thin) (Builtin.RawPointer, @guaranteed Klass) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @guaranteed $Klass):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %4 = load [copy] %2
+  %3 = copy_value %1
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %3) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %3
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// A `destroy_value` of an unrelated value is a potential write to the loaded memory, because it can
+// release the last reference to an object whose deinit writes the memory.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_with_unrelated_destroy :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_optimize_load_with_unrelated_destroy'
+sil [ossa] @dont_optimize_load_with_unrelated_destroy : $@convention(thin) (Builtin.RawPointer, @owned Klass) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @owned $Klass):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = load [copy] %2
+  destroy_value %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// The loaded address is an interior pointer of the `load_borrow`, which is not visible to
+// `beginBorrowOfAddress`. Therefore the `end_borrow %1` must not be ignored: otherwise the new `load_borrow`
+// would outlive the borrow scope of the object it's loaded from.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_load_from_opaque_interior_pointer :
+// CHECK:         load [copy]
+// CHECK:       } // end sil function 'dont_optimize_load_from_opaque_interior_pointer'
+sil [ossa] @dont_optimize_load_from_opaque_interior_pointer : $@convention(thin) (@in_guaranteed Klass) -> () {
+bb0(%0 : $*Klass):
+  %1 = load_borrow %0
+  %2 = function_ref @get_field_address : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  %3 = apply %2(%1) : $@convention(thin) (@guaranteed Klass) -> Builtin.RawPointer
+  %4 = pointer_to_address %3 to [strict] $*Klass
+  %5 = load [copy] %4
+  end_borrow %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%5) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Like `two_overlapping_loads`, but %3 is a raw pointer and could therefore be an interior pointer of
+// the value loaded by the first load. When the second load is analyzed, the first `load_borrow` begins
+// _before_ it, so `end_borrow %4` must block the second load.
+//
+// CHECK-LABEL: sil [ossa] @two_overlapping_loads_from_raw_pointers :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load [copy] %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L1]]
+// CHECK:         destroy_value [[L2]]
+// CHECK:       } // end sil function 'two_overlapping_loads_from_raw_pointers'
+sil [ossa] @two_overlapping_loads_from_raw_pointers : $@convention(thin) (Builtin.RawPointer, Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.RawPointer):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = pointer_to_address %1 to [strict] $*Klass
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %5
+  %r = tuple ()
+  return %r
+}
+
+// Like `two_nested_loads`, but with raw pointers. Here both loads can be optimized, because the
+// second `load_borrow` begins _after_ the first load: its address cannot be derived from the second
+// loaded value.
+//
+// CHECK-LABEL: sil [ossa] @two_nested_loads_from_raw_pointers :
+// CHECK:         [[L1:%.*]] = load_borrow %{{.*}}
+// CHECK:         [[L2:%.*]] = load_borrow %{{.*}}
+// CHECK:         apply %{{.*}}([[L1]], [[L2]])
+// CHECK:         end_borrow [[L2]]
+// CHECK:         end_borrow [[L1]]
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'two_nested_loads_from_raw_pointers'
+sil [ossa] @two_nested_loads_from_raw_pointers : $@convention(thin) (Builtin.RawPointer, Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.RawPointer):
+  %2 = pointer_to_address %0 to [strict] $*Klass
+  %3 = pointer_to_address %1 to [strict] $*Klass
+  %4 = load [copy] %2
+  %5 = load [copy] %3
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%4, %5) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// Two loads from the same (unidentified) memory region, where the loaded values are destructured
+// and then borrowed - the pattern a sort predicate on a non-trivial element type produces.
+// The `end_borrow`s must not be treated as writes to the loaded memory, otherwise the two loads
+// block each other and neither can be converted.
+//
+// CHECK-LABEL: sil [ossa] @two_loads_with_borrowed_fields :
+// CHECK:         load_borrow
+// CHECK:         load_borrow
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow
+// CHECK:       } // end sil function 'two_loads_with_borrowed_fields'
+sil [ossa] @two_loads_with_borrowed_fields : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %w : $Builtin.Word):
+  %1 = pointer_to_address %0 to [strict] $*Outer
+  %2 = index_addr %1, %w
+  %3 = load [copy] %1
+  %4 = destructure_struct %3
+  %5 = load [copy] %2
+  %6 = destructure_struct %5
+  %7 = begin_borrow %4
+  %8 = begin_borrow %6
+  %f = function_ref @readonly_two_inner_user : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> ()
+  apply %f(%7, %8) : $@convention(thin) (@guaranteed Inner, @guaranteed Inner) -> ()
+  end_borrow %8
+  end_borrow %7
+  destroy_value %6
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// The `begin_borrow` is the reference which holds the loaded address and it is _before_ the load, so
+// its `end_borrow` must keep blocking the conversion. Otherwise the `load_borrow` scope would reach the
+// `destroy_value`, using the address after `end_borrow %1`.
+//
+// CHECK-LABEL: sil [ossa] @end_borrow_of_address_root_blocks :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'end_borrow_of_address_root_blocks'
+sil [ossa] @end_borrow_of_address_root_blocks : $@convention(thin) (@owned ClassLet) -> () {
+bb0(%0 : @owned $ClassLet):
+  %1 = begin_borrow %0
+  %g = function_ref @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %2 = apply %g(%1) : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %3 = pointer_to_address %2 to [strict] $*Klass
+  %4 = load [copy] %3
+  end_borrow %1
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Same, but the `end_borrow` of the address root is outside the loaded value's liverange, so it
+// does not block.
+//
+// CHECK-LABEL: sil [ossa] @end_borrow_of_address_root_outside_liverange :
+// CHECK:         load_borrow
+// CHECK:       } // end sil function 'end_borrow_of_address_root_outside_liverange'
+sil [ossa] @end_borrow_of_address_root_outside_liverange : $@convention(thin) (@owned ClassLet) -> () {
+bb0(%0 : @owned $ClassLet):
+  %1 = begin_borrow %0
+  %g = function_ref @get_opaque_ptr : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %2 = apply %g(%1) : $@convention(thin) (@guaranteed ClassLet) -> Builtin.RawPointer
+  %3 = pointer_to_address %2 to [strict] $*Klass
+  %4 = load [copy] %3
+  %f = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  end_borrow %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Same, but a real write to the memory in between must still block the optimization.
+//
+// CHECK-LABEL: sil [ossa] @dont_optimize_two_overlapping_loads_with_write :
+// CHECK:         load [copy]
+// CHECK:         load [copy]
+// CHECK:       } // end sil function 'dont_optimize_two_overlapping_loads_with_write'
+sil [ossa] @dont_optimize_two_overlapping_loads_with_write : $@convention(thin) (@guaranteed Klass, @guaranteed Klass, @owned Klass) -> () {
+bb0(%0 : @guaranteed $Klass, %1 : @guaranteed $Klass, %2 : @owned $Klass):
+  %3 = ref_element_addr %0, #Klass.base
+  %4 = ref_element_addr %1, #Klass.base
+  %5 = load [copy] %3
+  %6 = load [copy] %4
+  store %2 to [assign] %4
+  %f = function_ref @readonly_two_klass_user : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  apply %f(%5, %6) : $@convention(thin) (@guaranteed Klass, @guaranteed Klass) -> ()
+  destroy_value %5
+  destroy_value %6
+  %r = tuple ()
+  return %r
+}
+
+// A destructured aggregate: the `destroy_value`s of the individual fields are all part of the
+// load's own liverange and therefore must not be treated as writes to the loaded memory.
+//
+// CHECK-LABEL: sil [ossa] @load_and_destructure_aggregate :
+// CHECK:         [[L:%.*]] = load_borrow %{{.*}}
+// CHECK:         ([[A:%.*]], [[B:%.*]]) = destructure_struct [[L]]
+// CHECK:         apply %{{.*}}([[A]])
+// CHECK:         apply %{{.*}}([[B]])
+// CHECK-NOT:     destroy_value
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_and_destructure_aggregate'
+sil [ossa] @load_and_destructure_aggregate : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %1 = pointer_to_address %0 to [strict] $*NativeObjectPair
+  %2 = load [copy] %1
+  (%3, %4) = destructure_struct %2
+  %f = function_ref @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%3) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %3
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// The `destroy_value %5` is an end of the loaded value's lifetime, but not an end of its liverange
+// (which continues into bb1). The only real liverange end - `destroy_value %4` - is in a block which
+// overwrites the memory. So there is no possible `load_borrow` liverange and we must bail out.
+// We used to create a `load_borrow` without any `end_borrow` plus an `undef` operand here.
+//
+// CHECK-LABEL: sil [ossa] @no_ends_left_for_load_borrow_liverange :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK-NOT:     undef
+// CHECK:       } // end sil function 'no_ends_left_for_load_borrow_liverange'
+sil [ossa] @no_ends_left_for_load_borrow_liverange : $@convention(thin) (Builtin.RawPointer, @owned NativeObjectPair) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : @owned $NativeObjectPair):
+  %2 = pointer_to_address %0 to [strict] $*NativeObjectPair
+  %3 = load [copy] %2
+  (%4, %5) = destructure_struct %3
+  destroy_value %5
+  br bb1
+
+bb1:
+  store %1 to [assign] %2
+  %f = function_ref @readonly_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// A `copy_value` of a value with `none` ownership - e.g. the payload-less case of a non-trivial
+// enum - is not a borrow and cannot be converted to one. `remove(copy:)` only handles owned and
+// guaranteed sources, so `optimize(copy:)` must bail out before reaching it.
+// Note that `extendBorrowScope` returns true for a trivial value, which is why the ownership has to
+// be checked in the pass itself. The `apply` is a deinit barrier which keeps `removeDead` from
+// deleting the copy, so that this test can observe the copy surviving.
+// CHECK-LABEL: sil [ossa] @dont_optimize_copy_of_trivial_enum :
+// CHECK:         [[E:%.*]] = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[E]]
+// CHECK:         destroy_value [[C]]
+// CHECK:       } // end sil function 'dont_optimize_copy_of_trivial_enum'
+sil [ossa] @dont_optimize_copy_of_trivial_enum : $@convention(thin) () -> () {
+bb0:
+  %0 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+  %1 = copy_value %0
+  %2 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %3 = apply %2() : $@convention(thin) () -> ()
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// The `destroy_value [dead_end]` sits after both `end_borrow`s, because in a dead-end block the
+// cleanups of independent owned values are emitted in an arbitrary order. Both borrow scopes have to
+// be extended over it: the inner `load_borrow`'s address is projected from the outer borrowed
+// reference, so extending only the inner scope would move its `end_borrow` out of the outer one.
+// CHECK-LABEL: sil [ossa] @copy_of_nested_load_borrow_with_dead_end_destroy :
+// CHECK-NOT:     copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %4
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'copy_of_nested_load_borrow_with_dead_end_destroy'
+sil [ossa] @copy_of_nested_load_borrow_with_dead_end_destroy : $@convention(thin) (@in_guaranteed Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %cond : $Builtin.Int1):
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  destroy_value [dead_end] %4
+  unreachable
+}
+
+// Same, but the enclosing borrow scope is a `begin_borrow` of an owned value.
+// CHECK-LABEL: sil [ossa] @copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy :
+// CHECK-NOT:     copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %4
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy'
+sil [ossa] @copy_of_load_borrow_nested_in_begin_borrow_with_dead_end_destroy : $@convention(thin) (@owned Klass, Builtin.Int1) -> () {
+bb0(%0 : @owned $Klass, %cond : $Builtin.Int1):
+  %1 = begin_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  destroy_value [dead_end] %4
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// The enclosing borrow scope cannot be extended across a write to the memory the inner
+// `load_borrow` reads from.
+// CHECK-LABEL: sil [ossa] @dont_extend_nested_borrow_scopes_across_write :
+// CHECK:         copy_value
+// CHECK:       } // end sil function 'dont_extend_nested_borrow_scopes_across_write'
+sil [ossa] @dont_extend_nested_borrow_scopes_across_write : $@convention(thin) (@inout Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %cond : $Builtin.Int1):
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Klass, #Klass.base
+  %3 = load_borrow %2
+  %4 = copy_value %3
+  %f = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  apply %f(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br %cond, bb1, bb2
+
+bb1:
+  destroy_value %4
+  end_borrow %3
+  end_borrow %1
+  %r = tuple ()
+  return %r
+
+bb2:
+  end_borrow %3
+  end_borrow %1
+  %w = function_ref @inout_klass_user : $@convention(thin) (@inout Klass) -> ()
+  apply %w(%0) : $@convention(thin) (@inout Klass) -> ()
+  destroy_value [dead_end] %4
+  unreachable
+}
+
+struct CAndInt {
+  var c: C
+  var i: Int
+}
+
+enum CAndIntEnum {
+  case a(CAndInt)
+  case b(Int)
+}
+
+sil @inout_cint_user : $@convention(thin) (@inout_aliasable CAndInt) -> ()
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[A2:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{.*}} to [trivial] [[A2]]
+// CHECK-NOT:     store
+// CHECK:       } // end sil function 'store_unchanged_field'
+sil [ossa] @store_unchanged_field : $@convention(thin) (@inout_aliasable CAndInt, Int, Builtin.RawPointer) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int, %2 : $Builtin.RawPointer):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  br bb1
+
+bb1:
+  %6 = pointer_to_address %2 to [strict] $*Int
+  %7 = load [trivial] %6
+  fix_lifetime %4
+  %8 = integer_literal $Builtin.Int1, 0
+  cond_br %8, bb1a, bb2
+
+bb1a:
+  br bb1
+
+bb2:
+  %9 = struct $CAndInt (%4, %7)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+class CWithInt {
+  @_hasStorage var i: Int
+}
+
+struct CWithIntAndInt {
+  var c: CWithInt
+  var i: Int
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_with_class_field_read :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CWithIntAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[A:%.*]] = struct_element_addr %0, #CWithIntAndInt.i
+// CHECK-NEXT:    store {{%.*}} to [trivial] [[A]]
+// CHECK:       } // end sil function 'store_unchanged_field_with_class_field_read'
+sil [ossa] @store_unchanged_field_with_class_field_read : $@convention(thin) (@inout_aliasable CWithIntAndInt) -> () {
+bb0(%0 : $*CWithIntAndInt):
+  %1 = load [copy] %0
+  (%2, %3) = destructure_struct %1
+    %4 = begin_borrow %2
+  %5 = ref_element_addr %4, #CWithInt.i
+  %6 = load [trivial] %5
+  end_borrow %4
+  %8 = struct $CWithIntAndInt (%2, %6)
+  store %8 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_of_enum_payload_address :
+// CHECK:         [[A:%.*]] = unchecked_take_enum_data_addr %0
+// CHECK:         [[A1:%.*]] = struct_element_addr [[A]], #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[I:%.*]] = struct_element_addr [[A]], #CAndInt.i
+// CHECK-NEXT:    store {{.*}} to [trivial] [[I]]
+// CHECK-NEXT:    inject_enum_addr %0
+// CHECK:       } // end sil function 'store_unchanged_field_of_enum_payload_address'
+sil [ossa] @store_unchanged_field_of_enum_payload_address : $@convention(thin) (@inout CAndIntEnum, Int) -> () {
+bb0(%0 : $*CAndIntEnum, %1 : $Int):
+  %2 = unchecked_take_enum_data_addr %0, #CAndIntEnum.a!enumelt
+  %3 = load [copy] %2
+  (%4, %5) = destructure_struct %3
+  %6 = struct $CAndInt (%4, %1)
+  store %6 to [assign] %2
+  inject_enum_addr %0, #CAndIntEnum.a!enumelt
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_with_read :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:         load [trivial]
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[A:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{%.*}} to [trivial] [[A]]
+// CHECK:       } // end sil function 'store_unchanged_field_with_read'
+sil [ossa] @store_unchanged_field_with_read : $@convention(thin) (@inout_aliasable CAndInt) -> Int {
+bb0(%0 : $*CAndInt):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  %6 = struct_element_addr %0, #CAndInt.i
+  %7 = load [trivial] %6
+  %9 = struct $CAndInt (%4, %7)
+  store %9 to [assign] %0
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_store_if_memory_is_written :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_if_memory_is_written'
+sil [ossa] @dont_remove_store_if_memory_is_written : $@convention(thin) (@inout_aliasable CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  %f = function_ref @inout_cint_user : $@convention(thin) (@inout_aliasable CAndInt) -> ()
+  %a = apply %f(%0) : $@convention(thin) (@inout_aliasable CAndInt) -> ()
+  %9 = struct $CAndInt (%4, %1)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_store_of_changed_field :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_of_changed_field'
+sil [ossa] @dont_remove_store_of_changed_field : $@convention(thin) (@inout NativeObjectPair, @owned Builtin.NativeObject) -> () {
+bb0(%0 : $*NativeObjectPair, %1 : @owned $Builtin.NativeObject):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  destroy_value %5
+  %9 = struct $NativeObjectPair (%4, %1)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_store_to_other_address :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %1
+// CHECK:       } // end sil function 'dont_remove_store_to_other_address'
+sil [ossa] @dont_remove_store_to_other_address : $@convention(thin) (@inout CAndInt, @inout CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $*CAndInt, %2 : $Int):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  %9 = struct $CAndInt (%4, %2)
+  store %9 to [assign] %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_with_dead_end_path :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:       bb1:
+// CHECK:         end_borrow [[LB]]
+// CHECK:         store {{.*}} to [trivial]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'store_unchanged_field_with_dead_end_path'
+sil [ossa] @store_unchanged_field_with_dead_end_path : $@convention(thin) (@inout_aliasable CAndInt, Int, Builtin.Int1) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int, %2 : $Builtin.Int1):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  cond_br %2, bb1, bb2
+
+bb1:
+  %9 = struct $CAndInt (%4, %1)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+
+bb2:
+  destroy_value [dead_end] %4
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_store_with_phi :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_with_phi'
+sil [ossa] @dont_remove_store_with_phi : $@convention(thin) (@inout_aliasable CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  br bb1(%4)
+
+bb1(%6 : @owned $C):
+  %9 = struct $CAndInt (%6, %1)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+struct CAndIntEnumWrapper {
+  var e: CAndIntEnum
+}
+
+// CHECK-LABEL: sil [ossa] @dont_store_unchanged_field_through_destructive_enum :
+// CHECK:         load [copy] %0
+// CHECK:       } // end sil function 'dont_store_unchanged_field_through_destructive_enum'
+sil [ossa] @dont_store_unchanged_field_through_destructive_enum : $@convention(thin) (@inout_aliasable CAndIntEnumWrapper, Int) -> () {
+bb0(%0 : $*CAndIntEnumWrapper, %1 : $Int):
+  %2 = load [copy] %0
+  %3 = destructure_struct %2
+  %4 = unchecked_enum_data %3, #CAndIntEnum.a!enumelt
+  (%5, %6) = destructure_struct %4
+  %7 = struct $CAndInt (%5, %1)
+  %8 = enum $CAndIntEnum, #CAndIntEnum.a!enumelt, %7
+  %9 = struct $CAndIntEnumWrapper (%8)
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// The enum payload is projected from the loaded address and not from the loaded value. Splitting the
+// store would require a destructive payload projection.
+// CHECK-LABEL: sil [ossa] @dont_store_unchanged_field_of_destructive_enum_payload_address :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:       } // end sil function 'dont_store_unchanged_field_of_destructive_enum_payload_address'
+sil [ossa] @dont_store_unchanged_field_of_destructive_enum_payload_address : $@convention(thin) (@inout CAndIntEnum, Int) -> () {
+bb0(%0 : $*CAndIntEnum, %1 : $Int):
+  %2 = unchecked_take_enum_data_addr %0, #CAndIntEnum.a!enumelt
+  %3 = load [copy] %2
+  (%4, %5) = destructure_struct %3
+  %6 = struct $CAndInt (%4, %1)
+  %7 = enum $CAndIntEnum, #CAndIntEnum.a!enumelt, %6
+  store %7 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+enum CIntOrC {
+  case a(C, Int)
+  case b(C)
+}
+
+// The non-trivial payload is stored to a different enum case.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_to_different_enum_case :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_to_different_enum_case'
+sil [ossa] @dont_remove_store_to_different_enum_case : $@convention(thin) (@inout CIntOrC) -> () {
+bb0(%0 : $*CIntOrC):
+  %1 = load [copy] %0
+  %2 = unchecked_enum_data %1, #CIntOrC.a!enumelt
+  (%3, %4) = destructure_tuple %2
+  %5 = enum $CIntOrC, #CIntOrC.b!enumelt, %3
+  store %5 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+struct TwoCAndInt {
+  var x: CAndInt
+  var y: CAndInt
+}
+
+// The loaded value is stored to a different field.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_to_different_field :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_to_different_field'
+sil [ossa] @dont_remove_store_to_different_field : $@convention(thin) (@inout TwoCAndInt, @owned CAndInt) -> () {
+bb0(%0 : $*TwoCAndInt, %1 : @owned $CAndInt):
+  %2 = struct_element_addr %0, #TwoCAndInt.x
+  %3 = load [copy] %2
+  %4 = struct $TwoCAndInt (%1, %3)
+  store %4 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// The store's destination is not the same location as the loaded address.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_to_containing_address :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_to_containing_address'
+sil [ossa] @dont_remove_store_to_containing_address : $@convention(thin) (@inout TwoCAndInt, @owned CAndInt) -> () {
+bb0(%0 : $*TwoCAndInt, %1 : @owned $CAndInt):
+  %2 = struct_element_addr %0, #TwoCAndInt.x
+  %3 = load [copy] %2
+  %4 = struct $TwoCAndInt (%3, %1)
+  store %4 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// The enum payload projection at the load may invalidate the enum. On the destroy path the enum
+// would not be re-validated.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_of_enum_payload_field_with_destroy_path :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_of_enum_payload_field_with_destroy_path'
+sil [ossa] @dont_remove_store_of_enum_payload_field_with_destroy_path : $@convention(thin) (@inout CIntOrC, Int) -> @owned CIntOrC {
+bb0(%0 : $*CIntOrC, %1 : $Int):
+  %2 = load [copy] %0
+  cond_br undef, bb1, bb2
+bb1:
+  %4 = unchecked_enum_data %2, #CIntOrC.a!enumelt
+  (%5, %6) = destructure_tuple %4
+  %7 = tuple (%5, %1)
+  %8 = enum $CIntOrC, #CIntOrC.a!enumelt, %7
+  store %8 to [assign] %0
+  br bb3
+bb2:
+  destroy_value %2
+  br bb3
+bb3:
+  %12 = load [copy] %0
+  return %12
+}
+
+sil @read_cintorc : $@convention(thin) (@in_guaranteed CIntOrC) -> ()
+
+// The enum payload projection at the load may invalidate the enum. It must not be read before it's
+// re-validated at the store.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_of_enum_payload_field_with_read :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_of_enum_payload_field_with_read'
+sil [ossa] @dont_remove_store_of_enum_payload_field_with_read : $@convention(thin) (@inout CIntOrC, Int) -> () {
+bb0(%0 : $*CIntOrC, %1 : $Int):
+  %2 = load [copy] %0
+  %3 = function_ref @read_cintorc : $@convention(thin) (@in_guaranteed CIntOrC) -> ()
+  %4 = apply %3(%0) : $@convention(thin) (@in_guaranteed CIntOrC) -> ()
+  %5 = unchecked_enum_data %2, #CIntOrC.a!enumelt
+  (%6, %7) = destructure_tuple %5
+  %8 = tuple (%6, %1)
+  %9 = enum $CIntOrC, #CIntOrC.a!enumelt, %8
+  store %9 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+enum CIntEnum {
+  case a(C, Int)
+  case b
+}
+
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_enum_payload_field_with_dead_end_path :
+// CHECK:         [[P:%.*]] = unchecked_inplace_enum_data_addr %0, #CIntEnum.a!enumelt
+// CHECK-NEXT:    [[A:%.*]] = tuple_element_addr [[P]], 0
+// CHECK-NEXT:    [[LB:%.*]] = load_borrow [[A]]
+// CHECK:       bb1:
+// CHECK:         [[P2:%.*]] = unchecked_inplace_enum_data_addr %0, #CIntEnum.a!enumelt
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[I:%.*]] = tuple_element_addr [[P2]], 1
+// CHECK-NEXT:    store {{.*}} to [trivial] [[I]]
+// CHECK-NEXT:    inject_enum_addr %0, #CIntEnum.a!enumelt
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'store_unchanged_enum_payload_field_with_dead_end_path'
+sil [ossa] @store_unchanged_enum_payload_field_with_dead_end_path : $@convention(thin) (@inout CIntEnum, Int) -> () {
+bb0(%0 : $*CIntEnum, %1 : $Int):
+  %2 = load [copy] %0
+  cond_br undef, bb1, bb2
+bb1:
+  %4 = unchecked_enum_data %2, #CIntEnum.a!enumelt
+  (%5, %6) = destructure_tuple %4
+  %7 = tuple (%5, %1)
+  %8 = enum $CIntEnum, #CIntEnum.a!enumelt, %7
+  store %8 to [assign] %0
+  %r = tuple ()
+  return %r
+bb2:
+  destroy_value [dead_end] %2
+  unreachable
+}
+
+struct EnumAndC {
+  var e: CAndIntEnum
+  var c: C
+}
+
+// The memory may contain a different enum case.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_of_enum_without_unchanged_field :
+// CHECK:         load [copy] %0
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_of_enum_without_unchanged_field'
+sil [ossa] @dont_remove_store_of_enum_without_unchanged_field : $@convention(thin) (@inout_aliasable EnumAndC, Int) -> () {
+bb0(%0 : $*EnumAndC, %1 : $Int):
+  %2 = load [copy] %0
+  (%3, %4) = destructure_struct %2
+  destroy_value %3
+  %5 = enum $CAndIntEnum, #CAndIntEnum.b!enumelt, %1
+  %6 = struct $EnumAndC (%5, %4)
+  store %6 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// A `store [init]` doesn't destroy the old value in memory. Removing it would remove a retain,
+// e.g. in `p.initialize(to: p.pointee)`.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_init :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [init]
+// CHECK:       } // end sil function 'dont_remove_store_init'
+sil [ossa] @dont_remove_store_init : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %1 = pointer_to_address %0 to [strict] $*C
+  %2 = load [copy] %1
+  store %2 to [init] %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_store_init_of_unchanged_field :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [init]
+// CHECK:       } // end sil function 'dont_remove_store_init_of_unchanged_field'
+sil [ossa] @dont_remove_store_init_of_unchanged_field : $@convention(thin) (Builtin.RawPointer, Int) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Int):
+  %2 = pointer_to_address %0 to [strict] $*CAndInt
+  %3 = load [copy] %2
+  (%4, %5) = destructure_struct %3
+  %6 = struct $CAndInt (%4, %1)
+  store %6 to [init] %2
+  %r = tuple ()
+  return %r
+}
+
+// The memory may contain a different enum case on the path where the loaded value is destroyed.
+// Splitting the load would project the payload address on that path, too.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_of_non_destructive_enum_payload_field_with_destroy_path :
+// CHECK:         load [copy] %0
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_of_non_destructive_enum_payload_field_with_destroy_path'
+sil [ossa] @dont_remove_store_of_non_destructive_enum_payload_field_with_destroy_path : $@convention(thin) (@inout CIntEnum, Int) -> () {
+bb0(%0 : $*CIntEnum, %1 : $Int):
+  %2 = load [copy] %0
+  cond_br undef, bb1, bb2
+bb1:
+  %4 = unchecked_enum_data %2, #CIntEnum.a!enumelt
+  (%5, %6) = destructure_tuple %4
+  %7 = tuple (%5, %1)
+  %8 = enum $CIntEnum, #CIntEnum.a!enumelt, %7
+  store %8 to [assign] %0
+  br bb3
+bb2:
+  destroy_value %2
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// The `load_borrow` must not outlive the access scope of the load.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_after_end_access :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_after_end_access'
+sil [ossa] @dont_remove_store_after_end_access : $@convention(thin) (@inout CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %2 = begin_access [read] [static] %0
+  %3 = load [copy] %2
+  end_access %2
+  (%5, %6) = destructure_struct %3
+  %7 = struct $CAndInt (%5, %1)
+  store %7 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_in_multiple_constructions :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:       bb1:
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[I1:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{%.*}} to [trivial] [[I1]]
+// CHECK:       bb2:
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[I2:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{%.*}} to [trivial] [[I2]]
+// CHECK-NOT:     store {{.*}} to [assign]
+// CHECK:       } // end sil function 'store_unchanged_field_in_multiple_constructions'
+sil [ossa] @store_unchanged_field_in_multiple_constructions : $@convention(thin) (@inout CAndInt, Int, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int, %2 : $Int):
+  %3 = load [copy] %0
+  (%4, %5) = destructure_struct %3
+  cond_br undef, bb1, bb2
+bb1:
+  %6 = struct $CAndInt (%4, %1)
+  store %6 to [assign] %0
+  br bb3
+bb2:
+  %7 = struct $CAndInt (%4, %2)
+  store %7 to [assign] %0
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// After the load-store pair optimization, the `store [assign]` doesn't write the `c` field anymore.
+// This enables the optimization of the first `load [copy]` in a second iteration.
+// CHECK-LABEL: sil [ossa] @optimize_load_after_load_store_pair :
+// CHECK:         [[A:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK-NEXT:    [[LB1:%.*]] = load_borrow [[A]]
+// CHECK-NOT:     load [copy]
+// CHECK:         store {{%.*}} to [trivial]
+// CHECK:         apply {{%.*}}([[LB1]])
+// CHECK:       } // end sil function 'optimize_load_after_load_store_pair'
+sil [ossa] @optimize_load_after_load_store_pair : $@convention(thin) (@inout CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %2 = struct_element_addr %0, #CAndInt.c
+  %3 = load [copy] %2
+  %4 = load [copy] %0
+  (%5, %6) = destructure_struct %4
+  %7 = struct $CAndInt (%5, %1)
+  store %7 to [assign] %0
+  %9 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
+  %10 = apply %9(%3) : $@convention(thin) (@guaranteed C) -> ()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_with_guaranteed_use_of_aggregate :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[A2:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{.*}} to [trivial] [[A2]]
+// CHECK-NOT:     store {{.*}} to [assign]
+// CHECK:       } // end sil function 'store_unchanged_field_with_guaranteed_use_of_aggregate'
+sil [ossa] @store_unchanged_field_with_guaranteed_use_of_aggregate : $@convention(thin) (@inout CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %2 = load [copy] %0
+  fix_lifetime %2
+  (%4, %5) = destructure_struct %2
+  %6 = struct $CAndInt (%4, %1)
+  store %6 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
+// A destroy on another path is fine if there is no enum projection on the destruction path.
+// CHECK-LABEL: sil [ossa] @store_unchanged_field_with_destroy_path :
+// CHECK:         [[A1:%.*]] = struct_element_addr %0, #CAndInt.c
+// CHECK:         [[LB:%.*]] = load_borrow [[A1]]
+// CHECK:       bb1:
+// CHECK:         end_borrow [[LB]]
+// CHECK-NEXT:    [[A2:%.*]] = struct_element_addr %0, #CAndInt.i
+// CHECK-NEXT:    store {{.*}} to [trivial] [[A2]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK-NOT:     store {{.*}} to [assign]
+// CHECK:       } // end sil function 'store_unchanged_field_with_destroy_path'
+sil [ossa] @store_unchanged_field_with_destroy_path : $@convention(thin) (@inout CAndInt, Int) -> () {
+bb0(%0 : $*CAndInt, %1 : $Int):
+  %2 = load [copy] %0
+  cond_br undef, bb1, bb2
+bb1:
+  (%4, %5) = destructure_struct %2
+  %6 = struct $CAndInt (%4, %1)
+  store %6 to [assign] %0
+  br bb3
+bb2:
+  destroy_value %2
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_destroy_of_copied_value :
+// CHECK-NOT:     copy_value
+// CHECK:         begin_borrow %0
+// CHECK-NOT:     copy_value
+// CHECK:       bb1:
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'sink_destroy_of_copied_value'
+sil [ossa] @sink_destroy_of_copied_value : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = begin_borrow [lexical] %1
+  %3 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %4 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %0
+  %6 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %2
+  destroy_value [dead_end] %1
+  unreachable
+bb2:
+  end_borrow %2
+  destroy_value %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_destroy_of_copied_value :
+// CHECK:         copy_value
+// CHECK:       } // end sil function 'dont_sink_destroy_of_copied_value'
+sil [ossa] @dont_sink_destroy_of_copied_value : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = begin_borrow [lexical] %1
+  destroy_value %0
+  cond_br undef, bb1, bb2
+bb1:
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %3 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %4 = apply %3(%2) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %2
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// The destroy must not be moved over a deinit barrier after the end of the copy's liverange.
+// CHECK-LABEL: sil [ossa] @sink_destroy_of_copied_value_not_over_barrier :
+// CHECK-NOT:     copy_value
+// CHECK:       bb1:
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'sink_destroy_of_copied_value_not_over_barrier'
+sil [ossa] @sink_destroy_of_copied_value_not_over_barrier : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %0
+  %5 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value [dead_end] %1
+  %7 = apply %3() : $@convention(thin) () -> ()
+  unreachable
+bb2:
+  %9 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_destroys_of_copied_value_in_multiple_blocks :
+// CHECK-NOT:     copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    unreachable
+// CHECK:       bb3:
+// CHECK-NEXT:    apply
+// CHECK-NEXT:    end_borrow
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'sink_destroys_of_copied_value_in_multiple_blocks'
+sil [ossa] @sink_destroys_of_copied_value_in_multiple_blocks : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br undef, bb1, bb4
+bb1:
+  cond_br undef, bb2, bb3
+bb2:
+  destroy_value %0
+  %6 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value [dead_end] %1
+  unreachable
+bb3:
+  destroy_value %0
+  %10 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value [dead_end] %1
+  unreachable
+bb4:
+  %13 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Only `destroy_value`s can be sunk, but not other consuming uses.
+// CHECK-LABEL: sil [ossa] @dont_sink_consuming_use_of_copied_value :
+// CHECK:         copy_value
+// CHECK:       } // end sil function 'dont_sink_consuming_use_of_copied_value'
+sil [ossa] @dont_sink_consuming_use_of_copied_value : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %3 = function_ref @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  cond_br undef, bb1, bb2
+bb1:
+  %5 = apply %3(%0) : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %6 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value [dead_end] %1
+  unreachable
+bb2:
+  destroy_value %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// The liverange of the copy doesn't end in the block of the destroy.
+// CHECK-LABEL: sil [ossa] @dont_sink_destroy_if_liverange_continues :
+// CHECK:         copy_value
+// CHECK:       } // end sil function 'dont_sink_destroy_if_liverange_continues'
+sil [ossa] @dont_sink_destroy_if_liverange_continues : $@convention(thin) (@owned Builtin.NativeObject) -> () {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  cond_br undef, bb1, bb3
+bb1:
+  destroy_value %0
+  br bb2
+bb2:
+  %6 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value [dead_end] %1
+  unreachable
+bb3:
+  %9 = apply %2(%1) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  destroy_value %1
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_owned_to_stack :
+// CHECK:         [[V:%.*]] = apply
+// CHECK:         [[SB:%.*]] = store_borrow [[V]] to
+// CHECK:         apply {{%.*}}([[SB]])
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    destroy_value [[V]]
+// CHECK-NOT:     destroy_addr
+// CHECK:       } // end sil function 'store_owned_to_stack'
+sil [ossa] @store_owned_to_stack : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @getKlass : $@convention(thin) () -> @owned Klass
+  %1 = apply %0() : $@convention(thin) () -> @owned Klass
+  %2 = alloc_stack $Klass
+  store %1 to [init] %2
+  %4 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @store_owned_to_stack_multiple_destroys :
+// CHECK:         [[SB:%.*]] = store_borrow %0 to
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'store_owned_to_stack_multiple_destroys'
+sil [ossa] @store_owned_to_stack_multiple_destroys : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : @owned $Klass):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2
+  %4 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_addr %2
+  br bb3
+bb2:
+  destroy_addr %2
+  br bb3
+bb3:
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_convert_store_owned_to_stack_with_write :
+// CHECK:         store %0 to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_owned_to_stack_with_write'
+sil [ossa] @dont_convert_store_owned_to_stack_with_write : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : @owned $Klass):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2
+  %4 = function_ref @inout_klass_user : $@convention(thin) (@inout Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@inout Klass) -> ()
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_convert_store_owned_to_stack_with_take :
+// CHECK:         store %0 to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_owned_to_stack_with_take'
+sil [ossa] @dont_convert_store_owned_to_stack_with_take : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2
+  %4 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %6 = load [take] %2
+  dealloc_stack %2
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @dont_convert_store_owned_to_stack_with_load :
+// CHECK:         store %0 to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_owned_to_stack_with_load'
+sil [ossa] @dont_convert_store_owned_to_stack_with_load : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : @owned $Klass):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2
+  %3 = load [copy] %2
+  %4 = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %3
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_convert_store_owned_to_stack_with_projection_load :
+// CHECK:         store %0 to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_owned_to_stack_with_projection_load'
+sil [ossa] @dont_convert_store_owned_to_stack_with_projection_load : $@convention(thin) (@owned NonTrivialStruct) -> () {
+bb0(%0 : @owned $NonTrivialStruct):
+  %2 = alloc_stack $NonTrivialStruct
+  store %0 to [init] %2
+  %3 = struct_element_addr %2, #NonTrivialStruct.val
+  %4 = load [copy] %3
+  %5 = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_convert_store_owned_to_stack_with_load_in_access_scope :
+// CHECK:         store %0 to [init]
+// CHECK-NOT:     store_borrow
+// CHECK:       } // end sil function 'dont_convert_store_owned_to_stack_with_load_in_access_scope'
+sil [ossa] @dont_convert_store_owned_to_stack_with_load_in_access_scope : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : @owned $Klass):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2
+  %3 = begin_access [read] [static] %2
+  %4 = load [copy] %3
+  end_access %3
+  %5 = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %4
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @load_copy_with_fix_lifetime :
+// CHECK:         [[LB:%.*]] = load_borrow %1
+// CHECK:         fix_lifetime %1
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[LB]]
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:         apply {{%.*}}([[C]])
+// CHECK:         destroy_value [[C]]
+// CHECK:       } // end sil function 'load_copy_with_fix_lifetime'
+sil [ossa] @load_copy_with_fix_lifetime : $@convention(thin) (@guaranteed Klass) -> () {
+bb0(%0 : @guaranteed $Klass):
+  %1 = ref_element_addr %0, #Klass.base
+  %2 = load [copy] %1
+  fix_lifetime %1
+  %4 = function_ref @readonly_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %4(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @guaranteed_klass_user : $@convention(thin) (@guaranteed Klass) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@guaranteed Klass) -> ()
+  %11 = apply %4(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+struct ClosureStruct {
+  var f: () -> ()
+}
+
+sil @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+
+// The non-escaping closure is only used within the liverange of the loaded value.
+// CHECK-LABEL: sil [ossa] @load_copy_with_noescape_conversion :
+// CHECK:         [[L:%.*]] = load_borrow
+// CHECK:         [[C:%.*]] = convert_escape_to_noescape [[L]]
+// CHECK:         fix_lifetime [[C]]
+// CHECK:         destroy_value [[C]]
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'load_copy_with_noescape_conversion'
+sil [ossa] @load_copy_with_noescape_conversion : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  fix_lifetime %3
+  destroy_value %3
+  destroy_value %2
+  %r = tuple ()
+  return %r
+}
+
+// The liverange must be split at the memory write, but the non-escaping closure is used after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_noescape_conversion :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_noescape_conversion'
+sil [ossa] @dont_split_liverange_with_noescape_conversion : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  %7 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %8 = apply %7(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  fix_lifetime %3
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+sil @noescape_closure_user : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+sil @int_user : $@convention(thin) (Int) -> ()
+sil @noescape_closure_coroutine : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+
+// The result of an apply is not derived from the non-escaping closure argument. It can be used after the write.
+// CHECK-LABEL: sil [ossa] @split_liverange_with_noescape_conversion_and_apply_result :
+// CHECK:         [[L:%.*]] = load_borrow
+// CHECK:         [[C:%.*]] = convert_escape_to_noescape [[L]]
+// CHECK:         [[R:%.*]] = apply {{%.*}}([[C]])
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[CP:%.*]] = copy_value [[L]]
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:         apply {{%.*}}([[R]])
+// CHECK:         destroy_value [[CP]]
+// CHECK:       } // end sil function 'split_liverange_with_noescape_conversion_and_apply_result'
+sil [ossa] @split_liverange_with_noescape_conversion_and_apply_result : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  %4 = function_ref @noescape_closure_user : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> Int
+  destroy_value %3
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  %11 = function_ref @int_user : $@convention(thin) (Int) -> ()
+  %12 = apply %11(%5) : $@convention(thin) (Int) -> ()
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// The non-escaping closure is stored to memory and loaded again after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_stored_noescape_closure :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_stored_noescape_closure'
+sil [ossa] @dont_split_liverange_with_stored_noescape_closure : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = alloc_stack $@noescape @callee_guaranteed () -> ()
+  %2 = struct_element_addr %0, #ClosureStruct.f
+  %3 = load [copy] %2
+  %4 = convert_escape_to_noescape %3 to $@noescape @callee_guaranteed () -> ()
+  store %4 to [init] %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_addr %1
+  destroy_value %3
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  %11 = load [take] %1
+  %12 = apply %11() : $@noescape @callee_guaranteed () -> ()
+  destroy_value %11
+  destroy_value %3
+  br bb3
+
+bb3:
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// The non-escaping closure is used by a coroutine which ends after the write.
+// CHECK-LABEL: sil [ossa] @dont_split_liverange_with_noescape_closure_in_coroutine :
+// CHECK:         load [copy]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'dont_split_liverange_with_noescape_closure_in_coroutine'
+sil [ossa] @dont_split_liverange_with_noescape_closure_in_coroutine : $@convention(thin) (@inout ClosureStruct) -> () {
+bb0(%0 : $*ClosureStruct):
+  %1 = struct_element_addr %0, #ClosureStruct.f
+  %2 = load [copy] %1
+  %3 = convert_escape_to_noescape %2 to $@noescape @callee_guaranteed () -> ()
+  %4 = function_ref @noescape_closure_coroutine : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+  (%5, %6) = begin_apply %4(%3) : $@yield_once @convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> @yields Int
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_apply %6 as $()
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb2:
+  %9 = function_ref @inout_closure_struct_user : $@convention(thin) (@inout ClosureStruct) -> ()
+  %10 = apply %9(%0) : $@convention(thin) (@inout ClosureStruct) -> ()
+  end_apply %6 as $()
+  destroy_value %3
+  destroy_value %2
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    destructure_struct %0
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use'
+sil [ossa] @copy_at_consuming_use : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_struct %1
+  destroy_value %3
+  destroy_value %4
+  br bb3
+
+bb2:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use_after_merge :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb3:
+// CHECK-NEXT:    destructure_struct %0
+// CHECK-NEXT:    br bb6
+// CHECK:       bb5:
+// CHECK:         [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use_after_merge'
+sil [ossa] @copy_at_consuming_use_after_merge : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  cond_br undef, bb3, bb4
+
+bb2:
+  br bb5
+
+bb3:
+  (%3, %4) = destructure_struct %1
+  destroy_value %3
+  destroy_value %4
+  br bb6
+
+bb4:
+  br bb5
+
+bb5:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb6
+
+bb6:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @copy_forwarded_value_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    ([[O1:%.*]], [[O2:%.*]]) = destructure_struct %0
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK:         [[C:%.*]] = copy_value [[O1]]
+// CHECK-NEXT:    apply {{%.*}}([[C]])
+// CHECK-NOT:     destroy_value
+// CHECK:       } // end sil function 'copy_forwarded_value_at_consuming_use'
+sil [ossa] @copy_forwarded_value_at_consuming_use : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  (%2, %3) = destructure_struct %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  destroy_value %3
+  br bb3
+
+bb2:
+  %7 = function_ref @owned_user : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  %8 = apply %7(%2) : $@convention(thin) (@owned Builtin.NativeObject) -> ()
+  destroy_value %3
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_with_consuming_uses_on_all_paths :
+// CHECK:       bb0(%0 : @guaranteed $NativeObjectPair):
+// CHECK-NEXT:    copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_with_consuming_uses_on_all_paths'
+sil [ossa] @dont_remove_copy_with_consuming_uses_on_all_paths : $@convention(thin) (@guaranteed NativeObjectPair) -> () {
+bb0(%0 : @guaranteed $NativeObjectPair):
+  %1 = copy_value %0
+  %2 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = apply %2(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb2:
+  %6 = apply %2(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_value_with_consuming_use :
+// CHECK:       bb0(%0 : @owned $NativeObjectPair):
+// CHECK-NEXT:    copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_value_with_consuming_use'
+sil [ossa] @dont_remove_copy_of_owned_value_with_consuming_use : $@convention(thin) (@owned NativeObjectPair) -> () {
+bb0(%0 : @owned $NativeObjectPair):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  br bb3
+
+bb2:
+  %7 = function_ref @consume_nativeobject_pair : $@convention(thin) (@owned NativeObjectPair) -> ()
+  %8 = apply %7(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// The new copy must be inside the extended borrow scope.
+// CHECK-LABEL: sil [ossa] @copy_at_consuming_use_extend_borrow_scope :
+// CHECK:       bb0(%0 : $*Builtin.NativeObject):
+// CHECK-NEXT:    [[L:%.*]] = load_borrow %0
+// CHECK-NEXT:    cond_br undef, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[E:%.*]] = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.some!enumelt, [[L]]
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[E]]
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK-NEXT:    br bb3([[C]])
+// CHECK:       } // end sil function 'copy_at_consuming_use_extend_borrow_scope'
+sil [ossa] @copy_at_consuming_use_extend_borrow_scope : $@convention(thin) (@in_guaranteed Builtin.NativeObject) -> @owned FakeOptional<Builtin.NativeObject> {
+bb0(%0 : $*Builtin.NativeObject):
+  %1 = load_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  %5 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.none!enumelt
+  br bb3(%5)
+
+bb2:
+  %7 = enum $FakeOptional<Builtin.NativeObject>, #FakeOptional.some!enumelt, %2
+  br bb3(%7)
+
+bb3(%9 : @owned $FakeOptional<Builtin.NativeObject>):
+  return %9
+}
+
+// The reborrow in bb3 is enclosed by the owned phi. A new copy at the branch would not enclose it.
+// CHECK-LABEL: sil [ossa] @dont_copy_at_consuming_phi_with_reborrow :
+// CHECK:         copy_value
+// CHECK:         begin_borrow
+// CHECK-NOT:     copy_value
+// CHECK:       } // end sil function 'dont_copy_at_consuming_phi_with_reborrow'
+sil [ossa] @dont_copy_at_consuming_phi_with_reborrow : $@convention(thin) (@in_guaranteed NativeObjectPair) -> () {
+bb0(%0 : $*NativeObjectPair):
+  %1 = load_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  %4 = begin_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %4
+  destroy_value %2
+  br bb4
+
+bb2:
+  br bb3(%2, %4)
+
+bb3(%8 : @owned $NativeObjectPair, %9 : @reborrow $NativeObjectPair):
+  %10 = borrowed %9 from (%8)
+  %11 = struct_extract %10, #NativeObjectPair.obj1
+  %12 = function_ref @guaranteed_user : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  %13 = apply %12(%11) : $@convention(thin) (@guaranteed Builtin.NativeObject) -> ()
+  end_borrow %10
+  destroy_value %8
+  br bb4
+
+bb4:
+  %r = tuple ()
+  return %r
+}
+
+struct PointerNE: ~Escapable {
+  var x: Builtin.RawPointer
+
+  @_lifetime(immortal)
+  init()
+}
+
+sil @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+
+// The borrow accessor result address is only valid within the borrow scope of the accessor's self, even if
+// self is only non-trivial because it is non-Escapable. The `load_borrow` must not extend beyond `end_borrow %1`.
+// CHECK-LABEL: sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow :
+// CHECK:         [[A:%.*]] = apply
+// CHECK:         load [copy] [[A]]
+// CHECK-NOT:     load_borrow
+// CHECK:       } // end sil function 'borrow_accessor_result_used_after_nonescapable_self_end_borrow'
+sil [ossa] @borrow_accessor_result_used_after_nonescapable_self_end_borrow : $@convention(thin) (@in_guaranteed PointerNE) -> Bool {
+bb0(%0 : $*PointerNE):
+  %1 = load_borrow %0
+  %2 = function_ref @borrowAccessorAddrNE : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed PointerNE) -> @guaranteed_address FakeOptional<C>
+  %4 = load [copy] %3
+  end_borrow %1
+  %6 = begin_borrow %4
+  switch_enum %6, case #FakeOptional.some!enumelt: bb1, case #FakeOptional.none!enumelt: bb2
+
+bb1(%8 : @guaranteed $C):
+  end_borrow %6
+  %10 = integer_literal $Builtin.Int1, -1
+  br bb3(%10)
+
+bb2:
+  end_borrow %6
+  %13 = integer_literal $Builtin.Int1, 0
+  br bb3(%13)
+
+bb3(%15 : $Builtin.Int1):
+  %16 = struct $Bool (%15)
+  destroy_value %4
+  return %16
 }
