@@ -1357,7 +1357,19 @@ private struct MultiDefResolver {
     // Ensure uses are in a faithful block-local order.
     mutating func finalize() {
       guard !finalized else { return }
-      list.sort(by: { $0.kind.inst.strictlyDominatesInBlock($1.kind.inst) })
+      list.sort { a, b in
+        if a.kind.inst == b.kind.inst {
+          switch (a.kind, b.kind) {
+          // Break ties by operand index, so the last take of an instruction is the one that remains a take.
+          case let (.take(opA, _), .take(opB, _)): return opA.index < opB.index
+          // A take precedes other uses of its instruction, so their demand reaches it and it becomes a copy.
+          case (.take, _): return true
+          // Other uses keep their relative order and stay below any take of the same instruction.
+          default: return false
+          }
+        }
+        return a.kind.inst.strictlyDominatesInBlock(b.kind.inst)
+      }
       finalized = true
     }
   }

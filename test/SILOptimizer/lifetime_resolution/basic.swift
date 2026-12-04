@@ -22,3 +22,20 @@ func buildNestedEnum<T>(_ t: T) -> Thinger<T>? {
 func preconditionGeneric<C: Collection>(_ c: C) {
   precondition(c.count % 4 == 0)
 }
+
+// The same value is passed to two owned parameters of one call.
+struct FieldName {
+  let rawName: String
+  let canonicalName: String
+
+  private init(rawName: String, canonicalName: String) {
+    self.rawName = rawName
+    self.canonicalName = canonicalName
+  }
+
+  init?(_ name: String) {
+    let s = name + ""
+    guard !s.isEmpty else { return nil }
+    self.init(rawName: s, canonicalName: s)
+  }
+}
