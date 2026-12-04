@@ -328,6 +328,26 @@ static void diagnoseTypeNotRepresentableInObjC(const DeclContext *DC,
   }
 }
 
+/// Suggest '@_expose(Cxx)' for a global function whose parameter or result
+/// type is rejected from '@objc' but is representable in C++ when C++
+/// interop is enabled. Methods still need the ObjC runtime regardless, so
+/// this is scoped to top-level functions.
+static void maybeDiagnoseExposeCxxAlternative(const AbstractFunctionDecl *AFD,
+                                             Type T, SourceRange SR,
+                                             DiagnosticBehavior behavior) {
+  auto *FD = dyn_cast<FuncDecl>(AFD);
+  if (!FD || !FD->getDeclContext()->isModuleScopeContext())
+    return;
+  auto &ctx = AFD->getASTContext();
+  if (!ctx.LangOpts.EnableCXXInterop)
+    return;
+  if (!T->isRepresentableIn(ForeignLanguage::Cxx, AFD))
+    return;
+  ctx.Diags.diagnose(SR.Start, diag::not_objc_global_expose_cxx)
+      .highlight(SR)
+      .limitBehavior(behavior);
+}
+
 static void diagnoseFunctionParamNotRepresentable(
     const AbstractFunctionDecl *AFD, unsigned NumParams,
     unsigned ParamIndex, const ParamDecl *P, ObjCReason Reason) {
@@ -348,17 +368,21 @@ static void diagnoseFunctionParamNotRepresentable(
           .limitBehavior(behavior));
   }
   SourceRange SR;
+  Type failedTy;
 
   if (P->hasAttachedPropertyWrapper()) {
     auto wrapperTy = P->getPropertyWrapperBackingPropertyType();
     SR = P->getOutermostAttachedPropertyWrapper()->getRange();
     diagnoseTypeNotRepresentableInObjC(AFD, wrapperTy, SR, behavior, Reason);
+    failedTy = wrapperTy;
   } else {
     if (auto typeRepr = P->getTypeRepr())
       SR = typeRepr->getSourceRange();
-    diagnoseTypeNotRepresentableInObjC(AFD, P->getTypeInContext(), SR,
+    failedTy = P->getTypeInContext();
+    diagnoseTypeNotRepresentableInObjC(AFD, failedTy, SR,
                                        behavior, Reason);
   }
+  maybeDiagnoseExposeCxxAlternative(AFD, failedTy, SR, behavior);
   Reason.describe(AFD);
 }
 
@@ -887,6 +911,9 @@ bool swift::isRepresentableInLanguage(
         diagnoseTypeNotRepresentableInObjC(FD, ResultType,
                                            FD->getResultTypeSourceRange(),
                                            behavior, Reason);
+        maybeDiagnoseExposeCxxAlternative(FD, ResultType,
+                                          FD->getResultTypeSourceRange(),
+                                          behavior);
         Reason.describe(FD);
         return false;
       }

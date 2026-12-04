@@ -7456,6 +7456,8 @@ NOTE(not_cdecl_or_objc_swift_enum,none,
      "Swift enums not marked '@c'%select{|| or '@objc'}0 cannot be "
      "represented in %" FOREIGN_LANG_SELECT "0",
      (ForeignLanguage))
+NOTE(not_objc_global_expose_cxx,none,
+     "this type can be exposed to C++ with '@_expose(Cxx)'", ())
 NOTE(not_objc_generic_type_param,none,
      "generic type parameters cannot be represented in "
      "%" FOREIGN_LANG_SELECT "0", (ForeignLanguage))

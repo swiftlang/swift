@@ -214,3 +214,13 @@ open class BadVendor : NSObject {
   @objc open func f() -> HasString { fatalError() } // expected-error {{instance method cannot be marked '@objc' because its result type cannot be represented in Objective-C}}
   // expected-note@-1 {{non-trivial C++ classes cannot be represented in Objective-C}}
 }
+
+// The same type in a global function gets a note pointing at '@_expose(Cxx)'
+// when C++ interop is enabled, since the global never touches the ObjC
+// runtime. The method above gets no such note.
+@objc func globalVendHasString() -> HasString { fatalError() } // expected-error {{global function cannot be marked '@objc' because its result type cannot be represented in Objective-C}}
+// expected-note@-1 {{non-trivial C++ classes cannot be represented in Objective-C}}
+// expected-note@-2 {{this type can be exposed to C++ with '@_expose(Cxx)'}}
+@objc func globalTakeHasString(_ h: HasString) {} // expected-error {{global function cannot be marked '@objc' because the type of the parameter cannot be represented in Objective-C}}
+// expected-note@-1 {{non-trivial C++ classes cannot be represented in Objective-C}}
+// expected-note@-2 {{this type can be exposed to C++ with '@_expose(Cxx)'}}
