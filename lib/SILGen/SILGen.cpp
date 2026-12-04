@@ -791,16 +791,13 @@ static bool isEmittedOnDemand(SILModule &M, SILDeclRef constant) {
   switch (constant.kind) {
   case SILDeclRef::Kind::Func: {
     auto *fd = cast<FuncDecl>(d);
-    if (!shouldEmitFunctionBody(fd))
-      return false;
-
-    if (isa<ClangModuleUnit>(dc->getModuleScopeContext()))
-      return true;
-
-    if (fd->hasForcedStaticDispatch())
-      return true;
-
-    break;
+    if (!isa<ClangModuleUnit>(dc->getModuleScopeContext()) &&
+        !fd->hasForcedStaticDispatch()) {
+      break;
+    }
+    // NOTE: This kicks function body type-checking for lazy type-checking so
+    // must be checked last.
+    return shouldEmitFunctionBody(fd);
   }
   case SILDeclRef::Kind::Allocator: {
     auto *cd = cast<ConstructorDecl>(d);
