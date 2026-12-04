@@ -2482,11 +2482,12 @@ void SILCloner<ImplClass>::visitMoveOnlyWrapperToCopyableValueInst(
     MoveOnlyWrapperToCopyableValueInst *inst) {
   getBuilder().setCurrentDebugScope(getOpScope(inst->getDebugScope()));
   MoveOnlyWrapperToCopyableValueInst *cvt;
-  if (inst->getOwnershipKind() == OwnershipKind::Owned) {
+  // Don't use the ownership kind to decide which variant to create: it is
+  // None if the value is trivial.
+  if (inst->hasOwnedInitialKind()) {
     cvt = getBuilder().createOwnedMoveOnlyWrapperToCopyableValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   } else {
-    ASSERT(inst->getOwnershipKind() == OwnershipKind::Guaranteed);
     cvt = getBuilder().createGuaranteedMoveOnlyWrapperToCopyableValue(
         getOpLocation(inst->getLoc()), getOpValue(inst->getOperand()));
   }
