@@ -294,6 +294,10 @@ struct ResolvableRoot {
 
     switch val {
     case let allocStack as AllocStackInst:
+      // Only ever holds a borrowed value, all uses of which are through the `store_borrow`.
+      if allocStack.uses.contains(where: { $0.instruction is StoreBorrowInst }) {
+        return nil
+      }
       storage = val
       markUninitialized = Self.findMarkUninitialized(allocStack)
 
@@ -539,13 +543,22 @@ extension ClassInstanceUseWalker {
 protocol ResolvableRootUseWalker: AddressDefUseWalker, ClassInstanceUseWalker where Path == UnusedWalkingPath {
   /// A use of the memory holding `self` in a derived class initializer.
   mutating func derivedSelfUse(_ use: DerivedSelfUse, of operand: Operand) -> WalkResult
+
+  /// A `dealloc_stack` or `dealloc_box` of the storage, which must be uninitialized there. Storage with a dynamic
+  /// lifetime has none, since SILGen manages what is left in it.
+  mutating func deallocation(_ dealloc: Instruction) -> WalkResult
 }
 
 extension ResolvableRootUseWalker {
+  mutating func deallocation(_ dealloc: Instruction) -> WalkResult { .continueWalk }
+
   mutating func walkDownUses(of root: ResolvableRoot) -> WalkResult {
     switch root.mode {
     case .storage:
-      return walkDownUses(ofAddress: root.address, path: Path())
+      if walkDownUses(ofAddress: root.address, path: Path()) == .abortWalk {
+        return .abortWalk
+      }
+      return walkDeallocations(of: root)
     case .rootClassSelf:
       return walkDownUses(ofClassInstance: root.address)
     case .derivedClassSelf:
@@ -560,6 +573,28 @@ extension ResolvableRootUseWalker {
 
   mutating func storedPropertyUse(_ projection: RefElementAddrInst) -> WalkResult {
     walkDownUses(ofAddress: projection, path: Path())
+  }
+
+  // Deallocations use the allocation itself, rather than the root's address.
+  private mutating func walkDeallocations(of root: ResolvableRoot) -> WalkResult {
+    switch root.storage {
+    case let allocStack as AllocStackInst where !allocStack.hasDynamicLifetime:
+      for dealloc in allocStack.uses.users(ofType: DeallocStackInst.self) {
+        if deallocation(dealloc) == .abortWalk {
+          return .abortWalk
+        }
+      }
+    case let allocBox as AllocBoxInst where !allocBox.hasDynamicLifetime:
+      let box: Value = root.markUninitialized ?? allocBox
+      for dealloc in box.uses.users(ofType: DeallocBoxInst.self) where !dealloc.isDeadEnd {
+        if deallocation(dealloc) == .abortWalk {
+          return .abortWalk
+        }
+      }
+    default:
+      break
+    }
+    return .continueWalk
   }
 }
 
