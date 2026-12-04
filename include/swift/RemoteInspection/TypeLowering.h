@@ -581,21 +581,21 @@ private:
 /// tuples, structs, thick functions, etc.
 class RecordTypeInfoBuilder {
   TypeConverter &TC;
-  unsigned Size, Alignment, NumExtraInhabitants;
-  BitwiseBorrowability Borrowability;
-  bool AddressableForDependencies;
+  unsigned Size = 0;
+  unsigned Alignment = 1;
+  unsigned NumExtraInhabitants = 0;
+  BitwiseBorrowability Borrowability =
+      BitwiseBorrowability::TakableAndBorrowable;
+  bool AddressableForDependencies = false;
   RecordKind Kind;
   std::vector<FieldInfo> Fields;
-  bool Empty;
-  bool Invalid;
-  bool HasStoredField;
+  bool Empty = true;
+  bool Invalid = false;
+  bool HasStoredField = false;
 
 public:
   RecordTypeInfoBuilder(TypeConverter &TC, RecordKind Kind)
-      : TC(TC), Size(0), Alignment(1), NumExtraInhabitants(0),
-        Borrowability(BitwiseBorrowability::TakableAndBorrowable),
-        AddressableForDependencies(false), Kind(Kind), Empty(true),
-        Invalid(false), HasStoredField(false) {}
+      : TC(TC), Kind(Kind) {}
 
   bool isInvalid() const { return Invalid; }
   void markInvalid(const char *msg, const TypeRef *TR = nullptr) {
