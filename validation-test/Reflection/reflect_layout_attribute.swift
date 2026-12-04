@@ -1,8 +1,8 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-build-swift -lswiftSwiftReflectionTest %s -o %t/reflect_manual_layout -target %module-target-future -enable-experimental-feature RawLayout
-// RUN: %target-codesign %t/reflect_manual_layout
+// RUN: %target-build-swift -lswiftSwiftReflectionTest %s -o %t/reflect_layout_attribute -target %module-target-future -enable-experimental-feature RawLayout
+// RUN: %target-codesign %t/reflect_layout_attribute
 
-// RUN: %target-run %target-swift-reflection-test %t/reflect_manual_layout | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-%target-ptrsize
+// RUN: %target-run %target-swift-reflection-test %t/reflect_layout_attribute | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-%target-ptrsize
 
 // REQUIRES: reflection_test_support
 // REQUIRES: executable_test
@@ -39,7 +39,7 @@ reflect(object: TestClass())
 
 // CHECK-64: Reflecting an object.
 // CHECK-64: Type reference:
-// CHECK-64: (class reflect_manual_layout.TestClass)
+// CHECK-64: (class reflect_layout_attribute.TestClass)
 
 // CHECK-64: Type info:
 // CHECK-64: (class_instance size=56 alignment=16 stride=64 num_extra_inhabitants=0 bitwise_takable=1
@@ -56,7 +56,7 @@ reflect(object: TestClass())
 
 // CHECK-32: Reflecting an object.
 // CHECK-32: Type reference:
-// CHECK-32: (class reflect_manual_layout.TestClass)
+// CHECK-32: (class reflect_layout_attribute.TestClass)
 
 // CHECK-32: Type info:
 // CHECK-32: (class_instance
@@ -82,7 +82,7 @@ reflect(enumValue: Optional<AlignedRef>.some(AlignedRef()))
 // CHECK: Reflecting an enum value.
 // CHECK-NEXT: Type reference:
 // CHECK-NEXT: (bound_generic_enum Swift.Optional
-// CHECK-NEXT:   (struct reflect_manual_layout.AlignedRef))
+// CHECK-NEXT:   (struct reflect_layout_attribute.AlignedRef))
 // CHECK-NEXT: Value: .some(_)
 
 reflect(enumValue: Optional<AlignedRef>.none)
@@ -90,7 +90,7 @@ reflect(enumValue: Optional<AlignedRef>.none)
 // CHECK: Reflecting an enum value.
 // CHECK-NEXT: Type reference:
 // CHECK-NEXT: (bound_generic_enum Swift.Optional
-// CHECK-NEXT:   (struct reflect_manual_layout.AlignedRef))
+// CHECK-NEXT:   (struct reflect_layout_attribute.AlignedRef))
 // CHECK-NEXT: Value: .none
 
 @_alignment(16)
@@ -107,7 +107,7 @@ reflect(enumValue: AlignedMPE.b(AlignedObj()))
 
 // CHECK: Reflecting an enum value.
 // CHECK-NEXT: Type reference:
-// CHECK-NEXT: (enum reflect_manual_layout.AlignedMPE)
+// CHECK-NEXT: (enum reflect_layout_attribute.AlignedMPE)
 // CHECK-NEXT: Value: .b(_)
 
 doneReflecting()
