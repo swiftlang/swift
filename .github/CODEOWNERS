@@ -39,7 +39,7 @@
 /Runtimes/*/cmake/modules/ExperimentalFeatures.cmake @tshortli @etcwilde @compnerd @edymtt @justice-adams-apple
 
 # SwiftCompilerSources
-/SwiftCompilerSources                     @eeckstein @Snowy1803
+/SwiftCompilerSources                     @eeckstein @Snowy1803 @augusto2112
 
 # apinotes
 # TODO: /apinotes
@@ -107,8 +107,8 @@
 /include/swift/Runtime/                            @rjmccall @compnerd
 /include/swift/SIL/                                @jckarter
 /include/swift/SIL/*Coverage*                      @hamishknight @rintaro
-/include/swift/SIL/*DebugInfo*                     @adrian-prantl @Snowy1803
-/include/swift/SIL/SILDebug*                       @adrian-prantl @Snowy1803
+/include/swift/SIL/*DebugInfo*                     @adrian-prantl @Snowy1803 @augusto2112
+/include/swift/SIL/SILDebug*                       @adrian-prantl @Snowy1803 @augusto2112
 /include/swift/SIL/SILProfiler.h                   @hamishknight @rintaro
 /include/swift/SILOptimizer/                       @eeckstein
 /include/swift/SILOptimizer/Utils/Distributed*     @ktoso
@@ -149,9 +149,9 @@
 /lib/IDE/                                           @hamishknight @rintaro
 /lib/IDETool/                                       @hamishknight @rintaro
 /lib/IRGen/                                         @rjmccall
-/lib/IRGen/IRGenSIL.cpp                             @rjmccall @Snowy1803
+/lib/IRGen/IRGenSIL.cpp                             @rjmccall @Snowy1803 @augusto2112
 /lib/IRGen/*Coverage*                               @hamishknight @rintaro
-/lib/IRGen/*Debug*                                  @adrian-prantl @Snowy1803
+/lib/IRGen/*Debug*                                  @adrian-prantl @Snowy1803 @augusto2112
 /lib/IRGen/*Distributed*                            @ktoso
 /lib/Index/                                         @hamishknight @rintaro
 /lib/Macros/Package.swift                           @hnrklssn @Xazax-hun @delcypher
@@ -163,16 +163,16 @@
 /lib/PrintAsClang                                   @egorzhdan @Xazax-hun @j-hui @susmonteiro @patrykstefanski
 /lib/Refactoring/                                   @hamishknight @rintaro
 /lib/SIL/                                           @jckarter
-/lib/SIL/**/*DebugInfo*                             @adrian-prantl @Snowy1803
+/lib/SIL/**/*DebugInfo*                             @adrian-prantl @Snowy1803 @augusto2112
 /lib/SIL/IR/*Coverage*                              @hamishknight @rintaro
-/lib/SIL/IR/SILDebug*                               @adrian-prantl @Snowy1803
-/lib/SIL/IR/SILLocation*                            @adrian-prantl @Snowy1803
+/lib/SIL/IR/SILDebug*                               @adrian-prantl @Snowy1803 @augusto2112
+/lib/SIL/IR/SILLocation*                            @adrian-prantl @Snowy1803 @augusto2112
 /lib/SIL/IR/SILProfiler.cpp                         @hamishknight @rintaro
 /lib/SILGen/                                        @jckarter @kavon
 /lib/SILGen/*Availability*                          @tshortli
 /lib/SILGen/*Distributed*                           @ktoso
 /lib/SILOptimizer/                                  @eeckstein
-/lib/SILOptimizer/**/*DebugInfo*                    @adrian-prantl @Snowy1803
+/lib/SILOptimizer/**/*DebugInfo*                    @adrian-prantl @Snowy1803 @augusto2112
 /lib/SILOptimizer/Mandatory/ConsumeOperator*        @kavon
 /lib/SILOptimizer/Mandatory/FlowIsolation.cpp       @kavon
 /lib/SILOptimizer/Mandatory/MoveOnly*               @kavon
@@ -226,7 +226,7 @@
 /test/AutoDiff/                                     @asl
 /test/Concurrency/                                  @ktoso
 /test/Constraints/                                  @hborla @xedin @hamishknight @kathygray-pl
-/test/DebugInfo/                                    @adrian-prantl @Snowy1803
+/test/DebugInfo/                                    @adrian-prantl @Snowy1803 @augusto2112
 /test/Distributed/                                  @ktoso
 /test/Driver/                                       @artemcm
 /test/Driver/static*                                @MaxDesiatov @etcwilde
