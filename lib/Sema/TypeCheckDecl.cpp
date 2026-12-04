@@ -3560,42 +3560,13 @@ forwardLifetimeDependencies(Evaluator &evaluator, ValueDecl *decl,
   return ctx.AllocateCopy(mappedDependencies);
 }
 
-/// Whether a written type has a `@_scoped` attribute anywhere within it.
-static bool hasScopedAttr(TypeRepr *repr) {
-  return repr && repr->findIf([](TypeRepr *repr) {
-    return repr->findAttrLoc(TypeAttrKind::Scoped).isValid();
-  });
-}
-
-/// Whether a parameter or result type in the function's signature has a
-/// `@_scoped` attribute.
-static bool hasScopedAttrInSignature(AbstractFunctionDecl *afd) {
-  for (auto *param : *afd->getParameters())
-    if (hasScopedAttr(param->getTypeRepr()))
-      return true;
-  if (auto *func = dyn_cast<FuncDecl>(afd))
-    return hasScopedAttr(func->getResultTypeRepr());
-  return false;
-}
-
 std::optional<llvm::ArrayRef<LifetimeDependenceInfo>>
 LifetimeDependenceInfoRequest::evaluate(Evaluator &evaluator,
                                         ValueDecl *decl) const {
-  // TODO: Translate lifetime dependencies into scope restrictions and stop
-  // using them, instead of dropping them here to avoid conflicts. Until then
-  // this leads to accepting invalid code when using both features.
-  if (decl->getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions)) {
-    if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl)) {
-      // An ABI-only declaration can leave out scopes.
-      ABIRoleInfo abiRole(afd);
-      auto *api = abiRole.providesAPI() ? afd : abiRole.getCounterpart();
-      if (api && hasScopedAttrInSignature(api)) {
-        // FIXME: Diagnose the result of an initializer of a non-escapable type,
-        // which nothing restricts without a lifetime dependence.
-        return std::nullopt;
-      }
-    }
-  }
+  // FIXME: Without lifetime dependencies, nothing restricts the result of an
+  // initializer or a non-escapable type without scope parameters, like `Span`.
+  if (scopeRestrictionsEnabled(decl->getDeclContext()))
+    return std::nullopt;
 
   // A declaration the C++ importer synthesized around another one -- a member
   // cloned into a derived class, an accessor, an operator function, a thunk

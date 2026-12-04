@@ -9824,6 +9824,12 @@ void AttributeChecker::visitWeakLinkedAttr(WeakLinkedAttr *attr) {
 }
 
 void AttributeChecker::visitLifetimeAttr(LifetimeAttr *attr) {
+  if (scopeRestrictionsEnabled(D->getDeclContext())) {
+    diagnoseAndRemoveAttr(attr, diag::scoped_lifetime_attr_unsupported,
+                          attr->getAttrName());
+    return;
+  }
+
   if (!attr->isUnderscored()) {
     // Allow @lifetime only in the stdlib, cxx and backward compatibility
     // modules under -enable-experimental-feature LifetimeDependence
