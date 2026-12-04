@@ -23,6 +23,7 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/ExternalASTSource.h"
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -427,9 +428,6 @@ static void weakLinkClangDeclsFromWeakLinkedModules(IRGenModule &IGM) {
 }
 
 void IRGenModule::finalizeClangCodeGen() {
-  // FIXME: We try to avoid looking for PragmaCommentDecls unless we need to,
-  // since clang::DeclContext::decls_begin() can trigger expensive
-  // de-serialization.
   if (Triple.isWindowsMSVCEnvironment() || Triple.isWindowsItaniumEnvironment() ||
       IRGen.Opts.LLVMLTOKind != IRGenLLVMLTOKind::None) {
     // Ensure that code is emitted for any `PragmaCommentDecl`s. (These are
@@ -437,7 +435,33 @@ void IRGenModule::finalizeClangCodeGen() {
     // In Clang, this happens automatically during the Sema phase, but here we
     // need to take care of it manually because our Clang CodeGenerator is not
     // attached to Clang Sema as an ASTConsumer.
-    for (const auto *D : ClangASTContext->getTranslationUnitDecl()->decls()) {
+    const auto *TU = ClangASTContext->getTranslationUnitDecl();
+
+    // Avoid iterating TU->decls(): it's expensive (it deserializes every
+    // top-level decl of every loaded clang module).  Rely on the fact that
+    // module files record the kind of each top-level decl, instead, and
+    // deserialize only those we are interested in.  Note that the order below
+    // matches the order obtained from TU->decls().
+
+    // First, emit the `PragmaCommentDecl`s from serialized AST files.
+    if (auto *source = ClangASTContext->getExternalSource();
+        source && TU->hasExternalLexicalStorage()) {
+      SmallVector<clang::Decl *, 16> fromModuleFiles;
+      {
+        clang::ExternalASTSource::Deserializing deserializing(source);
+        source->FindExternalLexicalDecls(
+            TU,
+            [](clang::Decl::Kind kind) {
+              return clang::PragmaCommentDecl::classofKind(kind);
+            },
+            fromModuleFiles);
+      }
+      for (const auto *D : fromModuleFiles)
+        emitClangDecl(D);
+    }
+
+    // Then emit the `PragmaCommentDecl`s from parsed files.
+    for (const auto *D : TU->noload_decls()) {
       if (const auto *PCD = dyn_cast<clang::PragmaCommentDecl>(D)) {
         emitClangDecl(PCD);
       }
