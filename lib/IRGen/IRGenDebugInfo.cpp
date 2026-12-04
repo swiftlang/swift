@@ -1536,7 +1536,7 @@ private:
       return createUnsubstitutedGenericStructOrClassType(
           UnsubstitutedDbgTy, Decl, UnsubstitutedType, Scope, File, Line, Flags,
           nullptr, llvm::dwarf::DW_LANG_Swift, MangledName,
-          getManualLayoutAnnotations(Decl));
+          getLayoutAttrAnnotations(Decl));
     }
 
     // Force the creation of the unsubstituted type, don't create it
@@ -2066,10 +2066,11 @@ private:
     return llvm::MDNode::get(IGM.getLLVMContext(), Ops);
   }
 
-  /// The annotations of a type whose layout comes from an attribute instead of
-  /// from its stored properties. The debugger can't recompute such a layout
-  /// from the members, so it must take the size and alignment from DWARF.
-  llvm::DINodeArray getManualLayoutAnnotations(const NominalTypeDecl *Decl) {
+  /// The annotations of a type whose layout an attribute, such as @_alignment
+  /// or @_rawLayout, dictates instead of its stored properties. The debugger
+  /// can't recompute such a layout from the members, so it must take the size
+  /// and alignment from DWARF.
+  llvm::DINodeArray getLayoutAttrAnnotations(const NominalTypeDecl *Decl) {
     if (!Decl->getAttrs().hasAttribute<AlignmentAttr>() &&
         !Decl->getAttrs().hasAttribute<RawLayoutAttr>())
       return nullptr;
@@ -2300,7 +2301,7 @@ private:
         return createStructType(StructTy, Decl, Scope, L.File, L.Line,
                                 SizeInBits, AlignInBits, Flags, MangledName,
                                 /*SpecificationOf=*/nullptr,
-                                getManualLayoutAnnotations(Decl));
+                                getLayoutAttrAnnotations(Decl));
       }
 
       if (StructTy->hasGenericArgs()) {
