@@ -1557,6 +1557,14 @@ SILFunction *SILGenFunction::emitNativeAsyncToForeignThunk(SILDeclRef thunk) {
       if (input.isConsumedInCallee())
         emitManagedRValueWithCleanup(arg);
       arg = argCopy;
+    } else if (argTy.isAddress() && useLoweredAddresses()) {
+      // The closure consumes what it captures, so capture a copy of an
+      // indirect argument rather than the memory the caller passed.
+      auto argCopy = emitTemporaryAllocation(loc, argTy.getObjectType());
+      B.createCopyAddr(loc, arg, argCopy, IsNotTake, IsInitialization);
+      if (input.isConsumedInCallee())
+        emitManagedRValueWithCleanup(arg);
+      arg = argCopy;
     } else if (!input.isConsumedInCallee()) {
       arg = emitObjCUnconsumedArgument(*this, loc, arg);
     }

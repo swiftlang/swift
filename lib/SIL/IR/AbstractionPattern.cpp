@@ -1306,6 +1306,12 @@ AbstractionPattern AbstractionPattern::getFunctionResultType() const {
                                             ->getType()
                                             ->getPointeeType()
                                             ->getAs<clang::FunctionProtoType>();
+
+      // The importer gives an unprototyped callback, such as 'void (^)()' in
+      // Objective-C, no parameters, so there is no result to abstract.
+      if (!callbackParamTy)
+        return AbstractionPattern(
+            TupleType::getEmpty(getType()->getASTContext()));
       
       // The result comprises the non-error argument(s) to the callback, if
       // any.
