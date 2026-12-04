@@ -4722,6 +4722,9 @@ ERROR(inherits_executor_without_async,none,
 ERROR(isolation_in_inherits_executor,none,
       "#isolation%select{| (introduced by a default argument)}0 cannot be used "
       "within an '@_unsafeInheritExecutor' function", (bool))
+ERROR(isolation_in_debugger_function,none,
+      "'#isolation'%select{| (introduced by a default argument)}0 is not yet "
+      "supported in debugger expressions", (bool))
 ERROR(unsafe_inherits_executor_deprecated,none,
         "'@_unsafeInheritExecutor' is deprecated; consider an "
         "'isolated' parameter defaulted to '#isolation' instead", ())

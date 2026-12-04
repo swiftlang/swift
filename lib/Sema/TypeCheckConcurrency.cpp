@@ -5337,10 +5337,98 @@ void swift::checkTopLevelActorIsolation(TopLevelCodeDecl *decl) {
     body->walk(checker);
 }
 
+namespace {
+/// Diagnoses each #isolation whose actor is unresolved and that SILGen cannot
+/// emit without it. Skips local types.
+class UnresolvedIsolationDiagnoser : public ASTWalker {
+  ModuleDecl *module;
+  /// The functions and closures that enclose the current node, innermost last.
+  SmallVector<DeclContext *, 4> functionContexts;
+
+public:
+  explicit UnresolvedIsolationDiagnoser(AbstractFunctionDecl *func)
+      : module(func->getParentModule()), functionContexts({func}) {}
+
+  MacroWalking getMacroWalkingBehavior() const override {
+    return MacroWalking::Expansion;
+  }
+
+  LazyInitializerWalking getLazyInitializerWalkingBehavior() override {
+    // SILGen emits a lazy initializer in its getter.
+    return LazyInitializerWalking::InAccessor;
+  }
+
+  PreWalkAction walkToDeclPre(Decl *decl) override {
+    // Members of local types get their own checkFunctionActorIsolation call.
+    if (isa<TypeDecl>(decl) || isa<ExtensionDecl>(decl))
+      return Action::SkipChildren();
+    if (auto *func = dyn_cast<AbstractFunctionDecl>(decl))
+      functionContexts.push_back(func);
+    return Action::Continue();
+  }
+
+  PostWalkAction walkToDeclPost(Decl *decl) override {
+    if (isa<AbstractFunctionDecl>(decl))
+      functionContexts.pop_back();
+    return Action::Continue();
+  }
+
+  PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+    // ActorIsolationChecker sets closure isolation, so closures here keep an
+    // unspecified isolation and #isolation in them is always diagnosed.
+    if (auto *closure = dyn_cast<AbstractClosureExpr>(expr))
+      functionContexts.push_back(closure);
+
+    // ASTWalker does not visit caller-side default argument expressions.
+    auto *defaultArg = dyn_cast<DefaultArgumentExpr>(expr);
+    if (defaultArg && defaultArg->isCallerSide())
+      defaultArg->getCallerSideDefaultExpr()->walk(*this);
+
+    auto *isolationExpr = dyn_cast<CurrentContextIsolationExpr>(expr);
+    // Another check resolved it, for example for a callee-side default argument
+    // of a local function or a property wrapper's synthesized initializer.
+    if (!isolationExpr || isolationExpr->getActor())
+      return Action::Continue(expr);
+
+    // In a nonisolated(nonsending) function, SILGen emits #isolation from the
+    // implicit isolated parameter, as a value of type `(any Actor)?`. See
+    // RValueEmitter::visitCurrentContextIsolationExpr.
+    if (getActorIsolationOfContext(functionContexts.back())
+            .isNonisolatedNonsending()) {
+      auto *actorProto =
+          module->getASTContext().getProtocol(KnownProtocolKind::Actor);
+      if (isolationExpr->getType()->isEqual(
+              OptionalType::get(actorProto->getDeclaredExistentialType())))
+        return Action::Continue(expr);
+    }
+
+    auto [diagLoc, inDefaultArgument] =
+        adjustPoundIsolationDiagLoc(isolationExpr, module);
+    module->getASTContext().Diags.diagnose(
+        diagLoc, diag::isolation_in_debugger_function, inDefaultArgument);
+    return Action::Continue(expr);
+  }
+
+  PostWalkResult<Expr *> walkToExprPost(Expr *expr) override {
+    if (isa<AbstractClosureExpr>(expr))
+      functionContexts.pop_back();
+    return Action::Continue(expr);
+  }
+};
+} // end anonymous namespace
+
 void swift::checkFunctionActorIsolation(AbstractFunctionDecl *decl) {
-  // Disable this check for @LLDBDebuggerFunction functions.
-  if (decl->getAttrs().hasAttribute<LLDBDebuggerFunctionAttr>())
+  // Skip isolation checking for @LLDBDebuggerFunction functions.
+  // ActorIsolationChecker resolves #isolation, and outside of
+  // nonisolated(nonsending) functions SILGen cannot emit an unresolved one, so
+  // diagnose it instead.
+  // FIXME: resolve #isolation to the isolation of the debugged frame.
+  if (decl->getAttrs().hasAttribute<LLDBDebuggerFunctionAttr>()) {
+    UnresolvedIsolationDiagnoser diagnoser(decl);
+    if (auto *body = decl->getBody())
+      body->walk(diagnoser);
     return;
+  }
 
   ActorIsolationChecker checker(decl);
   if (auto body = decl->getBody()) {
