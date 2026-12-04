@@ -33,6 +33,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FrozenMultiMap.h"
+#include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/FieldSensitivePrunedLiveness.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
@@ -1129,9 +1130,28 @@ static void insertEndBorrowsForNonConsumingUse(Operand *op,
                op->getUser()->print(llvm::dbgs()));
     // End the borrow where the original borrow of the subject was ended.
     auto borrowedValue = getSingleBorrowIntroducingValue(op->get());
+
+    // The new borrow begins at the use, so only end it on paths from the use.
+    // The original borrow may also end on paths that bypass the use, e.g. when
+    // a cast pattern tests the subject of a `switch consume` before the switch.
+    BasicBlockSet scopeEndBlocks(op->getUser()->getFunction());
+    borrowedValue.visitLocalScopeEndingUses([&](Operand *endScope) -> bool {
+      scopeEndBlocks.insert(endScope->getParentBlock());
+      return true;
+    });
+    BasicBlockWorklist reachable(op->getParentBlock());
+    while (auto *block = reachable.pop()) {
+      if (scopeEndBlocks.contains(block))
+        continue;
+      for (auto *succ : block->getSuccessorBlocks())
+        reachable.pushIfNotVisited(succ);
+    }
+
     // FIXME: ignoring the visitLocalScopeEndingUses result ignores unknown
     // uses.
     borrowedValue.visitLocalScopeEndingUses([&](Operand *endScope) -> bool {
+      if (!reachable.isVisited(endScope->getParentBlock()))
+        return true;
       auto *endScopeInst = endScope->getUser();
       LLVM_DEBUG(llvm::dbgs() << "       "; endScopeInst->print(llvm::dbgs()));
       SILBuilderWithScope endBuilder(endScopeInst);
