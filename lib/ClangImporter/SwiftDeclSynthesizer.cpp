@@ -2243,8 +2243,8 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
   assert((getter || setter) &&
          "getter or setter required to generate subscript");
 
-  // If only a setter (an operator[] returning a pointer or a non-const
-  // reference) is defined, generate both get & set accessors from it.
+  // If only a setter (an operator[] returning a non-const reference) is
+  // defined, generate both get & set accessors from it.
   FuncDecl *getterImpl = getter ? getter : setter;
   FuncDecl *setterImpl = setter;
 
