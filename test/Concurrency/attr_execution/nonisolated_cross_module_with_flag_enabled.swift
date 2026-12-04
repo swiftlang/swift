@@ -56,11 +56,28 @@ nonisolated public extension InferenceTest {
   @concurrent func testConcurrentInExtension() async {}
 }
 
+// `testWitness` here is intentionally not printed as `nonisolated(nonsending)`
+// to prevent witnesses cross module to inferred isolation from the requirement.
+//
 // CHECK: public protocol P {
-// CHECK:   nonisolated(nonsending) func testWitness() async
+// CHECK: {{^}}  func testWitness() async
 // CHECK: }
 public protocol P {
   func testWitness() async
+}
+
+// CHECK: public protocol Q {
+// CHECK:   nonisolated(nonsending) func testWitness() async
+// CHECK: }
+public protocol Q {
+  nonisolated func testWitness() async
+}
+
+// CHECK: public protocol W {
+// CHECK:   nonisolated(nonsending) func testWitness() async
+// CHECK: }
+public protocol W {
+  nonisolated(nonsending) func testWitness() async
 }
 
 // CHECK: public struct WitnessTest : nonisolated A::P {
@@ -184,3 +201,63 @@ func testTypeAliasParam(t: TestGenericTypeAlias) {
   // CHECK: } // end sil function '$s6Client18testTypeAliasParam1ty1A011TestGenericcD0V_tFSiyYaYCXEfU0_'
   _ = t[{ 42 }]
 }
+
+@MainActor
+struct MainActorWitness: P {
+  func testWitness() {}
+}
+
+// CHECK: // MainActorWitness.testWitness()
+// CHECK-NEXT: // Isolation: global_actor. type: MainActor
+// CHECK-LABEL: sil hidden @$s6Client16MainActorWitnessV04testD0yyF : $@convention(method) (MainActorWitness) -> ()
+
+// CHECK-LABEL: sil private [transparent] [thunk] @$s6Client16MainActorWitnessV1A1PAadEP04testD0yyYaFTW : $@convention(witness_method: P) @async (@in_guaranteed MainActorWitness) -> () {
+// CHECK: [[MAIN_ACTOR_GET:%.*]] = function_ref @$sScM6sharedScMvgZ : $@convention(method) (@thick MainActor.Type) -> @owned MainActor
+// CHECK-NEXT: [[MAIN_ACTOR:%.*]] = apply [[MAIN_ACTOR_GET]]({{.*}}) : $@convention(method) (@thick MainActor.Type) -> @owned MainActor
+// CHECK-NEXT: hop_to_executor [[MAIN_ACTOR]]
+// CHECK: [[WITNESS:%.*]] = function_ref @$s6Client16MainActorWitnessV04testD0yyF : $@convention(method) (MainActorWitness) -> ()
+// CHECK-NEXT: apply [[WITNESS]]({{.*}})
+// CHECK: } // end sil function '$s6Client16MainActorWitnessV1A1PAadEP04testD0yyYaFTW'
+
+@MainActor
+struct MainActorAsyncWitness: P {
+  func testWitness() async {}
+}
+
+// CHECK: // MainActorAsyncWitness.testWitness()
+// CHECK-NEXT: // Isolation: global_actor. type: MainActor
+// CHECK-LABEL: sil hidden @$s6Client21MainActorAsyncWitnessV04testE0yyYaF : $@convention(method) @async (MainActorAsyncWitness) -> ()
+
+// CHECK-LABEL: sil private [transparent] [thunk] @$s6Client21MainActorAsyncWitnessV1A1PAadEP04testE0yyYaFTW : $@convention(witness_method: P) @async (@in_guaranteed MainActorAsyncWitness) -> () {
+// CHECK-NOT: hop_to_executor
+// CHECK: } // end sil function '$s6Client21MainActorAsyncWitnessV1A1PAadEP04testE0yyYaFTW'
+
+@MainActor
+struct MainActorExplicitAttrWitness: Q {
+  func testWitness() {}
+}
+
+// CHECK: // MainActorExplicitAttrWitness.testWitness()
+// CHECK-NEXT: // Isolation: global_actor. type: MainActor
+// CHECK-NEXT: sil hidden @$s6Client28MainActorExplicitAttrWitnessV04testF0yyF : $@convention(method) (MainActorExplicitAttrWitness) -> ()
+
+// CHECK-LABEL: sil private [transparent] [thunk] @$s6Client28MainActorExplicitAttrWitnessV1A1QAadEP04testF0yyYaFTW : $@convention(witness_method: Q) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @in_guaranteed MainActorExplicitAttrWitness) -> () {
+// CHECK: [[MAIN_ACTOR_GET:%.*]] = function_ref @$sScM6sharedScMvgZ : $@convention(method) (@thick MainActor.Type) -> @owned MainActor
+// CHECK-NEXT: [[MAIN_ACTOR:%.*]] = apply [[MAIN_ACTOR_GET]]({{.*}}) : $@convention(method) (@thick MainActor.Type) -> @owned MainActor
+// CHECK-NEXT: hop_to_executor [[MAIN_ACTOR]]
+// CHECK: [[WITNESS:%.*]] = function_ref @$s6Client28MainActorExplicitAttrWitnessV04testF0yyF : $@convention(method) (MainActorExplicitAttrWitness) -> ()
+// CHECK-NEXT: apply [[WITNESS]]({{.*}})
+// CHECK: } // end sil function '$s6Client28MainActorExplicitAttrWitnessV1A1QAadEP04testF0yyYaFTW'
+
+@MainActor
+struct MainActorExplicitAttrAsyncWitness: Q {
+  func testWitness() async {}
+}
+
+// CHECK: // MainActorExplicitAttrAsyncWitness.testWitness()
+// CHECK-NEXT: // Isolation: nonisolated(nonsending)
+// CHECK-LABEL: sil hidden @$s6Client33MainActorExplicitAttrAsyncWitnessV04testG0yyYaF : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, MainActorExplicitAttrAsyncWitness) -> ()
+
+// CHECK: // protocol witness for Q.testWitness() in conformance MainActorExplicitAttrAsyncWitness
+// CHECK-NEXT: // Isolation: nonisolated(nonsending)
+// CHECK-NEXT: sil private [transparent] [thunk] @$s6Client33MainActorExplicitAttrAsyncWitnessV1A1QAadEP04testG0yyYaFTW : $@convention(witness_method: Q) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @in_guaranteed MainActorExplicitAttrAsyncWitness) -> ()
