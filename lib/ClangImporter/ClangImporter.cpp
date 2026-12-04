@@ -525,7 +525,7 @@ static inline bool isPCHFilenameExtension(StringRef path) {
 
 /// Disables the IO sandbox for running the Clang driver, which is not
 /// sandboxed, as in clang. A direct cc1 module build only runs the driver to
-/// compute the code generation options for -clang-target.
+/// compute the target options for -clang-target.
 static llvm::sys::sandbox::ScopedSetting
 bypassSandboxForClangDriver(const ASTContext &ctx) {
   ASSERT((!ctx.ClangImporterOpts.DirectClangCC1ModuleBuild ||
@@ -1754,6 +1754,12 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
         ctx, instance.getVirtualFileSystemPtr(), /*forCodeGen=*/true);
     if (!swiftTargetClangInvocation)
       return nullptr;
+    // In direct cc1 mode, ExtraArgs are cc1 arguments and are not passed to
+    // the driver building this invocation. Take the CodeGen options from the
+    // cc1 arguments so options such as '-Xcc -O2' still apply.
+    if (importerOpts.DirectClangCC1ModuleBuild)
+      swiftTargetClangInvocation->getCodeGenOpts() =
+          importer->Impl.Invocation->getCodeGenOpts();
   }
   importer->Impl.configureOptionsForCodeGen(clangDiags, IRGenOpts,
                                             swiftTargetClangInvocation.get());
