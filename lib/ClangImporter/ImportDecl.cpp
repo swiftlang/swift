@@ -3909,6 +3909,14 @@ namespace {
       if (getCArrayProjection() == CArrayProjection::HiddenStorage)
         return nullptr;
 
+      // Skip existential wrapper template specializations (PAT protocols).
+      auto cxxRecordSemanticsKind = evaluateOrDefault(
+          Impl.SwiftContext.evaluator,
+          CxxRecordSemantics({decl, Impl.SwiftContext}), {});
+      if (cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftClassType ||
+          cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftExistentialType)
+        return nullptr;
+
       // Importing std::conditional substantially increases compile times when
       // building with libstdc++, i.e. on most Linux distros.
       if (decl->isInStdNamespace() && decl->getIdentifier() &&
@@ -5939,6 +5947,15 @@ namespace {
 
     Decl *VisitClassTemplateDecl(const clang::ClassTemplateDecl *decl) {
       if (getCArrayProjection() == CArrayProjection::HiddenStorage)
+        return nullptr;
+
+      // Skip existential wrapper class templates (PAT protocols).
+      auto *templatedDecl = decl->getTemplatedDecl();
+      auto cxxRecordSemanticsKind = evaluateOrDefault(
+          Impl.SwiftContext.evaluator,
+          CxxRecordSemantics({templatedDecl, Impl.SwiftContext}), {});
+      if (cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftClassType ||
+          cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftExistentialType)
         return nullptr;
 
       ImportedName importedName;
