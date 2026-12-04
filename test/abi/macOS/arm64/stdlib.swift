@@ -1392,5 +1392,15 @@ Added: _$ss4CellVMn
 Added: _$ss9ConstCellVMa
 Added: _$ss9ConstCellVMn
 
+// Span-based sort implementation
+Added: _$ss11MutableSpanV10_mergeRuns_2at6buffer2byySaySnySiGGz_SiSpyxGSbx_xtKXEtKF
+Added: _$ss11MutableSpanV13_finalizeRuns_6buffer2byySaySnySiGGz_SpyxGSbx_xtKXEtKF
+Added: _$ss11MutableSpanV13_mergeTopRuns_6buffer2byySaySnySiGGz_SpyxGSbx_xtKXEtKF
+Added: _$ss11MutableSpanV14_insertionSort6within2byySnySiG_Sbx_xtKXEtKF
+Added: _$ss11MutableSpanV14_insertionSort6within9sortedEnd2byySnySiG_SiSbx_xtKXEtKF
+Added: _$ss11MutableSpanV15_stableSortImpl2byySbx_xtKXE_tKF
+Added: _$ss11MutableSpanV8_reverse6withinySnySiG_tF
+Added: _$ss4SpanV12_findNextRun4from2bySi3end_Sb10descendingtSi_Sbx_xtKXEtKF
+
 // Removed: _createOffsetBasedKeyPath
 Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
