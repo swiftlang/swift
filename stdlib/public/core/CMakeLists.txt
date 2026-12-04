@@ -395,6 +395,7 @@ list(APPEND swift_stdlib_compile_flags "-plugin-path" "${SWIFT_HOST_PLUGINS_DIR}
 
 set(swift_core_incorporate_object_libraries)
 list(APPEND swift_core_incorporate_object_libraries swiftRuntimeCore)
+list(APPEND swift_core_incorporate_object_libraries swiftRuntimeCoreObjC)
 list(APPEND swift_core_incorporate_object_libraries swiftLLVMSupport)
 list(APPEND swift_core_incorporate_object_libraries swiftDemangling)
 list(APPEND swift_core_incorporate_object_libraries swiftStdlibStubs)
