@@ -101,6 +101,16 @@ namespace swift {
     enum class RequirementKind : uint8_t;
   }
 
+  /// How a given diagnostic should be emitted to the consumers.
+  enum class EmissionBehavior: uint8_t {
+    /// The diagnostic should be emitted to all consumers (not ignored, not suppressed).
+    Emit = 0,
+    /// The diagnostic should be emitted only to consumers that can handle suppressed diagnostics.
+    Suppress,
+    /// The diagnostic should not be emitted to any consumers.
+    Ignore
+  };
+
   /// Describes the current behavior to take with a diagnostic.
   /// Ordered from most severe to least.
   struct DiagnosticBehavior {
@@ -125,6 +135,78 @@ namespace swift {
       auto value = std::max(std::underlying_type<Kind>::type(*this),
                             std::underlying_type<Kind>::type(other));
       return Kind(value);
+    }
+  };
+
+  /// The final behavior of a diagnostic, including any suppressions.
+  class DiagnosticDisposition {
+    DiagnosticBehavior behavior;
+    SuppressionVector suppressions;
+    bool suppressed;
+    
+    DiagnosticDisposition(DiagnosticBehavior behavior, const SuppressionVector &suppressions, bool suppressed) : behavior(behavior), suppressions(suppressions), suppressed(suppressed) {
+      // Only warnings and notes can be suppressed.
+      assert(isSuppressible(behavior) || !suppressed);
+      assert(suppressions.empty() || suppressed);
+      // Only warnings can have suppressions.
+      assert((behavior == DiagnosticBehavior::Warning) || suppressions.empty());
+      // Only notes can be suppressed without suppressions.
+      assert(!suppressed || !suppressions.empty() || (behavior == DiagnosticBehavior::Note));
+    }
+    
+  public:
+    /*implicit*/ DiagnosticDisposition(DiagnosticBehavior behavior) : DiagnosticDisposition(behavior, {}, false) {
+    }
+    
+    static DiagnosticDisposition warning(const SuppressionVector &suppressions) {
+      return DiagnosticDisposition(DiagnosticBehavior::Warning, suppressions, !suppressions.empty());
+    }
+    
+    static DiagnosticDisposition note(bool suppressed) {
+      return DiagnosticDisposition(DiagnosticBehavior::Note, {}, suppressed);
+    }
+    
+    bool isFatal() const {
+      return behavior == DiagnosticBehavior::Fatal;
+    }
+    
+    bool isAnyError() const {
+      return (behavior == DiagnosticBehavior::Error) || (behavior == DiagnosticBehavior::Fatal);
+    }
+    
+    bool isUnsuppressedWarning() const {
+      return (behavior == DiagnosticBehavior::Warning) && !suppressed;
+    }
+    
+    /// True if this diagnostic was suppressed, either because it is a warning with a non-empty suppression array,
+    /// or because it is a note attached to a suppressed warning.
+    bool isSuppressed() const {
+      return suppressed;
+    }
+    
+    DiagnosticBehavior getBehavior() const {
+      return behavior;
+    }
+    
+    /// The array of suppressions that apply to this diagnostic. Only populated for warnings.
+    ArrayRef<DiagnosticInfo::Suppression> getSuppressions() const {
+      return suppressions;
+    }
+    
+    DiagnosticKind getDiagnosticKind() const;
+    
+    EmissionBehavior getEmissionBehavior() const {
+      if (suppressed)
+        return EmissionBehavior::Suppress;
+      else if (behavior == DiagnosticBehavior::Ignore)
+        return EmissionBehavior::Ignore;
+      else
+        return EmissionBehavior::Emit;
+    }
+    
+  private:
+    static bool isSuppressible(DiagnosticBehavior behavior) {
+      return (behavior == DiagnosticBehavior::Warning) || (behavior == DiagnosticBehavior::Note);
     }
   };
 
@@ -168,6 +250,7 @@ namespace swift {
   class Diagnostic {
   public:
     typedef DiagnosticInfo::FixIt FixIt;
+  typedef DiagnosticInfo::Suppression Suppression;
 
   private:
     DiagID ID;
@@ -175,6 +258,7 @@ namespace swift {
     SmallVector<DiagnosticArgument, 3> Args;
     SmallVector<CharSourceRange, 2> Ranges;
     SmallVector<FixIt, 2> FixIts;
+    SuppressionVector Suppressions;
     std::vector<Diagnostic> ChildNotes;
     SourceLoc Loc;
     bool IsChildNote = false;
@@ -223,6 +307,7 @@ namespace swift {
     ArrayRef<DiagnosticArgument> getArgs() const { return Args; }
     ArrayRef<CharSourceRange> getRanges() const { return Ranges; }
     ArrayRef<FixIt> getFixIts() const { return FixIts; }
+    ArrayRef<Suppression> getSuppressions() const { return Suppressions; }
     ArrayRef<Diagnostic> getChildNotes() const { return ChildNotes; }
     bool isChildNote() const { return IsChildNote; }
     SourceLoc getLoc() const { return Loc; }
@@ -259,6 +344,10 @@ namespace swift {
       FixIts.push_back(std::move(F));
     }
 
+    void addSuppression(const Suppression &S) {
+      Suppressions.push_back(S);
+    }
+    
     void addChildNote(Diagnostic &&D);
     void insertChildNote(unsigned beforeIndex, Diagnostic &&D);
 
@@ -345,6 +434,8 @@ namespace swift {
     Diagnostic &getDiag() const { return getActiveDiag().Diag; }
 
   public:
+    typedef DiagnosticInfo::Suppression Suppression;
+    
     /// Create an active but unattached in-flight diagnostic.
     /// 
     /// The resulting diagnostic can be used as a dummy, accepting the
@@ -518,6 +609,8 @@ namespace swift {
     /// Add a character-based range to the currently-active diagnostic.
     InFlightDiagnostic &highlightChars(CharSourceRange Range);
 
+    InFlightDiagnostic &suppress(std::optional<Suppression> S);
+    
     static const char *fixItStringFor(const FixItID id);
 
     /// Add a token-based replacement fix-it to the currently-active
@@ -718,7 +811,7 @@ namespace swift {
     bool anyErrorOccurred = false;
 
     /// Track the previous emitted Behavior, useful for notes
-    DiagnosticBehavior previousBehavior = DiagnosticBehavior::Unspecified;
+    EmissionBehavior previousBehavior = EmissionBehavior::Emit;
 
     friend class DiagnosticStateRAII;
 
@@ -727,11 +820,11 @@ namespace swift {
 
     /// Figure out the Behavior for the given diagnostic, taking current
     /// state such as fatality into account.
-    DiagnosticBehavior determineBehavior(const Diagnostic &diag,
+    DiagnosticDisposition determineBehavior(const Diagnostic &diag,
                                          SourceManager &sourceMgr) const;
 
     /// Updates the diagnostic state for a diagnostic to emit.
-    void updateFor(DiagnosticBehavior behavior);
+    void updateFor(const DiagnosticDisposition &behavior);
 
     bool hadAnyError() const { return anyErrorOccurred; }
     bool hasFatalErrorOccurred() const { return fatalErrorOccurred; }
@@ -850,7 +943,7 @@ namespace swift {
     /// the diagnostic's source location.
     ///
     /// Caller must ensure \p diag's effective behavior is a warning.
-    std::optional<DiagnosticBehavior>
+    std::optional<DiagnosticDisposition>
     determineUserControlledWarningBehavior(const Diagnostic &diag,
                                            SourceManager &sourceMgr) const;
   };
@@ -1435,7 +1528,7 @@ namespace swift {
   /// ensure that their changes to diagnostic engine state don't leak out and
   /// affect the caller's diagnostics.
   class DiagnosticStateRAII {
-    llvm::SaveAndRestore<DiagnosticBehavior> previousBehavior;
+    llvm::SaveAndRestore<EmissionBehavior> previousBehavior;
 
   public:
     DiagnosticStateRAII(DiagnosticEngine &diags)
@@ -1512,8 +1605,7 @@ namespace swift {
       for (auto &diagnostic : diagnostics) {
         auto behavior = Engine.state.determineBehavior(diagnostic.Diag,
                                                        Engine.SourceMgr);
-        if (behavior == DiagnosticBehavior::Fatal ||
-            behavior == DiagnosticBehavior::Error)
+        if (behavior.isAnyError())
           return true;
       }
 
