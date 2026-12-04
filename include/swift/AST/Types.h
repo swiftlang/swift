@@ -171,12 +171,15 @@ enum class TypeMatchFlags {
   IgnoreFunctionGlobalActorIsolation = 1 << 8,
   /// Require parameter labels to match.
   RequireMatchingParameterLabels = 1 << 9,
-  /// When comparing function types, treat a missing Clang function type on
-  /// either side as compatible with a present one. Used by deserialization's
-  /// cross-reference near-match to tolerate module build skew where an older
-  /// module didn't record the Clang function type; two present-but-different
-  /// Clang types still mismatch.
-  AllowMissingClangType = 1 << 10,
+  /// When comparing function types, tolerate skew in the Clang function type.
+  /// A missing Clang type on either side is compatible with a present one, and
+  /// when both are present only their function-level ABI attributes (calling
+  /// convention etc.) must agree; differences in how parameter and result
+  /// types are spelled (e.g. `unsigned int` vs `unsigned long`) are ignored,
+  /// since the Swift signatures are compared separately. Used by
+  /// deserialization's cross-reference near-match, where one side may have
+  /// been reconstructed from the Swift signature.
+  AllowClangFunctionTypeSkew = 1 << 10,
   /// Allow mismatched ownership qualifiers on value parameters.
   AllowMismatchedParameterOwnership = 1 << 11,
   /// Treat the function type as an `init` member's declaration type, so that

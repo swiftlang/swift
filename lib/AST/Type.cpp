@@ -3797,6 +3797,37 @@ namespace {
   };
 } // end anonymous namespace
 
+/// Returns the Clang function type underlying \p info, looking through the
+/// pointer, block pointer or reference that wraps it.
+static const clang::FunctionType *
+getUnderlyingClangFunctionType(ClangTypeInfo info) {
+  const clang::Type *type = info.getType();
+  if (!type)
+    return nullptr;
+  if (auto *ptr = type->getAs<clang::PointerType>())
+    type = ptr->getPointeeType().getTypePtr();
+  else if (auto *block = type->getAs<clang::BlockPointerType>())
+    type = block->getPointeeType().getTypePtr();
+  else if (auto *ref = type->getAs<clang::ReferenceType>())
+    type = ref->getPointeeType().getTypePtr();
+  return type->getAs<clang::FunctionType>();
+}
+
+/// Check that two Clang function types agree on their function-level ABI
+/// attributes (calling convention, regparm, noreturn, etc.), ignoring the
+/// parameter and result types. If either side lacks a Clang type there is
+/// nothing to compare, so they are considered to match.
+static bool clangFunctionABIAttributesMatch(ClangTypeInfo lhs,
+                                            ClangTypeInfo rhs) {
+  if (lhs.empty() || rhs.empty())
+    return true;
+  auto *lhsFn = getUnderlyingClangFunctionType(lhs);
+  auto *rhsFn = getUnderlyingClangFunctionType(rhs);
+  if (!lhsFn || !rhsFn)
+    return lhs == rhs;
+  return lhsFn->getExtInfo() == rhsFn->getExtInfo();
+}
+
 static bool matchesFunctionType(CanAnyFunctionType fn1, CanAnyFunctionType fn2,
                                 TypeMatchOptions matchMode,
                                 OptionalUnwrapping insideOptional,
@@ -3854,14 +3885,21 @@ static bool matchesFunctionType(CanAnyFunctionType fn1, CanAnyFunctionType fn2,
   ext1 = ext1.withScopeSignature(ScopeSignature());
   ext2 = ext2.withScopeSignature(ScopeSignature());
   bool compareClangTypes = useClangTypes(fn1);
-  // Under AllowMissingClangType (set for deserialization near-matches), a
-  // function type that carries a Clang type is compatible with one that lacks
-  // it — module build skew where an older module didn't record the Clang
-  // function type. Two present-but-different Clang types still mismatch.
+  // Under AllowClangFunctionTypeSkew (set for deserialization near-matches),
+  // a missing Clang type is compatible with a present one, and two present
+  // Clang types only need to agree on their function-level ABI attributes
+  // (calling convention etc.), which Swift cannot express itself. The Swift
+  // signatures are compared separately, and the spelling of the parameter and
+  // result types can legitimately differ (e.g. a Clang type reconstructed from
+  // a Swift `UInt32` says `unsigned int`, while the imported declaration says
+  // `unsigned long`; both are UInt32 on Windows).
   if (compareClangTypes &&
-      matchMode.contains(TypeMatchFlags::AllowMissingClangType) &&
-      (ext1.getClangTypeInfo().empty() || ext2.getClangTypeInfo().empty()))
+      matchMode.contains(TypeMatchFlags::AllowClangFunctionTypeSkew)) {
     compareClangTypes = false;
+    if (!clangFunctionABIAttributesMatch(ext1.getClangTypeInfo(),
+                                         ext2.getClangTypeInfo()))
+      return false;
+  }
   if (!ext1.isEqualTo(ext2, compareClangTypes))
     return false;
 

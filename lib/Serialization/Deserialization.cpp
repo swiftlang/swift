@@ -2099,7 +2099,7 @@ namespace {
       options |= TypeMatchFlags::IgnoreFunctionSendability;
       options |= TypeMatchFlags::IgnoreSendability;
       options |= TypeMatchFlags::IgnoreFunctionGlobalActorIsolation;
-      options |= TypeMatchFlags::AllowMissingClangType;
+      options |= TypeMatchFlags::AllowClangFunctionTypeSkew;
       if (type1->matches(type2, options))
         return TypeComparison::NearMatch;
     }
@@ -8283,6 +8283,17 @@ detail::function_deserializer::deserialize(ModuleFile &MF,
                            isCompileTimeLiteral, isSending, isAddressable,
                            isConstValue),
         MF.getIdentifier(internalLabelID)));
+  }
+
+  // If we have no Clang function type, and `UseClangFunctionTypes` is
+  // enabled, construct one from the Swift type signature.
+  if (MF.getContext().LangOpts.UseClangFunctionTypes && !clangFunctionType &&
+      shouldStoreClangType(*representation)) {
+    clangFunctionType = MF.getContext().getClangFunctionType(
+        params, resultTy.get(), *representation);
+    if (!clangFunctionType)
+      return MF.diagnoseFatal();
+    info = info.intoBuilder().withClangFunctionType(clangFunctionType).build();
   }
 
   SmallVector<AnyFunctionType::Yield, 1> yields;
