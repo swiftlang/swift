@@ -244,3 +244,12 @@ func parenthesizedConflict(_ b: inout Base) {
   b.id = "" // expected-error {{overlapping accesses to 'b.id', but modification requires exclusive access}}
   f(v)
 }
+
+// The view holds a read access to the base.
+func consumeWhileViewLive() {
+  var b: Base? = nil
+  b = Base(id: "")
+  let v = b?.view // expected-note {{conflicting access is here}}
+  _ = consume b // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  f(v)
+}

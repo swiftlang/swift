@@ -1333,8 +1333,8 @@ bool GatherLexicalLifetimeUseVisitor::visitUse(Operand *op,
 
   if (auto fas = FullApplySite::isa(op->getUser())) {
     auto convention = fas.getCaptureConvention(*op);
-    // Bail on non-inout apply uses of fields.
     if (convention != SILArgumentConvention::Indirect_Inout &&
+        convention != SILArgumentConvention::Indirect_In_Guaranteed &&
         stripAccessMarkers(op->get()) != useState.address) {
       LLVM_DEBUG(
           llvm::dbgs()

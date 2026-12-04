@@ -597,3 +597,28 @@ func classLetInStruct(_ w: ClassLetWrapper) {
 func classLetMethod(_ h: ClassLetHolder) {
   f(h.base?.makeView())
 }
+
+func consumeAfterChain(_ b: inout Base?) {
+  f(b?.view)
+  _ = consume b
+  b = nil
+}
+
+func consumeAfterChainParam(_ b: consuming Base?) {
+  f(b?.view)
+  _ = consume b
+}
+
+func consumeAfterFieldView() {
+  var h = BaseHolder(base: Base(id: ""))
+  f(h.base.view)
+  _ = consume h
+  h = BaseHolder(base: Base(id: ""))
+}
+
+func consumeAfterChainLocal() {
+  var b: Base? = Base(id: "")
+  _ = b?.view.isEmpty
+  _ = consume b
+  b = nil
+}
