@@ -7703,6 +7703,29 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
     return formUnsolvedResult();
   }
 
+  // Dependent members cannot be simplified if base type contains unresolved
+  // pack expansion type variables because they don't give enough information
+  // to substitution logic to form a correct type. For example:
+  //
+  // ```
+  // protocol P { associatedtype V }
+  // struct S<each T> : P { typealias V = (repeat (each T)?) }
+  // ```
+  //
+  // If pack expansion is represented as `$T1` and its pattern is `$T2`, a
+  // reference to `V` would get a type `S<Pack{$T}>.V` and simplified version
+  // would be `Optional<Pack{$T1}>` instead of `Pack{repeat Optional<$T2>}`
+  // because `$T1` is treated as a substitution for `each T` until bound.
+  if (isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
+          *this, origType1) ||
+      isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
+          *this, origType2)) {
+    // It's important to preserve the original types here because any attempt
+    // at simplification or canonicalization wouldn't produce a correct type
+    // until pack expansion type variables are bound.
+    return formUnsolvedResult(/*useOriginalTypes=*/true);
+  }
+
   // If the original type on one side consisted of a tuple type with
   // unresolved pack expansion(s), let's make sure that both sides are
   // tuples to enable proper pack matching for situations like:
@@ -7754,29 +7777,6 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
                                     : TupleType::get({type2}, getASTContext()),
           kind, flags, locator);
     }
-  }
-
-  // Dependent members cannot be simplified if base type contains unresolved
-  // pack expansion type variables because they don't give enough information
-  // to substitution logic to form a correct type. For example:
-  //
-  // ```
-  // protocol P { associatedtype V }
-  // struct S<each T> : P { typealias V = (repeat (each T)?) }
-  // ```
-  //
-  // If pack expansion is represented as `$T1` and its pattern is `$T2`, a
-  // reference to `V` would get a type `S<Pack{$T}>.V` and simplified version
-  // would be `Optional<Pack{$T1}>` instead of `Pack{repeat Optional<$T2>}`
-  // because `$T1` is treated as a substitution for `each T` until bound.
-  if (isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType1) ||
-      isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType2)) {
-    // It's important to preserve the original types here because any attempt
-    // at simplification or canonicalization wouldn't produce a correct type
-    // util pack expansion type variables are bound.
-    return formUnsolvedResult(/*useOriginalTypes=*/true);
   }
 
   llvm::SmallVector<RestrictionOrFix, 4> conversionsOrFixes;
