@@ -44,6 +44,9 @@ private extension AllocStackInst {
   /// ```
   func optimizeEnum(_ context: SimplifyContext) -> Bool {
     guard let payloadType = getUniqueEnumPayloadType(),
+          // The deinit of an enum also runs for a payload-less case. Therefore its destroys cannot be erased
+          // or replaced by destroys of the payload.
+          !type.isValueTypeWithDeinit,
           let nonPayloadDestroys = getNonPayloadDestroys(context)
     else {
       return false
@@ -286,11 +289,9 @@ private extension AllocStackInst {
       case let dealloc as DeallocStackInst where dealloc.allocatedValue == self:
         break
       case let inject as InjectEnumAddrInst
-             where inject.enum == self && !inject.element.hasAssociatedValues &&
-                   !type.isMoveOnly && !isInitializedByStore:
+             where inject.enum == self && !inject.element.hasAssociatedValues && !isInitializedByStore:
         // The enum holds a payload-less case after this instruction. Therefore the payload's liverange cannot
         // continue past it, e.g. if the payload was taken in a previous iteration of a loop.
-        // Move-only enums are excluded, because they can have a deinit, which also runs for a payload-less case.
         // Enums which are initialized by a `store` are excluded, because for those the non-payload liverange
         // can start in a block where the case of the stored enum is not known (see `initialize`).
         break

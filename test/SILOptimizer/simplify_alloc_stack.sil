@@ -72,6 +72,11 @@ enum EnumWithDeinit: ~Copyable {
   deinit
 }
 
+enum NoncopyableEnum: ~Copyable {
+  case none
+  case some(T)
+}
+
 sil [ossa] @take_s : $@convention(thin) (@in S) -> ()
 sil [ossa] @take_t : $@convention(thin) (@in T) -> ()
 sil [ossa] @use_mp : $@convention(thin) (@in_guaranteed MP) -> ()
@@ -1116,7 +1121,80 @@ bb4:
   return %13
 }
 
-// A move-only enum can have a deinit, which must also run for the payload-less case at the loop exit.
+// A noncopyable enum without a deinit is expanded like a copyable one.
+//
+// CHECK-LABEL: sil [ossa] @expand_alloc_stack_of_noncopyable_enum_taken_in_loop :
+// CHECK:       bb0(%0 : @guaranteed $T):
+// CHECK-NEXT:    [[A:%[0-9]+]] = alloc_stack [moveable_value_debuginfo] $T
+// CHECK:       bb2:
+// CHECK:         store {{%[0-9]+}} to [init] [[A]]
+// CHECK-NEXT:    [[T:%[0-9]+]] = alloc_stack $T
+// CHECK-NEXT:    copy_addr [take] [[A]] to [init] [[T]]
+// CHECK:       bb3:
+// CHECK-NEXT:    dealloc_stack [[A]]
+// CHECK:       } // end sil function 'expand_alloc_stack_of_noncopyable_enum_taken_in_loop'
+sil [ossa] @expand_alloc_stack_of_noncopyable_enum_taken_in_loop : $@convention(thin) (@guaranteed T) -> () {
+bb0(%0 : @guaranteed $T):
+  %1 = alloc_stack $NoncopyableEnum
+  br bb1
+
+bb1:
+  cond_br undef, bb2, bb3
+
+bb2:
+  %3 = init_enum_data_addr %1, #NoncopyableEnum.some!enumelt
+  %4 = copy_value %0
+  store %4 to [init] %3
+  inject_enum_addr %1, #NoncopyableEnum.some!enumelt
+  %7 = unchecked_inplace_enum_data_addr %1, #NoncopyableEnum.some!enumelt
+  %8 = alloc_stack $T
+  copy_addr [take] %7 to [init] %8
+  destroy_addr %8
+  dealloc_stack %8
+  br bb1
+
+bb3:
+  inject_enum_addr %1, #NoncopyableEnum.none!enumelt
+  destroy_addr %1
+  dealloc_stack %1
+  %15 = tuple ()
+  return %15
+}
+
+// The deinit of the enum must also run for the payload-less case.
+//
+// CHECK-LABEL: sil [ossa] @dont_expand_alloc_stack_of_enum_with_deinit_without_loop :
+// CHECK:         [[A:%[0-9]+]] = alloc_stack $EnumWithDeinit
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    inject_enum_addr [[A]], #EnumWithDeinit.none!enumelt
+// CHECK-NEXT:    destroy_addr [[A]]
+// CHECK:       } // end sil function 'dont_expand_alloc_stack_of_enum_with_deinit_without_loop'
+sil [ossa] @dont_expand_alloc_stack_of_enum_with_deinit_without_loop : $@convention(thin) (@owned T) -> () {
+bb0(%0 : @owned $T):
+  %1 = alloc_stack $EnumWithDeinit
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = init_enum_data_addr %1, #EnumWithDeinit.some!enumelt
+  store %0 to [init] %3
+  inject_enum_addr %1, #EnumWithDeinit.some!enumelt
+  destroy_addr %1
+  br bb3
+
+bb2:
+  destroy_value %0
+  inject_enum_addr %1, #EnumWithDeinit.none!enumelt
+  destroy_addr %1
+  br bb3
+
+bb3:
+  dealloc_stack %1
+  %13 = tuple ()
+  return %13
+}
+
+// The deinit of the enum must also run for the payload-less case at the loop exit.
 //
 // CHECK-LABEL: sil [ossa] @dont_expand_alloc_stack_of_enum_with_deinit :
 // CHECK:         [[A:%[0-9]+]] = alloc_stack $EnumWithDeinit
