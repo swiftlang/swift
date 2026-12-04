@@ -22,6 +22,7 @@
 #include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/Devirtualize.h"
+#include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
 #include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/PerformanceInlinerUtils.h"
@@ -460,6 +461,14 @@ bool isAllocator(SILFunction *callee) {
   return false;
 }
 
+enum class PullbackUse {
+  Other,
+  ReturnedInTuple,
+  ForwardedInTuple,
+  ReturnedDirectly,
+  StoredInEnum
+};
+
 // Check if we match one of the following patterns:
 // (I):
 //   %resAndPb = apply %vjp(...)
@@ -485,10 +494,10 @@ bool isAllocator(SILFunction *callee) {
 //   %topPb = partial_apply(..., %reabstractedPb, ...)
 //   %tuple = tuple(..., %topPb)
 //   return %tuple
-static bool hasPullbackOnlyDirectUses(FullApplySite applySiteOfVJP) {
+static PullbackUse getPullbackUse(FullApplySite applySiteOfVJP) {
   auto *applyOfVJP = dyn_cast<ApplyInst>(applySiteOfVJP.getInstruction());
   if (applyOfVJP == nullptr)
-    return false;
+    return PullbackUse::Other;
 
   SILValue calleePullback = nullptr;
   if (applyOfVJP->getType().isTuple()) {
@@ -504,19 +513,28 @@ static bool hasPullbackOnlyDirectUses(FullApplySite applySiteOfVJP) {
         calleePullback = dti->getResult(numTupleElements - 1);
         break;
       } else {
-        return false;
+        return PullbackUse::Other;
       }
     }
   } else {
     calleePullback = applyOfVJP;
   }
-  assert(calleePullback != nullptr);
+  if (!calleePullback)
+    return PullbackUse::Other;
   assert(calleePullback->getType().isFunction());
 
   auto getSingleUser = [](SILValue val) -> SILInstruction * {
     auto *use = val->getSingleUse();
     return use ? use->getUser() : nullptr;
   };
+
+  if (auto *payload =
+          dyn_cast_or_null<TupleInst>(getSingleUser(calleePullback))) {
+    auto *en = dyn_cast_or_null<EnumInst>(getSingleUser(payload));
+    if (en && isAutodiffBranchTracingEnumInVJP(en->getType(),
+                                               applySiteOfVJP.getFunction()))
+      return PullbackUse::StoredInEnum;
+  }
 
   // Treat reabstraction thunks and AutoDiff subset
   // parameter thunks as transparent adapters.
@@ -559,17 +577,22 @@ static bool hasPullbackOnlyDirectUses(FullApplySite applySiteOfVJP) {
     pai = next;
   }
   if (!pai)
-    return false;
+    return PullbackUse::Other;
 
-  auto *ti = dyn_cast_or_null<TupleInst>(getSingleUser(pai));
-  if (!ti)
-    return false;
-
-  auto *ri = dyn_cast_or_null<ReturnInst>(getSingleUser(ti));
-  if (!ri)
-    return false;
-
-  return true;
+  auto *user = getSingleUser(pai);
+  if (auto *tuple = dyn_cast_or_null<TupleInst>(user)) {
+    if (isa_and_nonnull<ReturnInst>(getSingleUser(tuple))) {
+      if (tuple->getOperand(tuple->getNumOperands() - 1) == pai &&
+          pai->getNumArguments() == 1 && pai->getArgument(0) == calleePullback)
+        return PullbackUse::ForwardedInTuple;
+      return PullbackUse::ReturnedInTuple;
+    }
+  } else if (isa_and_nonnull<ReturnInst>(user) &&
+             ApplySite(pai).isArgumentOperand(
+                 *calleePullback->getSingleUse())) {
+    return PullbackUse::ReturnedDirectly;
+  }
+  return PullbackUse::Other;
 }
 
 // Treat VJP as trivial if both statements below hold.
@@ -596,16 +619,61 @@ static bool isTrivialVJP(SILFunction *vjp) {
       if (!pai)
         continue;
 
-      auto *ti = dyn_cast_or_null<TupleInst>(getSingleUser(pai));
-      if (!ti)
-        return false;
+      SILValue pullback = pai;
+      while (auto *conversion =
+                 dyn_cast_or_null<ConvertFunctionInst>(getSingleUser(pullback)))
+        pullback = conversion;
 
-      auto *ri = dyn_cast_or_null<ReturnInst>(getSingleUser(ti));
-      if (!ri)
+      SILInstruction *user = getSingleUser(pullback);
+      if (auto *tuple = dyn_cast_or_null<TupleInst>(user))
+        user = getSingleUser(tuple);
+      if (!isa_and_nonnull<ReturnInst>(user))
         return false;
     }
   }
 
+  return true;
+}
+
+static PartialApplyInst *getReturnedPullback(SILFunction *vjp) {
+  auto bb = vjp->findReturnBB();
+  if (bb == vjp->end())
+    return nullptr;
+  auto *ret = dyn_cast<ReturnInst>(bb->getTerminator());
+  if (!ret)
+    return nullptr;
+  SILValue result = ret->getOperand();
+  if (auto *tuple = dyn_cast<TupleInst>(result)) {
+    if (tuple->getNumOperands() == 0)
+      return nullptr;
+    result = tuple->getOperand(tuple->getNumOperands() - 1);
+  }
+  while (auto *conversion = dyn_cast<ConvertFunctionInst>(result)) {
+    if (conversion->getConversionKind() != ConvertFunctionInst::Kind::Ordinary)
+      return nullptr;
+    result = conversion->getOperand();
+  }
+  return dyn_cast<PartialApplyInst>(result);
+}
+
+static bool hasLoopContext(SILFunction *vjp) {
+  for (auto &bb : *vjp)
+    for (auto &inst : bb)
+      if (isBuiltinInst(&inst,
+                        BuiltinValueKind::AutoDiffProjectTopLevelSubcontext))
+        return true;
+  return false;
+}
+
+static bool fitsVJPInliningBudget(SILFunction *caller, SILFunction *callee) {
+  int remaining = RemovedCallBenefit;
+  for (auto *function : {caller, callee})
+    for (auto &bb : *function)
+      for (auto &inst : bb) {
+        remaining -= int(instructionInlineCost(inst));
+        if (remaining < 0)
+          return false;
+      }
   return true;
 }
 
@@ -616,8 +684,6 @@ static bool isProfitableToInlineAutodiffVJP(FullApplySite applySiteOfVJP,
   assert(calleeVJP);
 
   bool isLowLevelFunctionPassPipeline = stageName == "LowLevel,Function";
-  auto isCallerVJP = isFunctionAutodiffVJP(caller);
-  auto callerHasControlFlow = caller->size() > 1;
 
   // If the pass is being run as part of the low-level function pass pipeline,
   // the autodiff closure-spec optimization is done doing its work. Therefore,
@@ -641,25 +707,49 @@ static bool isProfitableToInlineAutodiffVJP(FullApplySite applySiteOfVJP,
 
   // After inlining to a non-VJP caller, we can no longer run ADCS for the
   // callee VJP. Skip inlining for now.
-  if (!isCallerVJP) {
+  if (!isFunctionAutodiffVJP(caller)) {
     return false;
   }
 
-  if (isCallerVJP && callerHasControlFlow) {
-    // If pullback extracted from this VJP call result is only passed to
-    // top-level pullback of caller VJP, consider this callee VJP for inlining.
-    // It does not harm ADCS effectiveness since it properly handles nested
-    // inlining by running multiple specialization rounds and immediately
-    // folding partial_apply+apply pairs in the specialized caller pullback.
-    if (hasPullbackOnlyDirectUses(applySiteOfVJP))
-      return true;
-
-    // TODO: allow inlining into VJP callers with control flow when ADCS handles
-    // this properly.
-    return false;
+  bool callerHasControlFlow = !llvm::hasSingleElement(*caller);
+  // Importing a loop context can prevent ADCS from specializing branches in
+  // the caller. A straight-line caller can bind the loop's pullback directly.
+  if (!llvm::hasSingleElement(*calleeVJP) && hasLoopContext(calleeVJP)) {
+    if (callerHasControlFlow)
+      return false;
+    auto use = getPullbackUse(applySiteOfVJP);
+    return use == PullbackUse::ReturnedInTuple ||
+           use == PullbackUse::ForwardedInTuple;
   }
 
-  return true;
+  auto *pullback = getReturnedPullback(calleeVJP);
+  if (pullback && llvm::any_of(pullback->getArguments(), [&](SILValue arg) {
+        return isAutodiffBranchTracingEnumInVJP(arg->getType(), calleeVJP);
+      })) {
+    // Specialize the callee's enum first. After the first ADCS pass, a
+    // straight-line wrapper can fold the closure binding the callee's pullback.
+    return stageName == "MidLevel,Function" && !callerHasControlFlow &&
+           getPullbackUse(applySiteOfVJP) == PullbackUse::ForwardedInTuple;
+  }
+  if (!callerHasControlFlow)
+    return true;
+
+  auto use = getPullbackUse(applySiteOfVJP);
+  if (use == PullbackUse::ReturnedInTuple ||
+      use == PullbackUse::ForwardedInTuple)
+    return true;
+  if (!pullback || !pullback->getReferencedFunctionOrNull() ||
+      llvm::any_of(pullback->getArguments(),
+                   [](SILValue arg) { return arg->getType().isFunction(); }))
+    return false;
+
+  // Expose a leaf in the enum before the second ADCS pass. For a direct
+  // return, leave room to inline the combined VJP into the gradient caller.
+  if (use == PullbackUse::StoredInEnum)
+    return stageName == "MidLevel,Function" &&
+           llvm::hasSingleElement(*calleeVJP);
+  return use == PullbackUse::ReturnedDirectly &&
+         fitsVJPInliningBudget(caller, calleeVJP);
 }
 
 static bool isConstantValue(SILValue v, ValueSet &visited) {
