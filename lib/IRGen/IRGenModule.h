@@ -1590,6 +1590,10 @@ public:
   /// reflection metadata.
   llvm::SetVector<CanType> BuiltinTypes;
 
+  using CaptureDescriptorKey = llvm::SmallVector<llvm::Constant *, 8>;
+  llvm::DenseMap<CaptureDescriptorKey, llvm::GlobalVariable *>
+      CaptureDescriptors;
+
   std::pair<llvm::Constant *, unsigned>
   getTypeRef(Type type, GenericSignature genericSig, MangledTypeRefRole role);
   
