@@ -1824,6 +1824,12 @@ namespace {
       if (!IGM.IRGen.Opts.EmitSingletonMetadataPointers)
         return false;
 
+      // Older runtimes don't check isGeneric() before treating this flag as
+      // HasCanonicalMetadataPrespecializations, so they would misread the
+      // pointer as a list of prespecializations.
+      if (!IGM.isSingletonMetadataPointerFeatureAvailable())
+        return false;
+
       bool isGeneric = Type->isGenericContext();
       bool noInitialization =
           MetadataInitialization ==
