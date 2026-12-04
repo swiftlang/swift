@@ -220,6 +220,9 @@ function Get-ModuleTriple([Hashtable] $BuildConfig, [Hashtable] $Platform) {
 }
 
 function Get-PlatformRoot([Hashtable] $BuildConfig, [OS] $OS) {
+  if ($BuildConfig.PlatformRoot) {
+    return $BuildConfig.PlatformRoot
+  }
   return ([IO.Path]::Combine((Get-InstallDir $BuildConfig $BuildConfig.HostPlatform), "Platforms", "$($OS.ToString()).platform"))
 }
 
@@ -920,6 +923,10 @@ How to link the libraries of the Windows SDKs: dynamic, static, or both.
 .PARAMETER AndroidSDKLinkModes
 How to link the libraries of the Android SDKs: dynamic, static, or both.
 
+.PARAMETER PlatformRoot
+The directory to install the SDKs into, instead of the platform roots of the
+image, so that the SDKs of several architectures can build at the same time.
+
 .PARAMETER DebugInfo
 Build with debug information.
 
@@ -954,6 +961,7 @@ function New-BuildConfig {
     [string[]] $WindowsSDKLinkModes = @("dynamic", "static"),
     [ValidateSet("dynamic", "static")]
     [string[]] $AndroidSDKLinkModes = @("dynamic", "static"),
+    [string] $PlatformRoot = "",
     [switch] $DebugInfo,
     [switch] $EnableCaching
   )
@@ -972,6 +980,7 @@ function New-BuildConfig {
     BuildArchName = $BuildArchName
     HostArchName = $HostArchName
     AndroidAPILevel = $AndroidAPILevel
+    PlatformRoot = $PlatformRoot
     DebugInfo = [bool] $DebugInfo
     EnableCaching = [bool] $EnableCaching
     # Share Clang modules across build phases without using the per-user cache.
