@@ -1742,6 +1742,10 @@ llvm::Constant *IRGenModule::getAddrOfFieldName(StringRef Name) {
   }
   entry = createStringConstant(ReflName, /*willBeRelativelyAddressed*/ true,
                                getReflectionStringsSectionName());
+  // Relative references to these C strings do not require padding.
+  if (TargetInfo.OutputObjectFormat == llvm::Triple::MachO &&
+      Context.LangOpts.hasFeature(Feature::ByteAlignedReflectionNames))
+    entry.first->setAlignment(llvm::Align(1));
   disableAddressSanitizer(*this, entry.first);
   return entry.second;
 }

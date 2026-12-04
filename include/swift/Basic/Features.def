@@ -413,6 +413,9 @@ EXPERIMENTAL_FEATURE(PackageCMO, false)
 EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(LayoutStringValueWitnesses, true)
 EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(LayoutStringValueWitnessesInstantiation, true)
 
+/// Byte-align Mach-O reflection names.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(ByteAlignedReflectionNames, true)
+
 /// Whether to enable experimental differentiable programming features:
 /// `@differentiable` declaration attribute, etc.
 EXPERIMENTAL_FEATURE(DifferentiableProgramming, false)
