@@ -27,6 +27,7 @@
 #include "swift/SIL/SILType.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 using namespace swift;
@@ -106,6 +107,27 @@ clang::CXXRecordDecl *Lowering::getBridgedSmartPtr(AbstractionPattern pattern) {
   return nullptr;
 }
 
+/// Matches specializations of the PrintAsClang existential wrapper templates
+/// (swift::_impl::SwiftExistentialType and SwiftClassExistentialType), which
+/// share the Swift existential layout exactly and cross the boundary by value.
+static bool isSwiftExistentialWrapperRecord(const clang::Type *clangTy) {
+  if (auto *refTy = dyn_cast<clang::ReferenceType>(clangTy))
+    clangTy = refTy->getPointeeTypeAsWritten().getTypePtr();
+  else if (auto *ptrTy = dyn_cast<clang::PointerType>(clangTy))
+    clangTy = ptrTy->getPointeeType().getTypePtr();
+  auto *specDecl =
+      dyn_cast<clang::ClassTemplateSpecializationDecl>(
+          clangTy->getAsCXXRecordDecl());
+  if (!specDecl)
+    return false;
+  auto *templated = specDecl->getSpecializedTemplate()->getTemplatedDecl();
+  if (!templated)
+    return false;
+  auto name = templated->getQualifiedNameAsString();
+  return name == "swift::_impl::SwiftExistentialType" ||
+         name == "swift::_impl::SwiftClassExistentialType";
+}
+
 Type TypeConverter::getLoweredBridgedType(AbstractionPattern pattern,
                                           Type t,
                                           Bridgeability bridging,
@@ -148,6 +170,16 @@ Type TypeConverter::getLoweredCBridgedType(AbstractionPattern pattern,
                                            SILFunctionTypeRepresentation rep,
                                            BridgedTypePurpose purpose) {
   auto clangTy = pattern.isClangType() ? pattern.getClangType() : nullptr;
+
+  // The PrintAsClang existential wrappers (swift::_impl::SwiftExistentialType
+  // and SwiftClassExistentialType) share the Swift existential layout exactly
+  // and cross the boundary by value, so they must not be ObjC-bridged even
+  // when the Swift type (e.g. Any) otherwise would be. Keep the Swift type
+  // as-is so the thunk passes the value straight through, as it does for
+  // per-protocol existentials.
+  if (clangTy && Context.LangOpts.hasFeature(Feature::CxxExistentialInterop) &&
+      isSwiftExistentialWrapperRecord(clangTy))
+    return t;
 
   // Bridge Bool back to ObjC bool, unless the original Clang type was _Bool
   // or the Darwin Boolean type.
