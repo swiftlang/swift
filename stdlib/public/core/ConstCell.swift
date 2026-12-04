@@ -87,22 +87,6 @@ extension Span where Element: ~Copyable {
   }
 }
 
-@available(SwiftStdlib 6.2, *)
-extension Cell where Value: ~Copyable {
-  /// Returns a shared, read-only reference to the value in this cell as a
-  /// constant cell.
-  @export(implementation)
-  @_lifetime(borrow self)
-  @_transparent
-  public func constCell() -> Ref<ConstCell<Value>> {
-    unsafe Ref(
-      unsafeAddress: UnsafeRawPointer(_rawAddress)
-        .assumingMemoryBound(to: ConstCell<Value>.self),
-      borrowing: self
-    )
-  }
-}
-
 /// Returns the address of a value that is already borrowed in memory.
 ///
 /// The returned pointer is only valid while the caller's borrow of `value`

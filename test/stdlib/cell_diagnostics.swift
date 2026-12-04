@@ -40,17 +40,6 @@ func constCellsEscape(_ span: Span<Person>) -> Span<ConstCell<Person>> {
 }
 
 @available(SwiftStdlib 6.4, *)
-@_lifetime(borrow cell)
-func constCellOfCell(_ cell: borrowing Cell<Person>) -> Ref<ConstCell<Person>> {
-  cell.constCell()
-}
-
-@available(SwiftStdlib 6.4, *)
-func constCellRefIsReadOnly(_ cell: borrowing Cell<Person>) {
-  cell.constCell().value.value.age += 1 // expected-error{{left side of mutating operator isn't mutable: 'value' is a get-only property}}
-}
-
-@available(SwiftStdlib 6.4, *)
 func refConstCellIsReadOnly(_ ref: Ref<Person>) {
   ref.constCell().value.value.age += 1 // expected-error{{left side of mutating operator isn't mutable: 'value' is a get-only property}}
 }

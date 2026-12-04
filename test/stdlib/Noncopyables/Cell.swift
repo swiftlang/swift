@@ -120,22 +120,6 @@ suite.test("MutableRef.cell") {
   expectEqual(token.id, 2)
 }
 
-suite.test("Cell.constCell") {
-  let cell = Cell(Person(age: 1))
-  do {
-    let ref = cell.constCell()
-    expectEqual(ref.value.value.age, 1)
-
-    // Mutating through the cell is visible through the constant view.
-    cell.value.age = 2
-    expectEqual(ref.value.value.age, 2)
-  }
-
-  let token = Cell(Token(id: 5))
-  let tokenRef = token.constCell()
-  expectEqual(unsafe tokenRef.value.unsafeBorrow.id, 5)
-}
-
 suite.test("Ref.constCell") {
   // Small values may be held inline by `Ref`.
   let x = 42
