@@ -58,6 +58,7 @@ import Chars
 import ChildTaskCreation
 import ClassArrayGetter
 import ClockMeasure
+import ClockNow
 import CodableTest
 import Combos
 import ContiguousArrayTests
@@ -293,6 +294,7 @@ register(SplitContinuation.benchmarks)
 register(CountAlgo.benchmarks)
 register(ClassArrayGetter.benchmarks)
 register(ClockMeasure.benchmarks)
+register(ClockNow.benchmarks)
 register(CreateObjects.benchmarks)
 register(CxxAssignment.benchmarks)
 // rdar://128520766
