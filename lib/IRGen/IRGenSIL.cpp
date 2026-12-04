@@ -398,6 +398,11 @@ class IRGenSILFunction :
 public:
   llvm::DenseMap<SILValue, LoweredValue> LoweredValues;
   llvm::DenseMap<SILValue, StackAddress> LoweredPartialApplyAllocations;
+
+  /// The storage of a split continuation, which the createSplitContinuation
+  /// builtin allocates in this frame and the paired destroySplitContinuation
+  /// builtin deallocates.
+  llvm::DenseMap<SILValue, StackAddress> SplitContinuationAllocations;
   llvm::DenseMap<SILType, LoweredValue> LoweredUndefs;
 
   /// All alloc_ref instructions which allocate the object on the stack.
@@ -4031,6 +4036,73 @@ static void emitBuiltinStackDealloc(IRGenSILFunction &IGF,
   }
 }
 
+static void emitBuiltinCreateSplitContinuation(IRGenSILFunction &IGF,
+                                               swift::BuiltinInst *i) {
+  // The storage of the continuation has a fixed size, so it doesn't depend on
+  // the runtime's layout.
+  StackAddress storage = IGF.emitStaticArrayAlloca(
+      IGF.IGM.Int8PtrTy, IGF.IGM.getPointerSize(),
+      IGF.IGM.getSize(Size(NumWords_SplitContinuation)),
+      Alignment(Alignment_SplitContinuation), "split.continuation");
+
+  // SILGen allocates the result and error buffers with an ordinary
+  // alloc_stack, at the abstraction the resumers and the await use for them.
+  Address result = IGF.getLoweredAddress(i->getOperand(0));
+  // An error type with no storage, like Never, has no buffer to pass.
+  SILType errorBufferType = i->getOperand(1)->getType();
+  llvm::Value *error =
+      IGF.getTypeInfo(errorBufferType)
+              .isKnownEmpty(ResilienceExpansion::Maximal)
+          ? llvm::ConstantPointerNull::get(IGF.IGM.OpaquePtrTy)
+          : IGF.Builder.CreateBitOrPointerCast(
+                IGF.getLoweredAddress(i->getOperand(1)).getAddress(),
+                IGF.IGM.OpaquePtrTy);
+
+  // The runtime needs the type of the error to unbox an error from code
+  // compiled before typed errors. That code only exists where the ABI is
+  // stable, so other platforms don't pass it.
+  llvm::Value *errorType;
+  if (IGF.IGM.Triple.isOSDarwin() &&
+      !IGF.IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
+    auto errorFormalType =
+        i->getSubstitutions().getReplacementTypes()[1]->getCanonicalType();
+    errorType = IGF.emitTypeMetadataRef(errorFormalType);
+  } else {
+    errorType = llvm::ConstantPointerNull::get(IGF.IGM.TypeMetadataPtrTy);
+  }
+
+  // No options are defined yet.
+  auto *options =
+      llvm::ConstantPointerNull::get(IGF.IGM.SwiftTaskOptionRecordPtrTy);
+
+  auto *call = IGF.Builder.CreateCall(
+      IGF.IGM.getContinuationInitSplitFunctionPointer(),
+      {storage.getAddress().getAddress(),
+       IGF.Builder.CreateBitOrPointerCast(result.getAddress(),
+                                          IGF.IGM.OpaquePtrTy),
+       error, errorType, options});
+  call->setDoesNotThrow();
+  call->setCallingConv(IGF.IGM.SwiftCC);
+
+  IGF.SplitContinuationAllocations[i] = storage;
+
+  auto &rawContTI = IGF.IGM.getRawUnsafeContinuationTypeInfo();
+  Explosion out;
+  out.add(IGF.Builder.CreateBitOrPointerCast(
+      storage.getAddress().getAddress(), rawContTI.getStorageType()));
+  IGF.setLoweredExplosion(i, out);
+}
+
+static void emitBuiltinDestroySplitContinuation(IRGenSILFunction &IGF,
+                                                swift::BuiltinInst *i) {
+  // The SIL verifier pairs the destroy with its create, so the operand is the
+  // createSplitContinuation builtin itself.
+  auto found = IGF.SplitContinuationAllocations.find(i->getOperand(0));
+  assert(found != IGF.SplitContinuationAllocations.end() &&
+         "destroySplitContinuation without its createSplitContinuation");
+  IGF.emitDeallocateStaticAlloca(found->second);
+}
+
 static void emitBuiltinCreateAsyncTask(IRGenSILFunction &IGF,
                                        swift::BuiltinInst *i) {
   assert(i->getOperandValues().size() == 7 &&
@@ -4068,6 +4140,12 @@ void IRGenSILFunction::visitBuiltinInst(swift::BuiltinInst *i) {
 
   case BuiltinValueKind::CreateAsyncTask:
     return emitBuiltinCreateAsyncTask(*this, i);
+
+  case BuiltinValueKind::CreateSplitContinuation:
+    return emitBuiltinCreateSplitContinuation(*this, i);
+
+  case BuiltinValueKind::DestroySplitContinuation:
+    return emitBuiltinDestroySplitContinuation(*this, i);
 
   default:
     break;
@@ -9513,18 +9591,27 @@ void IRGenSILFunction::visitAwaitAsyncContinuationInst(
         getLoweredSingletonExplosion(splitGet->getArguments()[0]);
     Address resumeBuffer = getLoweredAddress(splitGet->getArguments()[1]);
     SILType resumeTy = splitGet->getArguments()[1]->getType().getObjectType();
+    Address errorBuffer = getLoweredAddress(splitGet->getArguments()[2]);
+    SILType errorTy = splitGet->getArguments()[2]->getType().getObjectType();
 
+    // Each handler is an optional closure. A handler that is known statically
+    // to be nil or not is peepholed.
+    SILValue cancellationValue = splitGet->getArguments()[3];
+    SILValue escalationValue = splitGet->getArguments()[4];
+    OptionalExplosion cancellation =
+        getLoweredOptionalExplosion(cancellationValue);
+    OptionalExplosion escalation = getLoweredOptionalExplosion(escalationValue);
+
+    // The value and the error are delivered into buffers, so neither successor
+    // takes arguments and there is nothing to add to their PHI nodes.
     auto *normalDestBB = getLoweredBB(i->getResumeBB()).bb;
-    bool hasError = i->getErrorBB() != nullptr;
-    auto *errorDestBB = hasError ? getLoweredBB(i->getErrorBB()).bb : nullptr;
-    auto *errorPhi = hasError ? getLoweredBB(i->getErrorBB()).phis[0] : nullptr;
-    assert(!hasError || getLoweredBB(i->getErrorBB()).phis.size() == 1 &&
-                            "error basic block should only expect one value");
-
-    // The value is delivered into the resume buffer, so the resume successor
-    // takes no arguments and there is nothing to add to its PHI nodes.
-    emitAwaitSplitContinuation(continuation, resumeBuffer, resumeTy,
-                                  normalDestBB, errorPhi, errorDestBB);
+    auto *errorDestBB =
+        i->getErrorBB() ? getLoweredBB(i->getErrorBB()).bb : nullptr;
+    emitAwaitSplitContinuation(continuation, cancellation,
+                               cancellationValue->getType(), escalation,
+                               escalationValue->getType(), resumeBuffer,
+                               resumeTy, errorBuffer, errorTy, normalDestBB,
+                               errorDestBB);
     return;
   }
 

@@ -187,6 +187,13 @@ private func canPromote(allocBox: AllocBoxInst, _ accessSummary: BoxAccessSummar
         fallthrough
       case is MarkUninitializedInst, is CopyValueInst, is MoveValueInst:
         worklist.pushIfNotVisited(use.instruction as! SingleValueInstruction)
+      case let markDep as MarkDependenceInstruction
+             where accessSummary == nil && markDep.isNonEscaping && value.type.isBox && use == markDep.baseOperand:
+        // A non-escaping dependence on the box doesn't let it escape. This happens when a
+        // non-escapable value borrows a noncopyable local variable, e.g. `let s = array.span`.
+        // Only do this after diagnostics: the mandatory pass keeps the box so that the move-only
+        // checker can diagnose consuming the variable while it is borrowed.
+        break
       case let apply as ApplySite:
         if apply.isCallee(operand: use) {
           // Calling the closure does not escape the closure value.
@@ -275,6 +282,10 @@ private struct FunctionSpecializations {
         // First, replace the instruction with the original `box`, which adds more uses to `box`.
         // In a later iteration those additional uses will be handled.
         (user as! SingleValueInstruction).replace(with: box, context)
+      case let markDep as MarkDependenceInstruction:
+        // The value now depends on the stack location instead of the box.
+        assert(use == markDep.baseOperand, "box must only be the base of a mark_dependence")
+        use.set(to: stack, context)
       case let debugValue as DebugValueInst:
         if debugValue.debugReconstructionBlock != nil {
           // A box cannot be salvaged.

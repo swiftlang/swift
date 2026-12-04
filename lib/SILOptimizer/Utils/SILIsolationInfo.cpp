@@ -1016,9 +1016,9 @@ SILIsolationInfo SILIsolationInfo::get(SILArgument *arg) {
             isClosureCapturedNonisolatedUnsafe);
       }
 
-      // The captures of non-escaping at-most-once closures that are inferred
-      // to be `sending` are disconnected.
-      if (isInferredSendingClosureCapture(fArg))
+      // The captures of non-escaping noncopyable closures that can be
+      // inferred to be `sending` are disconnected.
+      if (canInferSendingForClosureCapture(fArg))
         return SILIsolationInfo::getDisconnected(
             isClosureCapturedNonisolatedUnsafe);
     }
@@ -1798,7 +1798,7 @@ SILIsolationInfo SILIsolationInfo::getFunctionIsolation(SILFunction *fn) {
   return {};
 }
 
-bool SILIsolationInfo::isInferredSendingClosureCapture(
+bool SILIsolationInfo::canInferSendingForClosureCapture(
     SILFunctionArgument *arg) {
   if (!arg->isClosureCapture() || arg->isSending())
     return false;

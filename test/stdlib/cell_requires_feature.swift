@@ -14,3 +14,7 @@ func f(_: borrowing Cell<Int>) { }
 @available(SwiftStdlib 6.4, *)
 func g(_: borrowing ConstCell<Int>) { }
 // expected-missing-error@-1{{using 'ConstCell' requires an experimental feature; use '-enable-experimental-feature Cells'}}
+
+@available(SwiftStdlib 6.4, *)
+func h(_: borrowing MutableCell<Int>) { }
+// expected-missing-error@-1{{using 'MutableCell' requires an experimental feature; use '-enable-experimental-feature Cells'}}

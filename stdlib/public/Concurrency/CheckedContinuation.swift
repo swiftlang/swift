@@ -496,8 +496,10 @@ extension CheckedContinuation {
     _ taskExecutor: Builtin.Executor
   ) {
     if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
-      unsafe _continuationResumeOnExecutors(
-        c.context, value, nil, serialExecutor, taskExecutor)
+      unsafe c.resumeSynchronously(
+        returning: value,
+        isolatedTo: UnownedSerialExecutor(serialExecutor),
+        taskExecutor: UnownedTaskExecutor(taskExecutor))
     } else {
       #if !$Embedded
       fatalError("SWIFT TASK CONTINUATION MISUSE: \(canary.function) tried to resume its continuation more than once, returning \(value)!\n")
@@ -517,10 +519,10 @@ extension CheckedContinuation {
     _ taskExecutor: Builtin.Executor
   ) {
     if let c: UnsafeContinuation<T, E> = unsafe canary.takeContinuation() {
-      // There is no value to return, so pass an empty one for the runtime to
-      // destroy.
-      unsafe _continuationResumeOnExecutors(
-        c.context, (), error, serialExecutor, taskExecutor)
+      unsafe c.resumeSynchronously(
+        throwing: error,
+        isolatedTo: UnownedSerialExecutor(serialExecutor),
+        taskExecutor: UnownedTaskExecutor(taskExecutor))
     } else {
       #if !$Embedded
       fatalError("SWIFT TASK CONTINUATION MISUSE: \(canary.function) tried to resume its continuation more than once, throwing \(error)!\n")
