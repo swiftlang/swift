@@ -1452,6 +1452,25 @@ public:
            kind == ConventionsKind::Deallocator;
   }
 
+  /// Whether these conventions are derived from a Clang declaration or
+  /// function type, so that parameter conventions come from its signature.
+  bool hasClangSignature() const {
+    switch (kind) {
+    case ConventionsKind::ObjCMethod:
+    case ConventionsKind::CFunctionType:
+    case ConventionsKind::CFunction:
+    case ConventionsKind::CXXMethod:
+      return true;
+    case ConventionsKind::Default:
+    case ConventionsKind::DefaultBlock:
+    case ConventionsKind::ObjCSelectorFamily:
+    case ConventionsKind::Deallocator:
+    case ConventionsKind::Capture:
+      return false;
+    }
+    llvm_unreachable("unhandled conventions kind");
+  }
+
   virtual ParameterConvention
   getIndirectParameter(unsigned index,
                        const AbstractionPattern &type,
@@ -1483,10 +1502,9 @@ public:
     case ValueOwnership::Shared:
       return ParameterConvention::Indirect_In_Guaranteed;
     case ValueOwnership::Owned:
-      if (kind == ConventionsKind::CFunction ||
-          kind == ConventionsKind::CFunctionType ||
-          kind == ConventionsKind::CXXMethod ||
-          kind == ConventionsKind::ObjCMethod)
+      // An owned parameter may be a C++ rvalue reference ('@in_cxx'), so let
+      // the signature decide.
+      if (hasClangSignature())
         return getIndirectParameter(index, type, substTL);
       return ParameterConvention::Indirect_In;
     }
