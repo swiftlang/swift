@@ -98,6 +98,27 @@ struct TwoInts {
   var b : Int
 }
 
+enum TwoCaseEnum {
+  case a(Kl)
+  case b(Klass)
+}
+
+enum AddrOnlyTwoCaseEnum {
+  case a(Kl)
+  case b(Klass)
+  case c(any P)
+}
+
+struct StructWithTwoCaseEnum {
+  var e : TwoCaseEnum
+  var i : Int
+}
+
+enum TwoCaseEnumWithStructPayload {
+  case a(TwoFields)
+  case b(Kl)
+}
+
 struct NonTrivialStruct {
   var val:Klass
 }
@@ -6270,4 +6291,152 @@ bb0:
   %2 = load [take] %0
   dealloc_stack %0
   return %2
+}
+
+// Only one of the enum payloads is alive at the destroy. We cannot destroy both payloads.
+//
+// CHECK-LABEL: sil [ossa] @address_only_enum_with_different_cases :
+// CHECK:         alloc_stack
+// CHECK:         destroy_addr
+// CHECK-LABEL: } // end sil function 'address_only_enum_with_different_cases'
+sil [ossa] @address_only_enum_with_different_cases : $@convention(thin) (@owned Kl, @owned Klass) -> () {
+bb0(%0 : @owned $Kl, %1 : @owned $Klass):
+  %2 = alloc_stack $AddrOnlyTwoCaseEnum
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %1
+  %5 = init_enum_data_addr %2, #AddrOnlyTwoCaseEnum.a!enumelt
+  store %0 to [init] %5
+  inject_enum_addr %2, #AddrOnlyTwoCaseEnum.a!enumelt
+  br bb3
+bb2:
+  destroy_value %0
+  %10 = init_enum_data_addr %2, #AddrOnlyTwoCaseEnum.b!enumelt
+  store %1 to [init] %10
+  inject_enum_addr %2, #AddrOnlyTwoCaseEnum.b!enumelt
+  br bb3
+bb3:
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @enum_with_different_cases :
+// CHECK:         alloc_stack
+// CHECK:         destroy_addr
+// CHECK-LABEL: } // end sil function 'enum_with_different_cases'
+sil [ossa] @enum_with_different_cases : $@convention(thin) (@owned Kl, @owned Klass) -> () {
+bb0(%0 : @owned $Kl, %1 : @owned $Klass):
+  %2 = alloc_stack $TwoCaseEnum
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %1
+  %5 = init_enum_data_addr %2, #TwoCaseEnum.a!enumelt
+  store %0 to [init] %5
+  inject_enum_addr %2, #TwoCaseEnum.a!enumelt
+  br bb3
+bb2:
+  destroy_value %0
+  %10 = init_enum_data_addr %2, #TwoCaseEnum.b!enumelt
+  store %1 to [init] %10
+  inject_enum_addr %2, #TwoCaseEnum.b!enumelt
+  br bb3
+bb3:
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @enum_in_struct_with_different_cases :
+// CHECK:         alloc_stack
+// CHECK:         destroy_addr
+// CHECK-LABEL: } // end sil function 'enum_in_struct_with_different_cases'
+sil [ossa] @enum_in_struct_with_different_cases : $@convention(thin) (@owned Kl, @owned Klass, Int) -> () {
+bb0(%0 : @owned $Kl, %1 : @owned $Klass, %2 : $Int):
+  %3 = alloc_stack $StructWithTwoCaseEnum
+  %4 = struct_element_addr %3, #StructWithTwoCaseEnum.i
+  store %2 to [trivial] %4
+  %6 = struct_element_addr %3, #StructWithTwoCaseEnum.e
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %1
+  %9 = init_enum_data_addr %6, #TwoCaseEnum.a!enumelt
+  store %0 to [init] %9
+  inject_enum_addr %6, #TwoCaseEnum.a!enumelt
+  br bb3
+bb2:
+  destroy_value %0
+  %14 = init_enum_data_addr %6, #TwoCaseEnum.b!enumelt
+  store %1 to [init] %14
+  inject_enum_addr %6, #TwoCaseEnum.b!enumelt
+  br bb3
+bb3:
+  destroy_addr %3
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
+}
+
+// The same enum case on both paths can be handled as independent group.
+//
+// CHECK-LABEL: sil [ossa] @enum_with_same_cases :
+// CHECK-NOT:     alloc_stack
+// CHECK:       bb3([[K:%.*]] : @owned $Kl):
+// CHECK:         destroy_value [[K]]
+// CHECK-LABEL: } // end sil function 'enum_with_same_cases'
+sil [ossa] @enum_with_same_cases : $@convention(thin) (@owned Kl, @owned Kl) -> () {
+bb0(%0 : @owned $Kl, %1 : @owned $Kl):
+  %2 = alloc_stack $TwoCaseEnum
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %1
+  %5 = init_enum_data_addr %2, #TwoCaseEnum.a!enumelt
+  store %0 to [init] %5
+  inject_enum_addr %2, #TwoCaseEnum.a!enumelt
+  br bb3
+bb2:
+  destroy_value %0
+  %10 = init_enum_data_addr %2, #TwoCaseEnum.a!enumelt
+  store %1 to [init] %10
+  inject_enum_addr %2, #TwoCaseEnum.a!enumelt
+  br bb3
+bb3:
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// The entry before the `b` payload store is a field of the `a` payload.
+//
+// CHECK-LABEL: sil [ossa] @enum_with_different_cases_and_struct_payload :
+// CHECK:         alloc_stack
+// CHECK:         destroy_addr
+// CHECK-LABEL: } // end sil function 'enum_with_different_cases_and_struct_payload'
+sil [ossa] @enum_with_different_cases_and_struct_payload : $@convention(thin) (@owned Klass, Builtin.Int64, @owned Kl) -> () {
+bb0(%0 : @owned $Klass, %1 : $Builtin.Int64, %2 : @owned $Kl):
+  %3 = alloc_stack $TwoCaseEnumWithStructPayload
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %2
+  %6 = init_enum_data_addr %3, #TwoCaseEnumWithStructPayload.a!enumelt
+  %7 = struct_element_addr %6, #TwoFields.cls
+  store %0 to [init] %7
+  %9 = struct_element_addr %6, #TwoFields.i
+  store %1 to [trivial] %9
+  inject_enum_addr %3, #TwoCaseEnumWithStructPayload.a!enumelt
+  br bb3
+bb2:
+  destroy_value %0
+  %14 = init_enum_data_addr %3, #TwoCaseEnumWithStructPayload.b!enumelt
+  store %2 to [init] %14
+  inject_enum_addr %3, #TwoCaseEnumWithStructPayload.b!enumelt
+  br bb3
+bb3:
+  destroy_addr %3
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
 }
