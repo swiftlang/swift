@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Type.h"
+#include "swift/SIL/SILInstruction.h"
 #define DEBUG_TYPE "definite-init"
 
 #include "DIMemoryUseCollector.h"
@@ -1654,12 +1656,14 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
     // If this is a placeholder use of `assign_or_init` instruction,
     // check whether all of the fields are initialized - if so, call a setter,
     // otherwise call init accessor.
-    if (isa<AssignOrInitInst>(Use.Inst) && Use.NumElements == 0) {
+    if (auto AOI = dyn_cast<AssignOrInitInst>(Use.Inst);
+        AOI && Use.NumElements == 0) {
       auto allFieldsInitialized =
           getAnyUninitializedMemberAtInst(Use.Inst, 0,
                                           TheMemory.getNumElements()) == -1;
-      Use.Kind =
-          allFieldsInitialized ? DIUseKind::Set : DIUseKind::Initialization;
+      Use.Kind = (allFieldsInitialized && !isa<SILUndef>(AOI->getSetter()))
+                     ? DIUseKind::Set
+                     : DIUseKind::Initialization;
     } else {
       Use.Kind = DIUseKind::Initialization;
     }
