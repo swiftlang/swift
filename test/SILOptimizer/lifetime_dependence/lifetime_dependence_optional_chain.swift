@@ -597,3 +597,22 @@ func classLetInStruct(_ w: ClassLetWrapper) {
 func classLetMethod(_ h: ClassLetHolder) {
   f(h.base?.makeView())
 }
+
+// The base can be consumed after the chain.
+func consumeAfterChain(_ b: inout Base?) {
+  f(b?.view)
+  _ = consume b
+  b = nil
+}
+
+func consumeAfterChainParam(_ b: consuming Base?) {
+  f(b?.view)
+  _ = consume b
+}
+
+func consumeAfterChainLocal() {
+  var b: Base? = Base(id: "")
+  _ = b?.view.isEmpty
+  _ = consume b
+  b = nil
+}
