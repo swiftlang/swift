@@ -13,10 +13,10 @@ func calledAtMostOnceThrowing(_ fn: @callable(once) () -> Void) throws { fn() }
 
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKF : $@convention(thin) (@guaranteed NC) -> @error any Error {
 // CHECK: bb0([[NC:%.*]] : $NC):
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKFyyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKFyyXEOofU_
 // CHECK:  [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@guaranteed NC) -> ()
 // CHECK:  [[DEP:%.*]] = mark_dependence [[PA]] on [[NC]]
-// CHECK:  [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion24calledAtMostOnceThrowingyyyyXEnKF
+// CHECK:  [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion24calledAtMostOnceThrowingyyyyXEOonKF
 // CHECK:  try_apply [[CALLEE]]([[DEP]]) : {{.*}}, normal [[NORMAL_BB:bb[0-9]+]], error [[ERROR_BB:bb[0-9]+]]
 //
 // CHECK: [[NORMAL_BB]]({{.*}}):
@@ -34,10 +34,10 @@ func test(nc1: borrowing NC) throws {
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion17testLocalVariableyyF : $@convention(thin) () -> () {
 // CHECK: [[NC_STACK:%.*]] = alloc_stack [lexical] [var_decl] $NC, let, name "nc1"
 // CHECK: [[NC:%.*]] = apply
-// CHECK: [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion17testLocalVariableyyFyyXEfU_
+// CHECK: [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion17testLocalVariableyyFyyXEOofU_
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@guaranteed NC) -> ()
 // CHECK: [[DEP:%.*]] = mark_dependence [[PA]] on [[NC]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEOonF
 // CHECK: apply [[CALLEE]]([[DEP]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK: dealloc_stack [[NC_STACK]]
@@ -51,10 +51,10 @@ func testLocalVariable() {
 
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyF : $@convention(thin) () -> () {
 // CHECK: [[NC_STACK:%.*]] = alloc_stack [lexical] [var_decl] $NC, let, name "nc1"
-// CHECK: [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyFyyXEfU_
+// CHECK: [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyFyyXEOofU_
 // CHECK: [[NC:%.*]] = load [[NC_STACK]]
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@owned NC) -> ()
-// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEOonF
 // CHECK: apply [[CALLEE]]([[PA]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK: dealloc_stack [[NC_STACK]]
@@ -81,7 +81,7 @@ struct GenericNC<T>: ~Copyable {
 // CHECK: copy_addr [take] {{%.*}} to [init] [[TEMP]]
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once] {{%.*}}<T>([[TEMP]]) : $@convention(thin) <τ_0_0> (@in GenericNC<τ_0_0>) -> ()
 // CHECK: [[DEP:%.*]] = mark_dependence [nonescaping] [[PA]] on [[TEMP]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEOonF
 // CHECK: apply [[CALLEE]]([[DEP]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK-NEXT: dealloc_stack [[TEMP]]
@@ -103,7 +103,7 @@ func testGenericConsumingCapture<T>(_ nc: consuming GenericNC<T>) {
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_at_most_once] {{%.*}}<T>([[TEMP]], [[OTHER]]) : $@convention(thin) <τ_0_0> (@in GenericNC<τ_0_0>, @inout_aliasable GenericNC<τ_0_0>) -> ()
 // CHECK: [[DEP1:%.*]] = mark_dependence [nonescaping] [[PA]] on [[TEMP]]
 // CHECK: [[DEP2:%.*]] = mark_dependence [nonescaping] [[DEP1]] on [[OTHER]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion16calledAtMostOnceyyyyXEOonF
 // CHECK: apply [[CALLEE]]([[DEP2]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK-NEXT: dealloc_stack [[TEMP]]

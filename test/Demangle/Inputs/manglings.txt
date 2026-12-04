@@ -541,6 +541,14 @@ $syyXOD ---> @once () -> ()
 $syyXOoD ---> @callable(once) () -> ()
 $sSiIeOxd_SiIeOxr_TR ---> {T:} reabstraction thunk helper from @escaping @once @callee_owned () -> (@unowned Swift.Int) to @escaping @once @callee_owned () -> (@out Swift.Int)
 $sSiIeOoxd_SiIeOoxr_TR ---> {T:} reabstraction thunk helper from @escaping @callable(once) @callee_owned () -> (@unowned Swift.Int) to @escaping @callable(once) @callee_owned () -> (@out Swift.Int)
+$s4main12noEscapeOnceyyyyXEOnF ---> main.noEscapeOnce(__owned @once () -> ()) -> ()
+$s4main18noEscapeAtMostOnceyyyyXEOonF ---> main.noEscapeAtMostOnce(__owned @callable(once) () -> ()) -> ()
+$s4main15autoclosureOnceyS2iyXKOnF ---> main.autoclosureOnce(__owned @autoclosure @once () -> Swift.Int) -> Swift.Int
+$s4main21autoclosureAtMostOnceyS2iyXKOonF ---> main.autoclosureAtMostOnce(__owned @autoclosure @callable(once) () -> Swift.Int) -> Swift.Int
+$s4main23escapingAutoclosureOnceyS2iyXAOnF ---> main.escapingAutoclosureOnce(__owned @autoclosure @once () -> Swift.Int) -> Swift.Int
+$s4main29escapingAutoclosureAtMostOnceyS2iyXAOonF ---> main.escapingAutoclosureAtMostOnce(__owned @autoclosure @callable(once) () -> Swift.Int) -> Swift.Int
+$syyXEO ---> @once () -> ()
+$syyXEOo ---> @callable(once) () -> ()
 async_Main ---> async main entry point
 async_MainTY1_ ---> (2) suspend resume partial function for async main entry point
 async_MainTQ0_ ---> (1) await resume partial function for async main entry point

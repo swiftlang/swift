@@ -3396,20 +3396,21 @@ void ASTMangler::appendFunctionType(AnyFunctionType *fn, GenericSignature sig,
     return appendOperator("XB");
   case AnyFunctionType::Representation::Thin:
     return appendOperator("Xf");
-  case AnyFunctionType::Representation::Swift:
-    if (isAutoClosure) {
-      if (fn->isNoEscape())
-        return appendOperator("XK");
-      else
-        return appendOperator("XA");
-    } else if (fn->isNoEscape()) {
-      return appendOperator("XE");
-    } else if (auto semantics = fn->getExecutionSemantics()) {
-      if (*semantics == ExecutionSemantics::AtMostOnce)
-        return appendOperator("XOo");
-      return appendOperator("XO");
-    }
+  case AnyFunctionType::Representation::Swift: {
+    // Execution semantics are a suffix of the function kind, except for
+    // escaping closures, where they are the function kind.
+    StringRef semantics;
+    if (auto fnSemantics = fn->getExecutionSemantics())
+      semantics = *fnSemantics == ExecutionSemantics::AtMostOnce ? "Oo" : "O";
+
+    if (isAutoClosure)
+      return appendOperator(fn->isNoEscape() ? "XK" : "XA", semantics);
+    if (fn->isNoEscape())
+      return appendOperator("XE", semantics);
+    if (!semantics.empty())
+      return appendOperator("X", semantics);
     return appendOperator("c");
+  }
 
   case AnyFunctionType::Representation::CFunctionPointer:
     if (mangleClangType) {

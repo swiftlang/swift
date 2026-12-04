@@ -100,7 +100,7 @@ func testProtocolRequirement<T: Usable & ~Copyable>(_ x: consuming T) {
 // CHECK: [[CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_consuming_method31testUseOfCalledAtMostOnceMethodyyAA8ResourceVnFyyXOoADncfu_ : $@convention(thin) (@owned Resource) -> @owned @callable(once) @callee_owned () -> ()
 // CHECK: [[CLOSURE:%.*]] = apply [[CLOSURE_REF]]({{%.*}}) : $@convention(thin) (@owned Resource) -> @owned @callable(once) @callee_owned () -> ()
 // CHECK: [[NOESCAPE:%.*]] = convert_escape_to_noescape [[CLOSURE]] : $@callable(once) @callee_owned () -> () to $@noescape @callable(once) @callee_owned () -> ()
-// CHECK: function_ref @$s35callable_once_attr_consuming_method13runAtMostOnceyyyyXEnF
+// CHECK: function_ref @$s35callable_once_attr_consuming_method13runAtMostOnceyyyyXEOonF
 // CHECK: apply {{%.*}}([[NOESCAPE]]) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
 // CHECK: } // end sil function '$s35callable_once_attr_consuming_method31testUseOfCalledAtMostOnceMethodyyAA8ResourceVnF'
 func testUseOfCalledAtMostOnceMethod(_ r: consuming Resource) {
