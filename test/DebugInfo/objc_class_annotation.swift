@@ -5,7 +5,7 @@
 
 import Foundation
 
-// Check that the reference counting mode is encoded debug info.
+// Check that the reference counting mode is encoded in debug info.
 
 // CHECK-DAG: !DICompositeType(tag: DW_TAG_structure_type, name: "ObjCSubclass",{{.*}} identifier: "$s{{.*}}12ObjCSubclassCD", annotations: ![[ANNOTS:[0-9]+]])
 // CHECK-DAG: ![[ANNOTS]] = !{![[FLAG:[0-9]+]]}
