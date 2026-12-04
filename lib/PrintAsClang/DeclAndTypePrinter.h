@@ -90,6 +90,9 @@ private:
   OutputLanguageMode outputLang;
   llvm::DenseMap<Type, std::optional<ClangRepresentation>> typeRepresentations;
 
+  /// Names of ad-hoc protocol composition wrappers that have been emitted.
+  llvm::StringSet<> emittedCompositions;
+
   Implementation getImpl();
 
 public:
@@ -135,6 +138,11 @@ public:
   /// when this header's exposure options would exclude them.
   bool shouldInclude(const ValueDecl *VD,
                      bool isImportedInheritedMember = false);
+
+  /// Ensures a composition wrapper class has been emitted for the given
+  /// protocol set. Returns the composition name. Idempotent.
+  std::string ensureCompositionEmitted(
+      ArrayRef<const ProtocolDecl *> protocols);
 
   bool isZeroSized(const NominalTypeDecl *decl) override;
 

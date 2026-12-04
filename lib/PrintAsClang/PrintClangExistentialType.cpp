@@ -86,7 +86,7 @@ void ClangExistentialTypePrinter::printProtocolRequirementMethods(
 void ClangExistentialTypePrinter::emitMethodsForProtocol(
     const ProtocolDecl *PD, ArrayRef<BaseWTStep> baseChain,
     llvm::SmallPtrSetImpl<const FuncDecl *> &emittedMethods,
-    DeclAndTypePrinter &declAndTypePrinter) {
+    DeclAndTypePrinter &declAndTypePrinter, size_t wtBaseIndex) {
   // Walk PD's witness table layout in the same order as SILWitnessVisitor.
   // Offset 0 is the conformance descriptor.
   size_t currentOffset = 1;
@@ -111,7 +111,7 @@ void ClangExistentialTypePrinter::emitMethodsForProtocol(
       SmallVector<BaseWTStep, 4> extendedChain(baseChain);
       extendedChain.push_back({currentOffset});
       emitMethodsForProtocol(protocol, extendedChain, emittedMethods,
-                             declAndTypePrinter);
+                             declAndTypePrinter, wtBaseIndex);
     }
 
     currentOffset++;
@@ -148,7 +148,7 @@ void ClangExistentialTypePrinter::emitMethodsForProtocol(
           llvm::getPointerAuthStableSipHash(SILDeclRef(FD).mangle());
 
       emitExistentialMethod(FD, methodOffset, ptrAuthDisc, baseChain,
-                            declAndTypePrinter);
+                            declAndTypePrinter, wtBaseIndex);
     } else if (auto *ASD = dyn_cast<AbstractStorageDecl>(member)) {
       ASD->visitOpaqueAccessors([&](AccessorDecl *accessor) {
         if (accessor->requiresNewWitnessTableEntry())
@@ -164,7 +164,7 @@ void ClangExistentialTypePrinter::emitMethodsForProtocol(
 void ClangExistentialTypePrinter::emitExistentialMethod(
     const FuncDecl *FD, size_t methodOffset, uint16_t ptrAuthDisc,
     ArrayRef<BaseWTStep> baseChain,
-    DeclAndTypePrinter &declAndTypePrinter) {
+    DeclAndTypePrinter &declAndTypePrinter, size_t wtBaseIndex) {
   ClangSyntaxPrinter printer(FD->getASTContext(), os);
 
   auto methodTy = FD->getMethodInterfaceType()->castTo<FunctionType>();
@@ -210,7 +210,9 @@ void ClangExistentialTypePrinter::emitExistentialMethod(
 
   // Emit the chain of base WT loads for inherited methods.
   // Each step loads the next base protocol's WT from the previous one.
-  std::string wtExpr = "_witnessTables[0]";
+  // The chain roots at the wrapper's selected witness table.
+  std::string wtExpr =
+      "_witnessTables[" + std::to_string(wtBaseIndex) + "]";
   for (size_t i = 0; i < baseChain.size(); i++) {
     std::string varName = "_bwt" + std::to_string(i);
     os << "    auto *" << varName
@@ -506,6 +508,131 @@ void ClangExistentialTypePrinter::printExistentialTypeDecl(
           os << "};\n";
         });
   });
+
+  os << "#endif // SWIFT_CXX_EXISTENTIAL_INTEROP\n";
+}
+
+std::string ClangExistentialTypePrinter::getCompositionName(
+    ArrayRef<const ProtocolDecl *> protocols) {
+  SmallVector<StringRef, 4> names;
+  for (auto *PD : protocols)
+    names.push_back(PD->getName().str());
+  llvm::sort(names);
+
+  std::string result = "Any";
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i > 0)
+      result += "And";
+    result += names[i];
+  }
+  return result;
+}
+
+void ClangExistentialTypePrinter::printCompositionTypeDecl(
+    ArrayRef<const ProtocolDecl *> protocols, StringRef compositionName,
+    DeclAndTypePrinter &declAndTypePrinter) {
+  // Compositions are opaque-only: class-bound layouts need the class
+  // existential base, which this emitter does not produce.
+  isClassBound = false;
+
+  auto printCxxImplClassName = ClangValueTypePrinter::printCxxImplClassName;
+  ClangSyntaxPrinter printer(protocols[0]->getASTContext(), os);
+
+  os << "#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && "
+        "__cplusplus >= 201703L\n";
+
+  // Forward declaration of the _impl helper class.
+  os << "namespace " << cxx_synthesis::getCxxImplNamespaceName() << " {\n";
+  os << "class _impl_" << compositionName << ";\n";
+  os << "} // namespace " << cxx_synthesis::getCxxImplNamespaceName() << "\n";
+
+  // Wrapper class inheriting from SwiftExistentialType<Tags...>.
+  os << "class " << compositionName
+     << " final : public swift::_impl::SwiftExistentialType<";
+  llvm::interleaveComma(protocols, os, [&](const ProtocolDecl *PD) {
+    os << cxx_synthesis::getCxxImplNamespaceName() << "::";
+    printer.printBaseName(PD);
+    os << "Tag";
+  });
+  os << "> {\n";
+  os << "public:\n";
+
+  // Emit methods from all constituent protocols, dispatching through each
+  // protocol's own witness table slot.
+  llvm::SmallPtrSet<const FuncDecl *, 16> emittedMethods;
+  for (size_t wtIdx = 0; wtIdx < protocols.size(); ++wtIdx) {
+    SmallVector<BaseWTStep, 4> emptyChain;
+    emitMethodsForProtocol(protocols[wtIdx], emptyChain, emittedMethods,
+                           declAndTypePrinter, wtIdx);
+  }
+
+  // Conversion methods narrowing to each constituent protocol wrapper.
+  for (size_t wtIdx = 0; wtIdx < protocols.size(); ++wtIdx) {
+    auto *PD = protocols[wtIdx];
+    os << "  ";
+    printer.printBaseName(PD);
+    os << " as";
+    printer.printBaseName(PD);
+    os << "() const {\n";
+    os << "    return " << cxx_synthesis::getCxxImplNamespaceName() << "::";
+    printCxxImplClassName(os, PD);
+    os << "::_fromExistential(_type, _projectValue(), _witnessTables["
+       << wtIdx << "]);\n";
+    os << "  }\n";
+  }
+
+  os << "private:\n";
+  os << "  " << compositionName
+     << "() noexcept : SwiftExistentialType(typename "
+        "SwiftExistentialType::uninit_t{}) {}\n";
+  os << "  friend class " << cxx_synthesis::getCxxImplNamespaceName()
+     << "::_impl_" << compositionName << ";\n";
+  os << "};\n";
+
+  // The _impl helper class.
+  os << "namespace " << cxx_synthesis::getCxxImplNamespaceName() << " {\n";
+  os << "class _impl_" << compositionName << " {\n";
+  os << "public:\n";
+
+  // _fromExistential factory taking one witness table per protocol.
+  os << "  static ";
+  printer.printInlineForThunk();
+  os << compositionName << " _fromExistential("
+        "void *_Nonnull typeMetadata, "
+        "void *_Nonnull projectedValue";
+  for (size_t i = 0; i < protocols.size(); ++i)
+    os << ", const void *_Nonnull wt" << i;
+  os << ") {\n";
+  os << "    " << compositionName << " result;\n";
+  os << "    result._type = typeMetadata;\n";
+  os << "    result._initializeWithValue(projectedValue);\n";
+  for (size_t i = 0; i < protocols.size(); ++i)
+    os << "    result._witnessTables[" << i << "] = wt" << i << ";\n";
+  os << "    return result;\n";
+  os << "  }\n";
+
+  // getOpaquePointer (const + non-const).
+  os << "  static ";
+  printer.printInlineForThunk();
+  os << "const char * _Nonnull getOpaquePointer(const " << compositionName
+     << " &object) { return reinterpret_cast<const char *>(&object); }\n";
+  os << "  static ";
+  printer.printInlineForThunk();
+  os << "char * _Nonnull getOpaquePointer(" << compositionName
+     << " &object) { return reinterpret_cast<char *>(&object); }\n";
+
+  // returnNewValue.
+  os << "  template <class T>\n";
+  os << "  static ";
+  printer.printInlineForHelperFunction();
+  os << compositionName << " returnNewValue(T callable) {\n";
+  os << "    " << compositionName << " result;\n";
+  os << "    callable(reinterpret_cast<char *>(&result));\n";
+  os << "    return result;\n";
+  os << "  }\n";
+
+  os << "};\n";
+  os << "} // namespace " << cxx_synthesis::getCxxImplNamespaceName() << "\n";
 
   os << "#endif // SWIFT_CXX_EXISTENTIAL_INTEROP\n";
 }

@@ -1878,6 +1878,8 @@ private:
     os << "}\n";
     if (result.isObjCxxOnly())
       os << "#endif // defined(__OBJC__)\n";
+    if (result.needsExistentialGuard())
+      os << "#endif // SWIFT_CXX_EXISTENTIAL_INTEROP\n";
   }
 
   enum class PrintLeadingSpace : bool {
@@ -3315,6 +3317,16 @@ bool DeclAndTypePrinter::shouldInclude(const ValueDecl *VD,
                          VD, minRequiredAccess, requiresExposedAttribute));
 
   return true;
+}
+
+std::string DeclAndTypePrinter::ensureCompositionEmitted(
+    ArrayRef<const ProtocolDecl *> protocols) {
+  auto name = ClangExistentialTypePrinter::getCompositionName(protocols);
+  if (emittedCompositions.insert(name).second) {
+    ClangExistentialTypePrinter(os, outOfLineDefinitionsOS)
+        .printCompositionTypeDecl(protocols, name, *this);
+  }
+  return name;
 }
 
 bool DeclAndTypePrinter::isZeroSized(const NominalTypeDecl *decl) {

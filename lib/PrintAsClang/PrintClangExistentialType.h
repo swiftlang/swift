@@ -39,6 +39,20 @@ public:
   void printExistentialTypeDecl(const ProtocolDecl *PD,
                                 DeclAndTypePrinter &declAndTypePrinter);
 
+  /// Emits a C++ wrapper class for an ad-hoc protocol composition
+  /// (e.g., `any A & B`). The protocols must be in canonical WT order
+  /// (from ExistentialLayout::getProtocols). The wrapper inherits from
+  /// SwiftExistentialType<ATag, BTag, ...> with one WT slot per protocol.
+  /// Only opaque layouts are supported.
+  void printCompositionTypeDecl(ArrayRef<const ProtocolDecl *> protocols,
+                                StringRef compositionName,
+                                DeclAndTypePrinter &declAndTypePrinter);
+
+  /// Generates a stable C++ name for a protocol composition.
+  /// Protocols are sorted alphabetically: `any A & B` -> `AnyAAndB`.
+  static std::string
+  getCompositionName(ArrayRef<const ProtocolDecl *> protocols);
+
 private:
   void printMarkerProtocolDecl(const ProtocolDecl *PD,
                                DeclAndTypePrinter &declAndTypePrinter);
@@ -56,17 +70,19 @@ private:
 
   /// Recursively emits methods for PD and all its base protocols.
   /// baseChain describes the sequence of WT loads from _witnessTable
-  /// needed to reach PD's witness table.
+  /// needed to reach PD's witness table. wtBaseIndex selects the
+  /// starting table for compositions (0 for single-protocol wrappers).
   void emitMethodsForProtocol(
       const ProtocolDecl *PD, ArrayRef<BaseWTStep> baseChain,
       llvm::SmallPtrSetImpl<const FuncDecl *> &emittedMethods,
-      DeclAndTypePrinter &declAndTypePrinter);
+      DeclAndTypePrinter &declAndTypePrinter, size_t wtBaseIndex = 0);
 
   /// Emits a single C++ method that dispatches through a witness table.
   void emitExistentialMethod(const FuncDecl *FD, size_t methodOffset,
                              uint16_t ptrAuthDisc,
                              ArrayRef<BaseWTStep> baseChain,
-                             DeclAndTypePrinter &declAndTypePrinter);
+                             DeclAndTypePrinter &declAndTypePrinter,
+                             size_t wtBaseIndex = 0);
 
   /// Emits asBaseProtocol() conversion methods for each direct base
   /// protocol conformance.

@@ -16,6 +16,7 @@
 #include "OutputLanguageMode.h"
 #include "PrimitiveTypeMapping.h"
 #include "PrintClangClassType.h"
+#include "PrintClangExistentialType.h"
 #include "PrintClangValueType.h"
 #include "SwiftToClangInteropContext.h"
 #include "swift/ABI/MetadataValues.h"
@@ -29,6 +30,7 @@
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/Types.h"
+#include "swift/Basic/Feature.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IRGen/IRABIDetailsProvider.h"
 #include "clang/AST/ASTContext.h"
@@ -317,6 +319,97 @@ public:
         printInoutTypeModifier();
       }
       return ClangRepresentation::objcxxonly;
+    }
+
+    // Non-ObjC existentials use the C++ existential wrappers. Compositions
+    // with class bounds, superclasses, or error existentials stay
+    // unrepresentable.
+    if (languageMode == OutputLanguageMode::Cxx &&
+        moduleContext->getASTContext().LangOpts.hasFeature(
+            Feature::CxxExistentialInterop)) {
+      // Single-protocol constraint: emit the wrapper class name.
+      if (auto *protoTy = ty->getConstraintType()->getAs<ProtocolType>()) {
+        auto *PD = protoTy->getDecl();
+        if (!PD->isObjC() && !PD->isMarkerProtocol() &&
+            declPrinter.shouldInclude(PD)) {
+          if (typeUseKind == FunctionSignatureTypeUse::ParamType) {
+            if (!isInOutParam)
+              os << "const ";
+            printOptional(optionalKind, [&]() {
+              ClangSyntaxPrinter(PD->getASTContext(), os)
+                  .printPrimaryCxxTypeName(PD, moduleContext);
+            });
+            os << '&';
+          } else {
+            printOptional(optionalKind, [&]() {
+              if (modifiersDelegate.mapValueTypeUseKind) {
+                ClangSyntaxPrinter printer(PD->getASTContext(), os);
+                printer.printModuleNamespaceQualifiersIfNeeded(
+                    PD->getModuleContext(), moduleContext);
+                if (!printer.printNestedTypeNamespaceQualifiers(PD))
+                  os << "::";
+                os << cxx_synthesis::getCxxImplNamespaceName() << "::";
+                ClangValueTypePrinter::printCxxImplClassName(os, PD);
+              } else {
+                ClangSyntaxPrinter(PD->getASTContext(), os)
+                    .printPrimaryCxxTypeName(PD, moduleContext);
+              }
+            });
+          }
+          ClangRepresentation repr(ClangRepresentation::representable);
+          repr.setNeedsExistentialGuard();
+          return repr;
+        }
+      }
+
+      // Ad-hoc protocol compositions (any A & B): the parameter names the
+      // lazily-emitted composition wrapper; opaque layouts only.
+      if (ty->getConstraintType()->is<ProtocolCompositionType>()) {
+        auto layout = ty->getExistentialLayout();
+        if (!layout.requiresClass() && !layout.isErrorExistential() &&
+            !layout.explicitSuperclass) {
+          SmallVector<const ProtocolDecl *, 4> wtProtocols;
+          bool allIncludable = true;
+          for (auto *proto : layout.getProtocols()) {
+            if (proto->isObjC() || proto->isMarkerProtocol())
+              continue;
+            if (!declPrinter.shouldInclude(proto)) {
+              allIncludable = false;
+              break;
+            }
+            wtProtocols.push_back(proto);
+          }
+          if (allIncludable && wtProtocols.size() >= 2) {
+            auto compName = declPrinter.ensureCompositionEmitted(wtProtocols);
+            if (typeUseKind == FunctionSignatureTypeUse::ParamType) {
+              if (!isInOutParam)
+                os << "const ";
+              printOptional(optionalKind, [&]() {
+                ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                    .printBaseName(moduleContext);
+                os << "::" << compName;
+              });
+              os << '&';
+            } else {
+              printOptional(optionalKind, [&]() {
+                if (modifiersDelegate.mapValueTypeUseKind) {
+                  ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                      .printBaseName(moduleContext);
+                  os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+                     << "::_impl_" << compName;
+                } else {
+                  ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                      .printBaseName(moduleContext);
+                  os << "::" << compName;
+                }
+              });
+            }
+            ClangRepresentation repr(ClangRepresentation::representable);
+            repr.setNeedsExistentialGuard();
+            return repr;
+          }
+        }
+      }
     }
 
     return visitPart(ty->getConstraintType(), optionalKind, isInOutParam);
@@ -1254,6 +1347,10 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     if (resultingRepresentation.isObjCxxOnly() &&
         outputLang == OutputLanguageMode::Cxx)
       os << "#if defined(__OBJC__)\n";
+    if (resultingRepresentation.needsExistentialGuard() &&
+        outputLang == OutputLanguageMode::Cxx)
+      os << "#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && "
+            "__cplusplus >= 201703L\n";
     os << functionSignatureOS.str();
   }
   return resultingRepresentation;
@@ -1294,6 +1391,59 @@ void DeclAndTypeClangFunctionPrinter::printCxxToCFunctionParameterUse(
         os << '&';
       namePrinter();
       return;
+    }
+    // Non-ObjC existential: pass pointer to the wrapper's storage.
+    // Class-bound existentials are loadable and may be passed directly
+    // (via a passDirect struct), so wrap in swift_interop_passDirect when
+    // needed. These only print for representable signatures, so the
+    // wrapper classes are known to exist.
+    if (auto *existTy = type->getAs<ExistentialType>()) {
+      if (!existTy->isObjCExistentialType()) {
+        if (auto *protoTy =
+                existTy->getConstraintType()->getAs<ProtocolType>()) {
+          auto *PD = protoTy->getDecl();
+          if (!directTypeEncoding.empty()) {
+            ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                .printBaseName(moduleContext);
+            os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+               << "::swift_interop_passDirect_" << directTypeEncoding << '(';
+          }
+          ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+              .printModuleNamespaceQualifiersIfNeeded(PD->getModuleContext(),
+                                                      moduleContext);
+          if (!ClangSyntaxPrinter(PD->getASTContext(), os)
+                   .printNestedTypeNamespaceQualifiers(PD))
+            os << "::";
+          os << cxx_synthesis::getCxxImplNamespaceName() << "::";
+          ClangValueTypePrinter::printCxxImplClassName(os, PD);
+          os << "::getOpaquePointer(";
+          namePrinter();
+          os << ')';
+          if (!directTypeEncoding.empty())
+            os << ')';
+          return;
+        }
+        // Ad-hoc composition param: use composition _impl::getOpaquePointer.
+        if (existTy->getConstraintType()->is<ProtocolCompositionType>()) {
+          auto layout = existTy->getExistentialLayout();
+          SmallVector<const ProtocolDecl *, 4> wtProtocols;
+          for (auto *proto : layout.getProtocols()) {
+            if (!proto->isObjC() && !proto->isMarkerProtocol())
+              wtProtocols.push_back(proto);
+          }
+          if (wtProtocols.size() >= 2) {
+            auto compName =
+                ClangExistentialTypePrinter::getCompositionName(wtProtocols);
+            ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                .printBaseName(moduleContext);
+            os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+               << "::_impl_" << compName << "::getOpaquePointer(";
+            namePrinter();
+            os << ')';
+            return;
+          }
+        }
+      }
     }
     if (auto *classDecl = type->getClassDecl()) {
       if (classDecl->hasClangNode()) {
@@ -1701,6 +1851,69 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
           os, classDecl, moduleContext,
           [&]() { printCallToCFunc(/*additionalParam=*/std::nullopt); });
       return;
+    }
+    // Non-ObjC existential return: construct wrapper via _impl::returnNewValue.
+    if (auto *existTy = resultTy->getAs<ExistentialType>()) {
+      if (!existTy->isObjCExistentialType()) {
+        if (existTy->getConstraintType()->is<ProtocolType>()) {
+          os << "  return ";
+          printTypeImplTypeSpecifier(resultTy, moduleContext);
+          os << "::returnNewValue";
+          os << "([&](char * _Nonnull result) "
+                "SWIFT_INLINE_THUNK_ATTRIBUTES {\n    ";
+          if (auto directResultType = signature.getDirectResultType()) {
+            std::string typeEncoding =
+                encodeTypeInfo(*directResultType, moduleContext, typeMapping);
+            ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                .printBaseName(moduleContext);
+            os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+               << "::swift_interop_returnDirect_" << typeEncoding << '('
+               << "result" << ", ";
+            printCallToCFunc(std::nullopt);
+            os << ')';
+          } else {
+            printCallToCFunc(/*firstParam=*/StringRef("result"));
+          }
+          os << ";\n  });\n";
+          return;
+        }
+        // Ad-hoc composition return: _impl_AnyAAndB::returnNewValue.
+        if (existTy->getConstraintType()->is<ProtocolCompositionType>()) {
+          auto layout = existTy->getExistentialLayout();
+          SmallVector<const ProtocolDecl *, 4> wtProtocols;
+          for (auto *proto : layout.getProtocols()) {
+            if (!proto->isObjC() && !proto->isMarkerProtocol())
+              wtProtocols.push_back(proto);
+          }
+          if (wtProtocols.size() >= 2) {
+            auto compName =
+                declPrinter.ensureCompositionEmitted(wtProtocols);
+            os << "  return ";
+            ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                .printBaseName(moduleContext);
+            os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+               << "::_impl_" << compName << "::returnNewValue"
+               << "([&](char * _Nonnull result) "
+                  "SWIFT_INLINE_THUNK_ATTRIBUTES {\n    ";
+            if (auto directResultType =
+                    signature.getDirectResultType()) {
+              std::string typeEncoding = encodeTypeInfo(
+                  *directResultType, moduleContext, typeMapping);
+              ClangSyntaxPrinter(moduleContext->getASTContext(), os)
+                  .printBaseName(moduleContext);
+              os << "::" << cxx_synthesis::getCxxImplNamespaceName()
+                 << "::swift_interop_returnDirect_" << typeEncoding
+                 << '(' << "result" << ", ";
+              printCallToCFunc(std::nullopt);
+              os << ')';
+            } else {
+              printCallToCFunc(/*firstParam=*/StringRef("result"));
+            }
+            os << ";\n  });\n";
+            return;
+          }
+        }
+      }
     }
     if (auto *decl = resultTy->getNominalDecl();
         decl && !resultTy->isObjCExistentialType() &&
