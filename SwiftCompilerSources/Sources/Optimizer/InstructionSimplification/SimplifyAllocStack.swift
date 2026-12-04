@@ -265,7 +265,9 @@ private extension AllocStackInst {
     var useBlocks = EnumCaseUseBlocks(forUsesOf: self, context)
     defer { useBlocks.deinitialize() }
 
-    guard hasValidUsesForStore(useBlocks) else {
+    let isInitializedByStore = !uses.users(ofType: StoreInst.self).isEmpty
+
+    guard !isInitializedByStore || hasValidUsesForStore(useBlocks) else {
       return nil
     }
 
@@ -282,6 +284,15 @@ private extension AllocStackInst {
       case let destroy as DestroyAddrInst where destroy.destroyedAddress == self:
         break
       case let dealloc as DeallocStackInst where dealloc.allocatedValue == self:
+        break
+      case let inject as InjectEnumAddrInst
+             where inject.enum == self && !inject.element.hasAssociatedValues &&
+                   !type.isMoveOnly && !isInitializedByStore:
+        // The enum holds a payload-less case after this instruction. Therefore the payload's liverange cannot
+        // continue past it, e.g. if the payload was taken in a previous iteration of a loop.
+        // Move-only enums are excluded, because they can have a deinit, which also runs for a payload-less case.
+        // Enums which are initialized by a `store` are excluded, because for those the non-payload liverange
+        // can start in a block where the case of the stored enum is not known (see `initialize`).
         break
       default:
         payloadLiverange.pushSuccessors(of: inst, isTransparent: { !interstingBlocks.contains($0) })
@@ -352,9 +363,6 @@ private extension AllocStackInst {
   ///   %3 = load %2   // Only here we know that %allocstack is an Optional.some
   /// ```
   private func hasValidUsesForStore(_ useBlocks: EnumCaseUseBlocks) -> Bool {
-    if uses.users(ofType: StoreInst.self).isEmpty {
-      return true
-    }
     // Only if there is an actual use of the enum in the same block as the `unchecked_*_enum_data_addr`,
     // we know that the enum has the `unchecked_*_enum_data_addr`'s case.
     let take = uses.users(ofType: UncheckedEnumDataAddrInstBase.self).singleElement!
