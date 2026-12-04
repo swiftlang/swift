@@ -658,21 +658,8 @@ private struct MultiDefResolver {
       return
     }
 
-    // Only elements that are conditionally initialized where they must be destroyed need a runtime test. How a class
-    // instance's lifetime ends also depends on whether its other elements are initialized.
-    var conditionalLeaves = Set<Int>()
-    for (kind, avail) in destroyBefore {
-      let endsInstance = switch kind {
-      case .destroy: root.isClassInstance
-      default: false
-      }
-      conditionalLeaves.formUnion(avail.indices.filter { avail[$0] == .partial && (endsInstance || needsDestroy($0)) })
-    }
-
-    var controlVar: ControlVariable? = nil
-    if !conditionalLeaves.isEmpty {
-      controlVar = ControlVariable(for: root, context)
-    }
+    let controlVar = ControlVariable(for: root, context)
+    var replacedDestroys: [EventList.Event] = []
 
     for (kind, avail) in destroyBefore {
       let inst = kind.inst
@@ -682,10 +669,9 @@ private struct MultiDefResolver {
       case .destroy where root.mode == .derivedClassSelf:
         endDerivedSelfLifetime(at: inst, avail, controlVar)
       case .destroy:
-        // Replaced by destroys of the available elements, after which all of them are uninitialized.
+        // Replaced by destroys of the available elements. It stays until the control variable is updated before it.
         destroyAvailableElements(avail, before: inst, controlVar)
-        controlVar?.update(avail.indices, initialized: false, before: inst)
-        context.erase(instruction: inst)
+        replacedDestroys.append((kind, avail.indices))
       case .dealloc(let deallocBox as DeallocBoxInst):
         // The box's contents are projected anew, as the borrow it was projected from has ended.
         let address = Builder(before: inst, context).createProjectBox(box: deallocBox.operand.value, fieldIndex: 0)
@@ -695,10 +681,11 @@ private struct MultiDefResolver {
       }
     }
 
-    if let controlVar {
-      trackControlVariable(controlVar, conditionalLeaves)
+    if controlVar.isCreated {
+      emitControlVariableUpdates(controlVar, additionalEvents: replacedDestroys)
       root.convertToDynamic(context)
     }
+    replacedDestroys.forEach { context.erase(instruction: $0.kind.inst) }
   }
 
   // Converts a def into an initialization or assignment of its destination.
@@ -730,24 +717,19 @@ private struct MultiDefResolver {
     return true
   }
 
-  // Keep the control variable's bits in sync with the availability of the fields at each event.
-  // This must happen after any partial destroys are inserted, so a def's bits are only set after
-  // the fields it overwrites have been tested.
-  func trackControlVariable(_ controlVar: ControlVariable, _ conditionalLeaves: Set<Int>) {
-    for block in function.blocks {
-      guard let events = state[block]?.events else { continue }
-
-      for (kind, range) in events.list where range.contains(where: conditionalLeaves.contains) {
-        switch kind {
-        case .def, .superInit:
-          controlVar.update(range, initialized: true, before: kind.inst)
-        case .take, .destroy:
-          controlVar.update(range, initialized: false, before: kind.inst)
-        case .root:
-          break  // Initialized upon creation.
-        case .use, .liveness, .dealloc:
-          break
-        }
+  // Updates the control variable's tested bits at each event, including `additionalEvents` that are in no event list.
+  func emitControlVariableUpdates(_ controlVar: ControlVariable, additionalEvents: [EventList.Event]) {
+    let events = function.blocks.flatMap { state[$0]?.events?.list ?? [] } + additionalEvents
+    for (kind, range) in events where range.contains(where: controlVar.testedBits.contains) {
+      switch kind {
+      case .def, .superInit:
+        controlVar.update(range, initialized: true, before: kind.inst)
+      case .take, .destroy:
+        controlVar.update(range, initialized: false, before: kind.inst)
+      case .root:
+        break  // Initialized upon creation.
+      case .use, .liveness, .dealloc:
+        break
       }
     }
   }
@@ -756,15 +738,13 @@ private struct MultiDefResolver {
   // stored properties turn out to be initialized, in which case the destroy runs its deinit, the initialized
   // ones are destroyed and the instance is deallocated without running its deinit.
   func endInstanceLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
-                           _ controlVar: ControlVariable?) {
+                           _ controlVar: ControlVariable) {
     let instance = destroy.operands[0].value
     let partialLeaves = space.fieldRange.filter { avail[$0] == .partial }
     var deallocPoint = destroy
     var deallocAvail = avail
 
     if !partialLeaves.isEmpty && space.fieldRange.allSatisfy({ avail[$0] != .no }) {
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
-
       //   keep:    destroy_value instance
       //   dealloc: <destroy fields>; dealloc_partial_ref instance
       let allInitialized = controlVar.testAll(partialLeaves, before: destroy)
@@ -793,7 +773,7 @@ private struct MultiDefResolver {
   // Destroys only the available elements of partially available memory, testing the control variable
   // for elements that are only conditionally available.
   func destroyAvailableElements(_ current: ArraySlice<Availability>, before inst: Instruction,
-                                _ controlVar: ControlVariable?, from address: Value? = nil) {
+                                _ controlVar: ControlVariable, from address: Value? = nil) {
     let address = address ?? root.address
     log("destroying available elements before \(inst)")
 
@@ -809,7 +789,6 @@ private struct MultiDefResolver {
       }
 
       assert(current[leaf] == .partial)
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
 
       let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
       let builder = Builder(before: initialized, location: inst.location, context)
@@ -822,7 +801,7 @@ private struct MultiDefResolver {
   // instance. Otherwise, before `super.init`, the initialized stored properties are destroyed and the instance is
   // deallocated without running its deinit, as `super.init` initializes the parts the deinit needs.
   func endDerivedSelfLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
-                              _ controlVar: ControlVariable?) {
+                              _ controlVar: ControlVariable) {
     let reference = space.index(of: .reference)!
     let superclass = space.index(of: .superclass)!
     var deallocPoint = destroy
@@ -831,7 +810,6 @@ private struct MultiDefResolver {
     //   holds:  <the rest>
     //   empty:  nothing
     if avail[reference] == .partial {
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
       (deallocPoint, _) = context.splitIntoDiamond(before: destroy, on: controlVar.test(reference, before: destroy))
     }
 
@@ -843,7 +821,6 @@ private struct MultiDefResolver {
       context.erase(instruction: destroy)
       return
     case .partial:
-      guard let controlVar else { fatalError("missing control variable for conditional destroy") }
       let superInitialized = controlVar.test(superclass, before: deallocPoint)
       let (keep, dealloc) = context.splitIntoDiamond(before: deallocPoint, on: superInitialized)
       Builder(before: keep, location: destroy.location, context).createDestroyAddr(address: root.address)
@@ -1467,30 +1444,45 @@ private extension MutableCollection {
 }
 
 /// A "control" variable: a bit vector in memory, represented as an integer, tracking whether each field of a
-/// root is dynamically initialized. Bit `i` corresponds to element `i` of the root's StateIndexSpace.
-private struct ControlVariable {
-  let address: Value
-  let intType: Type
-  let numBits: Int
-  let context: FunctionPassContext
+/// root is dynamically initialized. Bit `i` corresponds to element `i` of the root's StateIndexSpace. Its memory is
+/// only created once a bit is first tested.
+private final class ControlVariable {
+  private let root: ResolvableRoot
+  private let intType: Type
+  private let numBits: Int
+  private let context: FunctionPassContext
+  private var memory: Value? = nil
+
+  /// The bits tested so far, which are the only ones that must track the availability of their elements.
+  private(set) var testedBits = Set<Int>()
+
+  /// Whether updates have been emitted, after which no bit may be tested for the first time.
+  private var hasUpdates = false
+
+  var isCreated: Bool { memory != nil }
 
   init(for root: ResolvableRoot, _ context: FunctionPassContext) {
-    let space = root.space
-    let numBits = space.count
+    self.root = root
+    self.numBits = root.space.count
+    self.intType = context.getBuiltinIntegerType(bitWidth: numBits)
+    self.context = context
+  }
+
+  private var address: Value {
+    if let memory {
+      return memory
+    }
     guard numBits <= UInt.bitWidth else {
       fatalError("TODO: control variable with more than \(UInt.bitWidth) bits")
     }
     let function = root.address.parentFunction
-    self.intType = context.getBuiltinIntegerType(bitWidth: numBits)
-    self.numBits = numBits
-    self.context = context
 
     // Use an auto-generated location so the alloc_stack doesn't look like the storage of a user variable.
     let loc = function.location.asAutoGenerated
 
     // Create the control variable as the first instruction in the function so that it dominates all exits.
     let entryBuilder = Builder(before: function.entryBlock.instructions.first!, location: loc, context)
-    self.address = entryBuilder.createAllocStack(intType)
+    let address = entryBuilder.createAllocStack(intType)
 
     // Initialize it at the root, which may be within a loop. An argument's root is the function entry.
     let initBuilder: Builder
@@ -1499,7 +1491,7 @@ private struct ControlVariable {
     } else {
       initBuilder = entryBuilder
     }
-    let initial = initBuilder.createIntegerLiteral(Self.mask(of: space.initiallyInitialized), type: intType)
+    let initial = initBuilder.createIntegerLiteral(Self.mask(of: root.space.initiallyInitialized), type: intType)
     initBuilder.createStore(source: initial, destination: address, ownership: .trivial)
 
     // Deallocate before each function exit.
@@ -1507,6 +1499,8 @@ private struct ControlVariable {
       let exitBuilder = Builder(before: block.terminator, location: loc, context)
       exitBuilder.createDeallocStack(address)
     }
+    memory = address
+    return address
   }
 
   private static func mask(of range: Range<Int>) -> UInt {
@@ -1521,6 +1515,8 @@ private struct ControlVariable {
 
   /// Sets or clears the bits for `range`, just before `inst`.
   func update(_ range: Range<Int>, initialized: Bool, before inst: Instruction) {
+    precondition(isCreated, "updating a control variable that is never tested")
+    hasUpdates = true
     let builder = builder(before: inst)
     let allBits = Self.mask(of: 0..<numBits)
     let bits = Self.mask(of: range)
@@ -1543,6 +1539,8 @@ private struct ControlVariable {
     if bits.count == 1 {
       return test(bits[0], before: inst)
     }
+    precondition(!hasUpdates || testedBits.isSuperset(of: bits), "testing a bit that no update tracks")
+    testedBits.formUnion(bits)
     let builder = builder(before: inst)
     let value = builder.createLoad(fromAddress: address, ownership: .trivial)
     let mask = builder.createIntegerLiteral(bits.reduce(0) { $0 | Self.mask(of: $1..<($1 + 1)) }, type: intType)
@@ -1555,6 +1553,8 @@ private struct ControlVariable {
 
   /// Returns a `Builtin.Int1` that is true iff `bit` is set, computed just before `inst`.
   func test(_ bit: Int, before inst: Instruction) -> Value {
+    precondition(!hasUpdates || testedBits.contains(bit), "testing a bit that no update tracks")
+    testedBits.insert(bit)
     let builder = builder(before: inst)
     let value = builder.createLoad(fromAddress: address, ownership: .trivial)
     if numBits == 1 {
