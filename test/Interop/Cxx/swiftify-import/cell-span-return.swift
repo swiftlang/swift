@@ -6,7 +6,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// Without the legacy SafeInteropWrappers feature, returned spans are exposed as Span<[Const]Cell<T>>.
+// Without the legacy SafeInteropWrappers feature, returned spans are exposed as Span<[Const]MutableCell<T>>.
 // RUN: %target-swift-frontend -emit-sil -o /dev/null -plugin-path %swift-plugin-dir -I %t%{fs-sep}Inputs -cxx-interoperability-mode=default -Xcc -std=c++20 \
 // RUN:   -enable-experimental-feature Cells -enable-experimental-feature Lifetimes \
 // RUN:   -strict-memory-safety -warnings-as-errors -Xcc -Werror %t%{fs-sep}test.swift -eager-macro-checking \
@@ -51,9 +51,9 @@ struct Container {
   // expected-cells-expansion@+15:15{{
   //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
   //   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&self) @_disfavoredOverload|}}
-  //   expected-cells-remark@3{{macro content: |public mutating func view() -> Span<Swift::Cell<CInt>> {|}}
+  //   expected-cells-remark@3{{macro content: |public mutating func view() -> Span<Swift::MutableCell<CInt>> {|}}
   //   expected-cells-remark@4{{macro content: |    let _resultValue = unsafe view()|}}
-  //   expected-cells-remark@5{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
+  //   expected-cells-remark@5{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
   //   expected-cells-remark@6{{macro content: |}|}}
   // }}
   // expected-legacy-expansion@+7:15{{
@@ -68,9 +68,9 @@ struct Container {
   // expected-cells-expansion@+15:21{{
   //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
   //   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_addressableSelf @_lifetime(borrow self) @_disfavoredOverload|}}
-  //   expected-cells-remark@3{{macro content: |public borrowing func cview() -> Span<Swift::ConstCell<CInt>> {|}}
+  //   expected-cells-remark@3{{macro content: |public borrowing func cview() -> Span<Swift::Cell<CInt>> {|}}
   //   expected-cells-remark@4{{macro content: |    let _resultValue = unsafe cview()|}}
-  //   expected-cells-remark@5{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafePointer<CInt>?)?.assumingMemoryBound(to: Swift::ConstCell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
+  //   expected-cells-remark@5{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafePointer<CInt>?)?.assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
   //   expected-cells-remark@6{{macro content: |}|}}
   // }}
   // expected-legacy-expansion@+7:21{{
@@ -85,9 +85,9 @@ struct Container {
 
 // expected-cells-expansion@+13:35{{
 //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_disfavoredOverload public func viewOf(_ c: inout Container) -> Span<Swift::Cell<CInt>> {|}}
+//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_disfavoredOverload public func viewOf(_ c: inout Container) -> Span<Swift::MutableCell<CInt>> {|}}
 //   expected-cells-remark@3{{macro content: |    let _resultValue = unsafe viewOf(&c)|}}
-//   expected-cells-remark@4{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
+//   expected-cells-remark@4{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
 //   expected-cells-remark@5{{macro content: |}|}}
 // }}
 // expected-legacy-expansion@+6:35{{
@@ -100,13 +100,13 @@ inline IntSpan viewOf(Container &c [[clang::lifetimebound]]) { return c.view(); 
 
 // expected-cells-expansion@+22:104{{
 //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_disfavoredOverload public func countedView(_ c: inout Container, _ n: CInt) -> Span<Swift::Cell<CInt>> {|}}
+//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_disfavoredOverload public func countedView(_ c: inout Container, _ n: CInt) -> Span<Swift::MutableCell<CInt>> {|}}
 //   expected-cells-remark@3{{macro content: |    let _resultValue: UnsafeMutablePointer<CInt>? = unsafe countedView(&c, n)|}}
 //   expected-cells-remark@4{{macro content: |    if unsafe _resultValue == nil {|}}
 //   expected-cells-remark@5{{macro content: |      precondition(n == 0, "counted_by may only be null if count is 0 (unlike counted_by_or_null)")|}}
-//   expected-cells-remark@6{{macro content: |      return Span<Swift::Cell<CInt>>()|}}
+//   expected-cells-remark@6{{macro content: |      return Span<Swift::MutableCell<CInt>>()|}}
 //   expected-cells-remark@7{{macro content: |    }|}}
-//   expected-cells-remark@8{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(n)), copying: ())|}}
+//   expected-cells-remark@8{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::MutableCell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(n)), copying: ())|}}
 //   expected-cells-remark@9{{macro content: |}|}}
 // }}
 // expected-legacy-expansion@+11:104{{
@@ -124,13 +124,13 @@ inline int *__attribute__((__counted_by__(n))) countedView(Container &c [[clang:
 
 // expected-cells-expansion@+22:121{{
 //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(borrow c) @_disfavoredOverload public func constCountedView(_ c: borrowing @_addressable Container, _ n: CInt) -> Span<Swift::ConstCell<CInt>> {|}}
+//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(borrow c) @_disfavoredOverload public func constCountedView(_ c: borrowing @_addressable Container, _ n: CInt) -> Span<Swift::Cell<CInt>> {|}}
 //   expected-cells-remark@3{{macro content: |    let _resultValue: UnsafePointer<CInt>? = unsafe constCountedView(c, n)|}}
 //   expected-cells-remark@4{{macro content: |    if unsafe _resultValue == nil {|}}
 //   expected-cells-remark@5{{macro content: |      precondition(n == 0, "counted_by may only be null if count is 0 (unlike counted_by_or_null)")|}}
-//   expected-cells-remark@6{{macro content: |      return Span<Swift::ConstCell<CInt>>()|}}
+//   expected-cells-remark@6{{macro content: |      return Span<Swift::Cell<CInt>>()|}}
 //   expected-cells-remark@7{{macro content: |    }|}}
-//   expected-cells-remark@8{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::ConstCell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::ConstCell<CInt>.self), count: Int(n)), copying: ())|}}
+//   expected-cells-remark@8{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(n)), copying: ())|}}
 //   expected-cells-remark@9{{macro content: |}|}}
 // }}
 // expected-legacy-expansion@+11:121{{
@@ -148,8 +148,8 @@ inline const int *__attribute__((__counted_by__(n))) constCountedView(const Cont
 
 // expected-wrapped-expansion@+6:31{{
 //   expected-wrapped-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-wrapped-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(anyAppleOS 26.0, *) @_lifetime(&c) @_disfavoredOverload public func refOf(_ c: inout Container) -> Swift::Ref<Swift::Cell<CInt>> {|}}
-//   expected-wrapped-remark@3{{macro content: |    return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(unsafe refOf(&c)).assumingMemoryBound(to: Swift::Cell<CInt>.self), borrowing: ()), copying: ())|}}
+//   expected-wrapped-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(anyAppleOS 26.0, *) @_lifetime(&c) @_disfavoredOverload public func refOf(_ c: inout Container) -> Swift::Ref<Swift::MutableCell<CInt>> {|}}
+//   expected-wrapped-remark@3{{macro content: |    return unsafe _swiftifyOverrideLifetime(Swift::Ref(unsafeAddress: UnsafeRawPointer(unsafe refOf(&c)).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), borrowing: ()), copying: ())|}}
 //   expected-wrapped-remark@4{{macro content: |}|}}
 // }}
 inline int &refOf(Container &c [[clang::lifetimebound]]) { return c.data[0]; }
@@ -157,7 +157,7 @@ inline int &refOf(Container &c [[clang::lifetimebound]]) { return c.data[0]; }
 // A lifetimebound parameter with bounds info becomes a Span.
 // expected-cells-expansion@+36:129{{
 //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(copy p) @_lifetime(p: copy p) @_disfavoredOverload public func forward(_ p: inout MutableSpan<CInt>) -> Span<Swift::Cell<CInt>> {|}}
+//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(copy p) @_lifetime(p: copy p) @_disfavoredOverload public func forward(_ p: inout MutableSpan<CInt>) -> Span<Swift::MutableCell<CInt>> {|}}
 //   expected-cells-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
 //   expected-cells-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-cells-remark@5{{macro content: |        unsafe $0|}}
@@ -168,9 +168,9 @@ inline int &refOf(Container &c [[clang::lifetimebound]]) { return c.data[0]; }
 //   expected-cells-remark@10{{macro content: |    let _resultValue: UnsafeMutablePointer<CInt>? = unsafe forward(_pPtr.baseAddress, n)|}}
 //   expected-cells-remark@11{{macro content: |    if unsafe _resultValue == nil {|}}
 //   expected-cells-remark@12{{macro content: |      precondition(n == 0, "counted_by may only be null if count is 0 (unlike counted_by_or_null)")|}}
-//   expected-cells-remark@13{{macro content: |      return Span<Swift::Cell<CInt>>()|}}
+//   expected-cells-remark@13{{macro content: |      return Span<Swift::MutableCell<CInt>>()|}}
 //   expected-cells-remark@14{{macro content: |    }|}}
-//   expected-cells-remark@15{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::Cell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(n)), copying: ())|}}
+//   expected-cells-remark@15{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span<Swift::MutableCell<CInt>>(_unsafeStart: UnsafeRawPointer(_resultValue!).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(n)), copying: ())|}}
 //   expected-cells-remark@16{{macro content: |}|}}
 // }}
 // expected-legacy-expansion@+18:129{{
@@ -196,11 +196,11 @@ inline int *__attribute__((__counted_by__(n))) forward(int *__attribute__((__cou
 // A noescape std::span parameter becomes a Span.
 // expected-cells-expansion@+17:73{{
 //   expected-cells-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_lifetime(s: copy s) @_disfavoredOverload public func withSpanParam(_ s: inout MutableSpan<CInt>, _ c: inout Container) -> Span<Swift::Cell<CInt>> {|}}
+//   expected-cells-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(&c) @_lifetime(s: copy s) @_disfavoredOverload public func withSpanParam(_ s: inout MutableSpan<CInt>, _ c: inout Container) -> Span<Swift::MutableCell<CInt>> {|}}
 //   expected-cells-remark@3{{macro content: |    let _resultValue = s.withUnsafeMutableBufferPointer { _sPtr in|}}
 //   expected-cells-remark@4{{macro content: |      return unsafe withSpanParam(IntSpan(_sPtr), &c)|}}
 //   expected-cells-remark@5{{macro content: |    }|}}
-//   expected-cells-remark@6{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::Cell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
+//   expected-cells-remark@6{{macro content: |    return unsafe _swiftifyOverrideLifetime(Span(_unsafeElements: UnsafeBufferPointer(start: UnsafeRawPointer(_resultValue.data() as UnsafeMutablePointer<CInt>?)?.assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: Int(_resultValue.size()))), copying: ())|}}
 //   expected-cells-remark@7{{macro content: |}|}}
 // }}
 // expected-legacy-expansion@+8:73{{
@@ -272,7 +272,7 @@ func test(_ c: inout Container) {
 
 @available(SwiftStdlib 6.2, *)
 func ref(_ c: inout Container) {
-  let r: Ref<Cell<CInt>> = refOf(&c)
+  let r: Ref<MutableCell<CInt>> = refOf(&c)
   _ = r.value.value
 }
 #else
@@ -293,26 +293,26 @@ func test(_ c: inout Container) {
 #else
 func test(_ c: inout Container) {
   do {
-    let s: Span<Cell<CInt>> = c.view()
+    let s: Span<MutableCell<CInt>> = c.view()
     s[0].value = 10
   }
   do {
-    let s: Span<Cell<CInt>> = viewOf(&c)
+    let s: Span<MutableCell<CInt>> = viewOf(&c)
     _ = s.count
   }
   do {
-    let s: Span<Cell<CInt>> = countedView(&c, 4)
+    let s: Span<MutableCell<CInt>> = countedView(&c, 4)
     s[1].value = 20
   }
-  let s: Span<ConstCell<CInt>> = c.cview()
+  let s: Span<Cell<CInt>> = c.cview()
   _ = s[0].value
-  let t: Span<ConstCell<CInt>> = constCountedView(c, 4)
+  let t: Span<Cell<CInt>> = constCountedView(c, 4)
   _ = t[1].value
 }
 
 @available(SwiftStdlib 6.2, *)
 func ref(_ c: inout Container) {
-  let r: Ref<Cell<CInt>> = refOf(&c)
+  let r: Ref<MutableCell<CInt>> = refOf(&c)
   r.value.value = 30
 }
 #endif
