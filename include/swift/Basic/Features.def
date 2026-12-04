@@ -740,6 +740,9 @@ EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
 /// into a future language version.
 EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
 
+/// Coalesce identical Mach-O reflection names at link time.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(PoolReflectionNames, true)
+
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE
 #undef UPCOMING_FEATURE

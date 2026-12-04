@@ -181,6 +181,7 @@ UNINTERESTING_FEATURE(BuiltinAllocRawTyped)
 UNINTERESTING_FEATURE(BuiltinTypedAllocationID)
 UNINTERESTING_FEATURE(MutateAndConsumeInDeinit)
 UNINTERESTING_FEATURE(Cells)
+UNINTERESTING_FEATURE(PoolReflectionNames)
 
 bool swift::usesFeatureCChar32IsUInt32(const Decl *decl) {
   auto *TAD = dyn_cast<TypeAliasDecl>(decl);
