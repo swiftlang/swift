@@ -4881,6 +4881,8 @@ ERROR(lazy_requires_single_var,none,
 
 ERROR(lazy_not_strong,none,
       "lazy properties cannot be %0", (ReferenceOwnership))
+ERROR(lazy_not_on_noncopyable,none,
+      "'lazy' cannot be used with non-'Copyable' type %0", (Type))
 ERROR(lazy_var_storage_access,none,
      "access to the underlying storage of a lazy property is not allowed", ())
 
