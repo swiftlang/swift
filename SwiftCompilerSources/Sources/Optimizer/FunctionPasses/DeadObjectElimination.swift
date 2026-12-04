@@ -546,8 +546,28 @@ private struct UseCollector : AddressDefUseWalker {
     return true
   }
 
+  /// Validates the group starting at `accessTree[index]`, which is handled independently from its
+  /// sibling groups.
   private func validateChildrenRecursively(at index: inout Int) -> Bool {
     let firstPath = accessTree[index].path
+
+    // Independent groups are only valid for sibling struct/tuple fields, which are all alive at the same
+    // time. They are not valid for different cases of the same enum, because only one of the payloads
+    // is alive. E.g. the destroy of the enclosing enum must not destroy the payloads of all cases:
+    // ```
+    //   %a = init_enum_data_addr %e, #E.a     // path: e0
+    //   ...
+    //   %b = init_enum_data_addr %e, #E.b     // path: e1
+    //   ...
+    //   destroy_addr %e                       // must only destroy either payload a or payload b
+    // ```
+    // Because `accessTree` is sorted, it's sufficient to compare with the previous entry. It's either
+    // part of the previous sibling group or it's an entry of the parent group (with a prefix path of
+    // `firstPath`, which doesn't select a different enum case).
+    if index > 0 && accessTree[index - 1].path.selectsDifferentEnumCase(than: firstPath) {
+      return false
+    }
+
     let valueType = accessTree[index].access.valueType
     var hasStore = false
     var hasLoad = false
@@ -1003,6 +1023,19 @@ private struct UseCollector : AddressDefUseWalker {
 }
 
 private extension SmallProjectionPath {
+  /// True if `self` and `other` project different cases of the same enum.
+  func selectsDifferentEnumCase(than other: SmallProjectionPath) -> Bool {
+    let (kind, index, subPath) = pop()
+    let (otherKind, otherIndex, otherSubPath) = other.pop()
+    if kind != otherKind || kind == .root {
+      return false
+    }
+    if index != otherIndex {
+      return kind == .enumCase
+    }
+    return subPath.selectsDifferentEnumCase(than: otherSubPath)
+  }
+
   var isValidForDeadObjectElimination: Bool {
     let (kind, _, subPath) = pop()
     switch kind {
