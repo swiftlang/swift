@@ -2778,7 +2778,11 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
   auto value = foundVarLoc->second.value;
   auto access = foundVarLoc->second.access;
   auto *state = getAddressableBufferInfo(decl)->getState();
-  
+
+  if (value->getType().getAs<ReferenceStorageType>()) {
+    return SILValue();
+  }
+
   SILType fullyAbstractedTy = getLoweredType(AbstractionPattern::getOpaque(),
                                      decl->getTypeInContext()->getRValueType());
   

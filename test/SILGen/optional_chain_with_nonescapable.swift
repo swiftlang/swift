@@ -162,3 +162,35 @@ func nested(_ o: Outer?) {
 func noAddr(_ b: NoAddr?) {
   f(b?.view)
 }
+
+protocol P {}
+
+extension P {
+  @_lifetime(borrow self)
+  func refView() -> View {
+    _overrideLifetime(View(), borrowing: self)
+  }
+}
+
+final class Ref: P {}
+
+// A weak variable doesn't store a value of its formal type, so it can't be
+// borrowed in place; the optional is loaded from it instead.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test8weakBase{{.*}} : $@convention(thin) (@guaranteed Ref) -> () {
+// CHECK:         load_weak
+// CHECK:         apply {{%.*}}<Ref>({{%.*}}) : $@convention(method) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test8weakBase{{.*}}'
+func weakBase(_ r: Ref) {
+  weak var w: Ref? = r
+  f(w?.refView())
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test11unownedBase{{.*}} : $@convention(thin) (@guaranteed Ref) -> () {
+// CHECK:         strong_copy_unmanaged_value
+// CHECK:         apply {{%.*}}<Ref>({{%.*}}) : $@convention(method) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test11unownedBase{{.*}}'
+func unownedBase(_ r: Ref) {
+  unowned(unsafe) var u: Ref = r
+  f(u.refView())
+}
