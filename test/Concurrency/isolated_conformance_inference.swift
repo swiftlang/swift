@@ -236,22 +236,13 @@ struct SDifferentActorWitness: SomeGlobalActorRequirement {
   @MainActor func f() { }
 }
 
-protocol AsyncRequirement {
-  func f() async -> Int
-}
-
-@MainActor
-final class CAsyncWitness: AsyncRequirement {
-  func f() async -> Int { 0 }
-}
-
 nonisolated func testWitnessesFromNonisolated(
   sendableLet: CViaSendableLet, sendableStoredVar: SViaSendableStoredVar,
   matchingRequirement: SViaMatchingRequirement,
   requirementIsolation: SViaRequirementIsolation,
   staticLet: CStaticLet, nonSendableLet: CNonSendableLet,
   computedVar: SComputedVar, matchingAndIsolated: SMatchingAndIsolatedWitnesses,
-  differentActor: SDifferentActorWitness, asyncWitness: CAsyncWitness
+  differentActor: SDifferentActorWitness
 ) {
   // Okay, these are nonisolated conformances.
   let _: any Identifiable = sendableLet
@@ -264,7 +255,163 @@ nonisolated func testWitnessesFromNonisolated(
   let _: any HasValue = computedVar // expected-error{{main actor-isolated conformance of 'SComputedVar' to 'HasValue' cannot be used in nonisolated context}}
   let _: any MainActorAndUnannotatedRequirements = matchingAndIsolated // expected-error{{main actor-isolated conformance of 'SMatchingAndIsolatedWitnesses' to 'MainActorAndUnannotatedRequirements' cannot be used in nonisolated context}}
   let _: any SomeGlobalActorRequirement = differentActor // expected-error{{main actor-isolated conformance of 'SDifferentActorWitness' to 'SomeGlobalActorRequirement' cannot be used in nonisolated context}}
-  let _: any AsyncRequirement = asyncWitness // expected-error{{main actor-isolated conformance of 'CAsyncWitness' to 'AsyncRequirement' cannot be used in nonisolated context}}
+}
+
+// An isolated 'async' witness hops to its actor on entry, so it doesn't
+// isolate the conformance.
+protocol AsyncRequirement {
+  func f() async -> Int
+}
+
+@MainActor
+final class CAsyncWitness: AsyncRequirement {
+  func f() async -> Int { 0 }
+}
+
+protocol AsyncThrowingRequirement {
+  func f() async throws -> Int
+}
+
+@SomeGlobalActor
+final class CAsyncThrowingWitness: AsyncThrowingRequirement {
+  func f() async -> Int { 0 }
+}
+
+protocol AsyncStorageRequirements {
+  var value: Int { get async }
+  subscript(index: Int) -> Int { get async }
+}
+
+@MainActor
+final class CAsyncStorageWitnesses: AsyncStorageRequirements {
+  var value: Int { get async { 0 } }
+  subscript(index: Int) -> Int { get async { index } }
+}
+
+protocol AsyncSendingRequirement {
+  func add(_: sending NonSendableClass) async
+}
+
+@MainActor
+final class CAsyncSendingWitness: AsyncSendingRequirement {
+  var items: [NonSendableClass] = []
+  func add(_ item: NonSendableClass) async { items.append(item) }
+}
+
+// These are still isolated: the witness is synchronous, it takes or returns a
+// non-'Sendable' value, another witness makes the conformance isolated, or the
+// conformance is explicitly isolated.
+
+@MainActor
+final class CSyncWitnessOfAsyncRequirement: AsyncRequirement {
+  func f() -> Int { 0 }
+}
+
+protocol AsyncAndSyncRequirements {
+  func f() async
+  func g()
+}
+
+@MainActor
+final class CAsyncAndSyncWitnesses: AsyncAndSyncRequirements {
+  func f() async { }
+  func g() { }
+}
+
+protocol AsyncNonSendableParamRequirement {
+  func add(_: NonSendableClass) async
+}
+
+@MainActor
+final class CAsyncNonSendableParamWitness: AsyncNonSendableParamRequirement {
+  var items: [NonSendableClass] = []
+  func add(_ item: NonSendableClass) async { items.append(item) }
+}
+
+protocol AsyncNonSendableResultRequirement {
+  func get() async -> NonSendableClass
+}
+
+@MainActor
+final class CAsyncNonSendableResultWitness: AsyncNonSendableResultRequirement {
+  func get() async -> NonSendableClass { NonSendableClass() }
+}
+
+struct SExplicitlyIsolatedAsyncWitness: @MainActor AsyncRequirement {
+  @MainActor func f() async -> Int { 0 }
+}
+
+nonisolated func testAsyncWitnessesFromNonisolated(
+  asyncWitness: CAsyncWitness, asyncThrowing: CAsyncThrowingWitness,
+  storage: CAsyncStorageWitnesses, sending: CAsyncSendingWitness,
+  syncWitness: CSyncWitnessOfAsyncRequirement,
+  nonSendableParam: CAsyncNonSendableParamWitness,
+  nonSendableResult: CAsyncNonSendableResultWitness,
+  asyncAndSync: CAsyncAndSyncWitnesses,
+  explicit: SExplicitlyIsolatedAsyncWitness
+) {
+  // Okay, these are nonisolated conformances.
+  let _: any AsyncRequirement = asyncWitness
+  let _: any AsyncThrowingRequirement = asyncThrowing
+  let _: any AsyncStorageRequirements = storage
+  let _: any AsyncSendingRequirement = sending
+
+  let _: any AsyncRequirement = syncWitness // expected-error{{main actor-isolated conformance of 'CSyncWitnessOfAsyncRequirement' to 'AsyncRequirement' cannot be used in nonisolated context}}
+  let _: any AsyncNonSendableParamRequirement = nonSendableParam // expected-error{{main actor-isolated conformance of 'CAsyncNonSendableParamWitness' to 'AsyncNonSendableParamRequirement' cannot be used in nonisolated context}}
+  let _: any AsyncNonSendableResultRequirement = nonSendableResult // expected-error{{main actor-isolated conformance of 'CAsyncNonSendableResultWitness' to 'AsyncNonSendableResultRequirement' cannot be used in nonisolated context}}
+  let _: any AsyncAndSyncRequirements = asyncAndSync // expected-error{{main actor-isolated conformance of 'CAsyncAndSyncWitnesses' to 'AsyncAndSyncRequirements' cannot be used in nonisolated context}}
+  let _: any AsyncRequirement = explicit // expected-error{{main actor-isolated conformance of 'SExplicitlyIsolatedAsyncWitness' to 'AsyncRequirement' cannot be used in nonisolated context}}
+}
+
+// The same holds for a conformance declared in an extension, and for an
+// 'async' witness isolated to a different global actor than its type.
+@MainActor
+final class CAsyncWitnessInExtension { }
+
+extension CAsyncWitnessInExtension: AsyncRequirement {
+  func f() async -> Int { 0 }
+}
+
+@MainActor
+final class CAsyncWitnessOtherActor: AsyncRequirement {
+  @SomeGlobalActor func f() async -> Int { 0 }
+}
+
+// Still isolated, to the type's actor, because of the synchronous witness;
+// the 'async' witness on the other actor doesn't change that.
+@MainActor
+final class CAsyncOtherActorAndSyncWitnesses: AsyncAndSyncRequirements {
+  @SomeGlobalActor func f() async { }
+  func g() { }
+}
+
+nonisolated func testAsyncWitnessesInExtensionsAndOtherActors(
+  inExtension: CAsyncWitnessInExtension, otherActor: CAsyncWitnessOtherActor,
+  otherActorAndSync: CAsyncOtherActorAndSyncWitnesses
+) {
+  let _: any AsyncRequirement = inExtension
+  let _: any AsyncRequirement = otherActor
+  let _: any AsyncAndSyncRequirements = otherActorAndSync // expected-error{{main actor-isolated conformance of 'CAsyncOtherActorAndSyncWitnesses' to 'AsyncAndSyncRequirements' cannot be used in nonisolated context}}
+}
+
+// Using the conformance off the actor is fine.
+@globalActor actor RuntimeActor {
+  static let shared = RuntimeActor()
+}
+
+protocol Runtime {
+  func start() async throws
+}
+
+@RuntimeActor
+final class HostRuntime: Runtime {
+  init() { }
+  func start() async throws { }
+}
+
+func runRuntime() async throws {
+  let runtime: Runtime = await HostRuntime()
+  try await runtime.start()
 }
 
 // A conformance implied by a conformance to a protocol that inherits
