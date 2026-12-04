@@ -284,14 +284,19 @@ private struct UseCollector : AddressDefUseWalker {
   // there are also loads, because a trivial store has no ownership consequences.
   private var hasTrivialStoresToUnknownStorage = false
 
+  // The uniqueness results of those instructions must be replaced when eliminating the object.
+  private var beginCOWMutations: Stack<BeginCOWMutationInst>
+
   init(of startInstruction: SingleValueInstruction, _ context: FunctionPassContext) {
     self.context = context
     self.allocation = startInstruction
     self.objectLiverange = BasicBlockRange(begin: startInstruction.parentBlock, context)
+    self.beginCOWMutations = Stack(context)
   }
 
   mutating func deinitialize() {
     objectLiverange.deinitialize()
+    beginCOWMutations.deinitialize()
   }
 
   var hasAccesses: Bool { !accessTree.isEmpty }
@@ -328,8 +333,9 @@ private struct UseCollector : AddressDefUseWalker {
            is Allocation:
         worklist.pushIfNotVisited(contentsOf: (inst as! SingleValueInstruction).users)
 
-      case let ecm as BeginCOWMutationInst:
-        worklist.pushIfNotVisited(contentsOf: ecm.instanceResult.users)
+      case let bcm as BeginCOWMutationInst:
+        beginCOWMutations.append(bcm)
+        worklist.pushIfNotVisited(contentsOf: bcm.instanceResult.users)
 
       case let destroy as DestroyValueInst:
         if destroy.isDeadEnd {
@@ -681,6 +687,13 @@ private struct UseCollector : AddressDefUseWalker {
     var index = 0
     while index < accessTree.count {
       rewriteUsesRecursively(at: &index, parentDestroys: [])
+    }
+
+    // The object is never copied, i.e. it's uniquely referenced.
+    for bcm in beginCOWMutations {
+      let builder = Builder(before: bcm, context)
+      let isUnique = builder.createIntegerLiteral(-1, type: bcm.uniquenessResult.type)  // "true"
+      bcm.uniquenessResult.uses.replaceAll(with: isUnique, context)
     }
   }
 
