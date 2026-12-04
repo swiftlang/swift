@@ -1,4 +1,5 @@
-// RUN: %target-swift-frontend -emit-sil -enable-experimental-feature OnceFunctions %s | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil -enable-experimental-feature OnceFunctions -sil-verify-all %s | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil -O -enable-experimental-feature OnceFunctions -sil-verify-all %s -o /dev/null
 
 // REQUIRES: swift_feature_OnceFunctions
 
@@ -126,17 +127,17 @@ final class Box {
   var value = 0
 }
 
-// The parameter is immutable, so once inlined, the autoclosure is never stored
-// to memory, and its call is inlined on the one path that calls it.
+// Once inlined, the autoclosure is passed as a value rather than through the
+// stack slot of the parameter, so its body is inlined too, on the one path that
+// calls it.
 // CHECK-LABEL: sil hidden @$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtF : $@convention(thin) (Bool, @guaranteed Box) -> Bool {
 // CHECK-NOT: partial_apply
 // CHECK-NOT: alloc_stack
-// CHECK:   [[CLOSURE:%.*]] = function_ref @$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtFSbyXEfu_
 // CHECK:   cond_br {{%.*}}, [[CALL:bb[0-9]+]], [[SKIP:bb[0-9]+]]
 // CHECK: [[CALL]]:
-// CHECK:   apply [[CLOSURE]]
+// CHECK:   builtin "cmp_slt_Int{{32|64}}"
 // CHECK: [[SKIP]]:
-// CHECK-NOT: apply
+// CHECK-NOT: builtin "cmp_slt_Int{{32|64}}"
 // CHECK: } // end sil function '$s42callable_once_attr_closure_stack_promotion22testInlinedAutoclosureyS2b_AA3BoxCtF'
 func testInlinedAutoclosure(_ flag: Bool, _ box: Box) -> Bool {
   transparentAnd(flag, box.value > 0)
@@ -176,4 +177,29 @@ func testBorrowingCopyableCapture(_ k: borrowing Klass) {
   calledAtMostOnce {
     use(k)
   }
+}
+
+// On a path that ends in an `unreachable`, passes like DeadObjectElimination
+// can't tell where a closure's lifetime ends relative to the lifetimes of its
+// borrowed captures if the closure is stored to memory. Once inlined, the
+// closure that's passed to the parameter isn't.
+
+@inline(never)
+func report(_ message: String) -> Never {
+  fatalError(message)
+}
+
+@_transparent
+func fail(_ message: @autoclosure @callable(once) () -> String) -> Never {
+  if Bool.random() {
+    report(message())
+  }
+  fatalError()
+}
+
+// CHECK-LABEL: sil @$s42callable_once_attr_closure_stack_promotion10unexpectedyys5Error_pnF : $@convention(thin) (@owned any Error) -> () {
+// CHECK-NOT:     alloc_stack {{.*}}@callable(once)
+// CHECK:       } // end sil function '$s42callable_once_attr_closure_stack_promotion10unexpectedyys5Error_pnF'
+public func unexpected(_ error: __owned any Error) {
+  fail("unexpected error: \(String(reflecting: error))")
 }

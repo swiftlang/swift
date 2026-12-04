@@ -98,6 +98,17 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   return selfValue;
 }
 
+/// Binds an owned noncopyable value as a value, which the move checker checks
+/// like an owned noncopyable `let`.
+static ManagedValue bindOwnedNoncopyableValue(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              ManagedValue value) {
+  value = SGF.B.createMoveValue(loc, value, IsLexical);
+  return SGF.B.createMarkUnresolvedNonCopyableValueInst(
+      loc, value,
+      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
+}
+
 namespace {
 struct LoweredParamGenerator {
   SILGenFunction &SGF;
@@ -901,6 +912,13 @@ private:
         return completeUpdate(argrv);
       }
 
+      // Some owned noncopyable parameters are bound as a value instead of in a
+      // box.
+      if (argrv.getOwnershipKind() == OwnershipKind::Owned &&
+          isNoncopyableBoundAsValue(pd)) {
+        return completeUpdate(bindOwnedNoncopyableValue(SGF, loc, argrv));
+      }
+
       // At this point, we have a noncopyable type. If it is owned, create an
       // alloc_box for it.
       if (argrv.getOwnershipKind() == OwnershipKind::Owned) {
@@ -1430,6 +1448,9 @@ static void emitCaptureArguments(SILGenFunction &SGF,
           Loc, val,
           MarkUnresolvedNonCopyableValueInst::CheckKind::
               ConsumableAndAssignable);
+    } else if (isNoncopyableBoundAsValue(VD)) {
+      // Some consumed captures are bound as a value instead of in storage.
+      val = bindOwnedNoncopyableValue(SGF, Loc, val);
     } else {
       // Sema treats the captured decl as an lvalue since it's `Var`-introduced;
       // materialize an address for it, moving (not copying) the incoming

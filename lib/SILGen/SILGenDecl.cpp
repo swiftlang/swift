@@ -789,10 +789,12 @@ public:
       // If this is a let with an initializer or bound value, we only need a
       // buffer if the type is address only or is noncopyable.
       //
-      // For noncopyable types, we always need to box them.
+      // For noncopyable types, we always need to box them, unless they're
+      // bound as a value.
       needsTemporaryBuffer =
           !lowering->isLoadableOrOpaque(SGF.F) ||
-              lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false);
+          (lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false) &&
+           !isNoncopyableBoundAsValue(vd));
     }
 
     // Make sure that we have a non-address only type when binding a
@@ -945,8 +947,15 @@ public:
     if (value->getType().isAddress())
       address = value;
 
-    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule()))
-      value = getValueForLexicalLifetimeBinding(SGF, loc, value, wasPlusOne);
+    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule())) {
+      // Diagnostics about a noncopyable variable that's bound as a value should
+      // point at the variable, like those about a boxed one.
+      SILLocation bindingLoc = loc;
+      if (isNoncopyableBoundAsValue(vd))
+        bindingLoc = RegularLocation(vd);
+      value =
+          getValueForLexicalLifetimeBinding(SGF, bindingLoc, value, wasPlusOne);
+    }
 
     SGF.VarLocs[vd] = SILGenFunction::VarLoc(value,
                                              SILAccessEnforcement::Unknown);
@@ -1941,8 +1950,10 @@ SILGenFunction::emitInitializationForVarDecl(VarDecl *vd, bool forceImmutable,
 
   // If this is a 'let' initialization for a copyable non-global, set up a let
   // binding, which stores the initialization value into VarLocs directly.
+  // So does a noncopyable 'let' that's bound as a value.
   if (forceImmutable && vd->getDeclContext()->isLocalContext() &&
-      !isa<ReferenceStorageType>(varType) && varType->isCopyable())
+      !isa<ReferenceStorageType>(varType) &&
+      (varType->isCopyable() || isNoncopyableBoundAsValue(vd)))
     return InitializationPtr(new LetValueInitialization(vd, *this));
 
   // If the variable has no initial value, emit a mark_uninitialized instruction
