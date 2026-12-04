@@ -159,9 +159,11 @@ public:
   };
 
   Job(JobFlags flags, JobInvokeFunction *invoke,
-      const HeapMetadata *metadata = jobHeapMetadataPtr)
+      const HeapMetadata *metadata = jobHeapMetadataPtr,
+      bool captureCurrentVoucher = true)
       : HeapObject(metadata), Flags(flags), RunJob(invoke) {
-    Voucher = voucher_copy();
+    if (captureCurrentVoucher)
+      Voucher = voucher_copy();
     assert(!isAsyncTask() && "wrong constructor for a task");
   }
 

@@ -43,6 +43,392 @@ public protocol Clock<Duration>: Sendable {
 #endif
 }
 
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+/// A clock that can schedule work itself.
+///
+/// Executors only know how to schedule work against the clocks they
+/// recognise.  When an executor is asked to schedule against some other clock,
+/// and that clock is a `SchedulingClock`, the executor hands the work over to
+/// the clock, which is responsible for running it at the right time.  (A clock
+/// that is not a `SchedulingClock` is scheduled by way of a task that calls its
+/// `sleep(until:tolerance:)`, which is what the default for this requirement
+/// will be.)
+///
+/// `ContinuousClock` and `SuspendingClock` have requirements of their own on
+/// the executor (`scheduleContinuous` and `scheduleSuspending`), which an
+/// executor that doesn't schedule for itself leaves at their defaults, so that
+/// the default executor does it.  So forwarding to the clock is only for other
+/// clocks.
+///
+/// A clock should implement `schedule(_:at:tolerance:)` by arranging to run the
+/// job on some executor at the fire time.  It must not do that by asking an
+/// executor to schedule the job against the clock itself, as the executor would
+/// simply hand the job straight back; instead it should either schedule against
+/// one of the standard clocks (as `ContinuousClock` and `SuspendingClock`
+/// schedule against the default executor), or hold the job itself and enqueue
+/// it when the time arrives.
+///
+/// The tokens that these methods return are cancelled through
+/// `ScheduledJobToken.canceller`.  If a clock keeps the job itself, it
+/// should also conform to `JobCanceller` (and so be a class) and name itself as
+/// the canceller.
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public protocol SchedulingClock<Duration>: Clock<Duration> {
+  /// Run the given job on an unspecified executor at some point after the
+  /// fire time.
+  ///
+  /// Parameters:
+  ///
+  /// - job:       The job we wish to run.
+  /// - at:        The time at which we would like it to run.
+  /// - tolerance: The ideal maximum delay we are willing to tolerate.
+  ///
+  /// Returns a ``ScheduledJobToken`` that can be used to cancel the job
+  /// before it runs.
+  func schedule(_ job: consuming ExecutorJob,
+                at: SchedulingExecutorFireTime<Self>,
+                tolerance: Duration?) -> ScheduledJobToken
+}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SchedulingClock {
+  /// A default `sleep` that wakes the task by scheduling the job that resumes
+  /// it, on the executor that the task is running on, so that a clock need only
+  /// implement `schedule(_:at:tolerance:)` to be usable with `Task.sleep()`.
+  /// The executor asks the clock to schedule the job unless it knows the clock
+  /// itself.  Cancelling the task fires the timer early, if the clock can,
+  /// which then throws.
+  public func sleep(
+    until deadline: Instant, tolerance: Duration?
+  ) async throws {
+    guard #available(StdlibDeploymentTarget 6.5, *) else {
+      fatalError("we shouldn't get here; if we have, availability is broken")
+    }
+
+    try await Task<Never, Never>._sleep(
+      run: .at(deadline), tolerance: tolerance, clock: self)
+  }
+}
+
+/// The canceller for a job that has been scheduled by way of a trampoline: a job
+/// that the clock has, and which enqueues the job that was asked for.
+///
+/// Cancelling the trampoline early is just what cancelling the job should do,
+/// but the clock may give the trampoline back, and the caller is not expecting
+/// to be given a job that it has never seen, since it wants the one that it
+/// asked for.  So we cancel the clock's token ourselves, and if we are given the
+/// trampoline, enqueue it, which is what the clock would have done when it
+/// ran it.  (We don't run it, as we may be in a task's cancellation handler.)
+@available(StdlibDeploymentTarget 6.5, *)
+@safe
+private final class _TrampolineCanceller: JobCanceller, @unchecked Sendable {
+  /// The clock's token for the trampoline.  It is only here so that a token can
+  /// be borrowed from a class, which it can't be as a stored property, so it is
+  /// kept by pointer: put there by `init`, and removed by `release(token:)`.
+  private let clockToken: UnsafeMutablePointer<ScheduledJobToken>
+
+  init(_ token: consuming ScheduledJobToken) {
+    unsafe clockToken = UnsafeMutablePointer.allocate(capacity: 1)
+    unsafe clockToken.initialize(to: token)
+  }
+
+  func cancel(jobWithToken token: borrowing ScheduledJobToken)
+    -> JobCancellationResult {
+    switch unsafe clockToken.pointee.cancel() {
+    case .removed(let trampoline):
+      Task<Never, Never>.defaultExecutor.enqueue(trampoline)
+    case .cancelled:
+      break
+    }
+    return .cancelled
+  }
+
+  /// The clock has the trampoline, not the job, so it is the one that needs to
+  /// know.
+  func escalate(jobWithToken token: borrowing ScheduledJobToken,
+                to newPriority: JobPriority) {
+    unsafe clockToken.pointee.escalate(to: newPriority)
+  }
+
+  func release(token: borrowing ScheduledJobToken) {
+    unsafe clockToken.deinitialize(count: 1)
+    unsafe clockToken.deallocate()
+  }
+}
+
+/// Run `job` on `executor` at some point after the fire time, by scheduling a
+/// trampoline job on `clock`, which enqueues `job` on `executor` when it runs.
+///
+/// Cancelling the trampoline runs it early, which is just what cancelling `job`
+/// should do, so the clock's token for it serves as the token for `job`, by way
+/// of `_TrampolineCanceller`.
+@available(StdlibDeploymentTarget 6.5, *)
+internal func _scheduleUsingTrampoline<Clk: SchedulingClock>(
+  _ job: consuming ExecutorJob,
+  on executor: some Executor,
+  at fireTime: SchedulingExecutorFireTime<Clk>,
+  tolerance: Clk.Duration?,
+  clock: Clk
+) -> ScheduledJobToken {
+  let original = UnownedJob(job)
+
+  let flags = taskCreateFlags(
+    priority: TaskPriority(ExecutorJob(original).priority),
+    isChildTask: false,
+    copyTaskLocals: false,
+    inheritContext: false,
+    enqueueJob: false,
+    addPendingGroupTaskUnconditionally: false,
+    isDiscardingTask: false,
+    isSynchronousStart: false
+  )
+  // This must not hop to another executor to do it: a clock runs the
+  // trampoline where it wants the original to be enqueued, and an executor
+  // that is not thread safe (the cooperative executor, say) can't be enqueued
+  // on from some other thread.
+  @_unsafeInheritExecutor
+  func enqueueOriginal() async {
+    executor.enqueue(original)
+  }
+  let (trampolineTask, _) = Builtin.createAsyncTask(flags, enqueueOriginal)
+  let trampoline = ExecutorJob(
+    context: Builtin.convertTaskToJob(trampolineTask))
+
+  let clockToken = clock.schedule(trampoline, at: fireTime,
+                                  tolerance: tolerance)
+  return unsafe ScheduledJobToken(
+    canceller: _TrampolineCanceller(clockToken), opaqueData: [0, 0])
+}
+
+/// A canceller for work that was handed to the runtime's global enqueue
+/// functions, which can't cancel a timer.
+///
+/// This is the one canceller that is allowed to report `false` for a job that is
+/// still waiting for its timer (see `JobCanceller.cancel(jobWithToken:)`): the
+/// job stays queued until its deadline, and cancelling a continuation
+/// scheduled this way throws when the timer fires rather than at once.
+/// `Task.sleep()` doesn't schedule that way, because it uses a helper task when
+/// there is no `SchedulingExecutor` to hand its continuation to.
+@available(StdlibDeploymentTarget 6.5, *)
+private final class _NonCancellingCanceller: JobCanceller, @unchecked Sendable {
+  static let shared = _NonCancellingCanceller()
+
+  func cancel(jobWithToken token: borrowing ScheduledJobToken)
+    -> JobCancellationResult {
+    return .cancelled
+  }
+}
+
+/// Hand a job to the runtime's global enqueue function, which is how an
+/// executor written in C (against `ExecutorImpl.h`) schedules, and which handles
+/// both of the standard clocks but can't cancel.  `args` gives us the arguments
+/// for that function.
+@available(StdlibDeploymentTarget 6.5, *)
+private func _scheduleOnGlobalEnqueue<C: Clock>(
+  _ job: consuming ExecutorJob,
+  at fireTime: SchedulingExecutorFireTime<C>,
+  tolerance: C.Duration?,
+  clock: C,
+  args: (clockID: Int32, seconds: Int64, nanoseconds: Int64,
+         toleranceSeconds: Int64, toleranceNanoseconds: Int64)
+) -> ScheduledJobToken {
+  _enqueueJobGlobalWithDeadline(
+    args.seconds, args.nanoseconds,
+    args.toleranceSeconds, args.toleranceNanoseconds,
+    args.clockID, UnownedJob(job))
+  return unsafe ScheduledJobToken(canceller: _NonCancellingCanceller.shared,
+                                     opaqueData: [0, 0])
+}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension ContinuousClock: SchedulingClock {
+  /// Schedule the job on the default executor.
+  public func schedule(_ job: consuming ExecutorJob,
+                       at fireTime: SchedulingExecutorFireTime<ContinuousClock>,
+                       tolerance: Duration?) -> ScheduledJobToken {
+    if let executor = Task<Never, Never>.defaultExecutor.asSchedulingExecutor {
+      return executor.scheduleContinuous(job, at: fireTime, tolerance: tolerance)
+    }
+    let (clockID, seconds, nanoseconds) =
+      timestamp(for: fireTime.asInstant(clock: self))
+    let (toleranceSeconds, toleranceNanoseconds) = tolerance.map {
+      durationComponents(for: $0)
+    } ?? (0, -1)
+    return _scheduleOnGlobalEnqueue(
+      job, at: fireTime, tolerance: tolerance, clock: self,
+      args: (clockID: clockID.rawValue, seconds: seconds,
+             nanoseconds: nanoseconds, toleranceSeconds: toleranceSeconds,
+             toleranceNanoseconds: toleranceNanoseconds))
+  }
+}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SuspendingClock: SchedulingClock {
+  /// Schedule the job on the default executor.
+  public func schedule(_ job: consuming ExecutorJob,
+                       at fireTime: SchedulingExecutorFireTime<SuspendingClock>,
+                       tolerance: Duration?) -> ScheduledJobToken {
+    if let executor = Task<Never, Never>.defaultExecutor.asSchedulingExecutor {
+      return executor.scheduleSuspending(job, at: fireTime, tolerance: tolerance)
+    }
+    let (clockID, seconds, nanoseconds) =
+      timestamp(for: fireTime.asInstant(clock: self))
+    let (toleranceSeconds, toleranceNanoseconds) = tolerance.map {
+      durationComponents(for: $0)
+    } ?? (0, -1)
+    return _scheduleOnGlobalEnqueue(
+      job, at: fireTime, tolerance: tolerance, clock: self,
+      args: (clockID: clockID.rawValue, seconds: seconds,
+             nanoseconds: nanoseconds, toleranceSeconds: toleranceSeconds,
+             toleranceNanoseconds: toleranceNanoseconds))
+  }
+}
+
+// MARK: - Scheduling on an executor
+
+/// Schedule a job on `executor`, which is a `SchedulingExecutor`: by way of the
+/// requirement for the clock, if it is a standard one, so that there is no
+/// generic call for the clocks that nearly everything uses, and otherwise by
+/// way of the generic one.
+@available(StdlibDeploymentTarget 6.5, *)
+internal func _schedule<C: Clock>(
+  _ job: consuming ExecutorJob,
+  on executor: any SchedulingExecutor,
+  at fireTime: SchedulingExecutorFireTime<C>,
+  tolerance: C.Duration?,
+  clock: C
+) -> ScheduledJobToken {
+  // A comparison of metadata pointers, rather than a dynamic cast.
+  if C.self == ContinuousClock.self {
+    return executor.scheduleContinuous(
+      job,
+      at: unsafe unsafeBitCast(
+        fireTime, to: SchedulingExecutorFireTime<ContinuousClock>.self),
+      tolerance: unsafe unsafeBitCast(tolerance, to: Duration?.self))
+  }
+  if C.self == SuspendingClock.self {
+    return executor.scheduleSuspending(
+      job,
+      at: unsafe unsafeBitCast(
+        fireTime, to: SchedulingExecutorFireTime<SuspendingClock>.self),
+      tolerance: unsafe unsafeBitCast(tolerance, to: Duration?.self))
+  }
+  return executor.schedule(job, at: fireTime, tolerance: tolerance,
+                           clock: clock)
+}
+
+/// What the default `scheduleContinuous` and `scheduleSuspending` do: schedule
+/// a trampoline on the default executor, which enqueues `job` on `executor` when
+/// the time comes.
+///
+/// The default executor has to do the scheduling itself, so that it does not
+/// come back here for ever.
+@available(StdlibDeploymentTarget 6.5, *)
+internal func _scheduleViaDefaultExecutor<Clk: SchedulingClock>(
+  _ job: consuming ExecutorJob,
+  on executor: some Executor,
+  at fireTime: SchedulingExecutorFireTime<Clk>,
+  tolerance: Clk.Duration?,
+  clock: Clk
+) -> ScheduledJobToken {
+  let defaultExecutor: AnyObject = Task<Never, Never>.defaultExecutor
+  if (executor as AnyObject) === defaultExecutor {
+    fatalError("""
+      the default executor must implement scheduleContinuous and \
+      scheduleSuspending itself, or provide its own \
+      swift_task_enqueueGlobalWithDeadlineImpl
+      """)
+  }
+  return _scheduleUsingTrampoline(job, on: executor, at: fireTime,
+                                  tolerance: tolerance, clock: clock)
+}
+
+// MARK: - Forwarding from executors
+
+@available(StdlibDeploymentTarget 6.5, *)
+private func _open<E: SchedulingClock, C: Clock>(
+  _ schedulingClock: E,
+  _ job: consuming ExecutorJob,
+  on executor: some Executor,
+  at fireTime: SchedulingExecutorFireTime<C>,
+  tolerance: C.Duration?
+) -> ScheduledJobToken {
+  // `E` is the dynamic type of the clock that `C` was, so these can't fail.
+  return _scheduleUsingTrampoline(
+    job, on: executor,
+    at: fireTime as! SchedulingExecutorFireTime<E>,
+    tolerance: tolerance as! E.Duration?,
+    clock: schedulingClock)
+}
+
+/// The canceller for a job that is waiting for a task that calls a clock's
+/// `sleep`, which is how we schedule against a clock that cannot schedule a
+/// job itself.  Cancelling the task makes the sleep end, and the job is then
+/// enqueued, so the job runs promptly.
+@available(StdlibDeploymentTarget 6.5, *)
+private final class _SleepTaskCanceller: JobCanceller, @unchecked Sendable {
+  var task: Task<Void, Never>? = nil
+
+  func cancel(jobWithToken token: borrowing ScheduledJobToken)
+    -> JobCancellationResult {
+    task?.cancel()
+    return .cancelled
+  }
+}
+
+/// Run a job on `executor` at some point after the fire time, against a clock
+/// that cannot schedule a job: we make a task that sleeps until then, and
+/// enqueues the job.
+///
+/// This is slower than a clock that schedules for itself, and is only for
+/// compatibility with clocks that have only `sleep(until:tolerance:)`.
+@available(StdlibDeploymentTarget 6.5, *)
+private func _scheduleUsingSleepTask<C: Clock>(
+  _ job: consuming ExecutorJob,
+  on executor: some Executor,
+  at fireTime: SchedulingExecutorFireTime<C>,
+  tolerance: C.Duration?,
+  clock: C
+) -> ScheduledJobToken {
+  let original = UnownedJob(job)
+  let canceller = _SleepTaskCanceller()
+  nonisolated(unsafe) let instant = fireTime.asInstant(clock: clock)
+  nonisolated(unsafe) let tolerance = tolerance
+  nonisolated(unsafe) let executor = executor
+  canceller.task = Task.detached(
+    priority: TaskPriority(ExecutorJob(original).priority)) {
+    // A cancelled sleep throws, and that is how it ends early.
+    try? await clock.sleep(until: instant, tolerance: tolerance)
+    executor.enqueue(ExecutorJob(original))
+  }
+  return unsafe ScheduledJobToken(canceller: canceller, opaqueData: [0, 0])
+}
+
+/// Run a job on `executor` at some point after the fire time against a clock
+/// that the executor does not recognise: by asking the clock to schedule a
+/// trampoline that enqueues the job, if it is a `SchedulingClock`, and
+/// otherwise by way of a task that sleeps.
+@available(StdlibDeploymentTarget 6.5, *)
+internal func _scheduleUsingClock<C: Clock>(
+  _ job: consuming ExecutorJob,
+  on executor: some Executor,
+  at fireTime: SchedulingExecutorFireTime<C>,
+  tolerance: C.Duration?,
+  clock: C
+) -> ScheduledJobToken {
+  if let schedulingClock = clock as? any SchedulingClock {
+    return _open(schedulingClock, job, on: executor,
+                 at: fireTime, tolerance: tolerance)
+  }
+  return _scheduleUsingSleepTask(job, on: executor, at: fireTime,
+                                 tolerance: tolerance, clock: clock)
+}
+#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
 @available(StdlibDeploymentTarget 5.7, *)
 extension Clock {
   /// Measure the elapsed time to execute a closure.

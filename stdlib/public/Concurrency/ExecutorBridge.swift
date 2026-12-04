@@ -97,6 +97,33 @@ internal func _jobSetPriority(_ job: Builtin.Job, _ priority: UInt8)
 @_silgen_name("swift_job_getKind")
 internal func _jobGetKind(_ job: Builtin.Job) -> UInt8
 
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_job_claimForTimer")
+internal func _jobClaimForTimer(_ job: Builtin.Job) -> Bool
+
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_job_getScheduledPrivateData")
+internal func _jobGetScheduledPrivateData(
+  _ job: Builtin.Job, _ size: UnsafeMutablePointer<Int>
+) -> UnsafeMutableRawPointer?
+
+/// Pass `body` the storage that the scheduler of a job can use, if it has any
+/// (see `ExecutorJob.withUnsafeScheduledPrivateData`).  This is what the
+/// methods of `ExecutorJob` and `UnownedJob` share, and the runtime says how big
+/// the storage is.
+@available(StdlibDeploymentTarget 6.5, *)
+@safe
+internal func _withScheduledPrivateData<R, E>(
+  of job: Builtin.Job,
+  body: (UnsafeMutableRawBufferPointer?) throws(E) -> R
+) throws(E) -> R {
+  var size = 0
+  guard let base = unsafe _jobGetScheduledPrivateData(job, &size) else {
+    return try body(nil)
+  }
+  return unsafe try body(UnsafeMutableRawBufferPointer(start: base, count: size))
+}
+
 /// Returns the job's flags; works for any job, not only tasks
 @available(SwiftStdlib 5.1, *)
 @usableFromInline
@@ -172,7 +199,7 @@ internal func _dispatchEnqueueMain(_ job: UnownedJob)
 @_silgen_name("swift_dispatchEnqueueGlobal")
 internal func _dispatchEnqueueGlobal(_ job: UnownedJob)
 
-@available(StdlibDeploymentTarget 6.3, *)
+@available(StdlibDeploymentTarget 6.5, *)
 @_silgen_name("swift_dispatchEnqueueWithDeadline")
 internal func _dispatchEnqueueWithDeadline(_ global: CBool,
                                            _ sec: CLongLong,
@@ -180,7 +207,20 @@ internal func _dispatchEnqueueWithDeadline(_ global: CBool,
                                            _ tsec: CLongLong,
                                            _ tnsec: CLongLong,
                                            _ clock: CInt,
-                                           _ job: UnownedJob)
+                                           _ job: UnownedJob) -> Int
+
+/// Cancel a job scheduled with `_dispatchEnqueueWithDeadline`, by taking it
+/// off its timer, and return it (as the bits of an `UnownedJob`), or zero if it
+/// had already started.  The caller must still call `_dispatchReleaseSource`.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_dispatchCancel")
+internal func _dispatchCancel(_ source: Int) -> Int
+
+/// Release the reference to a scheduled job's state that was returned by
+/// `_dispatchEnqueueWithDeadline`.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_dispatchReleaseSource")
+internal func _dispatchReleaseSource(_ source: Int)
 
 @available(StdlibDeploymentTarget 6.3, *)
 @_silgen_name("swift_dispatchAssertMainQueue")

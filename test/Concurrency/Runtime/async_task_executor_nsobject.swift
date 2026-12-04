@@ -1,5 +1,5 @@
-// RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking %import-libdispatch -parse-as-library )
-// RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking %import-libdispatch -parse-as-library  -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
+// RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking %import-libdispatch -parse-as-library %S/Inputs/PendingJobs.swift)
+// RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking %import-libdispatch -parse-as-library  -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault %S/Inputs/PendingJobs.swift)
 // REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
@@ -26,6 +26,8 @@ import Darwin
 // objective-c types as TaskExecutors -- which was a bug where we'd swift_release
 // obj-c excecutors by accident (rdar://131151645).
 final class NSQueueTaskExecutor: NSData, TaskExecutor, SchedulingExecutor, @unchecked Sendable {
+  let pending = PendingJobs()
+
   public func enqueue(_ _job: consuming ExecutorJob) {
     let job = UnownedJob(_job)
     DispatchQueue.main.async {
@@ -33,12 +35,30 @@ final class NSQueueTaskExecutor: NSData, TaskExecutor, SchedulingExecutor, @unch
     }
   }
 
-  public func enqueue<C: Clock>(_ _job: consuming ExecutorJob,
-                                after delay: C.Duration,
-                                tolerance: C.Duration? = nil,
-                                clock: C) {
+  public func scheduleContinuous(
+    _ job: consuming ExecutorJob,
+    at fireTime: SchedulingExecutorFireTime<ContinuousClock>,
+    tolerance: Swift.Duration?
+  ) -> ScheduledJobToken {
+    return schedule(job, at: fireTime, tolerance: tolerance,
+                    clock: ContinuousClock())
+  }
+
+  public func scheduleSuspending(
+    _ job: consuming ExecutorJob,
+    at fireTime: SchedulingExecutorFireTime<SuspendingClock>,
+    tolerance: Swift.Duration?
+  ) -> ScheduledJobToken {
+    return schedule(job, at: fireTime, tolerance: tolerance,
+                    clock: SuspendingClock())
+  }
+
+  public func schedule<C: Clock>(_ _job: consuming ExecutorJob,
+                                 at fireTime: SchedulingExecutorFireTime<C>,
+                                 tolerance: C.Duration?,
+                                 clock: C) -> ScheduledJobToken {
     // Convert to `Swift.Duration`
-    let duration = delay as! Swift.Duration
+    let duration = fireTime.asDuration(clock: clock) as! Swift.Duration
 
     // Now turn that into nanoseconds
     let (seconds, attoseconds) = duration.components
@@ -51,10 +71,24 @@ final class NSQueueTaskExecutor: NSData, TaskExecutor, SchedulingExecutor, @unch
       by: .nanoseconds(Int(nanoseconds))
     )
 
-    let job = UnownedJob(_job)
+    let id = pending.add(UnownedJob(_job))
     DispatchQueue.main.asyncAfter(deadline: deadline) {
-      job.runSynchronously(on: self.asUnownedTaskExecutor())
+      if let job = self.pending.take(id) {
+        job.runSynchronously(on: self.asUnownedTaskExecutor())
+      }
     }
+
+    return ScheduledJobToken(canceller: self, opaqueData: [Int(id), 0])
+  }
+
+  // We can't remove jobs from `asyncAfter`, but we can make its closure do
+  // nothing, and give the job back.
+  public func cancel(jobWithToken token: borrowing ScheduledJobToken)
+    -> JobCancellationResult {
+    guard let job = pending.take(UInt64(token.opaqueData[0])) else {
+      return .cancelled
+    }
+    return .removed(ExecutorJob(job))
   }
 }
 

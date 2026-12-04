@@ -96,6 +96,35 @@ internal func enqueueOnGlobalExecutor(job unownedJob: UnownedJob) {
   }
 }
 
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+/// The default executor, which has to be able to schedule work against the
+/// given clock if these functions are going to work.
+///
+/// These functions are the runtime's fallback for scheduling a timer when
+/// there is no scheduling executor to hand it to (`Task.sleep()` uses
+/// them in that case), and they can only work if the default executor is a
+/// `SchedulingExecutor` that implements `scheduleContinuous` and
+/// `scheduleSuspending` itself.  If it kept their defaults, which hand the work
+/// to the default executor, it would be asked again, for ever.
+///
+/// If the default executor is not like that, an executor that wants to be used
+/// in this way has to provide its own implementation of the `Impl` function, or
+/// install a hook.
+@available(StdlibDeploymentTarget 6.5, *)
+private func defaultSchedulingExecutor() -> any SchedulingExecutor {
+  guard let executor = Task.defaultExecutor.asSchedulingExecutor else {
+    fatalError("""
+      the default executor does not support scheduling work for later; it must \
+      be a SchedulingExecutor that implements scheduleContinuous and \
+      scheduleSuspending, or provide its own \
+      swift_task_enqueueGlobalWithDelayImpl and \
+      swift_task_enqueueGlobalWithDeadlineImpl
+      """)
+  }
+  return executor
+}
+#endif
+
 #if !$Embedded
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_enqueueGlobalWithDelayImpl")
@@ -103,10 +132,11 @@ internal func enqueueOnGlobalExecutor(job unownedJob: UnownedJob) {
 internal func enqueueOnGlobalExecutor(delay: CUnsignedLongLong,
                                       job unownedJob: UnownedJob) {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-  if #available(StdlibDeploymentTarget 6.3, *) {
-    Task.defaultExecutor.asSchedulingExecutor!.enqueue(ExecutorJob(unownedJob),
-                                                       after: .nanoseconds(delay),
-                                                       clock: .continuous)
+  if #available(StdlibDeploymentTarget 6.5, *) {
+    _ = defaultSchedulingExecutor().scheduleContinuous(
+      ExecutorJob(unownedJob),
+      at: .after(.nanoseconds(delay)),
+      tolerance: nil)
   } else {
     fatalError("this should never happen")
   }
@@ -132,21 +162,19 @@ internal func enqueueOnGlobalExecutor(seconds: CLongLong,
   let leeway: Duration? = leewayNanoseconds < 0 ? nil
     : Duration.seconds(leewaySeconds) + Duration.nanoseconds(leewayNanoseconds)
 
-  if #available(StdlibDeploymentTarget 6.3, *) {
+  if #available(StdlibDeploymentTarget 6.5, *) {
     switch clock {
       case _ClockID.suspending.rawValue:
-        Task.defaultExecutor.asSchedulingExecutor!.enqueue(
+        _ = defaultSchedulingExecutor().scheduleSuspending(
           ExecutorJob(unownedJob),
-          at: SuspendingClock.Instant(_value: deadline),
-          tolerance: leeway,
-          clock: .suspending
+          at: .at(SuspendingClock.Instant(_value: deadline)),
+          tolerance: leeway
         )
       case _ClockID.continuous.rawValue:
-        Task.defaultExecutor.asSchedulingExecutor!.enqueue(
+        _ = defaultSchedulingExecutor().scheduleContinuous(
           ExecutorJob(unownedJob),
-          at: ContinuousClock.Instant(_value: deadline),
-          tolerance: leeway,
-          clock: .continuous
+          at: .at(ContinuousClock.Instant(_value: deadline)),
+          tolerance: leeway
         )
       default:
         fatalError("Unknown clock ID \(clock)")

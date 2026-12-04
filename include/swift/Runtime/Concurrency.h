@@ -1211,6 +1211,33 @@ void swift_continuation_awaitSplit(
     TaskCancellationHandlerRecord *cancellationRecord,
     TaskEscalationHandlerRecord *escalationRecord);
 
+/// Prepare a split continuation to be scheduled as a job: allocate the storage
+/// that a scheduler can use for it from the current task's allocator, and mark
+/// the continuation as one that can be run as a job.  This must only be done
+/// for a continuation with an empty result (a job has no way to supply a value),
+/// and `swift_continuation_freeScheduledStorage` must be called, before anything
+/// that was allocated from the task's allocator before this is freed, once the
+/// continuation has been resumed.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_continuation_allocScheduledStorage(SplitContinuation *continuation);
+
+/// Free the storage allocated by `swift_continuation_allocScheduledStorage`.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_continuation_freeScheduledStorage(SplitContinuation *continuation);
+
+/// Arrange for a split continuation that has been scheduled as a job to be
+/// resumed by throwing `error`, which is passed at +1, when the job runs.
+///
+/// Returns true if this happened first.  Returns false, and releases `error`,
+/// if the job has already run (in which case the continuation was resumed
+/// normally) or the continuation was already cancelled.
+///
+/// This must only be called while the continuation's storage is alive, that is,
+/// before the task that awaits it has been resumed and moved on.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+bool swift_continuation_cancelScheduled(SplitContinuation *continuation,
+                                        /* +1 */ SwiftError *error);
+
 /// Resume a normal or split continuation whose result or error the compiler
 /// has already stored. If the executors match the awaiting task, it runs on
 /// this thread before this returns; otherwise it is enqueued.

@@ -86,6 +86,9 @@ Perform asynchronous and parallel operations.
 - ``Swift/JobPriority``
 - ``Swift/UnownedSerialExecutor``
 - ``Swift/UnownedTaskExecutor``
+- ``SchedulingExecutor``
+- ``SchedulingExecutorFireTime``
+- ``ScheduledJobToken``
 - ``Swift/globalConcurrentExecutor``
 - ``Swift/withTaskExecutorPreference(_:isolation:operation:)``
 
