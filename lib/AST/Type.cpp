@@ -3344,6 +3344,57 @@ getObjCObjectRepresentable(Type type, const DeclContext *dc) {
   return ForeignRepresentableKind::None;
 }
 
+/// Whether a C++ record's only non-triviality is ARC object ownership, in
+/// which case Swift imports it as a loadable struct with member-wise
+/// retains and it can cross an ObjC boundary by value. Anything else
+/// non-trivial (user-provided special members, weak storage, ptrauth,
+/// non-trivial fields in unions) keeps the record out of @objc signatures.
+static bool isARCOnlyRecord(const clang::RecordDecl *decl) {
+  if (!decl->isCompleteDefinition())
+    return false;
+  if (const auto *cxxDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
+    if (cxxDecl->hasUserDeclaredCopyConstructor() ||
+        cxxDecl->hasUserDeclaredMoveConstructor() ||
+        cxxDecl->hasUserDeclaredDestructor())
+      return false;
+    for (const auto &base : cxxDecl->bases()) {
+      const auto *baseRecord = base.getType()->getAsCXXRecordDecl();
+      if (!baseRecord || !isARCOnlyRecord(baseRecord))
+        return false;
+    }
+  }
+
+  if (decl->hasNonTrivialToPrimitiveCopyCUnion() ||
+      decl->hasNonTrivialToPrimitiveDestructCUnion())
+    return false;
+
+  for (const auto *field : decl->fields()) {
+    clang::QualType fieldType = field->getType();
+    // Weak storage needs runtime tracking that a by-value boundary
+    // cannot provide; ptrauth fields need signing on copy.
+    if (fieldType.getObjCLifetime() == clang::Qualifiers::OCL_Weak ||
+        fieldType.hasAddressDiscriminatedPointerAuth())
+      return false;
+    // Look through arrays to the base element. Note this uses the
+    // canonical record queries: QualType::isNonTrivialToPrimitiveCopy
+    // cannot see through template specializations such as std::string,
+    // so a PCK-based walk would accept records it must reject.
+    const clang::Type *baseElement =
+        fieldType->getBaseElementTypeUnsafe();
+    if (const auto *inner = baseElement->getAsCXXRecordDecl()) {
+      if (!isARCOnlyRecord(inner))
+        return false;
+      continue;
+    }
+    if (const auto *inner = baseElement->getAsRecordDecl()) {
+      if (!isARCOnlyRecord(inner))
+        return false;
+      continue;
+    }
+  }
+  return true;
+}
+
 /// Determine the foreign representation of this type.
 ///
 /// This function determines when and how a particular type is mapped
@@ -3497,7 +3548,6 @@ getForeignRepresentable(Type type, ForeignLanguage language,
 
   auto nominal = type->getAnyNominal();
   if (!nominal) return failure();
-
   ASTContext &ctx = nominal->getASTContext();
 
   // Unmanaged<T> can be trivially represented in a foreign language if T
@@ -3561,7 +3611,8 @@ getForeignRepresentable(Type type, ForeignLanguage language,
           if (language != ForeignLanguage::Cxx &&
               (cxxRec->hasNonTrivialCopyConstructor() ||
                cxxRec->hasNonTrivialMoveConstructor() ||
-               cxxRec->hasNonTrivialDestructor()))
+               cxxRec->hasNonTrivialDestructor()) &&
+              !isARCOnlyRecord(cxxRec))
             return failure();
         }
 
