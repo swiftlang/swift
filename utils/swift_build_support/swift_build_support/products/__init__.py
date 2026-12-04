@@ -46,6 +46,7 @@ from .swiftfoundationtests import SwiftFoundationTests
 from .swiftinspect import SwiftInspect
 from .swiftpm import SwiftPM
 from .swiftsyntax import SwiftSyntax
+from .toolchaincasplugin import ToolchainCASPlugin
 from .tsan_libdispatch import TSanLibDispatch
 from .wasisysroot import WASISysroot
 from .wasmkit import WasmKit
@@ -85,6 +86,7 @@ __all__ = [
     'SKStressTester',
     'IndexStoreDB',
     'SourceKitLSP',
+    'ToolchainCASPlugin',
     'Benchmarks',
     'TSanLibDispatch',
     'SwiftDocC',
