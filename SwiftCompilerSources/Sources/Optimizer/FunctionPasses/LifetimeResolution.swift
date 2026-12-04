@@ -533,9 +533,9 @@ private struct MultiDefResolver {
   }
 
   mutating func legalizeAvailability() {
-    typealias PartialAvailability = (inst: Instruction, avail: [Availability], range: StateIndexSpace.IndexRange)
-    var partialDestroys: [PartialAvailability] = []
-    var destroysBeforeInit: [PartialAvailability] = []
+    // Events before which whatever is still initialized must be destroyed, with the availability of their elements.
+    // A destroy among them is replaced by those destroys.
+    var destroyBefore: [(kind: EventList.Kind, avail: ArraySlice<Availability>)] = []
     let immutableLeaves = root.immutableLeaves()
 
     // Do a first pass over blocks, collecting any needed partial destroys for a second step.
@@ -567,7 +567,7 @@ private struct MultiDefResolver {
             LifetimeResolutionMarker.markLetReinit(of: op.value, before: op.instruction, context)
           }
 
-          let nontrivial = range.filter { space.hasAddress($0) && !space.leafType($0).isTrivial(in: function) }
+          let nontrivial = range.filter(needsDestroy)
           if nontrivial.isEmpty {
             // Nothing needs to be destroyed, but LetPropertyLowering relies on knowing the initializations.
             makeDef(op.instruction, initialization: summary == .no)
@@ -581,11 +581,11 @@ private struct MultiDefResolver {
             makeDef(op.instruction, initialization: true)
           case .yes:
             if !makeDef(op.instruction, initialization: false) {
-              destroysBeforeInit.append((op.instruction, current, range))
+              destroyBefore.append((kind, current[range]))
             }
           default:
             // Only some fields are available, so destroy those first to make this a full initialization.
-            destroysBeforeInit.append((op.instruction, current, range))
+            destroyBefore.append((kind, current[range]))
             makeDef(op.instruction, initialization: true)
           }
         case let .superInit(op):
@@ -594,7 +594,7 @@ private struct MultiDefResolver {
             LifetimeResolutionMarker.markLetReinit(of: op.value, before: op.instruction, context)
           }
 
-        case let .end(op) where root.mode == .derivedClassSelf:
+        case let .destroy(op) where root.mode == .derivedClassSelf:
           let holdsReference = current[space.index(of: .reference)!]
           let superInitialized = current[space.index(of: .superclass)!]
           if holdsReference == .no {
@@ -605,14 +605,14 @@ private struct MultiDefResolver {
             // FIXME: a stored property consumed after `super.init` and not reinitialized must be diagnosed.
             break
           } else {
-            partialDestroys.append((op.instruction, current, range))
+            destroyBefore.append((kind, current[range]))
             didDelete = true
           }
 
-        case let .end(op):
+        case let .destroy(op):
           assert(summary != .unknown, "missing information!")
 
-          // If fully available, this lifetime ending instruction can stay as-is.
+          // If fully available, this destroy can stay as-is.
           if summary == .yes {
             break
           }
@@ -626,8 +626,14 @@ private struct MultiDefResolver {
           }
 
           // Otherwise, it's partially available. It will be replaced with partial destroys later.
-          partialDestroys.append((op.instruction, current, range))
+          destroyBefore.append((kind, current[range]))
           didDelete = true
+
+        case .dealloc:
+          assert(summary != .unknown, "missing information!")
+          if range.contains(where: { current[$0] != .no && needsDestroy($0) }) {
+            destroyBefore.append((kind, current[range]))
+          }
 
         default:
           break
@@ -648,14 +654,19 @@ private struct MultiDefResolver {
     }
 
     // Step 2: insert partial destroys where needed.
-    if partialDestroys.isEmpty && destroysBeforeInit.isEmpty {
+    if destroyBefore.isEmpty {
       return
     }
 
-    // Only fields that are conditionally initialized where they must be destroyed need a runtime test.
+    // Only elements that are conditionally initialized where they must be destroyed need a runtime test. How a class
+    // instance's lifetime ends also depends on whether its other elements are initialized.
     var conditionalLeaves = Set<Int>()
-    for (_, avail, range) in partialDestroys + destroysBeforeInit {
-      conditionalLeaves.formUnion(range.filter { avail[$0] == .partial })
+    for (kind, avail) in destroyBefore {
+      let endsInstance = switch kind {
+      case .destroy: root.isClassInstance
+      default: false
+      }
+      conditionalLeaves.formUnion(avail.indices.filter { avail[$0] == .partial && (endsInstance || needsDestroy($0)) })
     }
 
     var controlVar: ControlVariable? = nil
@@ -663,23 +674,25 @@ private struct MultiDefResolver {
       controlVar = ControlVariable(for: root, context)
     }
 
-    for (destroy, avail, range) in partialDestroys {
-      switch root.mode {
-      case .rootClassSelf:
-        endInstanceLifetime(at: destroy, avail, controlVar)
-      case .derivedClassSelf:
-        endDerivedSelfLifetime(at: destroy, avail, controlVar)
-      case .storage:
-        destroyAvailableElements(avail, range, before: destroy, controlVar)
-
-        // Everything in range is now uninitialized.
-        controlVar?.update(range, initialized: false, before: destroy)
-        context.erase(instruction: destroy)
+    for (kind, avail) in destroyBefore {
+      let inst = kind.inst
+      switch kind {
+      case .destroy where root.mode == .rootClassSelf:
+        endInstanceLifetime(at: inst, avail, controlVar)
+      case .destroy where root.mode == .derivedClassSelf:
+        endDerivedSelfLifetime(at: inst, avail, controlVar)
+      case .destroy:
+        // Replaced by destroys of the available elements, after which all of them are uninitialized.
+        destroyAvailableElements(avail, before: inst, controlVar)
+        controlVar?.update(avail.indices, initialized: false, before: inst)
+        context.erase(instruction: inst)
+      case .dealloc(let deallocBox as DeallocBoxInst):
+        // The box's contents are projected anew, as the borrow it was projected from has ended.
+        let address = Builder(before: inst, context).createProjectBox(box: deallocBox.operand.value, fieldIndex: 0)
+        destroyAvailableElements(avail, before: inst, controlVar, from: address)
+      default:
+        destroyAvailableElements(avail, before: inst, controlVar)
       }
-    }
-
-    for (def, avail, range) in destroysBeforeInit {
-      destroyAvailableElements(avail, range, before: def, controlVar)
     }
 
     if let controlVar {
@@ -728,11 +741,11 @@ private struct MultiDefResolver {
         switch kind {
         case .def, .superInit:
           controlVar.update(range, initialized: true, before: kind.inst)
-        case .take, .end:
+        case .take, .destroy:
           controlVar.update(range, initialized: false, before: kind.inst)
         case .root:
           break  // Initialized upon creation.
-        case .use, .liveness:
+        case .use, .liveness, .dealloc:
           break
         }
       }
@@ -742,7 +755,8 @@ private struct MultiDefResolver {
   // Ends the lifetime of a class instance that may not be fully initialized at `destroy`. Unless all of its
   // stored properties turn out to be initialized, in which case the destroy runs its deinit, the initialized
   // ones are destroyed and the instance is deallocated without running its deinit.
-  func endInstanceLifetime(at destroy: Instruction, _ avail: [Availability], _ controlVar: ControlVariable?) {
+  func endInstanceLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
+                           _ controlVar: ControlVariable?) {
     let instance = destroy.operands[0].value
     let partialLeaves = space.fieldRange.filter { avail[$0] == .partial }
     var deallocPoint = destroy
@@ -764,27 +778,33 @@ private struct MultiDefResolver {
       }
     }
 
-    destroyAvailableElements(deallocAvail, space.fieldRange, before: deallocPoint, controlVar)
+    destroyAvailableElements(deallocAvail[space.fieldRange], before: deallocPoint, controlVar)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let metatype = builder.createMetatype(ofInstanceType: instance.type.canonicalType, representation: .thick)
     builder.createDeallocPartialRef(instance, metatype: metatype)
     context.erase(instruction: destroy)
   }
 
+  // Whether an initialized element of the memory must be destroyed.
+  func needsDestroy(_ leaf: Int) -> Bool {
+    space.hasAddress(leaf) && !space.leafType(leaf).isTrivial(in: function)
+  }
+
   // Destroys only the available elements of partially available memory, testing the control variable
   // for elements that are only conditionally available.
-  func destroyAvailableElements(_ current: [Availability], _ range: EventList.IndexRange, before inst: Instruction,
-                                _ controlVar: ControlVariable?) {
+  func destroyAvailableElements(_ current: ArraySlice<Availability>, before inst: Instruction,
+                                _ controlVar: ControlVariable?, from address: Value? = nil) {
+    let address = address ?? root.address
     log("destroying available elements before \(inst)")
 
-    for leaf in range where space.hasAddress(leaf) {
-      if current[leaf] == .no || space.leafType(leaf).isTrivial(in: function) {
+    for leaf in current.indices where needsDestroy(leaf) {
+      if current[leaf] == .no {
         continue
       }
 
       if current[leaf] == .yes {
         let builder = Builder(before: inst, context)
-        space.withElementAddress(forIndex: leaf, from: root.address, builder) { builder.createDestroyAddr(address: $0) }
+        space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
         continue
       }
 
@@ -793,7 +813,7 @@ private struct MultiDefResolver {
 
       let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
       let builder = Builder(before: initialized, location: inst.location, context)
-      space.withElementAddress(forIndex: leaf, from: root.address, builder) { builder.createDestroyAddr(address: $0) }
+      space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
     }
   }
 
@@ -801,7 +821,8 @@ private struct MultiDefResolver {
   // instance, or hold one whose superclass part isn't initialized. A failed `super.init` already released the
   // instance. Otherwise, before `super.init`, the initialized stored properties are destroyed and the instance is
   // deallocated without running its deinit, as `super.init` initializes the parts the deinit needs.
-  func endDerivedSelfLifetime(at destroy: Instruction, _ avail: [Availability], _ controlVar: ControlVariable?) {
+  func endDerivedSelfLifetime(at destroy: Instruction, _ avail: ArraySlice<Availability>,
+                              _ controlVar: ControlVariable?) {
     let reference = space.index(of: .reference)!
     let superclass = space.index(of: .superclass)!
     var deallocPoint = destroy
@@ -831,7 +852,7 @@ private struct MultiDefResolver {
       break
     }
 
-    destroyAvailableElements(avail, space.fieldRange, before: deallocPoint, controlVar)
+    destroyAvailableElements(avail[space.fieldRange], before: deallocPoint, controlVar)
     let builder = Builder(before: deallocPoint, location: destroy.location, context)
     let instance = builder.createLoad(fromAddress: root.address, ownership: .take)
     let metatype = builder.createMetatype(ofInstanceType: space.instanceType.canonicalType, representation: .thick)
@@ -942,7 +963,7 @@ private struct MultiDefResolver {
         addUse(.superInit(operand), superclass)
         addUse(.take(operand, .own), reference)
       case .destroy, .deallocate:
-        addUse(.end(operand), space.wholeRange)
+        addUse(.destroy(operand), space.wholeRange)
       case .ignored:
         break
       case .unknown:
@@ -951,10 +972,15 @@ private struct MultiDefResolver {
       return .continueWalk
     }
 
+    mutating func deallocation(_ dealloc: Instruction) -> WalkResult {
+      addUse(.dealloc(dealloc), space.wholeRange)
+      return .continueWalk
+    }
+
     mutating func instanceUse(_ use: Operand) -> WalkResult {
       // A value loaded from memory holding `self` doesn't end the lifetime of the instance.
       if use.instruction is DestroyValueInst && space.mode == .rootClassSelf {
-        addUse(.end(use), space.instanceRange)
+        addUse(.destroy(use), space.instanceRange)
       } else {
         addUse(.liveness(use.instruction), space.instanceRange)
       }
@@ -1033,9 +1059,9 @@ private struct MultiDefResolver {
       case let inject as InjectEnumAddrInst where !inject.element.hasAssociatedValues:
         addUse(.def(operand), range(of: operand))
       case is DestroyAddrInst:
-        addUse(.end(operand), range(of: operand))
+        addUse(.destroy(operand), range(of: operand))
       case is DeallocStackInst:
-        break
+        break  // Visited as a deallocation of the root.
       default:
         addLiveness(operand)
       }
@@ -1075,8 +1101,6 @@ private struct MultiDefResolver {
             addFunctionExits(range)
           }
         }
-      case is StoreBorrowInst:
-        addUse(.def(operand), range)
       default:
         addLiveness(operand)
       }
@@ -1270,7 +1294,8 @@ private struct MultiDefResolver {
       case take(Operand, Demand)        // The demand summarizes the kinds of users of this operand's instruction.
       case def(Operand)
       case superInit(Operand) // `self` passed to `super.init`, which initializes the superclass part of the instance.
-      case end(Operand)       // An instruction representing the point at which the operand's lifetime has ended.
+      case destroy(Operand)   // Destroys whatever of the operand is still initialized.
+      case dealloc(Instruction) // The deallocation of the storage, which must be uninitialized there.
       case liveness(Instruction)       // A non-specific liveness use.
 
       var inst: Instruction {
@@ -1280,7 +1305,8 @@ private struct MultiDefResolver {
         case let .take(op, _): op.instruction
         case let .def(op): op.instruction
         case let .superInit(op): op.instruction
-        case let .end(op): op.instruction
+        case let .destroy(op): op.instruction
+        case let .dealloc(inst): inst
         case let .liveness(inst): inst
         }
       }
@@ -1291,7 +1317,7 @@ private struct MultiDefResolver {
         case let .use(_, dem): dem
         case let .take(_, dem): dem
         case .def, .superInit, .root: .nothing
-        case .end: .nothing  // Demand analysis ignores lifetime ends.
+        case .destroy, .dealloc: .nothing  // Demand analysis ignores lifetime ends.
         case .liveness: .all
         }
       }
@@ -1310,7 +1336,7 @@ private struct MultiDefResolver {
         switch self {
         case .def, .superInit: .yes
         case .root(_, initialized: true): .yes  // A root that starts initialized is a def.
-        case .root, .take, .end: .no    // these leave the operand uninitialized.
+        case .root, .take, .destroy, .dealloc: .no    // these leave the operand uninitialized.
         case .use: .unknown       // doesn't change the state
         case .liveness: .unknown
         }
@@ -1319,7 +1345,7 @@ private struct MultiDefResolver {
       // What prior availability does this event overwrite?
       var availKill: Availability {
         switch self {
-        case .def, .superInit, .root, .take, .end: .partial    // Overwrites all availability.
+        case .def, .superInit, .root, .take, .destroy, .dealloc: .partial    // Overwrites all availability.
         case .use, .liveness: .unknown
         }
       }
@@ -1332,7 +1358,8 @@ private struct MultiDefResolver {
         case .root: "root"
         case .def: "def"
         case .superInit: "super.init"
-        case .end: "end"
+        case .destroy: "destroy"
+        case .dealloc: "dealloc"
         case .liveness: "liveness"
         }
 
