@@ -1,0 +1,78 @@
+// RUN: %target-sil-opt -enable-sil-verify-all %s -allocbox-to-stack -enable-experimental-feature Lifetimes | %FileCheck %s
+
+// REQUIRES: swift_feature_Lifetimes
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil @makeArray : $@convention(thin) () -> @owned UniqueArray<Int>
+sil @$ss11UniqueArrayVsRi_zrlE4spans4SpanVyxGvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (@guaranteed UniqueArray<τ_0_0>) -> @lifetime(borrow 0) @owned Span<τ_0_0>
+sil @useSpan : $@convention(thin) (@guaranteed Span<Int>) -> ()
+
+// A non-escapable value that borrows a noncopyable `let` depends on the variable's box. That
+// dependence must not prevent promoting the box to the stack.
+//
+// CHECK-LABEL: sil [ossa] @nonescaping_dependence_on_box :
+// CHECK-NOT:     alloc_box
+// CHECK:         [[STACK:%.*]] = alloc_stack [lexical] [var_decl] $UniqueArray<Int>, let, name "a"
+// CHECK:         [[SPAN:%.*]] = apply %{{[0-9]+}}<Int>(
+// CHECK:         mark_dependence [nonescaping] [[SPAN]] on [[STACK]]
+// CHECK:         destroy_addr [[STACK]]
+// CHECK-NEXT:    dealloc_stack [[STACK]]
+// CHECK-LABEL: } // end sil function 'nonescaping_dependence_on_box'
+sil [ossa] @nonescaping_dependence_on_box : $@convention(thin) () -> () {
+bb0:
+  %0 = alloc_box ${ let UniqueArray<Int> }, let, name "a"
+  %1 = begin_borrow [lexical] [var_decl] %0
+  %2 = project_box %1, 0
+  %3 = function_ref @makeArray : $@convention(thin) () -> @owned UniqueArray<Int>
+  %4 = apply %3() : $@convention(thin) () -> @owned UniqueArray<Int>
+  store %4 to [init] %2
+  %7 = load_borrow %2
+  %8 = function_ref @$ss11UniqueArrayVsRi_zrlE4spans4SpanVyxGvg : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (@guaranteed UniqueArray<τ_0_0>) -> @lifetime(borrow 0) @owned Span<τ_0_0>
+  %9 = apply %8<Int>(%7) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (@guaranteed UniqueArray<τ_0_0>) -> @lifetime(borrow 0) @owned Span<τ_0_0>
+  %10 = mark_dependence [nonescaping] %9 on %1
+  end_borrow %7
+  %12 = function_ref @useSpan : $@convention(thin) (@guaranteed Span<Int>) -> ()
+  %13 = apply %12(%10) : $@convention(thin) (@guaranteed Span<Int>) -> ()
+  destroy_value %10
+  end_borrow %1
+  destroy_value %0
+  %16 = tuple ()
+  return %16
+}
+
+// An escaping dependence requires the box to outlive the dependent value.
+//
+// CHECK-LABEL: sil [ossa] @escaping_dependence_on_box :
+// CHECK:         alloc_box
+// CHECK-LABEL: } // end sil function 'escaping_dependence_on_box'
+sil [ossa] @escaping_dependence_on_box : $@convention(thin) (@owned Builtin.NativeObject) -> @owned Builtin.NativeObject {
+bb0(%0 : @owned $Builtin.NativeObject):
+  %1 = alloc_box ${ var Builtin.Int64 }
+  %2 = project_box %1, 0
+  %3 = integer_literal $Builtin.Int64, 0
+  store %3 to [trivial] %2
+  %6 = mark_dependence %0 on %1
+  destroy_value %1
+  return %6
+}
+
+// The box escapes if it is the dependent value rather than the base.
+//
+// CHECK-LABEL: sil [ossa] @box_is_dependent_value :
+// CHECK:         alloc_box
+// CHECK-LABEL: } // end sil function 'box_is_dependent_value'
+sil [ossa] @box_is_dependent_value : $@convention(thin) (@guaranteed UniqueArray<Int>) -> () {
+bb0(%0 : @guaranteed $UniqueArray<Int>):
+  %1 = alloc_box ${ var Builtin.Int64 }
+  %2 = project_box %1, 0
+  %3 = integer_literal $Builtin.Int64, 0
+  store %3 to [trivial] %2
+  %6 = mark_dependence [nonescaping] %1 on %0
+  destroy_value %6
+  %8 = tuple ()
+  return %8
+}
