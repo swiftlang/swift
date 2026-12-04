@@ -1,7 +1,6 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature ScopeRestrictions
 
 // REQUIRES: swift_feature_ScopeRestrictions
-// REQUIRES: swift_feature_Lifetimes
 
 // FIXME: These conversions are unchecked casts; this only tests that type
 // checking doesn't crash. SILGen and debug info still crash on them.
@@ -10,8 +9,6 @@
 struct MyArray {}
 
 struct MyRef: ~Escapable {
-  // FIXME: We shouldn't need to specify @_lifetime when using scopes.
-  @_lifetime(immortal)
   init() {}
 }
 

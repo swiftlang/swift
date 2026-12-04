@@ -65,13 +65,17 @@ ScopeParamListRepr::create(const ASTContext &ctx,
   return new (mem) ScopeParamListRepr(params);
 }
 
+bool swift::scopeRestrictionsEnabled(const DeclContext *dc) {
+  // TODO: when we serialize this feature, we should check if the feature was
+  // used instead of assuming this only applies to main module.
+  return dc->getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+         dc->getParentModule()->isMainModule();
+}
+
 unsigned swift::getNumScopeParams(const NominalTypeDecl *decl) {
-  if (!decl->getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions))
+  if (!scopeRestrictionsEnabled(decl))
     return 0;
   if (!isa<StructDecl>(decl) && !isa<EnumDecl>(decl))
-    return 0;
-  // FIXME: Record scope parameters in serialized modules?
-  if (!decl->getModuleContext()->isMainModule())
     return 0;
   // FIXME: Support scope parameters on generic types. Code that rebuilds a
   // nominal type with new generic arguments drops its scopes (e.g.
