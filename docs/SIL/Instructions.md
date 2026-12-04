@@ -1089,49 +1089,101 @@ a sequence that also correctly destroys the current value.
 This instruction is only valid in Raw SIL and is rewritten as
 appropriate by the definitive initialization pass.
 
-### assign_or_init 
+### assign_or_init
 
 ```
-sil-instruction ::= 'assign_or_init' mode? attached-property ',' self-or-local ',' sil-operand ',' 'value' ',' sil-operand ',' 'init' sil-operand ',' 'set' sil-operand
+sil-instruction ::= 'assign_or_init' assign-or-init-mode? assign-or-init-assigned*
+                    attached-property ',' self-or-local sil-operand ','
+                    'value' sil-operand ',' 'init' sil-operand ',' 'set' sil-operand
 
-mode ::= '[init]' | '[assign]'
-attached-property ::= '#' sil-decl-ref
+assign-or-init-mode ::= '[init]' | '[set]'
+assign-or-init-assigned ::= '[assign=' int-literal ']'
+attached-property ::= '#' sil-identifier ('.' sil-identifier)*
 self-or-local ::= 'self' | 'local'
 
-// Nominal Context:
+// Nominal context, as emitted by SILGen:
 assign_or_init #MyStruct.x, self %A, value %V, init %I, set %S
-// Local Context (only emitted with compiler synthesized thunks currently):   
-assign_or_init #x, local %L, value %V, init %I, set %S
+// After definite initialization: initialize `x`, where the first property in
+// the init accessor's `initializes` list already holds a value:
+assign_or_init [init] [assign=0] #MyStruct.x, self %A, value %V, init %I, set %S
+// Local context (only emitted with compiler-synthesized thunks currently):
+assign_or_init [init] #x, local %L, value %V, init %I, set %S
 ```
 
-Assigns or initializes a computed property with an attached init accessor. 
-This instruction is emitted during SILGen without an explicit mode. 
-The definitive initialization (DI) pass resolves the mode and rewrites
-the instruction accordingly:
+Assigns or initializes a computed property with an attached init accessor.
+SILGen emits this instruction without a mode, because it cannot know whether
+an assignment initializes the property or reassigns it. The definite
+initialization (DI) pass decides, and records its decision on the
+instruction:
 
-- `[init]`: In this mode, the init accessor `%I` is called with `%V` 
-as an argument. 
-- `[assign]`: In this mode, the setter function `%S` is called with `%V`
-as an argument.
+- `[init]`: the init accessor `%I` is called with `%V`.
+- `[set]`: the setter `%S` is called with `%V`.
+- `[assign=N]`, which may appear more than once with `[init]`: the `N`th
+  property in the init accessor's `initializes` list already holds a value.
+  It is destroyed before the init accessor is called, so that the init
+  accessor initializes it again.
 
-This instruction is only valid in Raw SIL and is rewritten as appropriate by
-the DI pass.
+Without a mode after DI, the instruction is treated as `[set]`. This happens
+after a delegating `self.init`, where `self` is already fully initialized.
+
+The `RawSILInstLowering` pass, which runs right after DI, then replaces the
+instruction with the calls described under "Lowering" below. This
+instruction is only valid in Raw SIL.
+
+The textual SIL parser accepts only the `self` form; the `local` form is
+printed but cannot be parsed back.
 
 Operand Roles:
-- `attached-property`: The property being written to. For nominal contexts, this 
-refers to a property with an attached init accessor (e.g. `#MyStruct.x`). For local 
-contexts, it refers to a local variable name (e.g. `#x`).
-- `self-or-local`: 
-  - `self %A`: Refers to the instance of the type that owns the property with the 
-  attached init accessor.
-  - `local %L`: Indicates the assignment is to a local variable (`%L`) rather than 
-  a property of a nominal type. While init accessors are not currently available to be 
-  used in local contexts in user-authored code, the compiler can synthesize an `assign_or_init`
-  in local contexts using an init accessor thunk in special cases.
-- `value %V`: The input value passed to either the `init` or `set` function, depending on 
-the selected DI mode.
+- `attached-property`: The property being written to. For nominal contexts, this
+  refers to a property with an attached init accessor (e.g. `#MyStruct.x`). For local
+  contexts, it refers to a local variable name (e.g. `#x`).
+- `self-or-local`:
+  - `self %A`: Refers to the instance of the type that owns the property with the
+    attached init accessor.
+  - `local %L`: Indicates the assignment is to a local variable (`%L`) rather than
+    a property of a nominal type. While init accessors are not currently available to be
+    used in local contexts in user-authored code, the compiler synthesizes an
+    `assign_or_init` for a local variable with a property wrapper. `%L` is the
+    wrapper's backing storage, and `%I` is a thunk that initializes the wrapper
+    from the wrapped value.
+- `value %V`: The input value passed to either the `init` or `set` function, depending on
+  the selected DI mode.
 - `init %I`: A partially applied function implementing the property's init accessor.
-- `set %S`: A partially applied function implementing the property's setter.
+  Its type is `(newValue..., accessed...) -> (initialized...)`: the new value
+  (split into its elements if it is a tuple), each property in the `accesses`
+  list as `@inout`, and one `@out` result for each property in the
+  `initializes` list.
+- `set %S`: A partially applied function implementing the property's setter, or
+  `undef` if the property has no setter. In that case only `[init]` is valid.
+
+Lowering:
+- `[init]`: if the init accessor initializes or accesses any property, `self`
+  is accessed for modification (borrowed, if `self` is a class reference).
+  Each property in the `initializes` list is projected from `self`, and those
+  marked `[assign=N]` are destroyed. Then each property in the `accesses` list
+  is projected, and `%I` is applied. With lowered addresses, the projected
+  `initializes` fields are passed as the `@out` arguments. With opaque values,
+  the results are direct: the call returns `()` for no `initializes`
+  properties, the value for one, and a tuple for several, which is split with
+  `destructure_tuple`. Each value is then stored into its field. The result is
+  split by the number of `initializes` properties rather than by its type,
+  because a single property may itself have tuple type. In a local context,
+  `%L` takes the place of the projected field.
+- `[set]`: `%S` is applied to `%V`.
+
+For example, with opaque values, an init accessor that initializes `_a: Int`
+and `_b: String` is lowered to:
+
+```
+%access = begin_access [modify] [static] %self : $*Two
+%a = struct_element_addr %access, #Two._a
+%b = struct_element_addr %access, #Two._b
+%r = apply %I(%va, %vb) : $@noescape @callee_guaranteed (Int, @owned String) -> (@out Int, @out String)
+(%ra, %rb) = destructure_tuple %r
+store %ra to [trivial] %a
+store %rb to [init] %b
+end_access %access
+```
 
 ### mark_uninitialized
 
