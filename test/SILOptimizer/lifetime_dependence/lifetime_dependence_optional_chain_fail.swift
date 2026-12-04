@@ -23,6 +23,19 @@ struct View: ~Escapable {
 
   @_lifetime(borrow base)
   init(_ base: borrowing NoncopyableBase) { p = 0 }
+
+  @_lifetime(borrow base)
+  init(_ base: borrowing TrivialBase) { p = 0 }
+}
+
+@_addressableForDependencies
+struct TrivialBase {
+  var x: Int
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { View(self) }
+  }
 }
 
 @_addressableForDependencies
@@ -254,4 +267,26 @@ func consumeWhileViewLive() {
   let v = b?.view // expected-note {{conflicting access is here}}
   _ = consume b // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
   f(v)
+}
+
+func makeTrivial() -> TrivialBase? { TrivialBase(x: 0) }
+
+// A trivial `let` base is borrowed in place for as long as the `let` is in
+// scope.
+func trivialLetEscapes(_ c: Bool) {
+  var v: View? // expected-error {{lifetime-dependent variable 'v' escapes its scope}}
+  if c {
+    let a = makeTrivial() // expected-note {{it depends on the lifetime of variable 'a'}}
+    v = a?.view
+  }
+  f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func trivialLetEscapesNonOptional(_ c: Bool) {
+  var v: View? // expected-error {{lifetime-dependent variable 'v' escapes its scope}}
+  if c {
+    let a = TrivialBase(x: 0) // expected-note {{it depends on the lifetime of variable 'a'}}
+    v = a.view
+  }
+  f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
 }
