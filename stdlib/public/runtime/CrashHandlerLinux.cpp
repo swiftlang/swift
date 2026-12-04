@@ -140,6 +140,11 @@ const int signalsToHandle[] = {
   SIGTRAP
 };
 
+#if defined(__ANDROID__)
+// The handlers that were installed before ours (debuggerd's).
+struct sigaction previousHandlers[lengthof(signalsToHandle)];
+#endif
+
 } // namespace
 
 namespace swift {
@@ -188,7 +193,17 @@ _swift_installCrashHandler()
     if (sigaction(signalsToHandle[n], NULL, &osa) < 0)
       return errno;
 
-    if (osa.sa_handler == SIG_DFL) {
+#if defined(__ANDROID__)
+    // Bionic installs debuggerd's handlers in every process.  Install ours
+    // over them, and pass the signal back to them after the backtrace, so
+    // that Android still writes its tombstone.
+    previousHandlers[n] = osa;
+    bool install = osa.sa_handler != SIG_IGN;
+#else
+    bool install = osa.sa_handler == SIG_DFL;
+#endif
+
+    if (install) {
       // No, so install ours
       if (sigaction(signalsToHandle[n], &sa, NULL) < 0)
         return errno;
@@ -219,6 +234,20 @@ gettid()
 int
 tgkill(int tgid, int tid, int sig) {
   return syscall(SYS_tgkill, tgid, tid, sig);
+}
+
+// Change the signal mask with the rt_sigprocmask syscall.  It doesn't go
+// through libc's signal code or ART's libsigchain, so it is safe on the
+// memserver thread, which isn't a POSIX thread.  The kernel's signal set is
+// 64 bits (except on MIPS), even where sigset_t is smaller.
+int
+setsigmask(int how, uint64_t mask) {
+  return syscall(SYS_rt_sigprocmask, how, &mask, nullptr, sizeof(mask));
+}
+
+uint64_t
+sigmask_bit(int signum) {
+  return UINT64_C(1) << (signum - 1);
 }
 
 #ifndef SYS_close_range
@@ -335,6 +364,24 @@ handle_fatal_signal(int signum,
      so reset SIGSEGV and SIGBUS again */
   reset_signal(SIGSEGV, nullptr);
   reset_signal(SIGBUS, nullptr);
+
+#if defined(__ANDROID__)
+  // Give the signal back to the handlers we replaced.  A fault happens again
+  // when we return.  A signal that was sent (by abort(), for instance) has to
+  // be sent again; block it until we return, so that it is delivered on a
+  // fresh signal stack and with the context of the crash.
+  for (unsigned n = 0; n < lengthof(signalsToHandle); ++n)
+    sigaction(signalsToHandle[n], &previousHandlers[n], nullptr);
+
+  if (pinfo->si_code <= 0) {
+    setsigmask(SIG_BLOCK, sigmask_bit(signum));
+    syscall(SYS_rt_tgsigqueueinfo, getpid(), self.tid, signum, pinfo);
+  }
+
+  resume_other_threads();
+  errno = old_err;
+  return;
+#endif
 
   // If we were killed by another process, kill ourselves now
   if (pinfo->si_code == SI_USER) {
@@ -835,6 +882,10 @@ memserver_entry(void *dummy __attribute__((unused))) {
   sa.sa_flags = SA_NODEFER;
   sigaction(SIGSEGV, &sa, NULL);
   sigaction(SIGBUS, &sa, NULL);
+
+  // We start with the signal mask of the crashing thread, which may block
+  // these signals (Bionic's abort() blocks everything except SIGABRT).
+  setsigmask(SIG_UNBLOCK, sigmask_bit(SIGSEGV) | sigmask_bit(SIGBUS));
 
   for (;;) {
     struct memserver_req req;
