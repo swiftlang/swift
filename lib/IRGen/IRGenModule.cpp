@@ -742,7 +742,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -753,7 +753,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
