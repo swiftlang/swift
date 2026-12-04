@@ -25,6 +25,21 @@ public func returnsLibraryStruct() -> some P {
   return LibraryStruct()
 }
 
+@frozen public struct Wrapper<Content: P>: P {
+  @usableFromInline var content: Content
+
+  @inlinable public init(_ content: Content) {
+    self.content = content
+  }
+}
+
+extension P {
+  @available(SwiftStdlib 5.5, *)
+  @inlinable public func wrapped() -> some P {
+    return Wrapper(self)
+  }
+}
+
 //--- Other.swift
 
 import Library
@@ -33,6 +48,11 @@ struct OtherStruct: P {}
 
 @available(SwiftStdlib 5.5, *)
 public func returnsOtherStruct() -> some P {
+  return OtherStruct()
+}
+
+@available(SwiftStdlib 5.5, *)
+public func returnsOtherStructForWrapping() -> some P {
   return OtherStruct()
 }
 
@@ -142,4 +162,21 @@ public func returnsResultOfReturnsLibraryStruct() -> some P {
 @available(SwiftStdlib 5.5, *)
 public func returnsResulfOfInlinableReturnsLibraryStruct() -> some P {
   return inlinableReturnsLibraryStruct()
+}
+
+// Make sure we consistently use the indirect opaque result type for a secondary. For an
+// inlinable imported module we can reference it directly.
+// CHECK-LABEL:         sil{{.*}} @$s4Test52discardsWrappedResultOfReturnsOtherStructForWrappingyyF : $@convention(thin) () -> () {
+// CHECK-PRIMARY:       alloc_stack $Wrapper<Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>>
+// CHECK-PRIMARY:       alloc_stack $Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>
+// CHECK-PRIMARY:       alloc_stack $@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __
+// CHECK-PRIMARY:       apply {{%.*}}<Wrapper<@_opaqueReturnTypeOf("$s4Test29returnsOtherStructForWrappingQryF", 0) __>>(
+// CHECK-WHOLE-MODULE:  alloc_stack $Wrapper<Wrapper<OtherStruct>>
+// CHECK-WHOLE-MODULE:  alloc_stack $Wrapper<OtherStruct>
+// CHECK-WHOLE-MODULE:  alloc_stack $OtherStruct
+// CHECK-WHOLE-MODULE:  apply {{%.*}}<Wrapper<OtherStruct>>(
+// CHECK:               } // end sil function '$s4Test52discardsWrappedResultOfReturnsOtherStructForWrappingyyF'
+@available(SwiftStdlib 5.5, *)
+public func discardsWrappedResultOfReturnsOtherStructForWrapping() {
+  _ = returnsOtherStructForWrapping().wrapped().wrapped()
 }
