@@ -7357,9 +7357,13 @@ public:
             "Result and operand must have the same type.");
     require(type.isMoveOnly(/*orWrapped=*/false),
             "drop_deinit only allowed for move-only types");
+    // A move-only tuple, function, or archetype has no nominal declaration.
+    auto *nominal = type.getNominalDecl();
+    require(nominal, "drop_deinit only allowed for struct/enum types");
+    if (!nominal)
+      return;
     // A ~Deinitable type has no deinit, and `discard self` is how its values'
     // lifetimes end.
-    auto *nominal = type.getNominalDecl();
     bool hasDeinit = nominal->hasValueTypeDestructor();
     require(hasDeinit ||
                 nominal->canConformTo(InvertibleProtocolKind::Deinitable) ==
