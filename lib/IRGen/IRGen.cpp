@@ -21,6 +21,7 @@
 #include "swift/ABI/ObjectFile.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsIRGen.h"
+#include "swift/AST/FileSystem.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/LinkLibrary.h"
@@ -2089,20 +2090,18 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
       if (!nextSF)
         continue;
 
-      // Write IR output for this source file
+      // Write IR output for this source file through the output backend, so
+      // it is captured like the other outputs (for example by compilation
+      // caching).
       if (IRIter != irOutputFilenames.end()) {
         auto irOutputPath = *IRIter++;
         if (!irOutputPath.empty()) {
           CurrentIGMPtr IGM = irgen.getGenModule(nextSF);
-          std::error_code EC;
-          llvm::raw_fd_ostream irOut(irOutputPath, EC);
-          if (!EC) {
-            IGM->getModule()->print(irOut, nullptr);
-            irOut.close();
-          } else {
-            Ctx.Diags.diagnose(SourceLoc(), diag::error_opening_output,
-                               irOutputPath, EC.message());
-          }
+          withOutputPath(Ctx.Diags, Ctx.getOutputBackend(), irOutputPath,
+                         [&](raw_ostream &out) -> bool {
+                           IGM->getModule()->print(out, nullptr);
+                           return false;
+                         });
         }
       }
     }
