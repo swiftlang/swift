@@ -9262,6 +9262,12 @@ ERROR(scoped_nonescapable_in_typealias, none,
 ERROR(scoped_nonescapable_in_generic_argument, none,
       "non-escapable type in a generic argument is not supported when scope "
       "restrictions are enabled", ())
+ERROR(scoped_nonescapable_in_storage, none,
+      "non-escapable type in %select{a computed property|a subscript}0 is "
+      "not supported when scope restrictions are enabled", (bool))
+ERROR(scoped_lifetime_attr_unsupported, none,
+      "'@%0' is not supported when scope restrictions are enabled",
+      (StringRef))
 ERROR(scoped_elided, none,
       "non-escapable type in a function signature must have its scope "
       "written with '@_scoped'", ())

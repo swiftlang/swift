@@ -5095,6 +5095,17 @@ NeverNullType TypeResolver::resolveASTFunctionType(
 
   auto const lifetimeAttributes = claim<LifetimeTypeAttr>(attrs);
 
+  if (scopeRestrictionsEnabled(getDeclContext())) {
+    for (auto *attr : lifetimeAttributes) {
+      if (!attr->isInvalid()) {
+        diagnose(attr->getAttrLoc(), diag::scoped_lifetime_attr_unsupported,
+                 attr->getAttrName());
+        attr->setInvalid();
+      }
+    }
+    return aft;
+  }
+
   // Lifetime dependence inference has to map parameter and result types into
   // the generic environment of the DeclContext, so it must request the generic
   // signature of the type. In order to prevent cycles in request evaluation, we
@@ -5110,8 +5121,6 @@ NeverNullType TypeResolver::resolveASTFunctionType(
   }
 
   if (inStage(TypeResolutionStage::Interface)) {
-    // FIXME: With scope restrictions, this infers lifetime dependencies that
-    // conflict with the scopes written in the function type.
     if (auto const resolvedLifetimeDependence =
             LifetimeDependenceInfo::getFromAST(
                 repr, aft, lifetimeAttributes, getDeclContext(),
