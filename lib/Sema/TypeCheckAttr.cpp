@@ -3397,19 +3397,18 @@ synthesizeMainBody(AbstractFunctionDecl *fn, void *arg) {
 
   FuncDecl *mainFunction = params->mainFunction;
   auto location = params->attr->getLocation();
-  NominalTypeDecl *nominal = fn->getDeclContext()->getSelfNominalTypeDecl();
 
-  auto *typeExpr = TypeExpr::createImplicit(nominal->getDeclaredType(), context);
+  // This is the type that is @main. It should not be generic.
+  auto mainType = fn->getDeclContext()->getDeclaredInterfaceType();
+  ASSERT(!mainType->hasTypeParameter());
 
-  SubstitutionMap substitutionMap;
-  if (auto *environment = mainFunction->getGenericEnvironment()) {
-    substitutionMap = SubstitutionMap::get(
-      environment->getGenericSignature(),
-      [&](SubstitutableType *type) { return nominal->getDeclaredType(); },
-      LookUpConformanceInModule());
-  } else {
-    substitutionMap = SubstitutionMap();
-  }
+  auto *typeExpr = TypeExpr::createImplicit(mainType, context);
+
+  // The main() function itself might be in a generic superclass or
+  // protocol extension. Form the correct substitution map for the
+  // call.
+  auto substitutionMap = mainType->getContextSubstitutionMap(
+      mainFunction->getDeclContext());
 
   auto funcDeclRef = ConcreteDeclRef(mainFunction, substitutionMap);
 
