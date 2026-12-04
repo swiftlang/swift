@@ -6355,8 +6355,16 @@ bool ValueDecl::isAccessibleFrom(const DeclContext *useDC,
                      [&]() { return getFormalAccess(); });
 }
 
+ModuleDecl *Decl::getModuleContextForImportAccess() const {
+  auto *module = getModuleContext();
+  if (!module->isClangBridgingHeaderImportModule() ||
+      isa_and_nonnull<clang::NamespaceDecl>(getClangDecl()))
+    return module;
+  return getModuleContextForNameLookup();
+}
+
 ImportAccessLevel Decl::getImportAccessFrom(const DeclContext *useDC) const {
-  ModuleDecl *Mod = getModuleContext();
+  ModuleDecl *Mod = getModuleContextForImportAccess();
   if (useDC && useDC->getParentModule() != Mod) {
     if (auto useSF = useDC->getParentSourceFile()) {
       return useSF->getImportAccessLevel(Mod);
