@@ -1807,20 +1807,25 @@ getOrigThrownErrorType(const std::optional<FunctionTypeInfo> &typeContext,
                        std::optional<Type> &errorType) {
   // A function other than a closure is lowered against its own type. So is a
   // closure under a C function type, which cannot describe a Swift error.
-  // FIXME: A closure under an opaque pattern also takes this path, but type
-  // lowering throws its error indirectly.
-  if (!typeContext || typeContext->OrigType.isClangType() ||
-      typeContext->OrigType.isTypeParameterOrOpaqueArchetype()) {
+  if (!typeContext || typeContext->OrigType.isClangType()) {
     if (!errorType)
       return std::nullopt;
     return AbstractionPattern(genericSig, (*errorType)->getCanonicalType());
   }
 
-  // Otherwise, the closure is lowered against its contextual function type.
-  auto origErrorType = typeContext->OrigType.getFunctionThrownErrorType();
-  if (origErrorType && !errorType)
-    errorType = origErrorType->getEffectiveThrownErrorType();
-  return origErrorType;
+  // Otherwise, the closure is lowered against its contextual pattern, which
+  // can make the error more abstract (e.g. indirect under an opaque pattern)
+  // or erase it to an existential.
+  auto substFnType = cast<AnyFunctionType>(
+      typeContext->FormalType->mapTypeOutOfEnvironment()->getCanonicalType());
+  auto optPair =
+      typeContext->OrigType.getFunctionThrownErrorType(substFnType);
+  if (!optPair)
+    return std::nullopt;
+
+  if (!errorType)
+    errorType = optPair->first.getEffectiveThrownErrorType();
+  return optPair->first;
 }
 
 uint16_t SILGenFunction::emitBasicProlog(

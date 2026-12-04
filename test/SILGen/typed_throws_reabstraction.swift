@@ -95,3 +95,20 @@ func test4() {
     try throwsPayload()
   }
 }
+
+func takesOpaque<T>(_ x: T) {}
+
+// Under a fully opaque pattern, the closure throws its error indirectly.
+// CHECK-LABEL: sil private [closure] [ossa] @$s{{.+}}5test5yyFSiyAA12PayloadErrorVYKcfU_ : $@convention(thin) @substituted <τ_0_0, τ_0_1> () -> (@out τ_0_1, @error_indirect τ_0_0) for <PayloadError, Int> {
+// CHECK:       bb0({{%.+}} : $*Int, [[ERR_OUT:%.+]] : $*PayloadError):
+// CHECK:         [[ERR:%.+]] = alloc_stack $PayloadError
+// CHECK:         copy_addr [take] [[ERR]] to [init] [[ERR_OUT]]
+// CHECK-NEXT:    dealloc_stack [[ERR]]
+// CHECK-NEXT:    throw_addr
+// CHECK:       } // end sil function '$s{{.+}}5test5yyFSiyAA12PayloadErrorVYKcfU_'
+@available(SwiftStdlib 6.0, *)
+func test5() {
+  takesOpaque({ () throws(PayloadError) -> Int in
+    throw PayloadError(code: 1, message: "")
+  })
+}
