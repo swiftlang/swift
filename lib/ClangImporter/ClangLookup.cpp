@@ -1131,12 +1131,6 @@ ClangImporter::Implementation::lookupAndImportSubscripts(
     // Builds a subscript from the given accessors and adds it to the type.
     auto addSubscript = [&](FuncDecl *getter,
                             FuncDecl *setter) -> SubscriptDecl * {
-      // Mark subscript setter as mutating in Swift even if C++ operator is
-      // const.
-      if (setter && !setter->getDeclContext()->isModuleScopeContext() &&
-          !Struct->getDeclaredType()->isForeignReferenceType())
-        setter->setSelfAccessKind(SelfAccessKind::Mutating);
-
       auto *subscript = synth.makeSubscript(getter, setter);
       if (!subscript)
         return nullptr;
