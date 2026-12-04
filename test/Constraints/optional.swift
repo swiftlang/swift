@@ -631,3 +631,46 @@ do {
     // expected-error@-1 {{cannot use optional chaining on non-optional value of type 'SubEntity'}}
   }
 }
+
+// https://github.com/swiftlang/swift/issues/91875
+// Referencing a mutating member on a mutable optional base should only
+// diagnose the missing unwrap, not claim that the base is immutable.
+do {
+  struct S {
+    mutating func mutate() {}
+    func read() {}
+  }
+
+  protocol P {
+    mutating func append(_: Int)
+  }
+
+  func test(opt: S?, existential: (any P)?) {
+    var v = opt
+    v.mutate()
+    // expected-error@-1 {{value of optional type 'S?' must be unwrapped to refer to member 'mutate' of wrapped base type 'S'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'mutate' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    v.read()
+    // expected-error@-1 {{value of optional type 'S?' must be unwrapped to refer to member 'read' of wrapped base type 'S'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'read' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    v?.mutate()
+    v!.mutate()
+
+    var e = existential
+    e.append(42)
+    // expected-error@-1 {{value of optional type '(any P)?' must be unwrapped to refer to member 'append' of wrapped base type 'any P'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'append' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    e?.append(42)
+
+    // An immutable base is still diagnosed as such.
+    let l = opt // expected-note {{change 'let' to 'var' to make it mutable}} {{5-8=var}}
+    l.mutate()
+    // expected-error@-1 {{cannot use mutating member on immutable value: 'l' is a 'let' constant}}
+    // expected-error@-2 {{value of optional type 'S?' must be unwrapped to refer to member 'mutate' of wrapped base type 'S'}}
+    // expected-note@-3 {{chain the optional using '?' to access member 'mutate' only for non-'nil' base values}}
+    // expected-note@-4 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+  }
+}
