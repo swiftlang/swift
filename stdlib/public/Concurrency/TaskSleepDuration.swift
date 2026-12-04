@@ -140,33 +140,40 @@ extension Task where Success == Never, Failure == Never {
       return
     }
 
-    try await _sleepScheduling { continuation in
-      ScheduledContinuation(continuation) { job in
-        _schedule(job, on: executor, at: fireTime, tolerance: tolerance,
-                  clock: clock)
-      }
+    try await _sleepScheduling { job in
+      _schedule(job, on: executor, at: fireTime, tolerance: tolerance,
+                clock: clock)
     }
   }
 
   /// Suspend the current task until a timer fires, or until the task is
   /// cancelled.
   ///
-  /// `schedule` is handed the continuation that the sleeping task is waiting
-  /// on, and must arrange for it to be resumed when the timer fires.  If the
-  /// task is cancelled, we use the result to make the continuation throw, and
-  /// to fire the timer early.
+  /// `schedule` is handed the job that resumes the continuation that the
+  /// sleeping task is waiting on, and must arrange for it to be run when the
+  /// timer fires.  If the task is cancelled, we use the token that it returns
+  /// to make the continuation throw, and to fire the timer early.
   @available(StdlibDeploymentTarget 6.5, *)
   @diagnose(UselessAvailabilityCheck, as: ignored)
   internal static func _sleepScheduling(
-    _ schedule: (consuming Continuation<Void, _Concurrency.CancellationError>)
-      -> ScheduledContinuation<_Concurrency.CancellationError>
+    _ schedule: (consuming ExecutorJob) -> ScheduledJobToken
   ) async throws {
     try await withContinuation(
       of: Void.self, throwing: _Concurrency.CancellationError.self
     ) { (continuation: consuming Continuation<Void, _Concurrency.CancellationError>,
          waiter: consuming ContinuationWaiter<Void, _Concurrency.CancellationError>)
         async throws(_Concurrency.CancellationError) -> Void in
-      try await waiter.wait(for: schedule(continuation))
+      let raw = unsafe UnsafeContinuation<Void, _Concurrency.CancellationError>(
+        continuation._takeContext())
+
+      // The scheduler gets storage for the job from the task's allocator, so it
+      // is allocated, and freed, here: the call to wait, which allocates its
+      // own frame, is in between, and so is nested inside it.
+      unsafe _continuationAllocScheduledStorage(raw.context)
+      defer { unsafe _continuationFreeScheduledStorage(raw.context) }
+
+      let scheduled = unsafe ScheduledContinuation(raw, schedule: schedule)
+      try await waiter.wait(for: scheduled)
     }
   }
 

@@ -642,14 +642,16 @@ internal struct ScheduledContinuation<Failure: Error>: ~Copyable, Sendable {
   private let continuation: UnsafeContinuation<Void, Failure>
 
   /// Give `continuation` to `schedule` as a job.
+  ///
+  /// The continuation must have had its scheduler storage allocated (see
+  /// `_continuationAllocScheduledStorage`), by the caller, which is also the one
+  /// that frees it, once the wait is over.
   internal init(
-    _ continuation: consuming Continuation<Void, Failure>,
+    _ continuation: UnsafeContinuation<Void, Failure>,
     schedule: (consuming ExecutorJob) -> ScheduledJobToken
   ) {
-    let raw = unsafe UnsafeContinuation<Void, Failure>(
-      continuation._takeContext())
-    unsafe self.continuation = raw
-    self.token = unsafe schedule(_jobToResume(raw))
+    unsafe self.continuation = continuation
+    self.token = unsafe schedule(_jobToResume(continuation))
   }
 
   /// Tell the scheduler that the task waiting for the continuation has been
@@ -702,6 +704,22 @@ internal struct ScheduledContinuation<Failure: Error>: ~Copyable, Sendable {
   }
 }
 
+/// Allocate, from the current task's allocator, the storage that a scheduler can
+/// use for a continuation that is going to be scheduled as a job, and prepare
+/// it to be run as one.  Only for a continuation with no result.  It must be
+/// freed, with `_continuationFreeScheduledStorage`, by the function that
+/// allocated it, after anything that was allocated after it has been freed.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_allocScheduledStorage")
+internal func _continuationAllocScheduledStorage(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
+/// Free the storage allocated by `_continuationAllocScheduledStorage`.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_freeScheduledStorage")
+internal func _continuationFreeScheduledStorage(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
 /// Run a split continuation as a job, which resumes it, by throwing the error
 /// that `_continuationCancelScheduled` recorded.  The job must be one that an
 /// executor has given back.
@@ -739,7 +757,6 @@ extension ContinuationWaiter
   internal nonisolated(nonsending) consuming func wait(
     for scheduled: consuming ScheduledContinuation<CancellationError>
   ) async throws(CancellationError) {
-    let context = _takeContext()
     precondition(scheduled._isContinuation(context),
                  "waiting for a scheduled continuation that isn't ours")
     var scheduled = scheduled
@@ -753,17 +770,15 @@ extension ContinuationWaiter
     // A cancellation handler runs either before we suspend or while the task
     // can't get past the status record lock, so the continuation's storage is
     // there for `_cancel` to use.
-    try await Self._wait(
-      context: context,
-      onCancel: {
+    try await self.wait(
+      onCancel: { reason in
         unsafe shared.pointee._cancel(throwing: CancellationError(
-          reason: CancellationError.Reason(_rawValue: $0) ?? .unspecified))
+          reason: reason))
       },
       onPriorityEscalated: { _, newPriority in
         // This is called once when we start to wait, with the task's current
         // priority, and then whenever the task is escalated.
-        unsafe shared.pointee._escalate(
-          to: JobPriority(rawValue: newPriority))
+        unsafe shared.pointee._escalate(to: JobPriority(newPriority))
       })
   }
 }

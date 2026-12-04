@@ -255,7 +255,7 @@ extension ContinuousClock: SchedulingClock {
     let (clockID, seconds, nanoseconds) =
       timestamp(for: fireTime.asInstant(clock: self))
     let (toleranceSeconds, toleranceNanoseconds) = tolerance.map {
-      durationComponents(for: $0)
+      $0._saturatedSecondsAndNanoseconds
     } ?? (0, -1)
     return _scheduleOnGlobalEnqueue(
       job, at: fireTime, tolerance: tolerance, clock: self,
@@ -278,7 +278,7 @@ extension SuspendingClock: SchedulingClock {
     let (clockID, seconds, nanoseconds) =
       timestamp(for: fireTime.asInstant(clock: self))
     let (toleranceSeconds, toleranceNanoseconds) = tolerance.map {
-      durationComponents(for: $0)
+      $0._saturatedSecondsAndNanoseconds
     } ?? (0, -1)
     return _scheduleOnGlobalEnqueue(
       job, at: fireTime, tolerance: tolerance, clock: self,
