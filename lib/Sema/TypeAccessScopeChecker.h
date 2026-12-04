@@ -37,8 +37,8 @@ class TypeAccessScopeChecker {
                          bool treatUsableFromInlineAsPublic,
                          bool ignoreImportAccessLevel)
       : File(useDC->getParentSourceFile()),
-  TreatUsableFromInlineAsPublic(treatUsableFromInlineAsPublic),
-  IgnoreImportAccessLevel(ignoreImportAccessLevel) {}
+        TreatUsableFromInlineAsPublic(treatUsableFromInlineAsPublic),
+        IgnoreImportAccessLevel(ignoreImportAccessLevel) {}
 
   bool visitDecl(const ValueDecl *VD) {
     if (isa<GenericTypeParamDecl>(VD))
