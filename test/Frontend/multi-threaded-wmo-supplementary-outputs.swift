@@ -36,3 +36,29 @@
 // Verify the SIL output contains both functions (whole module)
 // RUN: grep -q "functionA" %t/TestModule.sil
 // RUN: grep -q "functionB" %t/TestModule.sil
+
+// Per-file IR without optimization records must not read past the (empty)
+// optimization record paths.
+// RUN: %empty-directory(%t/ir-only)
+// RUN: %target-swift-frontend -c %t/FileA.swift %t/FileB.swift \
+// RUN:   -wmo -num-threads 2 -O -module-name TestModule \
+// RUN:   -ir-output-path %t/ir-only/FileA.ll \
+// RUN:   -ir-output-path %t/ir-only/FileB.ll \
+// RUN:   -o %t/ir-only/FileA.o -o %t/ir-only/FileB.o
+// RUN: grep -q "functionA" %t/ir-only/FileA.ll
+// RUN: grep -q "functionB" %t/ir-only/FileB.ll
+// RUN: not ls %t/ir-only/*.opt.yaml
+
+// Per-file IR with -save-optimization-record but no record paths derives one
+// record per file from the object paths.
+// RUN: %empty-directory(%t/ir-default-record)
+// RUN: %target-swift-frontend -c %t/FileA.swift %t/FileB.swift \
+// RUN:   -wmo -num-threads 2 -O -module-name TestModule \
+// RUN:   -save-optimization-record \
+// RUN:   -ir-output-path %t/ir-default-record/FileA.ll \
+// RUN:   -ir-output-path %t/ir-default-record/FileB.ll \
+// RUN:   -o %t/ir-default-record/FileA.o -o %t/ir-default-record/FileB.o
+// RUN: grep -q "functionA" %t/ir-default-record/FileA.ll
+// RUN: grep -q "functionB" %t/ir-default-record/FileB.ll
+// RUN: grep -q "functionA" %t/ir-default-record/FileA.opt.yaml
+// RUN: grep -q "functionB" %t/ir-default-record/FileB.opt.yaml

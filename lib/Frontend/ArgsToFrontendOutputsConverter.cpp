@@ -446,6 +446,14 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
 
   unsigned silOutputIndex = findSILIndexForModuleName();
 
+  // In multi-threaded WMO, N is the number of inputs, but the per-file outputs
+  // can have fewer paths, for example no optimization record path when only IR
+  // is requested. Use an empty path for the inputs that have none.
+  auto getPerFilePath = [](const std::vector<std::string> &paths,
+                           unsigned index) -> std::string {
+    return index < paths.size() ? paths[index] : std::string();
+  };
+
   for (unsigned i = 0; i < N; ++i) {
     SupplementaryOutputPaths sop;
     // In multi-threaded WMO with multiple IR outputs, most supplementary outputs
@@ -470,10 +478,10 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
     sop.ConstValuesOutputPath = (*constValuesOutput)[moduleIndex];
     sop.ModuleSemanticInfoOutputPath = (*moduleSemanticInfoOutput)[moduleIndex];
     // Optimization record paths are per-file in multi-threaded WMO, like IR
-    sop.YAMLOptRecordPath = (*optRecordOutput)[i];
-    sop.BitstreamOptRecordPath = (*optRecordOutput)[i];
+    sop.YAMLOptRecordPath = getPerFilePath(*optRecordOutput, i);
+    sop.BitstreamOptRecordPath = getPerFilePath(*optRecordOutput, i);
     sop.SILOutputPath = (*silOutput)[silOutputIndex];
-    sop.LLVMIROutputPath = (*irOutput)[i];
+    sop.LLVMIROutputPath = getPerFilePath(*irOutput, i);
     result.push_back(sop);
   }
   return result;
