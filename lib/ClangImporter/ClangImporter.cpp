@@ -55,6 +55,7 @@
 #include "swift/Parse/ParseVersion.h"
 #include "swift/Strings.h"
 #include "swift/Subsystems.h"
+#include "clang/AST/ASTConcept.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
@@ -8678,6 +8679,38 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
   };
 
   auto &sema = getClangInstance().getSema();
+
+  // Clang checks associated constraints during deduction
+  // ([temp.deduct.general]p5), which Swift bypasses, so check them here.
+  SmallVector<clang::TemplateArgument, 4> canonicalArgs;
+  for (const auto &arg : templateSubst) {
+    auto canonicalArg = func->getASTContext().getCanonicalTemplateArgument(arg);
+    canonicalArgs.push_back(canonicalArg);
+  }
+
+  clang::ConstraintSatisfaction satisfaction;
+  bool checkFailed = sema.CheckFunctionTemplateConstraints(
+      clang::SourceLocation(), func->getCanonicalDecl()->getTemplatedDecl(),
+      canonicalArgs, satisfaction);
+  if (checkFailed) {
+    diagnoseSubstFail();
+    return nullptr;
+  }
+  if (!satisfaction.IsSatisfied) {
+    // Emit clang's error rather than a Swift one: clang drops notes that do not
+    // follow a clang diagnostic, and the notes explain which constraint failed.
+    auto bindingsText = sema.getTemplateArgumentBindingsText(
+        func->getTemplateParameters(), canonicalArgs.data(),
+        canonicalArgs.size());
+    // TODO: use location of apply here
+    sema.Diag(func->getLocation(),
+              clang::diag::err_template_arg_list_constraints_not_satisfied)
+        << (int)clang::Sema::TemplateNameKindForDiagnostics::FunctionTemplate
+        << func << (" " + bindingsText);
+    sema.DiagnoseUnsatisfiedConstraint(satisfaction);
+    return nullptr;
+  }
+
   auto *spec = sema.InstantiateFunctionDeclaration(func, templateArgList,
                                                    clang::SourceLocation());
   if (!spec || spec->isInvalidDecl()) {
