@@ -127,3 +127,55 @@ struct Generic<T> {
     get { (x, y) }
   }
 }
+
+// A tuple-typed `initializes` property is checked element by element at
+// every return, so a partly initialized one is reported by its missing
+// element.
+struct PartialTuple<T> {
+  var a: Int
+  var pair: (Int, String)
+  var generic: (T, T)
+
+  var second: (Int, String) {
+    @storageRestrictions(initializes: pair)
+    init { // expected-error {{property 'pair.1' not initialized by init accessor}}
+      pair.0 = newValue.0
+    }
+    get { pair }
+  }
+
+  var someElements: (Int, String) {
+    @storageRestrictions(initializes: pair)
+    init { // expected-error {{property 'pair.1' not initialized by init accessor}}
+      pair.0 = newValue.0
+      if newValue.0 > 0 { pair.1 = newValue.1 }
+    }
+    get { pair }
+  }
+
+  var withOther: (Int, (Int, String)) {
+    @storageRestrictions(initializes: a, pair)
+    init { // expected-error {{property 'pair.1' not initialized by init accessor}}
+      a = newValue.0
+      pair.0 = newValue.1.0
+    }
+    get { (a, pair) }
+  }
+
+  var genericFirst: (T, T) {
+    @storageRestrictions(initializes: generic)
+    init { // expected-error {{property 'generic.0' not initialized by init accessor}}
+      generic.1 = newValue.1
+    }
+    get { generic }
+  }
+
+  var elementwise: (Int, String) {
+    @storageRestrictions(initializes: pair)
+    init {
+      pair.1 = newValue.1
+      pair.0 = newValue.0
+    }
+    get { pair }
+  }
+}
