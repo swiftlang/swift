@@ -2075,7 +2075,7 @@ private:
         !Decl->getAttrs().hasAttribute<RawLayoutAttr>())
       return nullptr;
     return DBuilder.getOrCreateArray(
-        {createFlagAnnotation("swift.ManualLayout")});
+        {createFlagAnnotation("swift.LayoutAttribute")});
   }
 
   llvm::DICompositeType *

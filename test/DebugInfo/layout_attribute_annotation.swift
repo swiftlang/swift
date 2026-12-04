@@ -3,15 +3,16 @@
 
 // REQUIRES: swift_feature_RawLayout
 
-// Check that types that have a manual layout are annotated in debug info.
+// Check that types whose layout an attribute dictates are annotated in debug
+// info.
 // CHECK-DAG: !DICompositeType(tag: DW_TAG_structure_type, name: "Aligned"{{.*}}annotations: ![[ANNOT:[0-9]+]]
 // CHECK-DAG: !DICompositeType(tag: DW_TAG_structure_type, name: "RawSized"{{.*}}annotations: ![[ANNOT]]
 // CHECK-DAG: ![[ANNOT]] = !{![[ENTRY:[0-9]+]]}
-// CHECK-DAG: ![[ENTRY]] = !{!"swift.ManualLayout", i1 true}
+// CHECK-DAG: ![[ENTRY]] = !{!"swift.LayoutAttribute", i1 true}
 
 // CHECK-DAG: !DICompositeType(tag: DW_TAG_structure_type, name: "RawLike"{{.*}}annotations: ![[ANNOT]]
 
-// A type with an ordinary layout is not annotated.
+// A type whose layout comes from its stored properties is not annotated.
 // CHECK-DAG: !DICompositeType(tag: DW_TAG_structure_type, name: "Plain"
 // PLAIN-NOT: name: "Plain"{{.*}}annotations:
 
