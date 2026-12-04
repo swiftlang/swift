@@ -2166,6 +2166,16 @@ void PrintAST::printSingleDepthOfGenericSignature(
                                      isFirstReq, flags, filter);
 }
 
+/// Whether \p param is a protocol's 'Self' that \p options omit.
+static bool isSkippedSelfGenericParam(GenericTypeParamType *param,
+                                      const PrintOptions &options) {
+  if (!options.SkipSelfGenericParam)
+    return false;
+  auto *decl = param->getDecl();
+  return decl && decl->getDepth() == 0 && decl->getIndex() == 0 &&
+         decl->getDeclContext()->getSelfProtocolDecl();
+}
+
 void PrintAST::printSingleDepthOfGenericSignature(
     ArrayRef<GenericTypeParamType *> genericParams,
     ArrayRef<Requirement> requirements,
@@ -2198,6 +2208,10 @@ void PrintAST::printSingleDepthOfGenericSignature(
     return param.subst(replacer, replacer,
                        SubstFlags::PreservePackExpansionLevel);
   };
+
+  if (!genericParams.empty() &&
+      isSkippedSelfGenericParam(genericParams.front(), Options))
+    genericParams = genericParams.drop_front();
 
   /// Separate the explicit generic parameters from the implicit, opaque
   /// generic parameters. We only print the former.
@@ -7923,10 +7937,19 @@ public:
     printFunctionExtInfo(T, nrOptions);
     printScopeParams(T);
     SWIFT_DEFER { Printer.popScopeParams(); };
-    printGenericSignature(T->getGenericSignature(),
-                          PrintAST::PrintParams |
-                          PrintAST::defaultGenericRequirementFlags(Options));
-    Printer << " ";
+    // Print no generic parameter list, and no space after it, when every
+    // parameter is opaque or an omitted 'Self'.
+    auto genericSig = T->getGenericSignature();
+    if (llvm::any_of(genericSig.getGenericParams(),
+                     [&](GenericTypeParamType *param) {
+                       return !param->getOpaqueDecl() &&
+                              !isSkippedSelfGenericParam(param, Options);
+                     })) {
+      printGenericSignature(genericSig,
+                            PrintAST::PrintParams |
+                            PrintAST::defaultGenericRequirementFlags(Options));
+      Printer << " ";
+    }
 
     visitAnyFunctionTypeParams(T->getParams(),
                                /*printExternalLabels*/ true, /*printAllLabels*/

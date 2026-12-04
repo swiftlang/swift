@@ -1064,6 +1064,7 @@ static void formatDiagnosticArgument(StringRef Modifier,
       type = Arg.getAsWitnessType().getType();
       printOptions.PrintGenericRequirements = false;
       printOptions.PrintInverseRequirements = false;
+      printOptions.SkipSelfGenericParam = true;
       needsQualification = typeSpellingIsAmbiguous(type, Args, printOptions);
     }
 
