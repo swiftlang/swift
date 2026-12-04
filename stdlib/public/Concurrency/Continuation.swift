@@ -283,11 +283,11 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ///   - handleCancellation: Run with the reason the task was cancelled with when it is
   ///     cancelled while suspended here. It may run concurrently with the
   ///     resumption, and on any thread.
-  ///   - handlePriorityEscalation: Run once when `wait` is called, and then when the
-  ///     task's priority is escalated while suspended here. The first argument
-  ///     is the old priority (before escalation), and the second argument is
-  ///     the new escalated priority. It may run concurrently with the
-  ///     resumption, and on any thread.
+  ///   - handlePriorityEscalation: Run once before the task suspends, and then when
+  ///     the task's priority is escalated while suspended here. The first
+  ///     argument is the old priority (before escalation), and the second
+  ///     argument is the new escalated priority. It may run concurrently with
+  ///     the resumption, and on any thread.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait(
     onCancel handleCancellation: sending (CancellationError.Reason) -> Void,
