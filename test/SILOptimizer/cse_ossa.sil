@@ -1604,3 +1604,33 @@ bb0(%0 : $*any P):
   return %15 : $()
 }
 
+
+// rdar://194201599: value_metatype of an address reads the dynamic type of the
+// value currently stored there, so it must not be merged across a store to it.
+// CHECK-LABEL: sil [ossa] @test_cse_value_metatype_addr_across_store :
+// CHECK:         value_metatype $@thick T.Type, %0 : $*T
+// CHECK:         copy_addr %1 to %0 : $*T
+// CHECK:         value_metatype $@thick T.Type, %0 : $*T
+// CHECK-LABEL: } // end sil function 'test_cse_value_metatype_addr_across_store'
+sil [ossa] @test_cse_value_metatype_addr_across_store : $@convention(thin) <T> (@inout T, @in_guaranteed T) -> (@thick T.Type, @thick T.Type) {
+bb0(%0 : $*T, %1 : $*T):
+  %2 = value_metatype $@thick T.Type, %0 : $*T
+  copy_addr %1 to %0 : $*T
+  %4 = value_metatype $@thick T.Type, %0 : $*T
+  %5 = tuple (%2 : $@thick T.Type, %4 : $@thick T.Type)
+  return %5 : $(@thick T.Type, @thick T.Type)
+}
+
+// The dynamic type of an object cannot change, so value_metatype of an object
+// operand is still merged.
+// CHECK-LABEL: sil [ossa] @test_cse_value_metatype_object :
+// CHECK:         value_metatype $@thick B.Type, %0 : $B
+// CHECK-NOT:     value_metatype
+// CHECK-LABEL: } // end sil function 'test_cse_value_metatype_object'
+sil [ossa] @test_cse_value_metatype_object : $@convention(thin) (@guaranteed B) -> (@thick B.Type, @thick B.Type) {
+bb0(%0 : @guaranteed $B):
+  %1 = value_metatype $@thick B.Type, %0 : $B
+  %2 = value_metatype $@thick B.Type, %0 : $B
+  %3 = tuple (%1 : $@thick B.Type, %2 : $@thick B.Type)
+  return %3 : $(@thick B.Type, @thick B.Type)
+}
