@@ -349,6 +349,7 @@ void TypeOffsetSizePair::constructPathString(
       bool foundValue = false;
       if (enumDecl == fn->getASTContext().getOptionalDecl()) {
         os << '!';
+        iterType = iterType.getOptionalObjectType();
         continue;
       }
       for (auto *element : enumDecl->getAllElements()) {
