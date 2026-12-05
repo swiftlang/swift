@@ -9,6 +9,10 @@ with the Stage1 compilers and the bootstrap macros in the binary cache. Installs
 them in the platform root of the image, and the Windows runtime next to the
 toolchain.
 
+The architectures install some files to the same paths, so builds of different
+architectures that run at the same time need their own platform roots, which
+can be merged afterwards.
+
 .PARAMETER SourceCache
 The path to a directory where projects contributing to the Swift toolchain have
 been cloned.
@@ -44,9 +48,18 @@ The architectures to build the SDK for: X64, X86 and Arm64 for Windows, and
 aarch64, armv7, i686 and x86_64 for Android.
 Default: the architecture of the host for Windows, all of them for Android.
 
+.PARAMETER SupportedArchitectures
+The architectures that the SDK settings list, when other invocations build the
+other architectures.
+Default: Architectures
+
 .PARAMETER LinkModes
 The kinds of runtime libraries to build: dynamic, static or both.
 Default: dynamic, static
+
+.PARAMETER PlatformRoot
+The directory of the platform to install the SDK into.
+Default: <BuildRoot>\Program Files\Swift\Platforms\<Platform>.platform
 
 .PARAMETER EnableCaching
 Enable build caching using LLVM CAS to speed up rebuilds.
@@ -108,8 +121,10 @@ param
   [ValidateSet("Windows", "Android")]
   [string] $Platform = "Windows",
   [string[]] $Architectures = @(),
+  [string[]] $SupportedArchitectures = @(),
   [ValidatePattern("^(dynamic|static)(,(dynamic|static))*$")]
   [string[]] $LinkModes = @("dynamic", "static"),
+  [string] $PlatformRoot = "",
 
   [switch] $EnableCaching,
 
@@ -137,6 +152,8 @@ $WindowsSxSAssemblyPublicKeyToken = $WindowsSxSAssemblyPublicKeyToken.ToLowerInv
 # Work around limitations of cmd passing in array arguments via powershell.exe -File
 if ($Architectures.Length -eq 1) { $Architectures = $Architectures[0].Split(",") }
 
+if ($SupportedArchitectures.Length -eq 1) { $SupportedArchitectures = $SupportedArchitectures[0].Split(",") }
+
 if ($LinkModes.Length -eq 1) { $LinkModes = $LinkModes[0].Split(",") }
 
 if ($UseHostToolchain -is [string]) {
@@ -162,10 +179,14 @@ $Dependencies = Get-Dependencies -ArtifactCache $ArtifactCache -HostArchName $Ho
 $BuildConfig = New-BuildConfig -Dependencies $Dependencies -SourceCache $SourceCache -BinaryCache $BinaryCache `
   -BuildRoot $BuildRoot -ObjectStore $ObjectStore -ProductVersion $ProductVersion -HostArchName $HostArchName `
   -AndroidAPILevel $AndroidAPILevel -UseHostToolchain $UseHostToolchain -WindowsSDKLinkModes $LinkModes `
-  -AndroidSDKLinkModes $LinkModes -DebugInfo:$DebugInfo -EnableCaching:$EnableCaching
+  -AndroidSDKLinkModes $LinkModes -DebugInfo:$DebugInfo -EnableCaching:$EnableCaching -PlatformRoot $PlatformRoot
 $KnownPlatforms = $BuildConfig.KnownPlatforms
 $HostPlatform = $BuildConfig.HostPlatform
 $BuildPlatform = $BuildConfig.BuildPlatform
+
+if (-not $SupportedArchitectures) {
+  $SupportedArchitectures = $Architectures
+}
 
 if ($OS -eq [OS]::Android -and ($HostPlatform -ne $KnownPlatforms["WindowsX64"])) {
   throw "Unsupported host architecture for building android SDKs"
@@ -194,11 +215,13 @@ function Get-AndroidSDKBuilds([string[]] $Architectures) {
   })
 }
 
-# The architectures to build.
+# The architectures to build, and the ones that the SDK supports.
 if ($OS -eq [OS]::Windows) {
   $SDKBuilds = @(Get-WindowsSDKBuilds $Architectures)
+  $SupportedSDKBuilds = @(Get-WindowsSDKBuilds $SupportedArchitectures)
 } else {
   $SDKBuilds = @(Get-AndroidSDKBuilds $Architectures)
+  $SupportedSDKBuilds = @(Get-AndroidSDKBuilds $SupportedArchitectures)
 }
 function Get-FlexExecutable {
   return $Dependencies.FlexBison.Flex
@@ -206,6 +229,22 @@ function Get-FlexExecutable {
 
 function Get-BisonExecutable {
   return $Dependencies.FlexBison.Bison
+}
+
+# Runs a block while no other build script runs a block of the same name.
+function Invoke-Exclusively([string] $Name, [ScriptBlock] $Block) {
+  $Mutex = New-Object System.Threading.Mutex($false, "Global\swift-build-$Name")
+  try {
+    try {
+      [void]$Mutex.WaitOne()
+    } catch [System.Threading.AbandonedMutexException] {
+      # The previous owner died; the mutex is ours now.
+    }
+    & $Block
+  } finally {
+    $Mutex.ReleaseMutex()
+    $Mutex.Dispose()
+  }
 }
 
 function ConvertTo-ThickLayout([Hashtable] $Platform, [string] $Resources, [string[]] $Filter) {
@@ -562,13 +601,13 @@ function Write-SDKSettings([OS] $OS, [string] $Identifier = $OS.ToString()) {
       $SDKSettings.SupportedTargets.windows.LLVMTargetVendor = "unknown"
       $SDKSettings.SupportedTargets.windows.LLVMTargetSys = "windows"
       $SDKSettings.SupportedTargets.windows.LLVMTargetTripleEnvironment = "msvc"
-      $SDKSettings.SupportedTargets.windows.Archs = $SDKBuilds | ForEach-Object { $_.Architecture.LLVMName } | Sort-Object
+      $SDKSettings.SupportedTargets.windows.Archs = $SupportedSDKBuilds | ForEach-Object { $_.Architecture.LLVMName } | Sort-Object
     }
     Android {
       $SDKSettings.SupportedTargets.android.LLVMTargetVendor = "unknown"
       $SDKSettings.SupportedTargets.android.LLVMTargetSys = "linux"
       $SDKSettings.SupportedTargets.android.LLVMTargetTripleEnvironment = "android${AndroidAPILevel}"
-      $SDKSettings.SupportedTargets.android.Archs = $SDKBuilds | ForEach-Object { $_.Architecture.LLVMName } | Sort-Object
+      $SDKSettings.SupportedTargets.android.Archs = $SupportedSDKBuilds | ForEach-Object { $_.Architecture.LLVMName } | Sort-Object
     }
   }
   $SDKSettings | ConvertTo-JSON -Depth 4 | Out-FIle -FilePath "$(Get-SwiftSDK $BuildConfig -OS $OS -Identifier $Identifier)\SDKSettings.json"
@@ -804,15 +843,19 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
   $RuntimeBinaryCache    = Get-ProjectBinaryCache $BuildConfig $Platform ([Project]"${Variant}Runtime")
   $OverlayBinaryCache    = Get-ProjectBinaryCache $BuildConfig $Platform ([Project]"${Variant}Overlay")
 
-  # TODO: remove this once the migration is completed.
-  Invoke-IsolatingEnvVars {
-    Invoke-VsDevShell $BuildConfig $BuildPlatform
 
-    Push-Location "${SourceCache}\swift\Runtimes"
-    $env:CMAKE_ROOT = $Dependencies.CMake.CMakeRoot
-    $CMakeBin = $Dependencies.CMake.Path
-    Start-Process -Wait -WindowStyle Hidden -FilePath $CMakeBin -ArgumentList @("-P", "Resync.cmake")
-    Pop-Location
+  # TODO: remove this once the migration is completed. Resync writes into the
+  # source tree, which the builds of other architectures share.
+  Invoke-Exclusively "Resync" {
+    Invoke-IsolatingEnvVars {
+      Invoke-VsDevShell $BuildConfig $BuildPlatform
+
+      Push-Location "${SourceCache}\swift\Runtimes"
+      $env:CMAKE_ROOT = $Dependencies.CMake.CMakeRoot
+      $CMakeBin = $Dependencies.CMake.Path
+      Start-Process -Wait -WindowStyle Hidden -FilePath $CMakeBin -ArgumentList @("-P", "Resync.cmake")
+      Pop-Location
+    }
   }
 
   Invoke-IsolatingEnvVars {
@@ -1289,7 +1332,10 @@ function Build-Inspect([Hashtable] $Platform,
 try {
 
 if ($IncludeDS2) {
-  Measure-OperationTime $BuildPlatform Build-RegsGen2 { Build-RegsGen2 $BuildPlatform }
+  # The builds of the other platforms share the build tree of this tool.
+  Invoke-Exclusively "RegsGen2" {
+    Measure-OperationTime $BuildPlatform Build-RegsGen2 { Build-RegsGen2 $BuildPlatform }
+  }
 }
 
 if ($OS -eq [OS]::Windows) {
