@@ -3578,9 +3578,16 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     }
   }
 
+  // An owned read takes the optional's noncopyable payload by value.
+  bool isOwnedRead = accessKind == SGFAccessKind::OwnedAddressRead
+                     || accessKind == SGFAccessKind::OwnedObjectRead;
+  bool takesPayloadByValue =
+      isOwnedRead && e->getType()->isNoncopyable()
+      && isa<BindOptionalExpr>(e->getSemanticsProvidingExpr());
+
   // If the component wants an addressable base, see whether we can provide
   // one.
-  if (options.TryAddressable) {
+  if (options.TryAddressable && !takesPayloadByValue) {
     auto ownership = mapAddressableValueOwnership(accessKind);
     if (auto addressable
           = SGF.tryEmitAddressableParameterAsAddress(e, ownership)) {
