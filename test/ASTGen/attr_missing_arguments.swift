@@ -18,3 +18,14 @@
 // A platform with no annotations.
 @available(macOS) func available1() {} // expected-error {{expected ',' in 'available' attribute}}
 // expected-warning@-1 {{expected 'introduced', 'deprecated', or 'obsoleted' in '@available' attribute for macOS}}
+
+// Attributes whose option is an arbitrary identifier, diagnosed as the C++
+// parser's parseSingleAttrOptionIdentifier does.
+@_objcRuntimeName() class RuntimeName1 {} // expected-error {{expected '_objcRuntimeName' option to be an identifier}}
+@_objcRuntimeName(1) class RuntimeName2 {} // expected-error {{expected '_objcRuntimeName' option to be an identifier}}
+@_objcRuntimeName(a.b) class RuntimeName3 {} // expected-error {{expected ')' in '_objcRuntimeName' attribute}}
+@_objcRuntimeName(a, b) class RuntimeName4 {} // expected-error {{expected ')' in '_objcRuntimeName' attribute}}
+@_swift_native_objc_runtime_base() class RuntimeBase1 {} // expected-error {{expected '_swift_native_objc_runtime_base' option to be an identifier}}
+@_projectedValueProperty() struct Projected1 {} // expected-error {{expected '_projectedValueProperty' option to be an identifier}}
+@_projectedValueProperty struct Projected2 {} // expected-error {{expected '(' in '_projectedValueProperty' attribute}}
+@implementation(1) extension Int {} // expected-error {{expected 'implementation' option to be an identifier}}
