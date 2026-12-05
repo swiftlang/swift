@@ -294,8 +294,7 @@ struct ResolvableRoot {
 
     switch val {
     case let allocStack as AllocStackInst:
-      // Only ever holds a borrowed value, all uses of which are through the `store_borrow`.
-      if allocStack.uses.contains(where: { $0.instruction is StoreBorrowInst }) {
+      if allocStack.excludedFromResolution {
         return nil
       }
       storage = val
@@ -497,6 +496,20 @@ struct ResolvableRoot {
   /// The `mark_uninitialized` of an allocation or of the `self` argument, if it has exactly one.
   private static func findMarkUninitialized(_ value: Value) -> MarkUninitializedInst? {
     value.uses.singleUser(ofType: MarkUninitializedInst.self)
+  }
+}
+
+private extension AllocStackInst {
+  var excludedFromResolution: Bool {
+    uses.contains {
+      switch $0.instruction {
+      // Only ever holds a borrowed value, all uses of which are through the `store_borrow`.
+      case is StoreBorrowInst: true
+      // Block storage, whose lifetime SILGen fully forms around its `init_block_storage_header`.
+      case is InitBlockStorageHeaderInst: true
+      default: false
+      }
+    }
   }
 }
 
