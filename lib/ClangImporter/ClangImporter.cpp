@@ -9793,11 +9793,39 @@ bool importer::isSmartPointerDereference(const clang::CXXMethodDecl *method) {
          method->getOverloadedOperator() == clang::OO_Star;
 }
 
-CxxValueSemanticsKind
-importer::getCxxValueSemanticsKind(const clang::Type *type,
-                                   ClangImporter::Implementation &Impl) {
+CxxValueSemanticsKind importer::getCxxValueSemanticsKind(
+    const clang::Type *type, ClangImporter::Implementation &Impl, bool asBase) {
   return evaluateOrDefault(Impl.SwiftContext.evaluator,
-                           CxxValueSemantics({type, &Impl}), {});
+                           CxxValueSemantics({type, &Impl, asBase}), {});
+}
+
+bool importer::isUsableOnlyAsBase(const clang::Type *type,
+                                  ClangImporter::Implementation &Impl) {
+  auto *cxxRecord = type->getAsCXXRecordDecl();
+  if (cxxRecord)
+    cxxRecord = cxxRecord->getDefinition();
+  return cxxRecord &&
+         getCxxValueSemanticsKind(type, Impl) ==
+             CxxValueSemanticsKind::Unknown &&
+         getCxxValueSemanticsKind(type, Impl, /*asBase=*/true) !=
+             CxxValueSemanticsKind::Unknown &&
+         findProtectedSpecialMember(cxxRecord);
+}
+
+std::optional<ProtectedSpecialMember>
+importer::findProtectedSpecialMember(const clang::CXXRecordDecl *decl) {
+  using Reason = UnusableForeignType::Reason;
+  if (auto *dtor = decl->getDestructor();
+      dtor && dtor->getAccess() == clang::AS_protected)
+    return ProtectedSpecialMember{dtor, Reason::ProtectedDestructor};
+  if (auto *copyCtor = findCopyConstructor(decl, clang::AS_protected);
+      copyCtor && copyCtor->getAccess() == clang::AS_protected)
+    return ProtectedSpecialMember{copyCtor, Reason::ProtectedCopyConstructor};
+  for (auto *ctor : decl->ctors())
+    if (ctor->isMoveConstructor() && !ctor->isDeleted() &&
+        ctor->getAccess() == clang::AS_protected)
+      return ProtectedSpecialMember{ctor, Reason::ProtectedMoveConstructor};
+  return std::nullopt;
 }
 
 /// Recursively checks that there are no pointers in any fields or base classes.
@@ -10015,7 +10043,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
     }
   };
 
-  maybePushToStack(type, false);
+  maybePushToStack(type, desc.asBase);
 
   bool hasUnknown = false;
 
@@ -10114,7 +10142,10 @@ void swift::simple_display(llvm::raw_ostream &out,
                            CxxValueSemanticsDescriptor desc) {
   out << "Checking if '";
   out << clang::QualType(desc.type, 0).getAsString();
-  out << "' is copyable or movable.";
+  out << "' is copyable or movable";
+  if (desc.asBase)
+    out << " as a base class";
+  out << ".";
 }
 
 SourceLoc swift::extractNearestSourceLoc(CxxValueSemanticsDescriptor) {

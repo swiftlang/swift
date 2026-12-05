@@ -7290,6 +7290,7 @@ static bool diagnoseUnusableForeignType(Type type, SourceLoc loc,
     return true;
   ctx.Diags.diagnose(loc, diag::unusable_foreign_type_use, type, decl,
                      static_cast<unsigned>(unusable.getReason()));
+  ctx.getClangModuleLoader()->noteUnusableForeignTypeCause(unusable);
   return true;
 }
 

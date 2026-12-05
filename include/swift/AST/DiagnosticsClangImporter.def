@@ -404,8 +404,20 @@ ERROR(foreign_reference_types_retain_release_not_an_instance_function, none,
       (bool, StringRef))
 ERROR(unusable_foreign_type_use, none,
       "type %0 cannot be used because it contains "
-      "%select{foreign reference type %1, whose definition is not reachable}2",
+      "%select{foreign reference type %1, whose definition is not reachable|"
+      "C++ class %1, which can only be used as a base class"
+      " because its destructor is protected|"
+      "C++ class %1, which can only be used as a base class"
+      " because its copy constructor is protected"
+      " and it has no public move constructor|"
+      "C++ class %1, which can only be used as a base class"
+      " because its move constructor is protected"
+      " and it has no public copy constructor}2",
       (Type, const ValueDecl *, unsigned))
+NOTE(protected_special_member_here, none,
+     "%select{destructor|copy constructor|move constructor}0"
+     " declared protected here",
+     (unsigned))
 
 ERROR(nonescapable_foreign_reference_type, none,
       "%0 cannot be both a foreign reference type and non-'Escapable'; foreign "

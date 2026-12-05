@@ -2852,9 +2852,34 @@ bool isEscapabilityAnnotation(const clang::SwiftAttrAttr *attr);
 /// by SWIFT_NONCOPYABLE_WITH_DESTROY) or SWIFT_COPYABLE_IF.
 bool isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr);
 
+/// Returns how Swift can copy and move values of \p type. If \p asBase is true,
+/// checks \p type as a base class of another record, i.e., treats its own
+/// protected special members as accessible.
 CxxValueSemanticsKind
 getCxxValueSemanticsKind(const clang::Type *type,
-                         ClangImporter::Implementation &Impl);
+                         ClangImporter::Implementation &Impl,
+                         bool asBase = false);
+
+/// Whether \p type is a C++ record that Swift cannot use as a value only
+/// because it has a protected destructor, copy constructor, or move
+/// constructor, so that it can still be a base class of an imported record.
+bool isUsableOnlyAsBase(const clang::Type *type,
+                        ClangImporter::Implementation &Impl);
+
+/// A protected special member of a C++ record, and the reason it makes the
+/// record unusable as a value.
+struct ProtectedSpecialMember {
+  const clang::CXXMethodDecl *member;
+  UnusableForeignType::Reason reason;
+};
+
+/// Returns the protected destructor of \p decl if it has one, and otherwise
+/// its protected copy or move constructor (in that order), if any.
+///
+/// For a record that \c isUsableOnlyAsBase, the result is the member that
+/// makes it unusable as a value.
+std::optional<ProtectedSpecialMember>
+findProtectedSpecialMember(const clang::CXXRecordDecl *decl);
 
 /// Create the implicit 'newValue' parameter of a synthesized setter.
 ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
