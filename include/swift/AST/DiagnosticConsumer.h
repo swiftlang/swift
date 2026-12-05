@@ -42,6 +42,12 @@ enum class SuppressionKind: uint8_t {
   ByDefault = 0,
   /// Warning was suppressed by a `@diagnose(..., as: ignored)` annotation.
   DiagnoseAttribute,
+  /// Warning was suppressed because it occurs in an expression marked `unsafe`.
+  UnsafeExpr,
+  /// Warning was suppressed by use of an `@unsafe` attribute.
+  UnsafeAttribute,
+  /// Warning was suppressed by use of a `@safe` attribute.
+  SafeAttribute,
 };
   
 /// Information about a diagnostic passed to DiagnosticConsumers.
