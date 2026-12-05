@@ -526,6 +526,14 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
           // dynamic-Self metadata argument must remain the last parameter.
           (!callee.isDefinition || !callee.mayBindDynamicSelf),
 
+          // The specialized function re-creates the closure. If the closure's function type contains dynamic
+          // Self, e.g. because the closure captures the `@thick @dynamic_self C.Type` metadata, the re-created
+          // closure needs the dynamic-Self metadata of the specialized function. But the specialized function
+          // only has such metadata if the capture happens to be its last parameter.
+          // The check above doesn't catch this if the closure body doesn't use the metadata (anymore), e.g.
+          // after a call through `Self` was inlined and constant folded.
+          !partialApply.callee.type.hasDynamicSelf,
+
           // Avoid an infinite specialization loop caused by repeated runs of ClosureSpecialization and
           // ConstantCapturePropagation.
           // ConstantCapturePropagation propagates constant function-literals. Such function specializations

@@ -54,3 +54,23 @@ open class Repro {
     return shouldRun
   }
 }
+
+// The first closure captures the dynamic-Self metadata, but its body no longer uses it after `Self.limit()`
+// is inlined and constant folded.
+open class FoldedSelfUse {
+  public init() {}
+
+  private static func limit() -> Int { 10 }
+
+  public func run(_ condition: Bool, _ other: Bool) -> Bool {
+    Repro.helper(
+      condition: condition,
+      first: {
+        _ = opaque(Self.limit() > 5)
+      },
+      second: {
+        _ = opaque(other)
+      }
+    )
+  }
+}
