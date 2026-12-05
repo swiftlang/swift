@@ -48,3 +48,17 @@ struct S {
 
 @_objcRuntimeName struct AlsoMissingAttrArgs {}
 // expected-error@-1 {{expected '(' in '_objcRuntimeName' attribute}}
+
+// An empty argument clause isn't a missing '(': the C++ parser reports these
+// scope attributes' missing arguments with their own diagnostics.
+func missingScopedArgs(_ x: @_scoped Int) {}
+// expected-error@-1 {{expected '(' in '_scoped' attribute}}
+
+func emptyScopedArgs(_ x: @_scoped() Int) {}
+// expected-error@-1 {{expected identifier or 'self' in '_scoped' attribute}}
+
+func emptyAccessScopeArgs(_ x: @_accessScope() Int) {}
+// expected-error@-1 {{expected identifier or 'self' in '_accessScope' attribute}}
+
+@_scopeParams() func emptyScopeParamsArgs() {}
+// expected-error@-1 {{expected scope parameter name in '_scopeParams' attribute}}

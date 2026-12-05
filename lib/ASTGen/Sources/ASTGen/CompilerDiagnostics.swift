@@ -35,9 +35,9 @@ import BasicBridging
 /// An argument to a compiler diagnostic.
 ///
 /// Arguments are held in their Swift form until the diagnostic is emitted,
-/// because a `DiagnosticArgument` holding a string does not own its storage:
-/// the string has to outlive the diagnostic, which may be queued rather than
-/// emitted immediately.
+/// because a `DiagnosticArgument` holding a string does not own its storage;
+/// see `ASTGenVisitor.diagnose(_:at:highlight:fixIts:)` for how long that
+/// storage needs to live.
 enum CompilerDiagnosticArgument {
   case string(String)
   case identifier(Identifier)
@@ -45,11 +45,14 @@ enum CompilerDiagnosticArgument {
   case unsigned(UInt)
   case boolean(Bool)
 
-  /// Bridge this argument, allocating any storage it needs in `ctx`.
-  fileprivate func bridged(in ctx: BridgedASTContext) -> BridgedDiagnosticArgument {
+  /// Bridge this argument, using `bridgeText` to get storage for a string's
+  /// UTF-8 that outlives the emission of the diagnostic.
+  fileprivate func bridged(
+    bridgeText: (String) -> BridgedStringRef
+  ) -> BridgedDiagnosticArgument {
     switch self {
     case .string(let value):
-      return BridgedDiagnosticArgument(ctx.allocateCopy(value))
+      return BridgedDiagnosticArgument(bridgeText(value))
     case .identifier(let value):
       return BridgedDiagnosticArgument(value)
     case .integer(let value):
@@ -123,28 +126,49 @@ extension ASTGenVisitor {
   ) {
     let highlightRange = highlight.map { self.generateCharSourceRange($0) }
 
-    let bridgedArguments = diagnostic.arguments.map { $0.bridged(in: self.ctx) }
-    let bridgedFixIts = fixIts.map { fixIt in
-      BridgedDiagnosticFixIt(
-        fixIt.range.getStart(),
-        fixIt.range.getByteLength(),
-        self.ctx.allocateCopy(fixIt.replacement)
-      )
+    // Copy the text of the string arguments and fix-it replacements into one
+    // buffer that only lives for the duration of the call. Nothing needs it
+    // after that: the diagnostic engine copies fix-it text into each fix-it,
+    // and it either emits the diagnostic before returning or, if it holds on
+    // to the diagnostic (e.g. in a transaction), copies its string arguments
+    // first. See `DiagnosticEngine::onTentativeDiagnosticFlush`.
+    var textLength = fixIts.reduce(0) { $0 + $1.replacement.utf8.count }
+    for case .string(let value) in diagnostic.arguments {
+      textLength += value.utf8.count
     }
 
-    // The diagnostic engine copies the argument and fix-it arrays, so they only
-    // need to stay alive across the call itself. The storage they *point* to
-    // has already been allocated in the ASTContext above.
-    bridgedArguments.withUnsafeBufferPointer { arguments in
-      bridgedFixIts.withUnsafeBufferPointer { fixIts in
-        self.diagnosticEngine.diagnose(
-          at: loc,
-          diagnostic.id,
-          BridgedArrayRef(data: arguments.baseAddress, count: arguments.count),
-          highlightAt: highlightRange?.getStart() ?? nil,
-          highlightLength: highlightRange?.getByteLength() ?? 0,
-          fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count)
+    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: textLength) { text in
+      var textEnd = text.startIndex
+      func bridgeText(_ string: String) -> BridgedStringRef {
+        let start = textEnd
+        let (_, count) = UnsafeMutableBufferPointer(rebasing: text[start...])
+          .initialize(from: string.utf8)
+        textEnd += count
+        return BridgedStringRef(data: text.baseAddress.map { $0 + start }, count: count)
+      }
+
+      let bridgedArguments = diagnostic.arguments.map {
+        $0.bridged(bridgeText: bridgeText)
+      }
+      let bridgedFixIts = fixIts.map { fixIt in
+        BridgedDiagnosticFixIt(
+          fixIt.range.getStart(),
+          fixIt.range.getByteLength(),
+          bridgeText(fixIt.replacement)
         )
+      }
+
+      bridgedArguments.withUnsafeBufferPointer { arguments in
+        bridgedFixIts.withUnsafeBufferPointer { fixIts in
+          self.diagnosticEngine.diagnose(
+            at: loc,
+            diagnostic.id,
+            BridgedArrayRef(data: arguments.baseAddress, count: arguments.count),
+            highlightAt: highlightRange?.getStart() ?? nil,
+            highlightLength: highlightRange?.getByteLength() ?? 0,
+            fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count)
+          )
+        }
       }
     }
   }
@@ -155,20 +179,5 @@ extension ASTGenVisitor {
       start: node.positionAfterSkippingLeadingTrivia,
       length: node.trimmedLength
     )
-  }
-}
-
-extension BridgedASTContext {
-  /// Allocate an `ASTContext`-owned copy of `string`.
-  ///
-  /// Needed because a `DiagnosticArgument` holding a string borrows it, and a
-  /// Swift `String`'s storage does not outlive the expression it appears in.
-  func allocateCopy(_ string: String) -> BridgedStringRef {
-    var string = string
-    return string.withUTF8 { utf8 in
-      self.allocateCopy(
-        string: BridgedStringRef(data: utf8.baseAddress, count: utf8.count)
-      )
-    }
   }
 }
