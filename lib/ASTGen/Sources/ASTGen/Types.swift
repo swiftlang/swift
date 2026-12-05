@@ -80,6 +80,11 @@ extension ASTGenVisitor {
     case .tupleType(let node):
       return self.generate(tupleType: node).asTypeRepr
     case .yieldType(let node):
+      // With no yielded type, as in `-> yield`, the C++ parser builds no yield
+      // type at all, so Sema has nothing to diagnose beyond the parse error.
+      if node.type.is(MissingTypeSyntax.self) {
+        return self.generate(type: node.type)
+      }
       return self.generate(yieldType: node).asTypeRepr
     default:
       // for staging out '.namedOpaqueReturnType(_)'

@@ -121,7 +121,9 @@ extension Parser.LanguageFeatures {
     mapFeature(.OnceFunctions, to: .onceFunctions)
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
-    mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
+    // Likewise, the C++ parser always reads `-> yield T` as a yield result and
+    // leaves it to the type checker to require the feature.
+    insert(.singleYieldFunctions)
     // Bare slash regex literals are on for the parser unless the language mode
     // predates Swift 6 and the feature was not asked for.
     if context.majorLanguageVersion < 6, !context.langOpts.hasFeature(.BareSlashRegexLiterals) {
