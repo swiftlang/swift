@@ -5193,7 +5193,11 @@ void UseRewriter::rewriteDestructure(SILInstruction *destructure) {
 }
 
 static void markStorageLexical(SILValue address) {
-  if (auto base = getAccessBase(address)) {
+  SILValue base = getAccessBase(address);
+  while (auto *initExistential = dyn_cast_or_null<InitExistentialAddrInst>(base))
+    base = getAccessBase(initExistential->getOperand());
+
+  if (base) {
     if (auto *allocStack = dyn_cast<AllocStackInst>(base)) {
       allocStack->setIsLexical();
       return;

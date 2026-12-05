@@ -4176,6 +4176,40 @@ bb2(%11 : @owned $any Error):
   throw %11 : $any Error
 }
 
+// The variable takes the payload into storage projected from an existential.
+// CHECK-LABEL: sil [ossa] @zzeVarBindsPayloadIntoExistential : $@convention(thin) <T where T : P> (@in Optional<T>) -> () {
+// CHECK:       bb0(%0 : $*Optional<T>):
+// CHECK-NEXT:    [[EXIST:%[^ ]+]] = alloc_stack [lexical] $any P
+// CHECK:       bb2:
+// CHECK:         [[PAYLOAD:%[^ ]+]] = unchecked_inplace_enum_data_addr %0 : $*Optional<T>, #Optional.some!enumelt
+// CHECK-NEXT:    [[VAR:%[^ ]+]] = init_existential_addr [[EXIST]] : $*any P, $T
+// CHECK-NEXT:    copy_addr [take] [[PAYLOAD]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'zzeVarBindsPayloadIntoExistential'
+sil [ossa] @zzeVarBindsPayloadIntoExistential : $@convention(thin) <T where T : P> (@in Optional<T>) -> () {
+bb0(%0 : @owned $Optional<T>):
+  %1 = alloc_stack [lexical] $any P
+  switch_enum %0 : $Optional<T>, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  dealloc_stack %1 : $*any P
+  br bb3
+
+bb2(%4 : @owned $T):
+  %5 = move_value [lexical] [var_decl] %4 : $T
+  %6 = init_existential_value %5 : $T, $T, $any P
+  store %6 to [init] %1 : $*any P
+  %8 = load [take] %1 : $*any P
+  %9 = function_ref @sink : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %10 = apply %9<any P>(%8) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  destroy_value %8 : $any P
+  dealloc_stack %1 : $*any P
+  br bb3
+
+bb3:
+  %14 = tuple ()
+  return %14 : $()
+}
+
 // A value consumed into an existential on only some paths gets its own storage,
 // so that the existential is only initialized where it is formed.
 // CHECK-LABEL: sil [ossa] @zzfExistentialPayloadDestroyedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
