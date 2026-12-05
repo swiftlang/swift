@@ -551,7 +551,10 @@ macro(configure_sdk_windows name environment architectures)
     set(SWIFT_SDK_${prefix}_ARCH_${arch}_PATH "/")
 
     # NOTE(compnerd) workaround incorrectly extensioned import libraries from
-    # the Windows SDK on case sensitive file systems.
+    # the Windows SDK on case sensitive file systems. Also provide all-lowercase
+    # spellings, which is how the libraries are referenced by the build, since
+    # copies of the SDK prepared for case-sensitive file systems (for example
+    # by `xwin`) do not necessarily preserve Microsoft's spellings.
     swift_windows_arch_spelling(${arch} WinSDKArchitecture)
     set(WinSDK${arch}UMDir "${WindowsSdkDir}/Lib/${WindowsSDKVersion}/um/${WinSDKArchitecture}")
     set(OverlayDirectory "${CMAKE_BINARY_DIR}/winsdk_lib_${arch}_symlinks")
@@ -564,11 +567,14 @@ macro(configure_sdk_windows name environment architectures)
         get_filename_component(name_we "${library}" NAME_WE)
         get_filename_component(ext "${library}" EXT)
         string(TOLOWER "${ext}" lowercase_ext)
-        set(lowercase_ext_symlink_name "${name_we}${lowercase_ext}")
-        if(NOT library STREQUAL lowercase_ext_symlink_name)
-          execute_process(COMMAND
-                          "${CMAKE_COMMAND}" -E create_symlink "${WinSDK${arch}UMDir}/${library}" "${OverlayDirectory}/${lowercase_ext_symlink_name}")
-        endif()
+        string(TOLOWER "${library}" lowercase_name)
+        foreach(symlink_name "${name_we}${lowercase_ext}" "${lowercase_name}")
+          if(NOT library STREQUAL symlink_name AND
+             NOT EXISTS "${WinSDK${arch}UMDir}/${symlink_name}")
+            file(CREATE_LINK "${WinSDK${arch}UMDir}/${library}"
+                             "${OverlayDirectory}/${symlink_name}" SYMBOLIC)
+          endif()
+        endforeach()
       endforeach()
     endif()
   endforeach()

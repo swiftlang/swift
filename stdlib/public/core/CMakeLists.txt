@@ -348,7 +348,9 @@ elseif(SWIFT_PRIMARY_VARIANT_SDK STREQUAL "LINUX")
     list(APPEND swift_core_private_link_libraries)
   endif()
 elseif(SWIFT_PRIMARY_VARIANT_SDK STREQUAL "WINDOWS")
-  list(APPEND swift_core_private_link_libraries shell32;DbgHelp;Synchronization)
+  # Windows library names are case-insensitive. Use lowercase spellings, which
+  # are available in copies of the Windows SDK on case-sensitive file systems.
+  list(APPEND swift_core_private_link_libraries shell32;dbghelp;synchronization)
   # Low-address heap pointers can overlap the inline UTF-16 count encoding.
   list(APPEND swift_stdlib_compile_flags
     "-DWORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS")

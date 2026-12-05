@@ -177,7 +177,7 @@ module WinSDK.UM [system] {
   }
 
   module ActiveX {
-    header "um/OCIdl.h"
+    header "um/ocidl.h"
     export *
   }
 
@@ -395,12 +395,12 @@ module WinSDK.UM [system] {
         export *
       }
 
-      link "Imm32.lib"
+      link "Imm32.Lib"
     }
   }
 
   module LZ32 {
-    header "um/LZExpand.h"
+    header "um/lzexpand.h"
     export *
 
     link "Lz32.Lib"
@@ -678,7 +678,7 @@ module WinSDK.UM [system] {
     header "um/wincred.h"
     export *
 
-    link "AdvAPI32.lib"
+    link "AdvAPI32.Lib"
   }
 
   module WinDNS {
