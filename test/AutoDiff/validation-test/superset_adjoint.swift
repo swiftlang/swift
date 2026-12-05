@@ -53,6 +53,9 @@ SupersetVJPTests.test("ApplySubset") {
     return apply(x, y)
   }
   expectEqual(1, gradient(at: Tracked<Float>(0)) { x in foo(x, 0) { $0 + $1 } })
+
+  expectEqual(10, gradient(at: Tracked<Float>(2)) { x in foo(x, 10) { $0 * $1 } })
+  expectEqual(10, gradient(at: Tracked<Float>(2)) { x in foo(10, x) { $0 * $1 } })
 }
 
 SupersetVJPTests.test("CrossModule") {
