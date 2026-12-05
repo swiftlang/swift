@@ -2333,6 +2333,10 @@ NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",
      (ValueDecl *, bool))
+NOTE(cxx_self_aliasing,none,
+     "C++ code may %select{modify 'self' through another reference during "
+     "the call|violate exclusive access to 'self' during the call}0",
+     (bool))
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
      (bool, const clang::NamedDecl *))

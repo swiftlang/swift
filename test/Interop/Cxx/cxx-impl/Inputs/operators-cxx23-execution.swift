@@ -2,25 +2,25 @@ import OperatorsCxx23
 
 extension Grid {
   // int Grid::operator[]() const;
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func first() -> Int32 { return width }
 
   // int Grid::operator[](int i) const;
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func at(_ i: Int32) -> Int32 { return i }
 
   // int Grid::operator[](int row, int col) const;
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func at(_ row: Int32, _ col: Int32) -> Int32 { return row * width + col }
 
   // double Grid::operator[](double row, double col) const;
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public func at(_ row: Double, _ col: Double) -> Double {
     return row * Double(width) + col
   }
 
   // int &Grid::operator[](int row, int col, int layer);
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   public mutating func at(_ row: Int32, _ col: Int32, _ layer: Int32) -> UnsafeMutablePointer<Int32> {
     return withUnsafeMutablePointer(to: &width) { $0 }
   }

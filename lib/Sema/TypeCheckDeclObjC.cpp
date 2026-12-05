@@ -4471,13 +4471,35 @@ private:
     }
 
     // An lvalue reference parameter is implemented by an `inout` or a
-    // `borrowing` parameter. C++ callers may pass aliasing references, which
-    // such parameters let the optimizer assume away, so the implementation
-    // must be marked `@unsafe`. A reference to a foreign reference type is
-    // exempt: the parameter carries the object, not the reference.
+    // `borrowing` parameter, and the `this` of a method of a C++ value type
+    // by `self`. The optimizer assumes nothing else accesses them during the
+    // call, but C++ code may, e.g. through an aliasing reference or from a
+    // callback, so the implementation must be marked `@unsafe`. Foreign
+    // reference types are exempt: the parameter or `self` is the object
+    // itself.
     if (cand->getExplicitSafety() != ExplicitSafety::Unsafe) {
-      auto *loader = cand->getASTContext().getClangModuleLoader();
       bool diagnosed = false;
+      auto diagnoseMissingUnsafe = [&] {
+        if (diagnosed)
+          return;
+        diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
+            .fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/false),
+                         "@unsafe ");
+        diagnosed = true;
+      };
+
+      const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+      if (method && method->isInstance() &&
+          !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
+          !cand->getDeclContext()
+               ->getSelfInterfaceType()
+               ->isForeignReferenceType()) {
+        diagnoseMissingUnsafe();
+        const auto *fn = dyn_cast<FuncDecl>(cand);
+        diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
+      }
+
+      auto *loader = cand->getASTContext().getClangModuleLoader();
       for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
         const auto *clangParam = clangFD->getParamDecl(i);
         const auto *refType =
@@ -4489,13 +4511,7 @@ private:
             param->getInterfaceType()->isForeignReferenceType())
           continue;
 
-        if (!diagnosed) {
-          diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
-              .fixItInsert(
-                  cand->getAttributeInsertionLoc(/*forModifier=*/false),
-                  "@unsafe ");
-          diagnosed = true;
-        }
+        diagnoseMissingUnsafe();
         diagnose(param, diag::cxx_reference_param_aliasing, param,
                  param->isInOut());
         diagnose(loader->importSourceLocation(clangParam->getLocation()),
@@ -4505,6 +4521,7 @@ private:
                 loader->importSourceLocation(clangParam->getBeginLoc()),
                 loader->importSourceLocation(clangParam->getEndLoc())));
       }
+
       if (diagnosed)
         return true;
     }

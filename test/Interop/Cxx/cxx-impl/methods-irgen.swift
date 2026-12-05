@@ -25,31 +25,31 @@ extension Counter {
   // int Counter::get() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK7Counter3getEv(ptr %0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?get@Counter@@QEBAHXZ"(ptr %0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func get() -> Int32 { return value }
 
   // void Counter::add(int d);
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZN7Counter3addEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} void @"?add@Counter@@QEAAXH@Z"(ptr %0, i32 %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func add(_ d: Int32) { value += d }
 
   // int Counter::overloadedByArity() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK7Counter17overloadedByArityEv(ptr %0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?overloadedByArity@Counter@@QEBAHXZ"(ptr %0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func overloadedByArity() -> Int32 { return value }
 
   // int Counter::overloadedByArity(int x) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK7Counter17overloadedByArityEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?overloadedByArity@Counter@@QEBAHH@Z"(ptr %0, i32 %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func overloadedByArity(_ x: Int32) -> Int32 { return value + x }
 
   // int Counter::renamedTarget() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK7Counter13renamedTargetEv(ptr %0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?renamedTarget@Counter@@QEBAHXZ"(ptr %0)
-  @cxx(renamedTarget) @implementation
+  @unsafe @cxx(renamedTarget) @implementation
   public func swiftRenamed() -> Int32 { return value }
 }
 
@@ -60,19 +60,19 @@ extension Pair {
   // int Pair::adjust(int x) const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK4Pair6adjustEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?adjust@Pair@@QEBAHH@Z"(ptr %0, i32 %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func adjust(_ x: Int32) -> Int32 { return value + x }
 
   // int Pair::adjust(int x);
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZN4Pair6adjustEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?adjust@Pair@@QEAAHH@Z"(ptr %0, i32 %1)
-  @cxx(adjust) @implementation
+  @unsafe @cxx(adjust) @implementation
   public mutating func adjustMutating(_ x: Int32) -> Int32 { value += x; return value }
 
   // int Pair::adjust(int x, int y);
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZN4Pair6adjustEii(ptr %0, i32 %1, i32 %2)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?adjust@Pair@@QEAAHHH@Z"(ptr %0, i32 %1, i32 %2)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func adjust(_ x: Int32, _ y: Int32) -> Int32 { value += x + y; return value }
 }
 
@@ -84,7 +84,7 @@ extension Holder {
   // Triple Holder::spread(int k) const;
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZNK6Holder6spreadEi(ptr {{[^,]*}}sret{{[^,]*}} %0, ptr %1, i32 %2)
   // CHECK-WIN-LABEL: define{{.*}} @"?spread@Holder@@QEBA?AUTriple@@H@Z"(ptr %0, ptr {{[^,]*}}sret
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func spread(_ k: Int32) -> Triple {
     return Triple(a: CLongLong(value), b: CLongLong(k), c: CLongLong(value + k))
   }
@@ -105,13 +105,13 @@ extension NonTrivialReceiver {
   // int NonTrivialReceiver::read() const;
   // CHECK-SYSV-LABEL: define{{.*}} i32 @_ZNK18NonTrivialReceiver4readEv(ptr %0)
   // CHECK-WIN-LABEL: define{{.*}} i32 @"?read@NonTrivialReceiver@@QEBAHXZ"(ptr %0)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func read() -> Int32 { return value }
 
   // void NonTrivialReceiver::write(int v);
   // CHECK-SYSV-LABEL: define{{.*}} void @_ZN18NonTrivialReceiver5writeEi(ptr %0, i32 %1)
   // CHECK-WIN-LABEL: define{{.*}} void @"?write@NonTrivialReceiver@@QEAAXH@Z"(ptr %0, i32 %1)
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func write(_ v: Int32) { value = v }
 }
 

@@ -14,25 +14,26 @@ import Methods
 
 // Static, const, and non-const methods, arity overloads, and a rename onto a
 // method all match with no diagnostics. A const method is implemented by a
-// non-mutating method and a non-const method by a `mutating` one.
+// non-mutating method and a non-const method by a `mutating` one, both
+// `@unsafe`.
 
 extension Counter {
   @cxx @implementation
   static func make(_ v: Int32) -> Counter { return Counter(value: v) }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func get() -> Int32 { return value }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   mutating func add(_ d: Int32) { value += d }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func overloadedByArity() -> Int32 { return value }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func overloadedByArity(_ x: Int32) -> Int32 { return value + x }
 
-  @cxx(renamedTarget) @implementation
+  @unsafe @cxx(renamedTarget) @implementation
   func swiftRenamed() -> Int32 { return value }
 }
 
@@ -43,13 +44,13 @@ extension Counter {
 
 extension Pair {
   // expected-note@+2{{previously implemented here}}
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func adjust(_ x: Int32) -> Int32 { return value + x }
 
-  @cxx(adjust) @implementation
+  @unsafe @cxx(adjust) @implementation
   mutating func adjustMutating(_ x: Int32) -> Int32 { value += x; return value }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   mutating func adjust(_ x: Int32, _ y: Int32) -> Int32 { value += x + y; return value }
 }
 
@@ -67,10 +68,10 @@ extension Pair {
 // receiver is not copied at the boundary.
 
 extension NonTrivialReceiver {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func read() -> Int32 { return value }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   mutating func write(_ v: Int32) { value = v }
 }
 
@@ -78,7 +79,7 @@ extension NonTrivialReceiver {
 // A non-virtual method of a polymorphic class is fine.
 
 extension Polymorphic {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func nonVirtualMethod() -> Int32 { return 0 }
 }
 
@@ -89,6 +90,22 @@ extension Counter {
   // expected-error@+1{{could not find imported function 'notDeclared' matching instance method 'notDeclared()'; make sure you import the module or header that declares it}}
   @cxx @implementation
   func notDeclared() -> Int32 { return value }
+}
+
+
+// An instance method of a value type must be `@unsafe`: C++ code may reach
+// `self` another way during the call.
+
+extension UnsafeSelf {
+  // expected-error@+3{{instance method 'read()' must be marked '@unsafe' to implement C++ function 'read'}}{{-1:3-3=@unsafe }}
+  // expected-note@+2{{C++ code may modify 'self' through another reference during the call}}
+  @cxx @implementation
+  func read() -> Int32 { return value }
+
+  // expected-error@+3{{instance method 'write' must be marked '@unsafe' to implement C++ function 'write'}}{{-1:3-3=@unsafe }}
+  // expected-note@+2{{C++ code may violate exclusive access to 'self' during the call}}
+  @cxx @implementation
+  mutating func write(_ v: Int32) { value = v }
 }
 
 
@@ -144,7 +161,7 @@ extension Rejections {
 // A virtual method matches like a non-virtual one.
 
 extension Polymorphic {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func virtualMethod() -> Int32 { return 0 }
 }
 
@@ -156,7 +173,7 @@ extension Derived {
   @cxx @implementation
   func baseMethod() -> Int32 { return 0 }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   func derivedMethod() -> Int32 { return 0 }
 }
 
