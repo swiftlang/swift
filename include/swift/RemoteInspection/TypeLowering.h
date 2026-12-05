@@ -275,6 +275,20 @@ public:
   }
 };
 
+/// A struct whose layout is dictated by an attribute such as @_alignment or
+/// @_rawLayout, rather than derived from its fields.
+class FixedLayoutStructTypeInfo : public RecordTypeInfo {
+  /// Whether the struct has no stored properties to describe its storage.
+  bool HasOpaqueStorage;
+
+public:
+  FixedLayoutStructTypeInfo(const BuiltinTypeDescriptorBase &Descriptor,
+                            const std::vector<FieldInfo> &Fields,
+                            bool HasOpaqueStorage);
+
+  BitMask getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const override;
+};
+
 /// Enums
 class EnumTypeInfo : public TypeInfo {
   EnumKind SubKind;
@@ -567,20 +581,21 @@ private:
 /// tuples, structs, thick functions, etc.
 class RecordTypeInfoBuilder {
   TypeConverter &TC;
-  unsigned Size, Alignment, NumExtraInhabitants;
-  BitwiseBorrowability Borrowability;
-  bool AddressableForDependencies;
+  unsigned Size = 0;
+  unsigned Alignment = 1;
+  unsigned NumExtraInhabitants = 0;
+  BitwiseBorrowability Borrowability =
+      BitwiseBorrowability::TakableAndBorrowable;
+  bool AddressableForDependencies = false;
   RecordKind Kind;
   std::vector<FieldInfo> Fields;
-  bool Empty;
-  bool Invalid;
+  bool Empty = true;
+  bool Invalid = false;
+  bool HasStoredField = false;
 
 public:
   RecordTypeInfoBuilder(TypeConverter &TC, RecordKind Kind)
-    : TC(TC), Size(0), Alignment(1), NumExtraInhabitants(0),
-      Borrowability(BitwiseBorrowability::TakableAndBorrowable),
-      AddressableForDependencies(false), Kind(Kind), Empty(true),
-      Invalid(false) {}
+      : TC(TC), Kind(Kind) {}
 
   bool isInvalid() const { return Invalid; }
   void markInvalid(const char *msg, const TypeRef *TR = nullptr) {
@@ -599,6 +614,12 @@ public:
                 bool artificial = false);
 
   const RecordTypeInfo *build();
+
+  /// Build a struct whose layout is built from \p Descriptor instead of
+  /// the one derived from its fields. Returns null if the fields do not fit in
+  /// that layout.
+  const RecordTypeInfo *
+  buildWithFixedLayout(const BuiltinTypeDescriptorBase &Descriptor);
 
   unsigned getNumFields() const {
     return Fields.size();
