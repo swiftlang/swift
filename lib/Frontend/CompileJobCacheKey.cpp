@@ -91,7 +91,8 @@ static void assertNoCASID(llvm::cas::ObjectStore &CAS,
 }
 #endif
 
-/// Adds the kinds of the supplementary outputs each input produces to \p Out.
+/// Adds the kinds of the outputs each input produces to \p Out: its principal
+/// output, if any, and its supplementary outputs.
 ///
 /// The paths of the outputs are not part of the cache key, but which outputs
 /// are requested is, since a cached result only has the outputs that were
@@ -113,6 +114,12 @@ addOutputKinds(const llvm::opt::ArgList &Args,
 
   for (const auto &Input : InputsAndOutputs->getAllInputs()) {
     SmallVector<StringRef> Kinds;
+    // Which inputs have a principal output tells apart, for example, a WMO
+    // compilation with one object file for the module from one with an object
+    // file per input file.
+    if (!Input.outputFilename().empty())
+      Kinds.push_back(
+          file_types::getTypeName(InputsAndOutputs->getPrincipalOutputType()));
     Input.getPrimarySpecificPaths()
         .SupplementaryOutputs.forEachSetOutputAndType(
             [&](const std::string &, file_types::ID ID) {
