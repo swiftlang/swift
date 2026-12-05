@@ -109,6 +109,9 @@ ERROR(failed_emit_copy, none,
       "failed to copy %0; did you mean to import %0 as ~Copyable?",
       (const clang::NamedDecl *))
 
+ERROR(failed_emit_cxx_constructor, none,
+      "failed to define constructor of %0", (const clang::NamedDecl *))
+
 NOTE(use_requires_expression, none,
      "use 'requires' (since C++20) to specify the constraints under which the "
      "copy "
