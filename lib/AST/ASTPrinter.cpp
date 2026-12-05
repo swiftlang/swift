@@ -4852,11 +4852,14 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
   IndentRAII IndentMore(*this, NeedIndent);
   bool PrintedSomething = false;
 
-  std::function<void(Decl *)> printDecl;
-  printDecl = [&](Decl *d) {
+  auto printDecl = [&](Decl *d) {
     if (d->shouldPrintInContext(Options))
       visit(d);
-    d->visitAuxiliaryDecls(printDecl);
+  };
+  auto printDeclWithAuxiliaryDecls = [&](Decl *d) {
+    printDecl(d);
+    d->visitAuxiliaryDecls(printDecl, /*visitFreestandingExpanded=*/true,
+                           /*visitExtensions=*/false, /*recursive=*/true);
   };
 
   for (auto element : Elements) {
@@ -4864,7 +4867,7 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
     Printer.printNewline();
     indent();
     if (auto decl = element.dyn_cast<Decl*>()) {
-      printDecl(decl);
+      printDeclWithAuxiliaryDecls(decl);
     } else if (auto stmt = element.dyn_cast<Stmt*>()) {
       visit(stmt);
     } else {
