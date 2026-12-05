@@ -837,6 +837,24 @@ bool ArgsToFrontendOptionsConverter::computeFallbackModuleName() {
   return false;
 }
 
+std::optional<FrontendInputsAndOutputs>
+ArgsToFrontendOptionsConverter::computeInputsAndOutputs(
+    DiagnosticEngine &Diags, const llvm::opt::ArgList &Args,
+    llvm::vfs::FileSystem &FS) {
+  FrontendOptions Opts;
+  ArgsToFrontendOptionsConverter Converter(Diags, Args, Opts, FS);
+  auto InputsAndOutputs =
+      ArgsToFrontendInputsConverter(Diags, Args, FS).convert(nullptr);
+  if (!InputsAndOutputs)
+    return std::nullopt;
+  Opts.InputsAndOutputs = std::move(*InputsAndOutputs);
+  Opts.RequestedAction = determineRequestedAction(Args);
+  if (Converter.computeModuleName() ||
+      Converter.computeMainAndSupplementaryOutputFilenames())
+    return std::nullopt;
+  return std::move(Opts.InputsAndOutputs);
+}
+
 bool ArgsToFrontendOptionsConverter::
     computeMainAndSupplementaryOutputFilenames() {
   std::vector<std::string> mainOutputs;
