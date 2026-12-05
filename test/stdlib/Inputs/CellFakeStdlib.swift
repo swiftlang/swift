@@ -6,8 +6,8 @@ public protocol Copyable {}
 public struct Cell<Value: ~Copyable>: ~Copyable {
   init() {}
 }
-public typealias MutableCell<Element: ~Copyable> = Cell<Element>
-public struct ConstCell<Value: ~Copyable>: ~Copyable {
+public typealias ConstCell<Value: ~Copyable> = Cell<Value>
+public struct MutableCell<Value: ~Copyable>: ~Copyable {
   init() {}
 }
 
