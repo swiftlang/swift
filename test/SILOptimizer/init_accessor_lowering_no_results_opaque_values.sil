@@ -1,0 +1,215 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -definite-init -raw-sil-inst-lowering %s | %FileCheck %s
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -definite-init -raw-sil-inst-lowering %s | %FileCheck %s
+
+// Lowering of `assign_or_init` for an init accessor with no `initializes`
+// and no `accesses`: the callee returns `()`, so there is nothing to store.
+// The CHECK lines hold in both modes.
+
+// CHECK-LABEL: sil hidden {{.*}}@$s21init_accessors_opaque14NoRestrictionsV1vACSi_tcfC :
+// CHECK-NOT:     assign_or_init
+// The first assignment initializes `p`: call the init accessor.
+// CHECK:         [[INIT:%.*]] = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivi :
+// CHECK:         [[INIT_PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] [[INIT]](
+// CHECK:         apply [[INIT_PA]](%0)
+// The second assignment happens after `self` is fully initialized: call the setter.
+// CHECK:         [[SETTER:%.*]] = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivs :
+// CHECK:         [[SETTER_PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] [[SETTER]](
+// CHECK:         apply [[SETTER_PA]](%0)
+// CHECK-NOT:     assign_or_init
+// CHECK-LABEL: } // end sil function '$s21init_accessors_opaque14NoRestrictionsV1vACSi_tcfC'
+
+sil_stage raw
+
+import Builtin
+import Swift
+import SwiftShims
+
+struct NoRestrictions {
+  @_hasStorage var x: Int { get set }
+  var p: Int { init get set }
+  init(v: Int)
+}
+
+// main
+sil [ossa] @main : $@convention(c) (Int32, UnsafeMutablePointer<Optional<UnsafeMutablePointer<Int8>>>) -> Int32 {
+bb0(%0 : $Int32, %1 : $UnsafeMutablePointer<Optional<UnsafeMutablePointer<Int8>>>):
+  %2 = integer_literal $Builtin.Int32, 0
+  %3 = struct $Int32 (%2)
+  return %3
+} // end sil function 'main'
+
+// NoRestrictions.x.getter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque14NoRestrictionsV1xSivg : $@convention(method) (NoRestrictions) -> Int {
+bb0(%0 : $NoRestrictions):
+  debug_value %0, let, name "self", argno 1
+  %2 = struct_extract %0, #NoRestrictions.x
+  end_formal_scope %0
+  return %2
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1xSivg'
+
+// NoRestrictions.x.setter
+sil hidden [transparent] [ossa] @$s21init_accessors_opaque14NoRestrictionsV1xSivs : $@convention(method) (Int, @inout NoRestrictions) -> () {
+bb0(%0 : $Int, %1 : $*NoRestrictions):
+  debug_value %0, let, name "value", argno 1
+  debug_value %1, var, name "self", argno 2, expr op_deref
+  %4 = begin_access [modify] [unknown] %1
+  %5 = struct_element_addr %4, #NoRestrictions.x
+  assign %0 to %5
+  end_access %4
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1xSivs'
+
+// NoRestrictions.p.init
+sil hidden [ossa] @$s21init_accessors_opaque14NoRestrictionsV1pSivi : $@convention(thin) (Int, @thin NoRestrictions.Type) -> () {
+bb0(%0 : $Int, %1 : $@thin NoRestrictions.Type):
+  debug_value %0, let, name "newValue", argno 1
+  %3 = integer_literal $Builtin.Word, 2
+  // function_ref _allocateUninitializedArray<A>(_:)
+  %4 = function_ref @$ss27_allocateUninitializedArrayySayxG_BptBwlF : $@convention(thin) <τ_0_0> (Builtin.Word) -> (@owned Array<τ_0_0>, Builtin.RawPointer)
+  %5 = apply %4<Any>(%3) : $@convention(thin) <τ_0_0> (Builtin.Word) -> (@owned Array<τ_0_0>, Builtin.RawPointer)
+  (%6, %7) = destructure_tuple %5
+  %8 = begin_borrow %6
+  %9 = struct_extract %8, #Array._buffer
+  %10 = struct_extract %9, #_ArrayBuffer._storage
+  %11 = struct_extract %10, #_BridgeStorage.rawValue
+  %12 = unchecked_ref_cast %11 to $__ContiguousArrayStorageBase
+  %13 = ref_tail_addr %12, $Any
+  %14 = integer_literal $Builtin.Word, 0
+  %15 = index_addr [projection] %13, %14
+  %16 = string_literal utf8 "init"
+  %17 = integer_literal $Builtin.Word, 4
+  %18 = integer_literal $Builtin.Int1, -1
+  %19 = metatype $@thin String.Type
+  // function_ref String.init(_builtinStringLiteral:utf8CodeUnitCount:isASCII:)
+  %20 = function_ref @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+  %21 = apply %20(%16, %17, %18, %19) : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+  %22 = init_existential_addr %15, $String
+  store %21 to [init] %22
+  %24 = integer_literal $Builtin.Word, 1
+  %25 = index_addr [projection] %13, %24
+  %26 = init_existential_addr %25, $Int
+  store %0 to [trivial] %26
+  end_borrow %8
+  // function_ref _finalizeUninitializedArray<A>(_:)
+  %29 = function_ref @$ss27_finalizeUninitializedArrayySayxGABnlF : $@convention(thin) <τ_0_0> (@owned Array<τ_0_0>) -> @owned Array<τ_0_0>
+  %30 = apply %29<Any>(%6) : $@convention(thin) <τ_0_0> (@owned Array<τ_0_0>) -> @owned Array<τ_0_0>
+  // function_ref default argument 1 of print(_:separator:terminator:)
+  %31 = function_ref @$ss5print_9separator10terminatoryypd_S2StFfA0_ : $@convention(thin) () -> @owned String
+  %32 = apply %31() : $@convention(thin) () -> @owned String
+  // function_ref default argument 2 of print(_:separator:terminator:)
+  %33 = function_ref @$ss5print_9separator10terminatoryypd_S2StFfA1_ : $@convention(thin) () -> @owned String
+  %34 = apply %33() : $@convention(thin) () -> @owned String
+  // function_ref print(_:separator:terminator:)
+  %35 = function_ref @$ss5print_9separator10terminatoryypd_S2StF : $@convention(thin) (@guaranteed Array<Any>, @guaranteed String, @guaranteed String) -> ()
+  %36 = apply %35(%30, %32, %34) : $@convention(thin) (@guaranteed Array<Any>, @guaranteed String, @guaranteed String) -> ()
+  destroy_value %34
+  destroy_value %32
+  destroy_value %30
+  end_formal_scope %0
+  %41 = tuple ()
+  return %41
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1pSivi'
+
+// _allocateUninitializedArray<A>(_:)
+sil [serialized] [heuristic_always_inline] [_semantics "array.uninitialized_intrinsic"] @$ss27_allocateUninitializedArrayySayxG_BptBwlF : $@convention(thin) <τ_0_0> (Builtin.Word) -> (@owned Array<τ_0_0>, Builtin.RawPointer)
+
+// String.init(_builtinStringLiteral:utf8CodeUnitCount:isASCII:)
+sil [serialized] [heuristic_always_inline] [readonly] [_semantics "string.makeUTF8"] @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+
+// _finalizeUninitializedArray<A>(_:)
+sil hidden_external [serialized] [export_implementation] [_semantics "array.finalize_intrinsic"] @$ss27_finalizeUninitializedArrayySayxGABnlF : $@convention(thin) <τ_0_0> (@owned Array<τ_0_0>) -> @owned Array<τ_0_0>
+
+// default argument 1 of print(_:separator:terminator:)
+sil hidden_external [serialized] @$ss5print_9separator10terminatoryypd_S2StFfA0_ : $@convention(thin) () -> @owned String
+
+// default argument 2 of print(_:separator:terminator:)
+sil hidden_external [serialized] @$ss5print_9separator10terminatoryypd_S2StFfA1_ : $@convention(thin) () -> @owned String
+
+// print(_:separator:terminator:)
+sil @$ss5print_9separator10terminatoryypd_S2StF : $@convention(thin) (@guaranteed Array<Any>, @guaranteed String, @guaranteed String) -> ()
+
+// NoRestrictions.p.getter
+sil hidden [ossa] @$s21init_accessors_opaque14NoRestrictionsV1pSivg : $@convention(method) (NoRestrictions) -> Int {
+bb0(%0 : $NoRestrictions):
+  debug_value %0, let, name "self", argno 1
+  %2 = struct_extract %0, #NoRestrictions.x
+  end_formal_scope %0
+  return %2
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1pSivg'
+
+// NoRestrictions.p.setter
+sil hidden [ossa] @$s21init_accessors_opaque14NoRestrictionsV1pSivs : $@convention(method) (Int, @inout NoRestrictions) -> () {
+bb0(%0 : $Int, %1 : $*NoRestrictions):
+  debug_value %0, let, name "newValue", argno 1
+  debug_value %1, var, name "self", argno 2, expr op_deref
+  %4 = begin_access [modify] [unknown] %1
+  %5 = struct_element_addr %4, #NoRestrictions.x
+  assign %0 to %5
+  end_access %4
+  end_formal_scope %1
+  end_formal_scope %0
+  %10 = tuple ()
+  return %10
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1pSivs'
+
+// NoRestrictions.init(v:)
+sil hidden [ossa] @$s21init_accessors_opaque14NoRestrictionsV1vACSi_tcfC : $@convention(method) (Int, @thin NoRestrictions.Type) -> NoRestrictions {
+bb0(%0 : $Int, %1 : $@thin NoRestrictions.Type):
+  %2 = alloc_box ${ var NoRestrictions }, var, name "self"
+  %3 = mark_uninitialized [rootself] %2
+  %4 = begin_borrow [var_decl] %3
+  %5 = project_box %4, 0
+  debug_value %0, let, name "v", argno 1
+  %7 = integer_literal $Builtin.IntLiteral, 0
+  %8 = metatype $@thin Int.Type
+  // function_ref Int.init(_builtinIntegerLiteral:)
+  %9 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %10 = apply %9(%7, %8) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+  %11 = begin_access [modify] [unknown] %5
+  %12 = struct_element_addr %11, #NoRestrictions.x
+  assign %10 to %12
+  end_access %11
+  %15 = begin_access [modify] [unknown] %5
+  // function_ref NoRestrictions.p.init
+  %16 = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivi : $@convention(thin) (Int, @thin NoRestrictions.Type) -> ()
+  %17 = metatype $@thin NoRestrictions.Type
+  %18 = partial_apply [callee_guaranteed] [on_stack] %16(%17) : $@convention(thin) (Int, @thin NoRestrictions.Type) -> ()
+  // function_ref NoRestrictions.p.setter
+  %19 = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivs : $@convention(method) (Int, @inout NoRestrictions) -> ()
+  %20 = partial_apply [callee_guaranteed] [on_stack] %19(%15) : $@convention(method) (Int, @inout NoRestrictions) -> ()
+  assign_or_init #NoRestrictions.p, self %15, value %0, init %18, set %20
+  end_access %15
+  destroy_value %20
+  destroy_value %18
+  %25 = begin_access [modify] [unknown] %5
+  // function_ref NoRestrictions.p.init
+  %26 = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivi : $@convention(thin) (Int, @thin NoRestrictions.Type) -> ()
+  %27 = metatype $@thin NoRestrictions.Type
+  %28 = partial_apply [callee_guaranteed] [on_stack] %26(%27) : $@convention(thin) (Int, @thin NoRestrictions.Type) -> ()
+  // function_ref NoRestrictions.p.setter
+  %29 = function_ref @$s21init_accessors_opaque14NoRestrictionsV1pSivs : $@convention(method) (Int, @inout NoRestrictions) -> ()
+  %30 = partial_apply [callee_guaranteed] [on_stack] %29(%25) : $@convention(method) (Int, @inout NoRestrictions) -> ()
+  assign_or_init #NoRestrictions.p, self %25, value %0, init %28, set %30
+  end_access %25
+  destroy_value %30
+  destroy_value %28
+  %35 = load [trivial] %5
+  end_formal_scope %0
+  end_formal_scope %5
+  end_borrow %4
+  destroy_value %3
+  return %35
+} // end sil function '$s21init_accessors_opaque14NoRestrictionsV1vACSi_tcfC'
+
+// Int.init(_builtinIntegerLiteral:)
+sil [transparent] [serialized] @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
+
+
+
+// Mappings from '#fileID' to '#filePath':
+//   'init_accessors_opaque/f3.swift' => 'f3.swift'
+
+
