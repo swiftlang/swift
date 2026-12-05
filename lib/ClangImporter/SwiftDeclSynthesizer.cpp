@@ -63,10 +63,7 @@ ParamDecl *importer::createNewValueParam(ASTContext &ctx, Type type,
   return param;
 }
 
-/// Build forwarding argument expressions for a set of clang parameters.
-/// Parameters with rvalue reference types or move-only value types are wrapped
-/// in a static_cast to preserve move semantics.
-static SmallVector<clang::Expr *> buildClangForwardingArgs(
+SmallVector<clang::Expr *> importer::buildClangForwardingArgs(
     clang::ASTContext &clangCtx, clang::Sema &clangSema,
     ArrayRef<clang::ParmVarDecl *> params,
     ClangImporter::Implementation &impl) {
@@ -1179,8 +1176,7 @@ synthesizeUnionFieldSetterBody(AbstractFunctionDecl *afd, void *context) {
   return {body, /*isTypeChecked*/ true};
 }
 
-std::pair<AccessorDecl *, AccessorDecl *>
-SwiftDeclSynthesizer::makeUnionFieldAccessors(
+void SwiftDeclSynthesizer::makeUnionFieldAccessors(
     NominalTypeDecl *importedUnionDecl, VarDecl *importedFieldDecl) {
   auto &C = ImporterImpl.SwiftContext;
 
@@ -1198,7 +1194,6 @@ SwiftDeclSynthesizer::makeUnionFieldAccessors(
 
   ClangImporter::Implementation::makeComputed(importedFieldDecl, getterDecl,
                                               setterDecl);
-  return {getterDecl, setterDecl};
 }
 
 static clang::DeclarationName
@@ -1213,10 +1208,12 @@ getAccessorDeclarationName(clang::ASTContext &Ctx, NominalTypeDecl *structDecl,
   return clang::DeclarationName(&Ctx.Idents.get(IdStream.str()));
 }
 
-std::pair<FuncDecl *, FuncDecl *> SwiftDeclSynthesizer::makeBitFieldAccessors(
-    clang::RecordDecl *structDecl, NominalTypeDecl *importedStructDecl,
-    clang::FieldDecl *fieldDecl, VarDecl *importedFieldDecl) {
+void SwiftDeclSynthesizer::makeBitFieldAccessors(
+    NominalTypeDecl *importedStructDecl, VarDecl *importedFieldDecl) {
   clang::ASTContext &Ctx = ImporterImpl.getClangASTContext();
+  auto *fieldDecl = const_cast<clang::FieldDecl *>(
+      cast<clang::FieldDecl>(importedFieldDecl->getClangDecl()));
+  auto *structDecl = fieldDecl->getParent();
 
   // Getter: static inline FieldType get(RecordType self);
   // C++ records that are move-only or can't be passed in registers are taken
@@ -1312,8 +1309,6 @@ std::pair<FuncDecl *, FuncDecl *> SwiftDeclSynthesizer::makeBitFieldAccessors(
 
     cSetterDecl->setBody(cSetterExpr);
   }
-
-  return {getterDecl, setterDecl};
 }
 
 /// Find the anonymous inner field declaration for the given anonymous field.
@@ -1403,10 +1398,8 @@ synthesizeIndirectFieldSetterBody(AbstractFunctionDecl *afd, void *context) {
   return {body, /*isTypeChecked=*/true};
 }
 
-std::pair<AccessorDecl *, AccessorDecl *>
-SwiftDeclSynthesizer::makeIndirectFieldAccessors(
-    NominalTypeDecl *importedStructDecl,
-    VarDecl *importedFieldDecl,
+void SwiftDeclSynthesizer::makeIndirectFieldAccessors(
+    NominalTypeDecl *importedStructDecl, VarDecl *importedFieldDecl,
     VarDecl *anonymousStorageDecl) {
   auto &C = ImporterImpl.SwiftContext;
 
@@ -1425,8 +1418,6 @@ SwiftDeclSynthesizer::makeIndirectFieldAccessors(
                                  anonymousStorageDecl);
   setterDecl->setBodySynthesizer(synthesizeIndirectFieldSetterBody,
                                  anonymousStorageDecl);
-
-  return {getterDecl, setterDecl};
 }
 
 // MARK: C array projections
@@ -3439,15 +3430,17 @@ synthesizeFunctionConstructorBody(AbstractFunctionDecl *afd, void *context) {
 
   // Find the constructor:
   // __SwiftFunctionWrapper<...>(closure: (Args...) -> ReturnType).
+  auto wrapperInits =
+      wrapperInstDecl->lookupDirect(DeclBaseName::createConstructor());
   auto wrapperInstCtorIt =
-      llvm::find_if(wrapperInstDecl->getMembers(), [&](Decl *member) -> bool {
+      llvm::find_if(wrapperInits, [&](ValueDecl *member) -> bool {
         if (auto wrapperCtor = dyn_cast<ConstructorDecl>(member)) {
           return wrapperCtor->isMemberwiseInitializer() ==
                  MemberwiseInitKind::Regular;
         }
         return false;
       });
-  ASSERT(wrapperInstCtorIt != wrapperInstDecl->getMembers().end() &&
+  ASSERT(wrapperInstCtorIt != wrapperInits.end() &&
          "expected a constructor of __SwiftFunctionWrapper");
   auto wrapperInstCtor = cast<ConstructorDecl>(*wrapperInstCtorIt);
 
@@ -3552,221 +3545,6 @@ ConstructorDecl *SwiftDeclSynthesizer::makeClosureConstructor(NominalTypeDecl *d
   constructorDecl->setBodySynthesizer(synthesizeFunctionConstructorBody,
                                       callAsFunctionDecl);
   return constructorDecl;
-}
-
-// MARK: C++ foreign reference type constructors
-
-llvm::SmallVector<clang::CXXMethodDecl *, 4>
-SwiftDeclSynthesizer::synthesizeStaticFactoryForCXXForeignRef(
-    const clang::CXXRecordDecl *cxxRecordDecl) {
-
-  if (!cxxRecordDecl->isCompleteDefinition() || cxxRecordDecl->isAbstract())
-    return {};
-
-  clang::ASTContext &clangCtx = cxxRecordDecl->getASTContext();
-  clang::Sema &clangSema = ImporterImpl.getClangSema();
-
-  if (clang::Sema::SFINAETrap trap(clangSema);
-      !clangSema.hasReachableDefinition(
-          const_cast<clang::CXXRecordDecl *>(cxxRecordDecl)))
-    return {};
-
-  clang::QualType cxxRecordTy = clangCtx.getCanonicalTagType(cxxRecordDecl);
-  clang::SourceLocation cxxRecordDeclLoc = cxxRecordDecl->getLocation();
-
-  llvm::SmallVector<clang::CXXConstructorDecl *, 4> ctorDeclsForSynth;
-  for (clang::CXXConstructorDecl *ctorDecl : cxxRecordDecl->ctors()) {
-    if (ctorDecl->isDeleted() || ctorDecl->getAccess() == clang::AS_private ||
-        ctorDecl->getAccess() == clang::AS_protected ||
-        ctorDecl->isCopyOrMoveConstructor() || ctorDecl->isVariadic())
-      continue;
-    ctorDeclsForSynth.push_back(ctorDecl);
-  }
-
-  if (ctorDeclsForSynth.empty())
-    return {};
-
-  clang::ImplicitAllocationParameters IAP(clang::AlignedAllocationMode::No);
-  clang::Sema::SFINAETrap trap(clangSema);
-  auto foundAllocation = clangSema.FindAllocationFunctions(
-      cxxRecordDeclLoc, clang::SourceRange(),
-      clang::AllocationFunctionScope::Both,
-      clang::AllocationFunctionScope::Both, cxxRecordTy, /*IsArray=*/false, IAP,
-      clang::MultiExprArg(), /*Diagnose=*/false);
-  if (trap.hasErrorOccurred() || !foundAllocation)
-    return {};
-
-  clang::FunctionDecl *operatorNew = foundAllocation->OperatorNew;
-  if (!operatorNew || operatorNew->isDeleted() ||
-      operatorNew->getAccess() == clang::AS_private ||
-      operatorNew->getAccess() == clang::AS_protected)
-    return {};
-
-  clang::QualType cxxRecordPtrTy = clangCtx.getPointerType(cxxRecordTy);
-  // Adding `_Nonnull` to the return type of synthesized static factory
-  bool nullabilityCannotBeAdded =
-      clangSema.CheckImplicitNullabilityTypeSpecifier(
-          cxxRecordPtrTy, clang::NullabilityKind::NonNull, cxxRecordDeclLoc,
-          /*isParam=*/false, /*OverrideExisting=*/true);
-  assert(!nullabilityCannotBeAdded &&
-         "Failed to add _Nonnull specifier to synthesized "
-         "static factory's return type");
-
-  clang::IdentifierTable &clangIdents = clangCtx.Idents;
-
-  llvm::SmallVector<clang::CXXMethodDecl *, 4> synthesizedFactories;
-  unsigned int selectedCtorDeclCounter = 0;
-  for (clang::CXXConstructorDecl *selectedCtorDecl : ctorDeclsForSynth) {
-    unsigned int ctorParamCount = selectedCtorDecl->getNumParams();
-    selectedCtorDeclCounter++;
-
-    std::string funcName = "__returns_" + cxxRecordDecl->getNameAsString();
-    if (ctorParamCount > 0)
-      funcName += "_" + std::to_string(ctorParamCount) + "_params";
-    funcName += "_" + std::to_string(selectedCtorDeclCounter);
-    clang::IdentifierInfo *funcNameToSynth = &clangIdents.get(funcName);
-
-    auto ctorFunctionProtoTy =
-        selectedCtorDecl->getType()->getAs<clang::FunctionProtoType>();
-    clang::ArrayRef<clang::QualType> paramTypes =
-        ctorFunctionProtoTy->getParamTypes();
-    clang::FunctionProtoType::ExtProtoInfo EPI;
-    clang::QualType funcTypeToSynth =
-        clangCtx.getFunctionType(cxxRecordPtrTy, paramTypes, EPI);
-
-    auto methodBeginLoc = selectedCtorDecl->getBeginLoc(),
-         methodEndLoc = selectedCtorDecl->getEndLoc(),
-         methodNameLoc = selectedCtorDecl->getNameInfo().getLoc();
-
-    if (methodBeginLoc.isInvalid() || methodEndLoc.isInvalid() ||
-        methodNameLoc.isInvalid())
-      methodBeginLoc = methodEndLoc = methodNameLoc = cxxRecordDeclLoc;
-
-    clang::CXXMethodDecl *synthCxxMethodDecl = clang::CXXMethodDecl::Create(
-        clangCtx, const_cast<clang::CXXRecordDecl *>(cxxRecordDecl),
-        methodBeginLoc,
-        clang::DeclarationNameInfo(funcNameToSynth, methodNameLoc),
-        funcTypeToSynth, clangCtx.getTrivialTypeSourceInfo(funcTypeToSynth),
-        clang::SC_Static, /*UsesFPIntrin=*/false, /*isInline=*/true,
-        clang::ConstexprSpecKind::Unspecified, methodEndLoc);
-    assert(
-        synthCxxMethodDecl &&
-        "Unable to synthesize static factory for c++ foreign reference type");
-    synthCxxMethodDecl->setAccess(clang::AccessSpecifier::AS_public);
-
-    llvm::SmallVector<clang::ParmVarDecl *, 4> synthParams;
-    for (unsigned int i = 0; i < ctorParamCount; ++i) {
-      auto *origParam = selectedCtorDecl->getParamDecl(i);
-      clang::IdentifierInfo *paramIdent = origParam->getIdentifier();
-      if (!paramIdent) {
-        std::string dummyName = "__unnamed_param_" + std::to_string(i);
-        paramIdent = &clangIdents.get(dummyName);
-      }
-      auto paramBeginLoc = origParam->getBeginLoc(),
-           paramEndLoc = origParam->getEndLoc();
-      if (paramBeginLoc.isInvalid() || paramEndLoc.isInvalid())
-        paramBeginLoc = paramEndLoc = cxxRecordDeclLoc;
-
-      clang::Expr *defaultArg = nullptr;
-      if (origParam->hasDefaultArg() &&
-          ImporterImpl.isDefaultArgSafeToImport(origParam))
-        defaultArg = origParam->getDefaultArg();
-
-      auto *param = clang::ParmVarDecl::Create(
-          clangCtx, synthCxxMethodDecl, paramBeginLoc, paramEndLoc, paramIdent,
-          origParam->getType(),
-          clangCtx.getTrivialTypeSourceInfo(origParam->getType()),
-          clang::SC_None, defaultArg);
-      param->setScopeInfo(/*scopeDepth=*/0, /*parameterIndex=*/i);
-      if (hasUnsafeAPIAttr(origParam))
-        param->addAttr(clang::SwiftAttrAttr::Create(clangCtx, "import_unsafe"));
-      param->setIsUsed();
-      synthParams.push_back(param);
-    }
-    synthCxxMethodDecl->setParams(synthParams);
-
-    if (selectedCtorDecl->hasAttrs()) {
-      auto attrInfo = ReturnOwnershipInfo(selectedCtorDecl);
-      if (attrInfo.hasReturnsRetained)
-        synthCxxMethodDecl->addAttr(
-            clang::SwiftAttrAttr::Create(clangCtx, "returns_retained"));
-
-      if (attrInfo.hasReturnsUnretained)
-        synthCxxMethodDecl->addAttr(
-            clang::SwiftAttrAttr::Create(clangCtx, "returns_unretained"));
-
-      for (auto *attr : selectedCtorDecl->getAttrs()) {
-        if (isa<clang::AvailabilityAttr>(attr) ||
-            isa<clang::DeprecatedAttr>(attr) ||
-            isa<clang::UnavailableAttr>(attr))
-          synthCxxMethodDecl->addAttr(attr->clone(clangCtx));
-      }
-    }
-
-    std::string swiftInitStr = "init(";
-    for (unsigned i = 0; i < ctorParamCount; ++i) {
-      auto paramType = selectedCtorDecl->getParamDecl(i)->getType();
-      swiftInitStr += paramType->isRValueReferenceType() ? "consuming:" : "_:";
-    }
-    swiftInitStr += ")";
-    synthCxxMethodDecl->addAttr(
-        clang::SwiftNameAttr::Create(clangCtx, swiftInitStr));
-
-    auto ctorArgs = buildClangForwardingArgs(clangCtx, clangSema, synthParams,
-                                             ImporterImpl);
-    llvm::SmallVector<clang::Expr *, 4> ctorArgsToAdd;
-
-    if (clangSema.CompleteConstructorCall(
-            selectedCtorDecl, cxxRecordTy, ctorArgs,
-            selectedCtorDecl->getLocation(), ctorArgsToAdd))
-      continue;
-
-    clang::ExprResult synthCtorExprResult = clangSema.BuildCXXConstructExpr(
-        clang::SourceLocation(), cxxRecordTy, selectedCtorDecl,
-        /*Elidable=*/false, ctorArgsToAdd,
-        /*HadMultipleCandidates=*/false,
-        /*IsListInitialization=*/false,
-        /*IsStdInitListInitialization=*/false,
-        /*RequiresZeroInit=*/false, clang::CXXConstructionKind::Complete,
-        clang::SourceRange());
-    if (synthCtorExprResult.isInvalid())
-      continue;
-    clang::Expr *synthCtorExpr = synthCtorExprResult.get();
-
-    clang::ExprResult synthNewExprResult = clangSema.BuildCXXNew(
-        clang::SourceRange(), /*UseGlobal=*/false, clang::SourceLocation(), {},
-        clang::SourceLocation(), clang::SourceRange(), cxxRecordTy,
-        clangCtx.getTrivialTypeSourceInfo(cxxRecordTy), std::nullopt,
-        cxxRecordDeclLoc, synthCtorExpr);
-    // NOTE: ^ some valid location is needed here because BuildCXXNew uses that
-    //       to determine the CXXNewInitializationStyle
-    if (synthNewExprResult.isInvalid())
-      continue;
-    auto *synthNewExpr = cast<clang::CXXNewExpr>(synthNewExprResult.get());
-
-    clang::ReturnStmt *synthRetStmt =
-        createClangReturnStmt(clangCtx, synthNewExpr);
-    assert(synthRetStmt && "Unable to synthesize return statement for "
-                           "static factory of c++ foreign reference type");
-
-    clang::CompoundStmt *synthFuncBody = clang::CompoundStmt::Create(
-        clangCtx, {synthRetStmt}, clang::FPOptionsOverride(),
-        clang::SourceLocation(), clang::SourceLocation());
-    assert(synthRetStmt && "Unable to synthesize function body for static "
-                           "factory of c++ foreign reference type");
-
-    synthCxxMethodDecl->setBody(synthFuncBody);
-    synthCxxMethodDecl->addAttr(clang::NoDebugAttr::CreateImplicit(clangCtx));
-
-    synthCxxMethodDecl->setImplicit();
-    synthCxxMethodDecl->setImplicitlyInline();
-
-    ImporterImpl.foreignReferenceFactoryToOriginalConstructor[synthCxxMethodDecl] =
-        selectedCtorDecl;
-    synthesizedFactories.push_back(synthCxxMethodDecl);
-  }
-
-  return synthesizedFactories;
 }
 
 FuncDecl *SwiftDeclSynthesizer::makeBaseClassPointerCastFunction(
