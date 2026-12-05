@@ -2529,6 +2529,7 @@ extension ASTGenVisitor {
   func generateObjCImplementationAttr(attribute node: AttributeSyntax) -> BridgedObjCImplementationAttr? {
     let name: Identifier? = self.generateSingleAttrOption(
       attribute: node,
+      identifierOption: true,
       self.generateIdentifier,
       valueIfOmitted: Identifier()
     )
@@ -2554,11 +2555,11 @@ extension ASTGenVisitor {
   ///   @_objcRuntimeName(RenamedClass)
   ///   ```
   func generateObjCRuntimeNameAttr(attribute node: AttributeSyntax) -> BridgedObjCRuntimeNameAttr? {
-    let name: Identifier? = self.generateSingleAttrOption(attribute: node) {
+    let name: Identifier? = self.generateSingleAttrOption(attribute: node, identifierOption: true) {
       self.generateIdentifier($0)
     }
     guard let name else {
-      // TODO: Diagnose.
+      // Diagnosed by `generateSingleAttrOption`.
       return nil
     }
 
@@ -2672,10 +2673,11 @@ extension ASTGenVisitor {
   ///   @_projectedValueProperty($value)
   ///   ```
   func generateProjectedValuePropertyAttr(attribute node: AttributeSyntax) -> BridgedProjectedValuePropertyAttr? {
-    // `@_dynamicReplacement` has special argument list syntax
-    let name = self.generateSingleAttrOption(attribute: node, { self.generateIdentifier($0) }, valueIfOmitted: Identifier())
+    let name = self.generateSingleAttrOption(attribute: node, identifierOption: true) {
+      self.generateIdentifier($0)
+    }
     guard let name else {
-      // TODO: Diagnose.
+      // Diagnosed by `generateSingleAttrOption`.
       return nil
     }
 
@@ -3367,7 +3369,7 @@ extension ASTGenVisitor {
   ///   @_swift_native_objc_runtime_base(FooBase)
   ///   ```
   func generateSwiftNativeObjCRuntimeBaseAttr(attribute node: AttributeSyntax) -> BridgedSwiftNativeObjCRuntimeBaseAttr? {
-    let name: Identifier? = self.generateSingleAttrOption(attribute: node) {
+    let name: Identifier? = self.generateSingleAttrOption(attribute: node, identifierOption: true) {
       self.generateIdentifier($0)
     }
     guard let name else {
@@ -3885,9 +3887,15 @@ extension ASTGenVisitor {
   /// Returns `nil` if the argument was not a single token, the callback returned `nil`,
   /// or there was no argument clause and `valueIfOmitted` is not specified. In such cases,
   /// this emits diagnostics.
+  ///
+  /// Pass `identifierOption` for attributes whose option is an arbitrary
+  /// identifier, which the C++ parser parses with
+  /// `parseSingleAttrOptionIdentifier`, so that a missing or malformed option
+  /// is diagnosed the same way.
   func generateSingleAttrOption<Result>(
     attribute node: AttributeSyntax,
     options: [String] = [],
+    identifierOption: Bool = false,
     _ valueGeneratorFunction: (TokenSyntax) -> Result?,
     valueIfOmitted: Result? = nil
   ) -> Result? {
@@ -3904,6 +3912,7 @@ extension ASTGenVisitor {
     return self.generateWithLabeledExprListArguments(attribute: node) { args in
       // The identifier that was written, if the argument was one.
       var written: TokenSyntax? = nil
+      let firstArgument = args.first
       let result = self.generateConsumingPlainIdentifierAttrOption(args: &args) { token in
         written = token
         return valueGeneratorFunction(token)
@@ -3920,6 +3929,22 @@ extension ASTGenVisitor {
             self.diagnose(.attrExpectedOptionSuchAs(attrName, options[0]), at: node.attributeName)
           }
         } else if !args.isEmpty {
+          self.diagnose(.attrExpectedRparen(attrName, false), at: node.attributeName)
+          return nil
+        }
+      } else if identifierOption, !node.hasError {
+        // The C++ parser consumes one identifier and then expects ')', so an
+        // argument that starts with an identifier but goes on, like `a.b` or
+        // `a, b`, is a missing ')'.
+        let startsWithIdentifier =
+          if case .identifier = firstArgument?.firstToken(viewMode: .sourceAccurate)?.tokenKind {
+            true
+          } else {
+            false
+          }
+        if result == nil, !startsWithIdentifier {
+          self.diagnose(.attrExpectedOptionIdentifier(attrName), at: node.attributeName)
+        } else if result == nil || !args.isEmpty {
           self.diagnose(.attrExpectedRparen(attrName, false), at: node.attributeName)
           return nil
         }
