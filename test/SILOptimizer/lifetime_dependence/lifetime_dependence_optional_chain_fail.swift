@@ -26,6 +26,18 @@ struct View: ~Escapable {
 
   @_lifetime(borrow base)
   init(_ base: borrowing TrivialBase) { p = 0 }
+
+  @_lifetime(immortal)
+  init() { p = 0 }
+}
+
+struct ConsumingBase: ~Copyable {
+  var id: String
+
+  var consumedView: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
 }
 
 @_addressableForDependencies
@@ -289,4 +301,9 @@ func trivialLetEscapesNonOptional(_ c: Bool) {
     v = a.view
   }
   f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A consuming accessor can't take the payload of a borrowed optional.
+func consumingGetterBorrowing(_ b: borrowing ConsumingBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
+  f(b?.consumedView) // expected-note {{consumed here}}
 }

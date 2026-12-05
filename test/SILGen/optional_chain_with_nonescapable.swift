@@ -40,6 +40,15 @@ struct Outer {
   var base: Base?
 }
 
+struct Consuming: ~Copyable {
+  var token: Token
+
+  var view: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+}
+
 // A base with no addressable storage.
 struct NoAddr {
   var n: Int32
@@ -193,4 +202,17 @@ func weakBase(_ r: Ref) {
 func unownedBase(_ r: Ref) {
   unowned(unsafe) var u: Ref = r
   f(u.refView())
+}
+
+// A consuming accessor takes its base by value, so the optional is not
+// borrowed in place.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test15consumingGetter{{.*}} : $@convention(thin) () -> () {
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         switch_enum
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (@owned Consuming) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test15consumingGetter{{.*}}'
+func consumingGetter() {
+  let b: Consuming? = Consuming(token: Token())
+  f(b?.view)
 }
