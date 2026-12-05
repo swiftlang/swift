@@ -351,7 +351,7 @@ struct CreatesDeclExpectation {
 
 // ModuleSelectorIncorrectRuntimeBaseAttr
 @_swift_native_objc_runtime_base(main::BaseClass)
-// expected-legacy-error@-1 {{expected ')' in '_swift_native_objc_runtime_base' attribute}} FIXME: Should be diagnosed in ASTGen
+// expected-error@-1 {{expected ')' in '_swift_native_objc_runtime_base' attribute}}
 // expected-legacy-error@-2 {{expected declaration}}
 class C1 {}
 
