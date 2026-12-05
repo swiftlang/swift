@@ -12,8 +12,10 @@ $BuildStopwatch = $null
 $BuildStartTime = $null
 $ExternalTraceEvents = $null
 $RecordTimings = $false
+$Summary = $false
 $Trace = $false
 $BuildStartProcessorTimes = $null
+$ScriptName = $null
 
 # Returns the time all processors have spent busy and idle since boot.
 function Get-ProcessorTimes {
@@ -200,7 +202,7 @@ function Write-TimingTrace([string] $Path) {
   }
 
   $Metadata = @(
-    [ordered]@{ name = "process_name"; ph = "M"; pid = 0; args = @{ name = [IO.Path]::GetFileName($MyInvocation.PSCommandPath) } },
+    [ordered]@{ name = "process_name"; ph = "M"; pid = 0; args = @{ name = $ScriptName } },
     [ordered]@{ name = "process_name"; ph = "M"; pid = 1; args = @{ name = "lit" } }
   )
 
@@ -263,14 +265,26 @@ function Invoke-WithLitTimeTraces([string] $Directory, [ScriptBlock] $ScriptBloc
   }
 }
 
+# Prints the summary and writes the timeline to $TracePath, as requested from
+# Initialize-BuildTimings.
+function Write-BuildTimings([string] $TracePath) {
+  if ($Summary) {
+    Write-Summary
+  }
+  if ($Trace) {
+    Write-TimingTrace $TracePath
+  }
+}
+
 <#
 .SYNOPSIS
 Starts recording the timings of the build.
 
 .DESCRIPTION
 With -Summary or -Trace, Measure-OperationTime records the steps that it runs,
-for Write-Summary and Write-TimingTrace. With -Trace, Invoke-WithLitTimeTraces
-also records the tests that lit runs. Calling it again starts over.
+for Write-Summary and Write-TimingTrace, which Write-BuildTimings calls as
+requested. With -Trace, Invoke-WithLitTimeTraces also records the tests that
+lit runs. Calling it again starts over.
 #>
 function Initialize-BuildTimings([switch] $Summary, [switch] $Trace) {
   # Avoid New-Object: enumerating its [psobject]-wrapped List[object] throws
@@ -281,8 +295,10 @@ function Initialize-BuildTimings([switch] $Summary, [switch] $Trace) {
   $script:BuildStartTime = [DateTime]::UtcNow
   $script:ExternalTraceEvents = [System.Collections.Generic.List[System.Object]]::new()
   $script:RecordTimings = $Summary -or $Trace
+  $script:Summary = $Summary
   $script:Trace = $Trace
   $script:BuildStartProcessorTimes = $null
+  $script:ScriptName = [IO.Path]::GetFileName($MyInvocation.PSCommandPath)
 
   if ($RecordTimings) {
     if (-not ('Win32.Kernel32' -as [type])) {
@@ -296,4 +312,5 @@ public static extern bool GetSystemTimes(out long lpIdleTime, out long lpKernelT
 }
 
 Export-ModuleMember -Function `
-  Initialize-BuildTimings, Measure-OperationTime, Write-Summary, Write-TimingTrace, Invoke-WithLitTimeTraces
+  Initialize-BuildTimings, Measure-OperationTime, Write-Summary, Write-TimingTrace, Write-BuildTimings,
+  Invoke-WithLitTimeTraces
