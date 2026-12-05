@@ -5385,14 +5385,16 @@ namespace {
         for (auto [idx, param] : llvm::enumerate(decl->parameters())) {
           if (isEscapable(param->getType()))
             continue;
-          if (param->hasAttr<clang::NoEscapeAttr>() || paramHasAnnotation[idx])
+          if (isNoEscapeParam(param) || paramHasAnnotation[idx])
             continue;
           // We have a nonescapable parameter that does not have its lifetime
           // annotated nor is it marked noescape.
           result->addAttribute(new (ASTContext) UnsafeAttr(/*implicit=*/true));
           Impl.LifetimeUnsafetyReasons.insert(
-              {result, Diagnostic(diag::cxx_unsafe_unannotated_nonescapable_param,
-                                  /*named=*/true, param->getName())});
+              {result,
+               Diagnostic(diag::cxx_unsafe_unannotated_nonescapable_param,
+                          /*named=*/!param->getName().empty(),
+                          param->getName())});
           break;
         }
       }
@@ -11383,6 +11385,10 @@ ClangImporter::Implementation::importDeclImpl(const clang::NamedDecl *ClangDecl,
     // affect the decl's type and require mutation.
     applyTypeAndNullabilityAPINotes(ClangDecl, getClangSema(), CurrentVersion);
   }
+
+  // Check after the API notes are applied, since they can add lifetime
+  // annotations.
+  diagnoseNoEscapeAnnotations(ClangDecl);
 
   bool SkippedOverTypedef = false;
   Decl *Result = nullptr;
