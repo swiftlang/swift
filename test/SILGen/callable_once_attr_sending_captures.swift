@@ -54,7 +54,7 @@ func testSendingVarCapture(_ ns: sending NS) {
 
 // CHECK-LABEL: sil hidden [ossa] @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tF : $@convention(thin) (@sil_sending @owned Box) -> () {
 // CHECK:  [[BOX_PROJ:%.*]] = project_box {{.*}} : ${ let Box }, 0
-// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEfU_ : $@convention(thin) (@sil_sending @owned Box) -> ()
+// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEOofU_ : $@convention(thin) (@sil_sending @owned Box) -> ()
 // CHECK:  [[BOX_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[BOX_PROJ]] : $*Box
 // CHECK:  [[BOX_VALUE:%.*]] = load [take] [[BOX_TAKE_ADDR]] : $*Box
 // CHECK:  partial_apply [called_at_most_once] [[CLOSURE_REF]]([[BOX_VALUE]]) : $@convention(thin) (@sil_sending @owned Box) -> ()
@@ -62,7 +62,7 @@ func testSendingVarCapture(_ ns: sending NS) {
 
 // The closure body sees an `@sil_sending @owned` capture, just like a
 // genuine `sending` parameter of noncopyable type would.
-// CHECK-LABEL: sil private [closure] [ossa] @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEfU_ : $@convention(thin) (@sil_sending @owned Box) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEOofU_ : $@convention(thin) (@sil_sending @owned Box) -> () {
 // CHECK: bb0([[BOX_CAPTURE:%.*]] : @closureCapture @owned $Box):
 // CHECK:  [[BOX_STACK:%.*]] = alloc_stack $Box, let, name "box"
 // CHECK:  [[BOX_INIT_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[BOX_STACK]] : $*Box
@@ -75,7 +75,7 @@ func testSendingVarCapture(_ ns: sending NS) {
 // CHECK:  // function_ref sendAgain(_:)
 // CHECK:  [[SEND_AGAIN:%.*]] = function_ref @$s35callable_once_attr_sending_captures9sendAgainyyAA2NSCnF : $@convention(thin) (@sil_sending @owned NS) -> ()
 // CHECK:  apply [[SEND_AGAIN]]({{%.*}}) : $@convention(thin) (@sil_sending @owned NS) -> ()
-// CHECK: } // end sil function '$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEfU_'
+// CHECK: } // end sil function '$s35callable_once_attr_sending_captures23testConsumingAndSending3boxyAA3BoxVn_tFyyXEOofU_'
 func testConsumingAndSending(box: consuming sending Box) {
   func calledAtMostOnce(_: @callable(once) () -> Void) {}
 
@@ -96,18 +96,18 @@ func testConsumingAndSending(box: consuming sending Box) {
 
 // CHECK-LABEL: sil private [closure] [ossa] @$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_ : $@convention(thin) (@sil_sending @guaranteed NS) -> () {
 // CHECK: bb0([[NS_OUTER_CAPTURE:%.*]] : @closureCapture @guaranteed $NS):
-// CHECK:  [[INNER_CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEfU_ : $@convention(thin) (@sil_sending @guaranteed NS) -> ()
+// CHECK:  [[INNER_CLOSURE_REF:%.*]] = function_ref @$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEOofU_ : $@convention(thin) (@sil_sending @guaranteed NS) -> ()
 // CHECK:  [[NS_COPY:%.*]] = copy_value [[NS_OUTER_CAPTURE]] : $NS
 // CHECK:  partial_apply [called_at_most_once] [[INNER_CLOSURE_REF]]([[NS_COPY]]) : $@convention(thin) (@sil_sending @guaranteed NS) -> ()
 // CHECK: } // end sil function '$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEfU_ : $@convention(thin) (@sil_sending @guaranteed NS) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEOofU_ : $@convention(thin) (@sil_sending @guaranteed NS) -> () {
 // CHECK: bb0([[NS_INNER_CAPTURE:%.*]] : @closureCapture @guaranteed $NS):
 // CHECK:  [[NS_COPY:%.*]] = copy_value [[NS_INNER_CAPTURE]] : $NS
 // CHECK:  // function_ref sendAgain(_:)
 // CHECK:  [[SEND_AGAIN:%.*]] = function_ref @$s35callable_once_attr_sending_captures9sendAgainyyAA2NSCnF : $@convention(thin) (@sil_sending @owned NS) -> ()
 // CHECK:  apply [[SEND_AGAIN]]([[NS_COPY]]) : $@convention(thin) (@sil_sending @owned NS) -> ()
-// CHECK: } // end sil function '$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEfU_'
+// CHECK: } // end sil function '$s35callable_once_attr_sending_captures22testCapturePropagationyyAA2NSCnFyyXOofU_yyXEOofU_'
 func testCapturePropagation(_ ns: sending NS) {
   func calledAtMostOnce(_: @callable(once) () -> Void) {}
 

@@ -53,21 +53,21 @@ func makeCalledExactlyOnceEscaping(_ f: @escaping (Big) -> Void) -> @once (Big) 
 // CHECK: [[THUNK:%.*]] = function_ref @$s15once_attr_thunk3BigVIegy_ACIeOxy_TR : $@convention(thin) (Big, @guaranteed @callee_guaranteed (Big) -> ()) -> ()
 // CHECK-NEXT: [[ESCAPING:%.*]] = partial_apply [called_once] [[THUNK]]({{%.*}}) : $@convention(thin) (Big, @guaranteed @callee_guaranteed (Big) -> ()) -> ()
 // CHECK-NEXT: [[NOESCAPE:%.*]] = convert_escape_to_noescape [[ESCAPING]] : $@once @callee_owned (Big) -> () to $@noescape @once @callee_owned (Big) -> ()
-// CHECK: function_ref @$s15once_attr_thunk24consumeCalledExactlyOnceyyyAA3BigVXEn_ADtF
+// CHECK: function_ref @$s15once_attr_thunk24consumeCalledExactlyOnceyyyAA3BigVXEOn_ADtF
 // CHECK-NEXT: apply {{%.*}}([[NOESCAPE]], {{%.*}}) : $@convention(thin) (@owned @noescape @once @callee_owned (Big) -> (), Big) -> ()
 // CHECK: } // end sil function '$s15once_attr_thunk34testNoEscapeConversionThroughThunkyyyAA3BigVc_ADtF'
 func testNoEscapeConversionThroughThunk(_ f: @escaping (Big) -> Void, _ big: Big) {
   consumeCalledExactlyOnce(identity(f), big)
 }
 
-// CHECK-LABEL: sil hidden [ossa] @$s15once_attr_thunk37testGenericCalledExactlyOnceParameteryyyAA3BigVXEn_ADtF : $@convention(thin) (@owned @noescape @once @callee_owned (Big) -> (), Big) -> () {
+// CHECK-LABEL: sil hidden [ossa] @$s15once_attr_thunk37testGenericCalledExactlyOnceParameteryyyAA3BigVXEOn_ADtF : $@convention(thin) (@owned @noescape @once @callee_owned (Big) -> (), Big) -> () {
 // CHECK: [[F:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] {{%.*}} : $@noescape @once @callee_owned (Big) -> ()
 // CHECK: [[F_BORROW:%.*]] = begin_borrow [[F]] : $@noescape @once @callee_owned (Big) -> ()
 // CHECK: [[F_VALUE:%.*]] = copy_value [[F_BORROW]] : $@noescape @once @callee_owned (Big) -> ()
 // CHECK: [[THUNK:%.*]] = function_ref @$s15once_attr_thunk3BigVIOxy_ACIeOxn_TR
 // CHECK: partial_apply [called_once] [[THUNK]]([[F_VALUE]]) : $@convention(thin) (@in_guaranteed Big, @owned @noescape @once @callee_owned (Big) -> ()) -> ()
-// CHECK: function_ref @$s15once_attr_thunk30acceptGenericCalledExactlyOnceyyyxXEn_xtlF
-// CHECK: } // end sil function '$s15once_attr_thunk37testGenericCalledExactlyOnceParameteryyyAA3BigVXEn_ADtF'
+// CHECK: function_ref @$s15once_attr_thunk30acceptGenericCalledExactlyOnceyyyxXEOn_xtlF
+// CHECK: } // end sil function '$s15once_attr_thunk37testGenericCalledExactlyOnceParameteryyyAA3BigVXEOn_ADtF'
 func testGenericCalledExactlyOnceParameter(_ f: @once (Big) -> Void, _ big: Big) {
   acceptGenericCalledExactlyOnce(f, big)
 }

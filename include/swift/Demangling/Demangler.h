@@ -616,7 +616,9 @@ protected:
   NodePointer demangleAnyGenericType(Node::Kind kind);
   NodePointer demangleExtensionContext();
   NodePointer demanglePlainFunction();
-  NodePointer popFunctionType(Node::Kind kind, bool hasClangType = false);
+  NodePointer demangleExecutionSemantics();
+  NodePointer popFunctionType(Node::Kind kind, bool hasClangType = false,
+                              NodePointer executionSemantics = nullptr);
   NodePointer popFunctionParams(Node::Kind kind);
   NodePointer popFunctionParamLabels(NodePointer FuncType);
   NodePointer popTuple();
