@@ -134,6 +134,21 @@ func tryEliminateOpenedPackElementTypes(
     return changed
   }
 
+  // Block arguments are not cloned. Instead, substitute the eliminated element
+  // archetypes in their types, e.g. in the payload argument of a switch_enum.
+  for block in function.blocks where block != function.entryBlock {
+    for index in 0..<block.arguments.count {
+      let arg = block.arguments[index]
+      if arg.type.hasLocalArchetype {
+        let newType = cloner.getOpType(arg.type)
+        if newType != arg.type {
+          _ = block.replacePhiArgumentAndReplaceAllUses(
+            at: index, type: newType, ownership: arg.ownership, decl: arg.decl, context)
+        }
+      }
+    }
+  }
+
   for inst in function.instructions {
     if instUsesMappedArchetype(inst: inst, from: mappedOpenInsts) {
       cloner.setInsertionPoint(before: inst)

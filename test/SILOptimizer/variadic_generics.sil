@@ -279,8 +279,8 @@ bb3:
 
 // Test handling of block terminator instructions that use pack types. We
 // rewrite any instructions that use substitutable @pack_element types, but not
-// basic block phi arguments. This is sufficient, since a @pack_element type
-// cannot be passed by value.
+// basic block arguments. Instead, the types of block arguments are substituted
+// (see test_switch_enum_pack_element).
 sil [ossa] @try_use : $@convention(thin) <T> (@in_guaranteed T) -> (@error any Error)
 
 // CHECK-LABEL: sil [ossa] @test_try_apply_pack : $@convention(thin) (@pack_guaranteed Pack{Int32, Int32}) -> () {
@@ -317,6 +317,132 @@ bb6:
   return %res
 }
 
+
+class C {}
+
+sil [ossa] @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+
+// A class-constrained @pack_element type can be passed by value, e.g. as the
+// payload of a switch_enum. The type of the payload argument must be
+// substituted along with the switch_enum.
+// CHECK-LABEL: sil [ossa] @test_switch_enum_pack_element : $@convention(thin) (@pack_guaranteed Pack{Optional<C>, Optional<C>}) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<C>
+// CHECK:       bb2([[P:%[0-9]+]] : @owned $C):
+// CHECK:         apply {{%[0-9]+}}<C>([[P]])
+// CHECK-NOT:     @pack_element
+// CHECK-LABEL: } // end sil function 'test_switch_enum_pack_element'
+sil [ossa] @test_switch_enum_pack_element : $@convention(thin) (@pack_guaranteed Pack{Optional<C>, Optional<C>}) -> () {
+bb0(%0 : $*Pack{Optional<C>, Optional<C>}):
+  %zero = integer_literal $Builtin.Word, 0
+  br bb1(%zero)
+
+bb1(%i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{Optional<C>, Optional<C>}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 20
+  %addr = pack_element_get %dpi of %0 as $*Optional<@pack_element(20) each T>
+  %opt = load [copy] %addr
+  switch_enum %opt, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb3
+
+bb2(%payload : @owned $@pack_element(20) each T):
+  %use = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r = apply %use<@pack_element(20) each T>(%payload) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  destroy_value %payload
+  br bb4
+
+bb3:
+  br bb4
+
+bb4:
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%i)
+
+bb6:
+  %res = tuple ()
+  return %res
+}
+
+sil [ossa] @use_optional_c : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+
+// Guaranteed phis of @pack_element type are substituted along with their
+// borrowed-from instructions.
+// CHECK-LABEL: sil [ossa] @test_guaranteed_phi_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:       bb3([[RB:%[0-9]+]] : @reborrow $C, [[G:%[0-9]+]] : @guaranteed $Optional<C>):
+// CHECK:         [[BF1:%[0-9]+]] = borrowed [[RB]] : $C from ({{%[0-9]+}} : $C)
+// CHECK:         [[BF2:%[0-9]+]] = borrowed [[G]] : $Optional<C> from ([[RB]] : $C)
+// CHECK:         apply {{%[0-9]+}}<C>([[BF1]])
+// CHECK:         apply {{%[0-9]+}}<C>([[BF2]])
+// CHECK:         end_borrow [[BF1]] : $C
+// CHECK-NOT:     @pack_element
+// CHECK-LABEL: } // end sil function 'test_guaranteed_phi_pack_element'
+sil [ossa] @test_guaranteed_phi_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+bb0(%0 : $*Pack{C, C}, %i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{C, C}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 21
+  %addr = pack_element_get %dpi of %0 as $*@pack_element(21) each T
+  %c = load [copy] %addr
+  cond_br undef, bb1, bb2
+
+bb1:
+  %b1 = begin_borrow %c
+  %o1 = enum $Optional<@pack_element(21) each T>, #Optional.some!enumelt, %b1
+  br bb3(%b1, %o1)
+
+bb2:
+  %b2 = begin_borrow %c
+  %o2 = enum $Optional<@pack_element(21) each T>, #Optional.some!enumelt, %b2
+  br bb3(%b2, %o2)
+
+bb3(%rb : @reborrow $@pack_element(21) each T, %g : @guaranteed $Optional<@pack_element(21) each T>):
+  %bf1 = borrowed %rb from (%c)
+  %bf2 = borrowed %g from (%rb)
+  %u1 = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r1 = apply %u1<@pack_element(21) each T>(%bf1) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %u2 = function_ref @use_optional_c : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+  %r2 = apply %u2<@pack_element(21) each T>(%bf2) : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+  end_borrow %bf1
+  destroy_value %c
+  %res = tuple ()
+  return %res
+}
+
+// Reborrow phis of @pack_element type keep their reborrow flags, also if the
+// reborrow is forwarded to another phi and ends in a dead-end block.
+// CHECK-LABEL: sil [ossa] @test_reborrow_chain_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:       bb1([[RB1:%[0-9]+]] : @reborrow $C):
+// CHECK-NEXT:    [[BF1:%[0-9]+]] = borrowed [[RB1]] : $C from ([[C:%[0-9]+]] : $C)
+// CHECK-NEXT:    br bb2([[BF1]] : $C)
+// CHECK:       bb2([[RB2:%[0-9]+]] : @reborrow $C):
+// CHECK-NEXT:    [[BF2:%[0-9]+]] = borrowed [[RB2]] : $C from ([[C]] : $C)
+// CHECK:         end_borrow [[BF2]] : $C
+// CHECK-NEXT:    destroy_value [dead_end] [[C]] : $C
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'test_reborrow_chain_pack_element'
+sil [ossa] @test_reborrow_chain_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+bb0(%0 : $*Pack{C, C}, %i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{C, C}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 22
+  %addr = pack_element_get %dpi of %0 as $*@pack_element(22) each T
+  %c = load [copy] %addr
+  %b = begin_borrow %c
+  br bb1(%b)
+
+bb1(%rb1 : @reborrow $@pack_element(22) each T):
+  %bf1 = borrowed %rb1 from (%c)
+  br bb2(%bf1)
+
+bb2(%rb2 : @reborrow $@pack_element(22) each T):
+  %bf2 = borrowed %rb2 from (%c)
+  %u = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r = apply %u<@pack_element(22) each T>(%bf2) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  end_borrow %bf2
+  destroy_value [dead_end] %c
+  unreachable
+}
 
 // Each opened pack is homogeneous, with a different element type.
 // CHECK-LABEL: sil [ossa] @homogeneous_dpi_multiple_packs : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
