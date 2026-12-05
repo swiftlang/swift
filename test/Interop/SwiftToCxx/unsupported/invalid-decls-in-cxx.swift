@@ -9,7 +9,7 @@
 
 public struct HasInvalidSubscript {
   public var x: Int
-  public subscript -> () {} // expected-error {{expected '(' for subscript parameters}}
+  public subscript -> () {} // expected-cparser-error {{expected '(' for subscript parameters}} expected-astgen-error {{subscripts cannot have a name}} expected-astgen-error {{expected '->' and return type in subscript}}
 }
 
 // CHECK-LABEL: class SWIFT_SYMBOL("{{.*}}") HasInvalidSubscript final {
