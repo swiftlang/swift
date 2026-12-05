@@ -9591,6 +9591,11 @@ bool ClangImporter::isMemberSynthesizedPerType(const ValueDecl *decl) {
   return Impl.isMemberSynthesizedPerType(decl);
 }
 
+void ClangImporter::defineConstructorIfNeeded(
+    const clang::CXXConstructorDecl *ctor) {
+  Impl.defineConstructorIfNeeded(ctor);
+}
+
 std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
 ClangImporter::getForeignReferenceTypeOperations(
     const clang::RecordDecl *decl) {
