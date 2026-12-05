@@ -1003,9 +1003,6 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
              CxxEscapability::NonEscapable;
     };
 
-    auto dependsOnClass = [](const ParamDecl *fromParam) {
-      return fromParam->getInterfaceType()->isAnyClassReferenceType();
-    };
     clang::QualType clangReturnTy = ClangDecl->getReturnType();
     bool returnIsStdSpan = isStdSpanType(clangReturnTy);
     auto *CAT = clangReturnTy->getAs<clang::CountAttributedType>();
@@ -1074,13 +1071,38 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     const bool LifetimeboundSupported =
         LegacyLifetimebound || returnIsCellSpan || returnIsReference;
 
+    // Class instances are shared, so C++ could free the storage the return
+    // value points into through an alias while the return value is alive.
+    // SWIFT_STABLE_VIEW promises that this storage lives as long as the
+    // foreign reference type instance does. C++ can still mutate the storage
+    // through an alias, so the return value must also be wrapped in cells.
+    const bool returnIsInCells = returnIsCellSpan || returnIsReference;
+    const bool isStableView = returnIsInCells && getStableViewAttr(ClangDecl);
+    auto dependsOnClass = [&](const ParamDecl *fromParam,
+                              clang::QualType clangTy) {
+      // A pointer to a class is imported as an optional.
+      Type type =
+          fromParam->getInterfaceType()->lookThroughSingleOptionalType();
+      if (!type->isAnyClassReferenceType())
+        return false;
+      // This is the test that the warning for a redundant SWIFT_STABLE_VIEW
+      // uses. It excludes e.g. a reference to a pointer, which the callee can
+      // point elsewhere.
+      return !isStableView ||
+             !clangTypeIsForeignReference(clangTy, Self.SwiftContext);
+    };
+    // The legacy mode drops a dependence on a class, which is not sound if the
+    // return value is wrapped in cells because of another dependence.
+    bool skippedClassDependence = false;
+
     bool returnHasLifetimeInfo = false;
     if (getFirstImplicitObjectParamAnnotation<clang::LifetimeBoundAttr>(
             ClangDecl)) {
       DLOG("Found lifetimebound attribute on implicit 'this'\n");
       if (LifetimeboundSupported) {
         if (!dependsOnClass(
-                MappedDecl->getImplicitSelfDecl(/*createIfNeeded*/ true))) {
+                MappedDecl->getImplicitSelfDecl(/*createIfNeeded*/ true),
+                cast<clang::CXXMethodDecl>(ClangDecl)->getThisType())) {
           if (returnValueCanBeNonEscapable) {
             printer.printLifetimeboundReturn(
                 SwiftifyInfoPrinter::SELF_PARAM_INDEX, true);
@@ -1093,6 +1115,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         } else {
           DLOG("lifetimebound ignored because it depends on a class\n");
+          skippedClassDependence = true;
         }
       } else {
         DLOG("lifetimebound not yet supported by stable feature-set - "
@@ -1176,7 +1199,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         }
         DLOG("Found lifetimebound attribute\n");
-        if (!dependsOnClass(swiftParam)) {
+        if (!dependsOnClass(swiftParam, clangParamTy)) {
           if (returnValueCanBeNonEscapable) {
             // If this parameter has bounds info we will tranform it into a
             // Span, so then it will no longer be Escapable.
@@ -1195,6 +1218,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         } else {
           DLOG("lifetimebound ignored because it depends on a class\n");
+          skippedClassDependence = true;
         }
       }
       if (UnaliasedInstantiationVisitor::checkTemplates(
@@ -1208,6 +1232,11 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     }
     if (!returnHasLifetimeInfo && returnValueIsNonEscapable) {
       DLOG("~Escapable return value without lifetime info\n");
+      return false;
+    }
+
+    if (skippedClassDependence && returnIsInCells && returnHasLifetimeInfo) {
+      DLOG("Return value wrapped in cells also depends on a class\n");
       return false;
     }
 

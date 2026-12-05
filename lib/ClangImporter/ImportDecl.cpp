@@ -4369,6 +4369,8 @@ namespace {
       if (foreignReferenceTypePassedByRef(decl))
         return nullptr;
 
+      diagnoseStableView(decl, importedName.getAccessorKind());
+
       switch (importedName.getAccessorKind()) {
       case ImportedAccessorKind::None:
       case ImportedAccessorKind::SubscriptGetter:
@@ -4395,6 +4397,43 @@ namespace {
 
       return importFunctionDecl(decl, importedName, correctSwiftName,
                                 std::nullopt);
+    }
+
+    /// Warn if SWIFT_STABLE_VIEW is on a parameter or the result type of
+    /// \p decl, or has no effect on \p decl.
+    void diagnoseStableView(const clang::FunctionDecl *decl,
+                            ImportedAccessorKind accessorKind) {
+      auto diagnoseIfStableView = [&](const clang::SwiftAttrAttr *attr) {
+        if (attr->getAttribute() == "stable_view")
+          Impl.diagnoseMisplacedStableView(attr);
+      };
+      for (const auto *param : decl->parameters()) {
+        for (const auto *attr : param->specific_attrs<clang::SwiftAttrAttr>())
+          diagnoseIfStableView(attr);
+        findSwiftAttributes(param->getOriginalType(), diagnoseIfStableView);
+      }
+      findSwiftAttributes(decl->getReturnType(), diagnoseIfStableView);
+
+      std::optional<importer::RedundantStableView> redundant;
+      // Functions imported as property accessors get no safe wrappers.
+      if ((accessorKind == ImportedAccessorKind::PropertyGetter ||
+           accessorKind == ImportedAccessorKind::PropertySetter) &&
+          !decl->isImplicit() && importer::getStableViewAttr(decl))
+        redundant = importer::RedundantStableView::PropertyAccessor;
+      else
+        redundant = importer::getRedundantStableView(decl, Impl.SwiftContext);
+      // Every instantiation of a template shares the location of the
+      // annotation, so this diagnoses a template once.
+      if (!redundant ||
+          !Impl.shouldDiagnoseStableView(importer::getStableViewAttr(decl)))
+        return;
+      const clang::FunctionDecl *diagnosed =
+          decl->getTemplateInstantiationPattern();
+      if (!diagnosed)
+        diagnosed = decl;
+      Impl.diagnose(HeaderLoc(decl->getLocation()),
+                    diag::stable_view_has_no_effect, diagnosed,
+                    static_cast<unsigned>(*redundant));
     }
 
     /// Warn if SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on \p decl.
@@ -10463,6 +10502,20 @@ void ClangImporter::Implementation::importNontrivialAttribute(
   }
 }
 
+bool ClangImporter::Implementation::shouldDiagnoseStableView(
+    const clang::SwiftAttrAttr *attr) {
+  // Diagnostics are dropped while printing a declaration, so don't record
+  // the annotation as diagnosed then.
+  return !SwiftContext.Diags.isPrettyPrintingDecl() &&
+         DiagnosedStableViewAttrs.insert(attr->getLocation()).second;
+}
+
+void ClangImporter::Implementation::diagnoseMisplacedStableView(
+    const clang::SwiftAttrAttr *attr) {
+  if (shouldDiagnoseStableView(attr))
+    diagnose(HeaderLoc(attr->getLocation()), diag::stable_view_not_on_function);
+}
+
 /// The `swift_attr` prefix introducing an explicit protocol conformance,
 /// e.g. `SWIFT_CONFORMS_TO_PROTOCOL(Module.Protocol)`.
 constexpr static llvm::StringLiteral conformsToPrefix = "conforms_to:";
@@ -10593,6 +10646,13 @@ ClangImporter::Implementation::importSwiftAttrAttributes(Decl *MappedDecl) {
           continue;
         auto attr = new (SwiftContext) SensitiveAttr(/*implicit=*/true);
         MappedDecl->addAttribute(attr);
+        continue;
+      }
+
+      if (swiftAttr->getAttribute() == "stable_view") {
+        // Interpreted when generating safe interop wrappers.
+        if (!isa<clang::FunctionDecl>(ClangDecl))
+          diagnoseMisplacedStableView(swiftAttr);
         continue;
       }
 
