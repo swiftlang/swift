@@ -1046,10 +1046,7 @@ void importer::checkRetainReleaseFunctions(
         const_cast<clang::CXXRecordDecl *>(Decl));
   };
 
-  // An FRT by inheritance must have a reachable definition; check that here.
-  // (A directly-annotated FRT may be forward-declared.)
-  if (baseCxxRecordDecl &&
-      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+  auto markUnreachable = [&]() {
     Impl.markUnavailable(classDecl,
                          "foreign reference type '" +
                              classDecl->getNameStr().str() +
@@ -1057,6 +1054,13 @@ void importer::checkRetainReleaseFunctions(
     Impl.UnusableForeignTypes[classDecl] = UnusableForeignType(
         classDecl,
         UnusableForeignType::Reason::UnreachableForeignReferenceType);
+  };
+
+  // An FRT by inheritance must have a reachable definition; check that here.
+  // (A directly-annotated FRT may be forward-declared.)
+  if (baseCxxRecordDecl &&
+      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+    markUnreachable();
     return;
   }
 
@@ -1097,6 +1101,27 @@ void importer::checkRetainReleaseFunctions(
     bool retainCloned = false, releaseCloned = false;
     retainFn = baseClangFn(retainOp, &retainCloned);
     releaseFn = baseClangFn(releaseOp, &releaseCloned);
+
+    // Operations that take a base of the FRT are only usable through the FRT's
+    // definition, since converting to the base depends on its layout.
+    auto takesBase = [&](const clang::FunctionDecl *fn) {
+      if (!cxxRecordDecl || !fn)
+        return false;
+
+      const clang::CXXRecordDecl *self = nullptr;
+      if (auto *method = dyn_cast<clang::CXXMethodDecl>(fn)) {
+        self = method->getParent();
+      } else if (fn->getNumParams() == 1) {
+        self = fn->getParamDecl(0)->getType()->getPointeeCXXRecordDecl();
+      }
+      return !self ||
+             self->getCanonicalDecl() != cxxRecordDecl->getCanonicalDecl();
+    };
+    if (cxxRecordDecl && (takesBase(retainFn) || takesBase(releaseFn)) &&
+        !isReachable(cxxRecordDecl)) {
+      markUnreachable();
+      return;
+    }
 
     // Even if cxxDecl was itself directly annotated, its retain/release may
     // still be inherited from some (reachable) base. If so, synthesize
