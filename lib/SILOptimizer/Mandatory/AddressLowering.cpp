@@ -3663,7 +3663,9 @@ void ApplyRewriter::replaceDirectResults(DestructureTupleInst *oldDestructure) {
   // address-only results, then all of the old destructure's uses will already
   // be replaced. It must be force deleted now to avoid deleting it later as
   // regular dead code and emitting a bad lifetime fixup for its owned operand.
-  if (isInstructionTriviallyDead(oldDestructure)) {
+  // (Not isInstructionTriviallyDead: it keeps a destructure of a move-only
+  // value even though all of its results are repalced here.)
+  if (!oldDestructure->hasUsesOfAnyResult()) {
     pass.deleter.forceDelete(oldDestructure);
   }
 }
