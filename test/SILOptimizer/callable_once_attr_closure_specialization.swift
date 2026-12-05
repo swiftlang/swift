@@ -149,3 +149,20 @@ public func run() {
   let t6 = Tracker()
   testNestedClosureCapture(t6, 5)
 }
+
+// At -O, the thunk that reabstracts `ifClass` captures a closure without a
+// context, which is move-only but has no ownership.
+private func checkValue<T>(
+  _ value: Any,
+  ifClass: @callable(once) (AnyObject) -> T,
+  otherwise: @callable(once) () -> T
+) -> T {
+  if type(of: value) is AnyObject.Type {
+    return ifClass(value as AnyObject)
+  }
+  return otherwise()
+}
+
+public func asObjectIdentifier(_ value: Any) -> ObjectIdentifier? {
+  return checkValue(value, ifClass: { ObjectIdentifier($0) }, otherwise: { nil })
+}
