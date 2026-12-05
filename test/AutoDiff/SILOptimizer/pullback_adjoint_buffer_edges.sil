@@ -1,0 +1,66 @@
+// RUN: %target-sil-opt -differentiation -sil-verify-all -sil-print-types %s | %FileCheck %s
+
+// Derived from test/AutoDiff/validation-test/pullback_adjoint_buffer_edges.swift.
+
+sil_stage raw
+
+import Swift
+import _Differentiation
+
+sil_differentiability_witness hidden [reverse] [parameters 0 1] [results 0 1] <T where T : AdditiveArithmetic, T : Differentiable> @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF : $@convention(thin) <T where T : AdditiveArithmetic, T : Differentiable> (@inout T, Float, @guaranteed @differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)) -> Float {
+}
+
+// applyOrReset<A>(_:_:_:)
+sil hidden [ossa] @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlF : $@convention(thin) <T where T : AdditiveArithmetic, T : Differentiable> (@inout T, Float, @guaranteed @differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)) -> Float {
+bb0(%0 : $*T, %1 : $Float, %2 : @guaranteed $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)):
+  %6 = copy_value %2 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  try_apply %6(%1) : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error), normal bb1, error bb3
+
+bb1(%8 : $Float):
+  destroy_value %6 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  br bb2(%8 : $Float)
+
+bb2(%11 : $Float):
+  return %11 : $Float
+
+bb3(%13 : @owned $any Error):
+  destroy_value %6 : $@differentiable(reverse) @noescape @callee_guaranteed (Float) -> (Float, @error any Error)
+  %15 = metatype $@thick T.Type
+  %16 = alloc_stack $T
+  %17 = witness_method $T, #AdditiveArithmetic.zero!getter : <Self where Self : AdditiveArithmetic> (Self.Type) -> () -> Self : $@convention(witness_method: AdditiveArithmetic) <τ_0_0 where τ_0_0 : AdditiveArithmetic> (@thick τ_0_0.Type) -> @out τ_0_0
+  %18 = apply %17<T>(%16, %15) : $@convention(witness_method: AdditiveArithmetic) <τ_0_0 where τ_0_0 : AdditiveArithmetic> (@thick τ_0_0.Type) -> @out τ_0_0
+  %19 = begin_access [modify] [static] %0 : $*T
+  copy_addr [take] %16 to %19 : $*T
+  end_access %19 : $*T
+  dealloc_stack %16 : $*T
+  destroy_value %13 : $any Error
+  br bb2(%1 : $Float)
+}
+
+// CHECK:       // pullback of applyOrReset<A>(_:_:_:)
+// CHECK-LABEL: sil private [ossa] @$s4main12applyOrResetySfxz_S3fKYjrXEts18AdditiveArithmeticRz16_Differentiation14DifferentiableRzlFsACRzAdERzlTJpSSUpSSr :
+// CHECK:       bb0(%0 : $Float, %1 : $*τ_0_0.TangentVector,
+// CHECK:       copy_addr %1 to %[[#FAIL:]] : $*τ_0_0.TangentVector
+// CHECK:       copy_addr %1 to %[[#OK:]] : $*τ_0_0.TangentVector
+// CHECK:       switch_enum
+
+// CHECK-NOT:   copy_addr %[[#FAIL]] to %[[#]] :
+// CHECK:       switch_enum {{.*}}!enumelt: bb[[#FAIL_EDGE:]]
+// CHECK-NOT:   copy_addr %[[#OK]] to %[[#]] :
+// CHECK:       switch_enum {{.*}}!enumelt: bb[[#OK_EDGE:]]
+// CHECK:       bb[[#OK_EDGE]](
+// CHECK-NEXT:  %[[#TMP:]] = alloc_stack
+// CHECK-NEXT:  copy_addr [take] %[[#OK]] to [init] %[[#TMP]] :
+// CHECK-NEXT:  copy_addr [take] %[[#ENTRY:]] to [init] %[[#OK]] :
+// CHECK-NEXT:  copy_addr [take] %[[#TMP]] to [init] %[[#ENTRY]] :
+// CHECK:       bb[[#FAIL_EDGE]](
+// CHECK-NEXT:  %[[#TMP:]] = alloc_stack
+// CHECK-NEXT:  copy_addr [take] %[[#FAIL]] to [init] %[[#TMP]] :
+// CHECK-NEXT:  copy_addr [take] %[[#ENTRY]] to [init] %[[#FAIL]] :
+// CHECK-NEXT:  copy_addr [take] %[[#TMP]] to [init] %[[#ENTRY]] :
+
+// CHECK:       switch_enum {{.*}}, case #Optional.some!enumelt: bb[[#CALL:]],
+// CHECK:       bb[[#CALL]](%[[#PULLBACK:]] : @owned $@callee_guaranteed (Float) -> Float):
+// CHECK-NEXT:  %[[#]] = apply %[[#PULLBACK]](%0) : $@callee_guaranteed (Float) -> Float
+// CHECK:       copy_addr [take] %[[#ENTRY]] to %1 : $*τ_0_0.TangentVector
+// CHECK-LABEL: } // end sil function

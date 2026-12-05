@@ -1,0 +1,79 @@
+// RUN: %target-sil-opt -differentiation -sil-verify-all -sil-print-types %s | %FileCheck %s
+
+// Derived from test/AutoDiff/validation-test/pullback_adjoint_buffer_projection.swift.
+
+sil_stage raw
+
+import Swift
+import _Differentiation
+
+sil_differentiability_witness hidden [reverse] [parameters 0 1] [results 0] @$s4main9projectedySaySfGAC_ACSbtF : $@convention(thin) (@guaranteed Array<Float>, @guaranteed Array<Float>, Bool) -> @owned Array<Float> {
+}
+
+// projected(_:_:_:)
+sil hidden [ossa] @$s4main9projectedySaySfGAC_ACSbtF : $@convention(thin) (@guaranteed Array<Float>, @guaranteed Array<Float>, Bool) -> @owned Array<Float> {
+bb0(%0 : @guaranteed $Array<Float>, %1 : @guaranteed $Array<Float>, %2 : $Bool):
+  %6 = alloc_stack [var_decl] $(Array<Float>, Array<Float>), var, name "pair"
+  %7 = tuple_element_addr %6 : $*(Array<Float>, Array<Float>), 0
+  %8 = tuple_element_addr %6 : $*(Array<Float>, Array<Float>), 1
+  %9 = copy_value %0 : $Array<Float>
+  %10 = begin_access [modify] [unsafe] %7 : $*Array<Float>
+  store %9 to [init] %10 : $*Array<Float>
+  end_access %10 : $*Array<Float>
+  %13 = copy_value %1 : $Array<Float>
+  %14 = begin_access [modify] [unsafe] %8 : $*Array<Float>
+  store %13 to [init] %14 : $*Array<Float>
+  end_access %14 : $*Array<Float>
+  %17 = struct_extract %2 : $Bool, #Bool._value
+  cond_br %17, bb1, bb2
+
+bb1:
+  %19 = begin_access [read] [static] %6 : $*(Array<Float>, Array<Float>)
+  %20 = tuple_element_addr %19 : $*(Array<Float>, Array<Float>), 0
+  %21 = load [copy] %20 : $*Array<Float>
+  end_access %19 : $*(Array<Float>, Array<Float>)
+  %23 = begin_access [modify] [static] %6 : $*(Array<Float>, Array<Float>)
+  %24 = tuple_element_addr %23 : $*(Array<Float>, Array<Float>), 1
+  store %21 to [assign] %24 : $*Array<Float>
+  end_access %23 : $*(Array<Float>, Array<Float>)
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %29 = begin_access [read] [static] %6 : $*(Array<Float>, Array<Float>)
+  %30 = tuple_element_addr %29 : $*(Array<Float>, Array<Float>), 1
+  %31 = load [copy] %30 : $*Array<Float>
+  end_access %29 : $*(Array<Float>, Array<Float>)
+  destroy_addr %6 : $*(Array<Float>, Array<Float>)
+  dealloc_stack %6 : $*(Array<Float>, Array<Float>)
+  return %31 : $Array<Float>
+}
+
+// CHECK:       // pullback of projected(_:_:_:)
+// CHECK-LABEL: sil private [ossa] @$s4main9projectedySaySfGAC_ACSbtFTJpSSUpSr :
+// CHECK:       bb0(%0 : @guaranteed $Array<Float>.DifferentiableView,
+// CHECK:       copy_value %0 : $Array<Float>.DifferentiableView
+// CHECK:       %[[#X:]] = tuple_element_addr %[[#ROOT:]] : $*(Array<Float>.DifferentiableView, Array<Float>.DifferentiableView), 0
+// CHECK-NEXT:  copy_addr %[[#X]] to %[[#LEFT_X:]] : $*Array<Float>.DifferentiableView
+// CHECK:       %[[#Y:]] = tuple_element_addr %[[#ROOT]] : $*(Array<Float>.DifferentiableView, Array<Float>.DifferentiableView), 1
+// CHECK-NEXT:  copy_addr %[[#Y]] to %[[#LEFT_Y:]] : $*Array<Float>.DifferentiableView
+// CHECK:       copy_addr %[[#X]] to %[[#RIGHT_X:]] : $*Array<Float>.DifferentiableView
+// CHECK:       copy_addr %[[#Y]] to %[[#RIGHT_Y:]] : $*Array<Float>.DifferentiableView
+// CHECK:       switch_enum
+// CHECK-NOT:   copy_addr [take]
+// CHECK:       copy_addr [take] %[[#ROOT]] to [init] %[[#TMP1:]] :
+// CHECK-NEXT:  copy_addr [take] %[[#LEFT:]] to [init] %[[#ROOT]] :
+// CHECK-NEXT:  copy_addr [take] %[[#TMP1]] to [init] %[[#LEFT]] :
+// CHECK-NOT:   copy_addr [take]
+// CHECK:       copy_addr %[[#LEFT_X]] to %[[#ENTRY_X:]] : $*Array<Float>.DifferentiableView
+// CHECK:       copy_addr %[[#LEFT_Y]] to %[[#ENTRY_Y:]] : $*Array<Float>.DifferentiableView
+// CHECK-NOT:   copy_addr [take]
+// CHECK:       copy_addr [take] %[[#ROOT]] to [init] %[[#TMP2:]] :
+// CHECK-NEXT:  copy_addr [take] %[[#RIGHT:]] to [init] %[[#ROOT]] :
+// CHECK-NEXT:  copy_addr [take] %[[#TMP2]] to [init] %[[#RIGHT]] :
+// CHECK-NOT:   copy_addr [take]
+// CHECK:       copy_addr %[[#RIGHT_X]] to %[[#ENTRY_X]] : $*Array<Float>.DifferentiableView
+// CHECK:       copy_addr %[[#RIGHT_Y]] to %[[#ENTRY_Y]] : $*Array<Float>.DifferentiableView
+// CHECK-LABEL: } // end sil function
