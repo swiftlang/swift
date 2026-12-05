@@ -9,9 +9,12 @@
 
 // A 'class' requirement belongs first, once, and only in protocols.
 protocol P1: class {}
+// expected-warning@-1 {{using 'class' keyword to define a class-constrained protocol is deprecated; use 'AnyObject' instead}}
 protocol P2 {}
 protocol P3: P2, class {} // expected-error {{'class' must come first in the requirement list}}
+// expected-warning@-1 {{using 'class' keyword to define a class-constrained protocol is deprecated; use 'AnyObject' instead}}
 protocol P4: class, class {} // expected-error {{redundant 'class' requirement}}
+// expected-warning@-1 {{using 'class' keyword to define a class-constrained protocol is deprecated; use 'AnyObject' instead}}
 struct S1: class {} // expected-error {{'class' constraint can only appear on protocol declarations}}
 
 // 'class' members only exist in classes.
