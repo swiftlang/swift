@@ -348,6 +348,9 @@ MIGRATABLE_UPCOMING_FEATURE(InferIsolatedConformances, 470, LanguageMode::future
 MIGRATABLE_UPCOMING_FEATURE(NonisolatedNonsendingByDefault, 461, LanguageMode::future)
 UPCOMING_FEATURE(ImmutableWeakCaptures, 481, LanguageMode::future)
 
+/// Import C structs with ARC pointer members (__strong, __weak).
+UPCOMING_FEATURE(ImportCStructsWithArcFields, 0, LanguageMode::future)
+
 //===----------------------------------------------------------------------===//
 // MARK: - Optional features
 //===----------------------------------------------------------------------===//
