@@ -4517,6 +4517,10 @@ bool isSingleUnlabeledPackExpansionTuple(Type type);
 bool containsPackExpansionType(ArrayRef<AnyFunctionType::Param> params);
 bool containsPackExpansionType(TupleType *tuple);
 
+/// Check whether the type contains a type variable that may later be bound to
+/// a pack expansion type.
+bool hasUnresolvedPackExpansionTypeVars(Type type);
+
 /// \returns null if \c type is not a single unlabeled pack expansion tuple.
 Type getPatternTypeOfSingleUnlabeledPackExpansionTuple(Type type);
 

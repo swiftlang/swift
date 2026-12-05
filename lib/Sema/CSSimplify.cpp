@@ -162,6 +162,16 @@ bool constraints::containsPackExpansionType(ArrayRef<AnyFunctionType::Param> par
   });
 }
 
+bool constraints::hasUnresolvedPackExpansionTypeVars(Type type) {
+  if (!type->hasTypeVariable())
+    return false;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
+  type->getTypeVariables(typeVars);
+  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
+    return typeVar->getImpl().isPackExpansion();
+  });
+}
+
 bool constraints::containsPackExpansionType(TupleType *tuple) {
   return llvm::any_of(tuple->getElements(), [&](const auto &elt) {
     return isPackExpansionType(elt.getType());
@@ -7367,14 +7377,7 @@ bool ConstraintSystem::repairFailures(
 }
 
 static bool isTupleWithUnresolvedPackExpansion(Type type) {
-  if (auto *tuple = type->getAs<TupleType>()) {
-    return llvm::any_of(tuple->getElements(), [&](const TupleTypeElt &elt) {
-      if (auto typeVar = elt.getType()->getAs<TypeVariableType>())
-        return typeVar->getImpl().isPackExpansion();
-      return false;
-    });
-  }
-  return false;
+  return type->is<TupleType>() && hasUnresolvedPackExpansionTypeVars(type);
 }
 
 static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
@@ -7386,12 +7389,8 @@ static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
   // this is called from `matchTypes`. We need to completely simplify the type
   // though since pack expansions can be present in fixed types for nested
   // type vars.
-  auto baseTy = cs.simplifyType(type->getDependentMemberRoot());
-  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
-  baseTy->getTypeVariables(typeVars);
-  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
-    return typeVar->getImpl().isPackExpansion();
-  });
+  return hasUnresolvedPackExpansionTypeVars(
+      cs.simplifyType(type->getDependentMemberRoot()));
 }
 
 ConstraintSystem::ImpliedResultConversionKind
@@ -10134,7 +10133,14 @@ ConstraintSystem::simplifyForEachElementConstraint(
   /// and expressed in terms of member types instead.
 
   Type seqTy = getFixedTypeRecursive(first, flags, /*wantRValue=*/true);
-  if (seqTy->isTypeVariableOrMember()) {
+  // Simplify seqTy to help catch any unresolved pack expansions nested within
+  // generic arguments.
+  if (!seqTy->isTypeVariableOrMember())
+    seqTy = simplifyType(seqTy);
+  if (seqTy->isTypeVariableOrMember() ||
+      // Delay dependent member lookup until pack expansions are resolved.
+      // Otherwise, they would be substituted as scalars.
+      hasUnresolvedPackExpansionTypeVars(seqTy)) {
     if (flags.contains(TMF_GenerateConstraints)) {
       addUnsolvedConstraint(
           Constraint::create(*this, ConstraintKind::ForEachElement, first,
