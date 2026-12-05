@@ -2696,7 +2696,7 @@ void swift::recordRequiredImportAccessLevelForDecl(const ValueDecl *decl,
         SourceLoc diagLoc =
             loc.isValid() ? loc : extractNearestSourceLoc(dc);
         ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = decl->getModuleContext();
+                   *sourceModule = decl->getModuleContextForImportAccess();
         dc->getASTContext().Diags.diagnose(
             diagLoc, diag::module_api_import, decl, importedVia, sourceModule,
             importedVia == sourceModule, loc.isInvalid());
