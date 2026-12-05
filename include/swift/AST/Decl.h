@@ -3773,6 +3773,13 @@ public:
     return D->getKind() >= DeclKind::First_GenericTypeDecl &&
            D->getKind() <= DeclKind::Last_GenericTypeDecl;
   }
+
+  /// Whether this type has a generic parameter list, or acts like one,
+  /// because it is a TypeAliasDecl whose underlying type is an
+  /// UnboundGenericType.
+  ///
+  /// FIXME: Remove this annoying special case.
+  bool isGenericOrUnboundTypeAlias() const;
 };
 
 /// OpaqueTypeDecl - This is a declaration of an opaque type. The opaque type

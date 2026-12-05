@@ -427,50 +427,29 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
   // context is a protocol type, in which case we might have
   // to use the existential type or superclass bound as a
   // parent type instead.
-  Type selfType;
-  if (isa<NominalTypeDecl>(typeDecl) &&
-      typeDecl->getDeclContext()->getSelfProtocolDecl()) {
-    // When looking up a nominal type declaration inside of a
-    // protocol extension, always use the nominal type and
-    // not the protocol 'Self' type. This is invalid and will
-    // be diagnosed anyway, but we want to avoid an invariant
-    // violation from trying to construct a nominal type with
-    // a generic parameter as its parent type.
-    selfType = foundDC->getDeclaredInterfaceType();
-  } else {
-    // Otherwise, we want the protocol 'Self' type for
-    // substituting into alias types and associated types.
-    selfType = foundDC->getSelfInterfaceType();
-
-    if (selfType->is<GenericTypeParamType>()) {
-      if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
-        if (getStage() == TypeResolutionStage::Structural) {
-          return DependentMemberType::get(selfType, typeDecl->getName());
-        }
-
-        typeDecl = assocType->getAssociatedTypeAnchor();
-      } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
-        if (typeDecl->getDeclContext()->getSelfProtocolDecl() &&
-            getStage() == TypeResolutionStage::Structural &&
-            !aliasDecl->hasGenericParamList()) {
-          return adjustAliasType(aliasDecl->getStructuralType());
-        }
+  Type selfType = foundDC->getSelfInterfaceType();
+  if (selfType->is<GenericTypeParamType>()) {
+    if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
+      if (getStage() == TypeResolutionStage::Structural) {
+        return DependentMemberType::get(selfType, typeDecl->getName());
       }
 
-      if (typeDecl->getDeclContext()->getSelfClassDecl()) {
-        // We found a member of a class from a protocol or protocol
-        // extension.
-        //
-        // Get the superclass of the 'Self' type parameter.
-        auto sig = foundDC->getGenericSignatureOfContext();
-        if (!sig)
-          return ErrorType::get(ctx);
-        auto superclassType = sig->getSuperclassBound(selfType);
-        if (!superclassType)
-          return ErrorType::get(ctx);
-
-        selfType = superclassType;
+      typeDecl = assocType->getAssociatedTypeAnchor();
+    } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
+      if (typeDecl->getDeclContext()->getSelfProtocolDecl() &&
+          getStage() == TypeResolutionStage::Structural &&
+          !aliasDecl->hasGenericParamList()) {
+        return adjustAliasType(aliasDecl->getStructuralType());
       }
+    }
+
+    if (!typeDecl->getDeclContext()->getSelfProtocolDecl()) {
+      // We found a member of a concrete type from a protocol or protocol
+      // extension.
+      auto genericSig = foundDC->getGenericSignatureOfContext();
+      selfType = genericSig->getSuperclassBound(selfType);
+      if (!selfType)
+        return ErrorType::get(ctx);
     }
   }
 
@@ -1006,6 +985,14 @@ TypeResolver::resolveDependentMemberType(Type baseTy,
   auto genericSig = resolution.getGenericSignature();
   if (!genericSig)
     return ErrorType::get(baseTy);
+
+  // Ad-hoc circularity check.
+  if (ctx.isRecursivelyConstructingRequirementMachine(
+        genericSig.getCanonicalSignature())) {
+    // FIXME: Terrible diagnostic.
+    diagnose(repr->getLoc(), diag::circular_reference);
+    return ErrorType::get(baseTy);
+  }
 
   // Look for a nested type with the given name.
   if (auto nestedType = genericSig->lookupNestedType(baseTy, refIdentifier)) {
@@ -2808,12 +2795,19 @@ static bool validateAutoClosureAttributeUse(DiagnosticEngine &Diags,
   if (!TR || TR->isInvalid())
     return false;
 
-  // If is a parameter declaration marked as @autoclosure.
+  // Check if is a parameter declaration marked as @autoclosure.
   if (options.is(TypeResolverContext::FunctionInput)) {
-    if (auto *ATR = dyn_cast<AttributedTypeRepr>(TR)) {
+    auto *nestedTR = TR;
+
+    if (auto *STR = dyn_cast<SpecifierTypeRepr>(nestedTR))
+      nestedTR = STR->getBase();
+
+    while (auto *ATR = dyn_cast<AttributedTypeRepr>(nestedTR)) {
       const auto attrLoc = ATR->getAttrLoc(TypeAttrKind::Autoclosure);
       if (attrLoc.isValid())
         return validateAutoClosureAttr(Diags, attrLoc, type);
+
+      nestedTR = ATR->getTypeRepr();
     }
   }
 
@@ -2911,7 +2905,7 @@ static Type evaluateTypeResolution(const TypeResolution *resolution,
   if (result->hasError()) {
     if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
       TyR->setInvalid();
-    return result;
+    return ErrorType::get(ctx);
   }
 
   auto loc = TyR->getLoc();

@@ -57,6 +57,7 @@ public:
   std::reverse_iterator<const Symbol *> rbegin() const;
   std::reverse_iterator<const Symbol *> rend() const;
 
+  Symbol front() const;
   Symbol back() const;
 
   bool hasShape() const;
@@ -78,6 +79,8 @@ public:
   const ProtocolDecl *getRootProtocol() const {
     return begin()->getRootProtocol();
   }
+
+  bool isParameterPack() const;
 
   bool containsNameSymbols() const;
 

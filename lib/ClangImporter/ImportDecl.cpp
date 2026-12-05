@@ -11549,13 +11549,8 @@ static void finishTypeWitnesses(NormalProtocolConformance *conformance,
       auto *genericDecl = cast<GenericTypeDecl>(member);
 
       // Skip generic declarations.
-      if (genericDecl->hasGenericParamList())
+      if (genericDecl->isGenericOrUnboundTypeAlias())
         continue;
-
-      // Skip typealiases with an unbound generic type as their underlying type.
-      if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-        if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-          continue;
 
       auto memberType = genericDecl->getDeclaredInterfaceType();
       auto subMap = selfType->getContextSubstitutionMap(

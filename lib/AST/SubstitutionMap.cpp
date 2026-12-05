@@ -433,19 +433,32 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
 }
 
 Type QueryOverrideSubs::operator()(SubstitutableType *type) const {
-  if (auto gp = type->getAs<GenericTypeParamType>()) {
-    if (gp->getDepth() >= info.BaseDepth) {
-      assert(gp->getDepth() == info.BaseDepth);
-      if (info.DerivedParams != nullptr) {
-        return info.DerivedParams->getParams()[gp->getIndex()]
-            ->getDeclaredInterfaceType();
-      }
+  auto *gp = type->castTo<GenericTypeParamType>();
+  if (gp->getDepth() >= info.BaseDepth) {
+    assert(gp->getDepth() == info.BaseDepth);
 
-      return gp->withDepth(gp->getDepth() + info.OrigDepth - info.BaseDepth);
+    Type resultTy;
+    if (info.DerivedParams != nullptr) {
+      resultTy = info.DerivedParams->getParams()[gp->getIndex()]
+          ->getDeclaredInterfaceType();
+    } else {
+      resultTy = gp->withDepth(gp->getDepth() +
+                               info.OrigDepth -
+                               info.BaseDepth);
     }
+
+    if (gp->isParameterPack())
+      return PackType::getSingletonPackExpansion(resultTy);
+    return resultTy;
   }
 
-  return Type(type).subst(info.BaseSubMap);
+  Type origTy;
+  if (gp->isParameterPack())
+    origTy = PackType::getSingletonPackExpansion(gp);
+  else
+    origTy = gp;
+
+  return origTy.subst(info.BaseSubMap);
 }
 
 ProtocolConformanceRef
@@ -453,7 +466,7 @@ LookUpConformanceInOverrideSubs::operator()(InFlightSubstitution &IFS,
                                             Type type,
                                             ProtocolDecl *proto) const {
   if (type->getRootGenericParam()->getDepth() >= info.BaseDepth)
-    return ProtocolConformanceRef::forAbstract(type.subst(IFS), proto);
+    return lookupConformance(type.subst(IFS), proto);
 
   if (auto conformance = info.BaseSubMap.lookupConformance(
         type->getCanonicalType(), proto)) {
