@@ -1,0 +1,110 @@
+{
+  "$schema" : "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "runs" : [
+    {
+      "artifacts" : [
+        {
+          "location" : {
+            "uri" : "file://SOURCE_DIR/test/diagnostics/SARIF/sarif-diagnostics-diagnose-suppression.swift"
+          },
+          "roles" : [
+
+          ],
+          "sourceLanguage" : "swift"
+        }
+      ],
+      "columnKind" : "utf16CodeUnits",
+      "results" : [
+        {
+          "level" : "error",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "index" : 0
+                },
+                "region" : {
+                  "endColumn" : 12,
+                  "endLine" : 17,
+                  "startColumn" : 12,
+                  "startLine" : 17
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "'bar()' is deprecated"
+          },
+          "ruleId" : "availability_deprecated",
+          "ruleIndex" : 0
+        },
+        {
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "index" : 0
+                },
+                "region" : {
+                  "endColumn" : 12,
+                  "endLine" : 23,
+                  "startColumn" : 12,
+                  "startLine" : 23
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "'bar()' is deprecated"
+          },
+          "ruleId" : "availability_deprecated",
+          "ruleIndex" : 0,
+          "suppressions" : [
+            {
+              "kind" : "inSource",
+              "properties" : {
+                "swift/suppressionKind" : "diagnoseAttribute"
+              }
+            }
+          ]
+        },
+        {
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "index" : 0
+                },
+                "region" : {
+                  "endColumn" : 12,
+                  "endLine" : 28,
+                  "startColumn" : 12,
+                  "startLine" : 28
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "'bar()' is deprecated"
+          },
+          "ruleId" : "availability_deprecated",
+          "ruleIndex" : 0
+        }
+      ],
+      "tool" : {
+        "driver" : {
+          "informationUri" : "https://swift.org",
+          "name" : "Swift Compiler",
+          "organization" : "Swift Project",
+          "rules" : [
+            {
+              "id" : "availability_deprecated"
+            }
+          ],
+          "version" : "SWIFT_VERSION"
+        }
+      }
+    }
+  ],
+  "version" : "2.1.0"
+}
