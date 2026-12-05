@@ -311,7 +311,9 @@ ConcreteContraction::substTypeParameterRec(Type type, Position position) const {
     lookupConcreteNestedType(*substBaseType, memberType->getName(), concreteDecls);
 
     auto *typeDecl = findBestConcreteNestedType(concreteDecls);
-    if (typeDecl == nullptr) {
+    if (typeDecl == nullptr ||
+        (isa<GenericTypeDecl>(typeDecl) &&
+         cast<GenericTypeDecl>(typeDecl)->isGenericOrUnboundTypeAlias())) {
       // The base type doesn't contain a member type with this name, in which
       // case the requirement remains unsubstituted.
       if (Debug) {

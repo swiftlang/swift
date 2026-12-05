@@ -6950,6 +6950,16 @@ GenericTypeDecl::GenericTypeDecl(DeclKind K, DeclContext *DC,
     GenericContext(DeclContextKind::GenericTypeDecl, DC, GenericParams),
     TypeDecl(K, DC, name, nameLoc, inherited) {}
 
+bool GenericTypeDecl::isGenericOrUnboundTypeAlias() const {
+  if (hasGenericParamList())
+    return true;
+
+  if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(this))
+    return typeAliasDecl->getUnderlyingType()->is<UnboundGenericType>();
+
+  return false;
+}
+
 TypeAliasDecl::TypeAliasDecl(SourceLoc TypeAliasLoc, SourceLoc EqualLoc,
                              Identifier Name, SourceLoc NameLoc,
                              GenericParamList *GenericParams, DeclContext *DC)
@@ -8402,7 +8412,7 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(

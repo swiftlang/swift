@@ -391,7 +391,7 @@ void PropertyMap::clear() {
 /// concrete simplification. These phases can add new rules; if new rules
 /// were added, the caller must run another round of Knuth-Bendix
 /// completion, and rebuild the property map again.
-void PropertyMap::buildPropertyMap() {
+void PropertyMap::buildPropertyMap(unsigned maxTypeDifferences) {
   if (System.getDebugOptions().contains(DebugFlags::PropertyMap)) {
     llvm::dbgs() << "-------------------------\n";
     llvm::dbgs() << "- Building property map -\n";
@@ -442,6 +442,10 @@ void PropertyMap::buildPropertyMap() {
     for (auto property : bucket) {
       addProperty(property.key, property.symbol,
                   property.ruleID);
+
+      // The caller will check the limit again and report an error.
+      if (System.getTypeDifferenceCount() > maxTypeDifferences)
+        break;
     }
   }
 
@@ -455,7 +459,7 @@ void PropertyMap::buildPropertyMap() {
 
   // Finally, a post-processing pass to reduce substitutions down to
   // concrete types.
-  System.simplifyLeftHandSideSubstitutions(this);
+  System.simplifyLeftHandSideSubstitutions(this, maxTypeDifferences);
 
   // Check invariants of the constructed property map.
   verify();

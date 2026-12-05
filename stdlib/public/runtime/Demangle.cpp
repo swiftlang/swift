@@ -687,13 +687,8 @@ swift::_swift_buildDemanglingForMetadata(const Metadata *type,
     Node::Kind kind;
     switch (func->getConvention()) {
     case FunctionMetadataConvention::Swift:
-      if (!func->isEscaping())
-        kind = Node::Kind::NoEscapeFunctionType;
-      else if (func->hasExtendedFlags())
-        kind = getEscapingSwiftFunctionNodeKind(
-            func->getExtendedFlags().getExecutionSemantics());
-      else
-        kind = Node::Kind::FunctionType;
+      kind = func->isEscaping() ? Node::Kind::FunctionType
+                                : Node::Kind::NoEscapeFunctionType;
       break;
     case FunctionMetadataConvention::Block:
       kind = Node::Kind::ObjCBlock;
@@ -816,6 +811,11 @@ swift::_swift_buildDemanglingForMetadata(const Metadata *type,
     // Add the components of the function-signature production in the same
     // order that the demangler would.
     // TODO: C function type would go here
+    if (func->getConvention() == FunctionMetadataConvention::Swift) {
+      if (auto semanticsKind = getExecutionSemanticsNodeKind(
+              func->getExtendedFlags().getExecutionSemantics()))
+        funcNode->addChild(Dem.createNode(*semanticsKind), Dem);
+    }
     if (func->getExtendedFlags().hasSendingResult())
       funcNode->addChild(Dem.createNode(Node::Kind::SendingResultFunctionType),
                          Dem);

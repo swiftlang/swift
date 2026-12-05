@@ -598,13 +598,8 @@ static ResolveWitnessResult resolveTypeWitnessViaLookup(
 
     // If the declaration has generic parameters, it cannot witness an
     // associated type.
-    if (genericDecl->hasGenericParamList())
+    if (genericDecl->isGenericOrUnboundTypeAlias())
       continue;
-
-    // Skip typealiases with an unbound generic type as their underlying type.
-    if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-      if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-        continue;
 
     // Skip dependent protocol typealiases.
     //

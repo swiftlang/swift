@@ -282,7 +282,7 @@ func testGenericConsumingCaptureIsAddressOnlyMultiUse<T: Usable & ~Copyable>(_ t
   t.test() // expected-note {{used here}}
 }
 
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A5CastsyyF0A12IdentityCastL_yAaByyF2NCL_VAEnFAEyXEfU_ : $@convention(thin) (@owned NC) -> @owned NC
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A5CastsyyF0A12IdentityCastL_yAaByyF2NCL_VAEnFAEyXEOofU_ : $@convention(thin) (@owned NC) -> @owned NC
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A5CastsyyF0A5EraseL_yyAaByyF1SL_VnFAA6Usable_pRi_s_XPyXOofU_ : $@convention(thin) (@owned S) -> @out any Usable & ~Copyable
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A5CastsyyF12genericEraseL_yyxnAA6UsableRzRi_zlFAaD_pRi_s_XPyXOofU_ : $@convention(thin) <T where T : Usable, T : ~Copyable> (@in T) -> @out any Usable & ~Copyable
 func testCasts() {
@@ -311,10 +311,10 @@ func calledAtMostOnce(_ fn: @callable(once) () -> Void) { fn() }
 
 // An at-most-once closure can't consume a borrowed capture, just like any
 // other closure.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEfU0_ : $@convention(thin) (@guaranteed Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEfU1_ : $@convention(thin) (@guaranteed Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEfU2_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEOofU0_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEOofU1_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A24ConsumingBorrowedCapture1ryAA8ResourceV_tFyyXEOofU2_ : $@convention(thin) (@guaranteed Resource) -> ()
 func testConsumingBorrowedCapture(r: borrowing Resource) { // expected-error 4 {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   func consumeResource(_: consuming Resource) {}
 
@@ -331,11 +331,11 @@ func testConsumingBorrowedCaptureInPlainClosure(r: borrowing Resource) { // expe
 }
 
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVcfU_ : $@convention(thin) (@guaranteed Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVcfU_yyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVcfU_yyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVncfU0_ : $@convention(thin) (@owned Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVncfU0_yyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVncfU0_yyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVzcfU1_ : $@convention(thin) (@inout Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVzcfU1_yyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingClosureParameterCaptureyyFyAA8ResourceVzcfU1_yyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 func testConsumingClosureParameterCapture() {
   let _: (borrowing Resource) -> Void = { r in // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
     calledAtMostOnce { r.use() } // expected-note {{consumed here}}
@@ -349,34 +349,34 @@ func testConsumingClosureParameterCapture() {
 }
 
 extension Resource {
-  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A12BorrowedSelfyyFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A12BorrowedSelfyyFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
   func testBorrowedSelf() {
     calledAtMostOnce { self.peek() }
   }
 
-  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A21ConsumingBorrowedSelfyyFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A21ConsumingBorrowedSelfyyFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
   func testConsumingBorrowedSelf() { // expected-error {{non-'Copyable' 'self' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
     calledAtMostOnce { self.use() } // expected-note {{consumed here}}
   }
 
-  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A21ConsumingConsumedSelfyyFyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A21ConsumingConsumedSelfyyFyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
   consuming func testConsumingConsumedSelf() {
     calledAtMostOnce { self.use() }
   }
 
-  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A20ConsumingMutatedSelfyyFyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A20ConsumingMutatedSelfyyFyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
   mutating func testConsumingMutatedSelf() { // expected-error {{missing reinitialization of inout parameter 'self' after consume}}
     calledAtMostOnce { self.use() } // expected-note {{consumed here}}
   }
 
-  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A12MutatingSelfyyFyyXEfU_ : $@convention(thin) (@inout_aliasable Resource) -> ()
+  // SILGEN-LABEL: sil private [closure] [ossa] @$s4test8ResourceV0A12MutatingSelfyyFyyXEOofU_ : $@convention(thin) (@inout_aliasable Resource) -> ()
   mutating func testMutatingSelf() {
     calledAtMostOnce { self.change() }
   }
 }
 
 // A setter owns its `newValue`, so an at-most-once closure can consume it.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test21SlotConsumingNewValueV1rAA8ResourceVvsyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test21SlotConsumingNewValueV1rAA8ResourceVvsyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 struct SlotConsumingNewValue: ~Copyable {
   var r: Resource {
     get { Resource() }
@@ -386,7 +386,7 @@ struct SlotConsumingNewValue: ~Copyable {
 
 // A non-mutating setter borrows `self`, so an at-most-once closure can't
 // consume it.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test17SlotBorrowingSelfV5valueSivsyyXEfU_ : $@convention(thin) (@guaranteed SlotBorrowingSelf) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test17SlotBorrowingSelfV5valueSivsyyXEOofU_ : $@convention(thin) (@guaranteed SlotBorrowingSelf) -> ()
 struct SlotBorrowingSelf: ~Copyable {
   var value: Int {
     get { 0 }
@@ -398,7 +398,7 @@ struct SlotBorrowingSelf: ~Copyable {
 }
 
 // A non-mutating modify accessor borrows `self`.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test19ModifyBorrowingSelfV5valueSivMyyXEfU_ : $@convention(thin) (@guaranteed ModifyBorrowingSelf) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test19ModifyBorrowingSelfV5valueSivMyyXEOofU_ : $@convention(thin) (@guaranteed ModifyBorrowingSelf) -> ()
 struct ModifyBorrowingSelf: ~Copyable {
   var value: Int {
     get { 0 }
@@ -413,7 +413,7 @@ struct ModifyBorrowingSelf: ~Copyable {
 
 // An init accessor owns its `initialValue`, so an at-most-once closure can
 // consume it.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test26InitAccessorConsumingValueV1rAA8ResourceVviyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test26InitAccessorConsumingValueV1rAA8ResourceVviyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 struct InitAccessorConsumingValue: ~Copyable {
   var _stored: Int
   var r: Resource {
@@ -433,7 +433,7 @@ func escaping(_ fn: @escaping () -> Void) { fn() }
 func makeValue<T: ~Copyable>() -> T { fatalError() }
 
 // A `borrowing` binding is borrowed.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingBorrowingPatternBindingyyAA8ResourceVSgFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A32ConsumingBorrowingPatternBindingyyAA8ResourceVSgFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
 func testConsumingBorrowingPatternBinding(_ e: borrowing Resource?) {
   switch e {
   case .some(borrowing r): // expected-warning {{'borrowing' in pattern matches is deprecated; use 'let'}}
@@ -447,7 +447,7 @@ func testConsumingBorrowingPatternBinding(_ e: borrowing Resource?) {
 // A closure or function that can run more than once can't give away a `let`
 // that it captures, so an at-most-once closure inside it can't consume one.
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A34ConsumingLetCapturedByPlainClosureyyFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A34ConsumingLetCapturedByPlainClosureyyFyyXEfU_yyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A34ConsumingLetCapturedByPlainClosureyyFyyXEfU_yyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
 func testConsumingLetCapturedByPlainClosure() {
   let r = Resource() // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   plain {
@@ -456,7 +456,7 @@ func testConsumingLetCapturedByPlainClosure() {
 }
 
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A37ConsumingLetCapturedByEscapingClosureyyFyycfU_ : $@convention(thin) (@guaranteed { let Resource }) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A37ConsumingLetCapturedByEscapingClosureyyFyycfU_yyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A37ConsumingLetCapturedByEscapingClosureyyFyycfU_yyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
 func testConsumingLetCapturedByEscapingClosure() {
   let r = Resource() // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   escaping {
@@ -464,7 +464,7 @@ func testConsumingLetCapturedByEscapingClosure() {
   }
 }
 
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35ConsumingLetCapturedByLocalFunctionyyF5localL_yyFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35ConsumingLetCapturedByLocalFunctionyyF5localL_yyFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> ()
 func testConsumingLetCapturedByLocalFunction() {
   let r = Resource() // expected-error {{non-'Copyable' 'r' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   func local() {
@@ -475,7 +475,7 @@ func testConsumingLetCapturedByLocalFunction() {
 }
 
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingAddressOnlyLetCapturedByPlainClosureyyxmRi_zlFyyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingAddressOnlyLetCapturedByPlainClosureyyxmRi_zlFyyXEfU_yyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingAddressOnlyLetCapturedByPlainClosureyyxmRi_zlFyyXEfU_yyXEOofU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
 func testConsumingAddressOnlyLetCapturedByPlainClosure<T: ~Copyable>(
   _: T.Type
 ) {
@@ -486,7 +486,7 @@ func testConsumingAddressOnlyLetCapturedByPlainClosure<T: ~Copyable>(
 }
 
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A44ConsumingSwitchBindingCapturedByPlainClosureyyxSgRi_zlFyyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A44ConsumingSwitchBindingCapturedByPlainClosureyyxSgRi_zlFyyXEfU_yyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A44ConsumingSwitchBindingCapturedByPlainClosureyyxSgRi_zlFyyXEfU_yyXEOofU_ : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed T) -> ()
 func testConsumingSwitchBindingCapturedByPlainClosure<T: ~Copyable>(
   _ e: borrowing T?
 ) {
@@ -502,8 +502,8 @@ func testConsumingSwitchBindingCapturedByPlainClosure<T: ~Copyable>(
 
 // An enclosing at-most-once closure owns the captures that it consumes, so it
 // can give them away.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A39ConsumingLetCapturedByAtMostOnceClosureyyFyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A39ConsumingLetCapturedByAtMostOnceClosureyyFyyXEfU_yyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A39ConsumingLetCapturedByAtMostOnceClosureyyFyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A39ConsumingLetCapturedByAtMostOnceClosureyyFyyXEOofU_yyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 func testConsumingLetCapturedByAtMostOnceClosure() {
   let r = Resource()
   calledAtMostOnce {
@@ -515,7 +515,7 @@ func testConsumingLetCapturedByAtMostOnceClosure() {
 // through a closure or function that can run more than once either.
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35CallingLetCapturedByEscapingClosureyyFyyXOofU_ : $@convention(thin) () -> ()
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35CallingLetCapturedByEscapingClosureyyFyycfU0_ : $@convention(thin) (@guaranteed { let @callable(once) @callee_owned () -> () }) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35CallingLetCapturedByEscapingClosureyyFyycfU0_yyXEfU_ : $@convention(thin) (@guaranteed @callable(once) @callee_owned () -> ()) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A35CallingLetCapturedByEscapingClosureyyFyycfU0_yyXEOofU_ : $@convention(thin) (@guaranteed @callable(once) @callee_owned () -> ()) -> ()
 func testCallingLetCapturedByEscapingClosure() {
   let g = { @callable(once) in } // expected-error {{non-'Copyable' 'g' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   escaping {
@@ -524,7 +524,7 @@ func testCallingLetCapturedByEscapingClosure() {
 }
 
 // SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A33CallingLetCapturedByLocalFunctionyyFyyXOofU_ : $@convention(thin) () -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A33CallingLetCapturedByLocalFunctionyyF5localL_yyFyyXEfU_ : $@convention(thin) (@guaranteed @callable(once) @callee_owned () -> ()) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A33CallingLetCapturedByLocalFunctionyyF5localL_yyFyyXEOofU_ : $@convention(thin) (@guaranteed @callable(once) @callee_owned () -> ()) -> ()
 func testCallingLetCapturedByLocalFunction() {
   let g = { @callable(once) in } // expected-error {{non-'Copyable' 'g' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
   func local() {
@@ -537,7 +537,7 @@ func testCallingLetCapturedByLocalFunction() {
 // A binding of a borrowing `switch` is borrowed. Sema can't tell whether a
 // `switch` borrows its subject, so the closure still consumes the capture in the
 // AST, and SILGen captures a copy instead.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A30ConsumingBorrowedSwitchBindingyyAA8ResourceVSgFyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A30ConsumingBorrowedSwitchBindingyyAA8ResourceVSgFyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 func testConsumingBorrowedSwitchBinding(_ e: borrowing Resource?) {
   switch e {
   case .some(let r): // expected-error {{'r' is borrowed and cannot be consumed}}
@@ -548,8 +548,8 @@ func testConsumingBorrowedSwitchBinding(_ e: borrowing Resource?) {
 }
 
 // An enclosing at-most-once closure consumes the binding too.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingBorrowedSwitchBindingInNestedClosureyyAA8ResourceVSgFyyXEfU_ : $@convention(thin) (@owned Resource) -> ()
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingBorrowedSwitchBindingInNestedClosureyyAA8ResourceVSgFyyXEfU_yyXEfU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingBorrowedSwitchBindingInNestedClosureyyAA8ResourceVSgFyyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A45ConsumingBorrowedSwitchBindingInNestedClosureyyAA8ResourceVSgFyyXEOofU_yyXEOofU_ : $@convention(thin) (@owned Resource) -> ()
 func testConsumingBorrowedSwitchBindingInNestedClosure(
   _ e: borrowing Resource?
 ) {
@@ -565,7 +565,7 @@ func testConsumingBorrowedSwitchBindingInNestedClosure(
 
 // A binding of a borrowing `switch` with an address-only payload is borrowed
 // too.
-// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A41ConsumingBorrowedAddressOnlySwitchBindingyyxSgRi_zlFyyXEfU_ : $@convention(thin) <T where T : ~Copyable> (@in T) -> ()
+// SILGEN-LABEL: sil private [closure] [ossa] @$s4test0A41ConsumingBorrowedAddressOnlySwitchBindingyyxSgRi_zlFyyXEOofU_ : $@convention(thin) <T where T : ~Copyable> (@in T) -> ()
 func testConsumingBorrowedAddressOnlySwitchBinding<T: ~Copyable>(
   _ e: borrowing T?
 ) {
@@ -601,13 +601,13 @@ func andAtMostOnce(
 
 // An `is` check only borrows its operand, so the autoclosure doesn't consume
 // the capture.
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A28IsCheckDoesNotConsumeCaptureyyAA5Shape_pRi_s_XPnFSbyXEfu_ : $@convention(thin) (@inout_aliasable any Shape & ~Copyable) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A28IsCheckDoesNotConsumeCaptureyyAA5Shape_pRi_s_XPnFSbyXEOofu_ : $@convention(thin) (@inout_aliasable any Shape & ~Copyable) -> Bool
 func testIsCheckDoesNotConsumeCapture(_ shape: consuming any Shape & ~Copyable) {
   _ = andAtMostOnce(shape is Circle, shape is Square)
   _ = consume shape
 }
 
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A24IsCheckOfBorrowedCaptureyyAA5Shape_pRi_s_XPFSbyXEfu_ : $@convention(thin) (@in_guaranteed any Shape & ~Copyable) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A24IsCheckOfBorrowedCaptureyyAA5Shape_pRi_s_XPFSbyXEOofu_ : $@convention(thin) (@in_guaranteed any Shape & ~Copyable) -> Bool
 func testIsCheckOfBorrowedCapture(_ shape: borrowing any Shape & ~Copyable) {
   _ = andAtMostOnce(shape is Circle, shape is Square)
 }
@@ -618,13 +618,13 @@ struct NCBox<T>: ~Copyable {
   var t: T
 }
 
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0a20IsCheckOfBorrowedBoxD8FunctionyyAA5NCBoxVyyycGFSbyXEfu_ : $@convention(thin) (@guaranteed NCBox<() -> ()>) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0a20IsCheckOfBorrowedBoxD8FunctionyyAA5NCBoxVyyycGFSbyXEOofu_ : $@convention(thin) (@guaranteed NCBox<() -> ()>) -> Bool
 func testIsCheckOfBorrowedBoxOfFunction(_ b: borrowing NCBox<() -> Void>) {
   _ = andAtMostOnce(true, b is Int)
   // expected-casting-warning@-1 {{cast from 'NCBox<() -> Void>' to unrelated type 'Int' always fails}}
 }
 
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0a12IsCheckOfBoxD29FunctionDoesNotConsumeCaptureyyAA5NCBoxVyyycGnFSbyXEfu_ : $@convention(thin) (@inout_aliasable NCBox<() -> ()>) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0a12IsCheckOfBoxD29FunctionDoesNotConsumeCaptureyyAA5NCBoxVyyycGnFSbyXEOofu_ : $@convention(thin) (@inout_aliasable NCBox<() -> ()>) -> Bool
 func testIsCheckOfBoxOfFunctionDoesNotConsumeCapture(
   _ b: consuming NCBox<() -> Void>
 ) {
@@ -634,13 +634,13 @@ func testIsCheckOfBoxOfFunctionDoesNotConsumeCapture(
 }
 
 // An `is` check of a function consumes it, so the autoclosure does too.
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A32IsCheckOfFunctionConsumesCaptureyyyyXEnFSbyXEfu_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A32IsCheckOfFunctionConsumesCaptureyyyyXEOonFSbyXEOofu_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> Bool
 func testIsCheckOfFunctionConsumesCapture(_ body: @callable(once) () -> Void) {
   _ = andAtMostOnce(true, body is Int)
   // expected-casting-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
 }
 
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A25UseAfterIsCheckOfFunctionyyyyXEnFSbyXEfu_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A25UseAfterIsCheckOfFunctionyyyyXEOonFSbyXEOofu_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> Bool
 func testUseAfterIsCheckOfFunction(_ body: @callable(once) () -> Void) {
   // expected-casting-error@-1 {{'body' consumed more than once}}
   _ = andAtMostOnce(true, body is Int) // expected-casting-note {{consumed here}}
@@ -649,7 +649,7 @@ func testUseAfterIsCheckOfFunction(_ body: @callable(once) () -> Void) {
 }
 
 // An `is` check of an optional only borrows its operand too
-// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A38IsCheckOfOptionalDoesNotConsumeCaptureyyAA5Shape_pRi_s_XPSgnFSbyXEfu_ : $@convention(thin) (@inout_aliasable Optional<any Shape & ~Copyable>) -> Bool
+// SILGEN-CASTING-LABEL: sil private [transparent] [closure] [ossa] @$s4test0A38IsCheckOfOptionalDoesNotConsumeCaptureyyAA5Shape_pRi_s_XPSgnFSbyXEOofu_ : $@convention(thin) (@inout_aliasable Optional<any Shape & ~Copyable>) -> Bool
 func testIsCheckOfOptionalDoesNotConsumeCapture(
   _ shape: consuming (any Shape & ~Copyable)?
 ) {

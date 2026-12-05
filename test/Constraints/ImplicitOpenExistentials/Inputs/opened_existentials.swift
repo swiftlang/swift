@@ -543,12 +543,9 @@ do {
     func foo<T : BitwiseCopyable>(_: T) -> T {}
 
     let exist: any Any.Type
-    // SWIFT-5-AND-6: open_existential_expr {{.*}} location={{.*}}:[[@LINE+1]]:{{[0-9]+}} range=
     let result = foo(exist)
     do {
-      // FIXME: The result type should be 'any Any.Type'
-      // var types = SwiftTypePair(typeOf: result, type2: SwiftType<any Any.Type>.self)
-      var types = SwiftTypePair(typeOf: result, type2: SwiftType<Any>.self)
+      var types = SwiftTypePair(typeOf: result, type2: SwiftType<Any.Type>.self)
       types.assertTypesAreEqual()
     }
   }
@@ -569,16 +566,9 @@ do {
     func foo<T>(_: T) -> T {}
 
     let exist: any Any.Type
-    // SWIFT-5-NOT: open_existential_expr {{.*}} location={{.*}}:[[@LINE+2]]:{{[0-9]+}} range=
-    // SWIFT-6: open_existential_expr {{.*}} location={{.*}}:[[@LINE+1]]:{{[0-9]+}} range=
     let result = foo(exist)
     do {
-      #if swift(<6)
-      var types = SwiftTypePair(typeOf: result, type2: SwiftType<any Any.Type>.self)
-      #else
-      // FIXME: Should be 'any Any.Type' regardless of language mode.
-      var types = SwiftTypePair(typeOf: result, type2: SwiftType<Any>.self)
-      #endif
+      var types = SwiftTypePair(typeOf: result, type2: SwiftType<Any.Type>.self)
       types.assertTypesAreEqual()
     }
   }

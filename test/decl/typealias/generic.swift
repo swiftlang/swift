@@ -525,3 +525,22 @@ do {
     func f(_: Y)
   }
 }
+
+//
+// Generic type alias with a type parameter base. Usually this is not allowed
+// because DependentMemberTypes are not higher-kinded, but it's valid when
+// the base type parameter is fixed to a concrete type.
+//
+protocol NetworkProtocolOptions {
+  typealias Message<T> = T
+}
+
+struct WebSocket: NetworkProtocolOptions {}
+
+class NetworkChannel<ApplicationProtocol> {}
+
+extension NetworkChannel where ApplicationProtocol == WebSocket {
+  func receive() -> ApplicationProtocol.Message<Int> {
+    fatalError()
+  }
+}
