@@ -1736,6 +1736,32 @@ void InterfaceSubContextDelegateImpl::inheritOptionsForBuildingInterface(
     genericSubInvocation.setSDKPath(SearchPathOpts.getSDKPath().str());
   }
 
+  // Inherit the location of the Windows SDK and of the Visual C++ tools. They
+  // cannot be discovered when not running on Windows (e.g. when
+  // cross-compiling), and are needed to import the C runtime and Windows SDK
+  // modules that the interface may depend on.
+  auto &SubSearchPathOpts = genericSubInvocation.getSearchPathOptions();
+  if (std::optional<StringRef> R = SearchPathOpts.getWinSDKRoot()) {
+    GenericArgs.push_back("-windows-sdk-root");
+    GenericArgs.push_back(ArgSaver.save(*R));
+    SubSearchPathOpts.setWinSDKRoot(*R);
+  }
+  if (std::optional<StringRef> V = SearchPathOpts.getWinSDKVersion()) {
+    GenericArgs.push_back("-windows-sdk-version");
+    GenericArgs.push_back(ArgSaver.save(*V));
+    SubSearchPathOpts.setWinSDKVersion(*V);
+  }
+  if (std::optional<StringRef> R = SearchPathOpts.getVCToolsRoot()) {
+    GenericArgs.push_back("-visualc-tools-root");
+    GenericArgs.push_back(ArgSaver.save(*R));
+    SubSearchPathOpts.setVCToolsRoot(*R);
+  }
+  if (std::optional<StringRef> V = SearchPathOpts.getVCToolsVersion()) {
+    GenericArgs.push_back("-visualc-tools-version");
+    GenericArgs.push_back(ArgSaver.save(*V));
+    SubSearchPathOpts.setVCToolsVersion(*V);
+  }
+
   // Inherit the plugin search opts but do not inherit the arguments.
   genericSubInvocation.getSearchPathOptions().PluginSearchOpts =
       SearchPathOpts.PluginSearchOpts;
