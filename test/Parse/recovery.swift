@@ -518,7 +518,7 @@ func exprPostfix1(x : Int) {
 }
 
 func exprPostfix2() {
-  _ = .42 // expected-error {{'.42' is not a valid floating point literal; it must be written '0.42'}} {{7-7=0}}
+  _ = .42 // expected-cparser-error {{'.42' is not a valid floating point literal; it must be written '0.42'}} {{7-7=0}} expected-astgen-error {{'.42' is not a valid floating point literal; it must be written '0.42'}}{{7-8=0.}}
 }
 
 //===--- Recovery for expr-super.
