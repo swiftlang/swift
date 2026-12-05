@@ -302,6 +302,9 @@ def get_branch_for_repo(
         else:
             repo_branch = scheme_branch
 
+    if repo_branch == "skip":
+        repo_branch = None
+
     return repo_branch, cross_repo
 
 
@@ -352,6 +355,8 @@ def update_single_repository(pool_args: UpdateArguments):
                 pool_args.scheme_map,
                 pool_args.cross_repos_pr,
             )
+            if checkout_target is None:
+                return
             if pool_args.timestamp:
                 checkout_target = find_rev_by_timestamp(
                     repo_path, pool_args.timestamp, repo_name, checkout_target
@@ -1015,6 +1020,9 @@ def obtain_all_additional_swift_sources(
             else:
                 repo_branch = scheme_name
         if repo_not_in_scheme:
+            continue
+
+        if repo_branch == "skip":
             continue
 
         if repo_branch is None:
