@@ -13,9 +13,53 @@
 #include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/Basic/MD5Stream.h"
+#include "swift/SILOptimizer/Utils/SpecializationMangler.h"
 
 using namespace swift;
 using namespace Mangle;
+
+std::string Mangle::mangleAutoDiffSpecializedBranchTracingEnum(
+    StringRef prefix, CanType schema, CanGenericSignature signature,
+    StringRef fileDiscriminator) {
+  ASTMangler mangler(schema->getASTContext());
+  auto key = mangler.mangleTypeForDebugger(schema, signature);
+  if (signature) {
+    ASTMangler signatureMangler(schema->getASTContext());
+    key += signatureMangler.mangleGenericSignature(signature);
+  }
+  // Separate primary files can specialize the same imported VJP and need
+  // distinct identities for the resulting enum metadata.
+  key += ":";
+  key += fileDiscriminator;
+  // A digest keeps nested predecessor schemas from making names grow
+  // exponentially.
+  MD5Stream stream;
+  stream << key;
+  llvm::MD5::MD5Result digest;
+  stream.final(digest);
+  SmallString<32> suffix;
+  llvm::MD5::stringifyResult(digest, suffix);
+  return (prefix + "_" + suffix).str();
+}
+
+std::string Mangle::mangleAutoDiffSpecializedPullback(
+    SILFunction *pullback, SILFunction *vjp, SILType enumType, unsigned argIndex) {
+  ASTMangler typeMangler(vjp->getASTContext());
+  auto type = enumType.getASTType()->mapTypeOutOfEnvironment()->getCanonicalType();
+  auto typeName = typeMangler.mangleTypeForDebugger(
+      type, vjp->getGenericSignature().getCanonicalSignature());
+  // Include the enum type because later ADCS runs can change it while keeping
+  // the same VJP name.
+  auto name = vjp->getName();
+  auto key = std::to_string(name.size()) + ":" + name.str() + typeName;
+  FunctionSignatureSpecializationMangler mangler(
+      pullback->getASTContext(), Demangle::SpecializationPass::ClosureSpecializer,
+      pullback->getSerializedKind(), pullback);
+  mangler.setArgumentAutoDiffBranchTracingEnum(
+      argIndex, pullback->getASTContext().getIdentifier(key));
+  return mangler.mangle();
+}
 
 /// Mangles the generic signature and get its mangling tree. This is necessary
 /// because the derivative generic signature's requirements may contain names
