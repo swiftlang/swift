@@ -116,7 +116,7 @@
 // PRINT:        job-arguments
 // PRINT-NEXT:     -primary-file {{.*}}b.swift
 // PRINT-NEXT:     <outputs> {{$}}
-// PRINT-NEXT:     <outputs> {{$}}
+// PRINT-NEXT:     <outputs> object{{$}}
 // PRINT-NEXT:     <outputs> {{$}}
 // PRINT-NEXT:   include-tree
 // PRINT-NEXT:     -clang-include-tree-filelist llvmcas://
