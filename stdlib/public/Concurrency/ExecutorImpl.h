@@ -78,9 +78,14 @@ static inline SwiftJobPriority swift_job_getPriority(SwiftJob * _Nonnull job) {
 }
 
 /// Allocate memory associated with a job.
+///
+/// Only a task can have memory allocated for it this way.  For any other kind
+/// of job (for example the job that resumes a sleeping task), this returns
+/// `NULL`, and the caller has to allocate the memory some other way.
 void * _Nullable swift_job_alloc(SwiftJob * _Nonnull job, size_t size);
 
-/// Release memory allocated using `swift_job_alloc()`.
+/// Release memory allocated using `swift_job_alloc()`.  (A job that has no
+/// memory allocated for it is not affected.)
 void swift_job_dealloc(SwiftJob * _Nonnull job, void * _Nonnull ptr);
 
 /// Test if this is the main executor.

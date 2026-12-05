@@ -20,9 +20,11 @@
 #include "swift/ABI/Metadata.h"
 #include "swift/ABI/Task.h"
 #include "swift/Runtime/Concurrency.h"
+#include "swift/Runtime/Error.h"
 #include "swift/Threading/ConditionVariable.h"
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 
 using namespace swift;
 
@@ -83,12 +85,38 @@ struct SplitContinuationHandlers {
   }
 };
 
-/// The fields of a split continuation that live in front of `ResumeContext`.
-/// Generated code doesn't use them, so the runtime owns them and can change
-/// them in a later version.
-struct SplitContinuationPrefix {
-  /// Distinguishes this from a task, and holds the version of the layout.
-  uintptr_t Marker;
+/// The storage backing a split continuation. A raw continuation referring to a
+/// split continuation is the address of one of these. The compiler allocates
+/// NumWords_SplitContinuation words in the frame of the function that creates
+/// the continuation, which hold this storage and then the context, at
+/// `splitContextOffset()`.
+///
+/// It is a Job, of a kind of its own, in the space that a task keeps its own
+/// job header in.  Resuming a continuation that has a Void result is just what
+/// running such a job does, so a sleeping task can hand its continuation
+/// straight to an executor as the job that wakes it, with no stand-in job to
+/// allocate.  Executors must run the job, rather than resuming the
+/// continuation themselves, since the job may have been cancelled, in which
+/// case running it resumes the continuation by throwing.  All that running it
+/// does is resume the continuation, which enqueues the awaiting task.  The job's
+/// priority is fixed when the continuation is created, and the task may have
+/// been escalated since, which is why the runtime tells the scheduler (see
+/// `JobCanceller.escalate`).
+///
+/// Code compiled before split continuations can resume one, because it reads
+/// `ResumeContext` at the offset an AsyncTask keeps its own, and the context's
+/// `NormalResult`. The inline await and resume also use the context's
+/// `Parent`, `ResumeParent`, `ErrorResult` and the type word of its unboxed
+/// error. These are the only ABI.  A regular continuation is a task, so the
+/// job's kind is enough to tell the two apart.
+///
+/// AsyncTask isn't standard-layout, so `offsetof` on it warns; we rely on its
+/// layout deliberately and assert it below.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+struct SplitContinuationStorage : public Job {
+  /// Points at the ContinuationAsyncContext that follows in this storage.
+  AsyncContext * __ptrauth_swift_task_resume_context ResumeContext;
 
   /// The task awaiting the continuation, recorded at await time so that a
   /// resume-by-context can make it runnable. Null until then, which is also how
@@ -97,43 +125,61 @@ struct SplitContinuationPrefix {
 
   /// The handler records the wait published.
   SplitContinuationHandlers PublishedHandlers;
+
+  /// Decides, for a continuation that has been scheduled as a job, whether
+  /// running the job resumes it normally or by throwing: null until one or the
+  /// other happens, then either `fired()` (the job ran first) or the error that
+  /// `swift_continuation_cancelScheduled` claimed it with, at +1.
+  std::atomic<SwiftError *> Outcome;
+
+  /// Storage for the scheduler of a job that has been scheduled, which is
+  /// allocated by `swift_continuation_allocScheduledStorage` and freed by
+  /// `swift_continuation_freeScheduledStorage`, or null.
+  void *ScheduledStorage;
+
+  /// The value of `Outcome` once the job has run without being cancelled.
+  static SwiftError *fired() { return reinterpret_cast<SwiftError *>(1); }
+
+  /// Whether the continuation has been prepared to be run as a job, which it
+  /// can only be if its result is empty (a job has no way to supply a value).
+  /// We keep it in the job's `Id`, which nothing else uses.
+  bool canBeRunAsJob() const { return Id != 0; }
+  void setCanBeRunAsJob() { Id = 1; }
+
+  explicit SplitContinuationStorage(JobPriority priority)
+      : Job({JobKind::SplitContinuation, priority}, &process,
+            jobHeapMetadataPtr, /*captureCurrentVoucher=*/false),
+        ResumeContext(nullptr), AwaitingTask(nullptr), PublishedHandlers{},
+        Outcome(nullptr), ScheduledStorage(nullptr) {
+    Id = 0;
+  }
+
+  /// Running the job resumes the continuation: normally, unless it was
+  /// cancelled first, in which case by throwing the error it was cancelled
+  /// with.
+  SWIFT_CC(swiftasync)
+  static void process(Job *job) {
+    auto *storage = cast<SplitContinuationStorage>(job);
+    if (!storage->canBeRunAsJob())
+      swift_Concurrency_fatalError(
+          0, "a split continuation can only be run as a job if it was "
+             "prepared for it, which requires its result to be empty");
+    auto *continuation = reinterpret_cast<AsyncTask *>(storage);
+    SwiftError *error = storage->Outcome.exchange(fired(),
+                                                  std::memory_order_acquire);
+    // `fired()` here means that the timer claimed the job first (see
+    // swift_job_claimForTimer), which resumes it normally.
+    if (error && error != fired())
+      swift_continuation_throwingResumeWithError(continuation, error);
+    else
+      swift_continuation_resume(continuation);
+  }
+
+  static bool classof(const Job *job) {
+    return job->Flags.getKind() == JobKind::SplitContinuation;
+  }
 };
 
-/// The storage backing a split continuation. A raw continuation referring to a
-/// split continuation is the address of one of these. The compiler allocates
-/// NumWords_SplitContinuation words in the frame of the function that creates
-/// the continuation, which hold this storage and then the context, at
-/// `splitContextOffset()`.
-///
-/// Code compiled before split continuations can resume one, because it reads
-/// `ResumeContext` at the offset an AsyncTask keeps its own, and the context's
-/// `NormalResult`. The inline await and resume also use the context's
-/// `Parent`, `ResumeParent`, `ErrorResult` and the type word of its unboxed
-/// error. These are the only ABI.
-///
-/// AsyncTask isn't standard-layout, so `offsetof` on it warns; we rely on its
-/// layout deliberately and assert it below.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Winvalid-offsetof"
-struct SplitContinuationStorage : SplitContinuationPrefix {
-  /// Padding placing `ResumeContext` where a task keeps its own.
-  char TaskPrefixPadding[offsetof(AsyncTask, ResumeContext) -
-                         sizeof(SplitContinuationPrefix)];
-
-  /// Points at the ContinuationAsyncContext that follows in this storage.
-  AsyncContext * __ptrauth_swift_task_resume_context ResumeContext;
-};
-
-/// Written into `SplitContinuationStorage::Marker`, where a task keeps its
-/// metadata pointer, together with the version of the layout in the low byte.
-/// No metadata pointer has all the other bits set.
-static constexpr uintptr_t SplitContinuationMarkerMask = ~(uintptr_t)0xFF;
-
-/// The version of the layout that this runtime initializes.
-static constexpr uintptr_t SplitContinuationVersion = 1;
-
-static_assert(offsetof(SplitContinuationStorage, Marker) == 0,
-              "the marker must sit where a task keeps its metadata pointer");
 static_assert(offsetof(SplitContinuationStorage, ResumeContext) ==
                   offsetof(AsyncTask, ResumeContext),
               "a split continuation must be loadable as if it were a "
@@ -213,10 +259,11 @@ static_assert(sizeof(SplitContinuationEscalationHandler) <=
                   NumWords_TaskEscalationHandler * sizeof(void *),
               "the escalation handler doesn't fit its record buffer");
 
-/// Whether `continuation` is a split continuation rather than a task.
+/// Whether `continuation` is a split continuation rather than a task.  Either
+/// way it is a job, so we can ask it what kind it is.
 static bool isSplitContinuation(const void *continuation) {
-  return (*reinterpret_cast<const uintptr_t *>(continuation) &
-          SplitContinuationMarkerMask) == SplitContinuationMarkerMask;
+  return isa<SplitContinuationStorage>(
+      reinterpret_cast<const Job *>(continuation));
 }
 
 /// The storage a split continuation refers to.
@@ -309,7 +356,12 @@ void swift::swift_continuation_initSplit(SplitContinuation *continuation,
   auto *task = swift_task_getCurrent();
   assert(task && "creating a split continuation outside of a task");
 
-  auto *storage = reinterpret_cast<SplitContinuationStorage *>(continuation);
+  // The job takes the priority of the task that creates it, which is also
+  // the task that will await it.  It doesn't capture a voucher, since the
+  // great majority of split continuations are never scheduled as jobs, and the
+  // task that is awaiting the continuation carries its own.
+  auto *storage = ::new (continuation)
+      SplitContinuationStorage(task->getPriority());
   auto *context = reinterpret_cast<ContinuationAsyncContext *>(
       reinterpret_cast<char *>(storage) + splitContextOffset());
 
@@ -337,10 +389,6 @@ void swift::swift_continuation_initSplit(SplitContinuation *continuation,
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
   context->Cond = nullptr;
 #endif
-
-  storage->Marker = SplitContinuationMarkerMask | SplitContinuationVersion;
-  storage->AwaitingTask = nullptr;
-  storage->PublishedHandlers = {};
 
   // Relaxed is fine: resumption must happen-after this call returns and the
   // continuation is handed to the executor.
@@ -626,3 +674,104 @@ ContinuationAsyncContext *swift::getSplitContinuationContext(void *continuation)
   return contextOfStorage(storageOfContinuation(continuation));
 }
 
+// MARK: - Scheduling a continuation as a job
+
+/// How much storage there is for the scheduler of a continuation that has been
+/// prepared to be scheduled: eight words.
+///
+/// The size is part of the API (see `ExecutorJob.withUnsafeScheduledPrivateData`
+/// and `swift_job_getScheduledPrivateData`, which gets it from here), so the
+/// code has only this to change; the documentation of that method, and the
+/// proposal, say how big it is, and will need to change with it.
+static constexpr size_t ScheduledPrivateDataSize = 8 * sizeof(void *);
+
+SWIFT_CC(swift)
+void swift::swift_continuation_allocScheduledStorage(
+    SplitContinuation *continuation) {
+  auto *storage = reinterpret_cast<SplitContinuationStorage *>(continuation);
+  assert(!storage->ScheduledStorage && "scheduled storage allocated twice");
+  // The storage for the scheduler comes from the task's allocator, and so has
+  // to be freed in the reverse order, which is to say before anything that was
+  // allocated before it.  The caller, which is the sleeping task, frees it
+  // after the wait.
+  void *scheduled = swift_task_alloc(ScheduledPrivateDataSize);
+  memset(scheduled, 0, ScheduledPrivateDataSize);
+  storage->ScheduledStorage = scheduled;
+  // Only a continuation that this has been called for can be run as a job, and
+  // the caller does so only for one with an empty result.
+  storage->setCanBeRunAsJob();
+}
+
+SWIFT_CC(swift)
+void swift::swift_continuation_freeScheduledStorage(
+    SplitContinuation *continuation) {
+  auto *storage = reinterpret_cast<SplitContinuationStorage *>(continuation);
+  void *scheduled = storage->ScheduledStorage;
+  assert(scheduled && "scheduled storage freed without being allocated");
+  storage->ScheduledStorage = nullptr;
+  swift_task_dealloc(scheduled);
+}
+
+SWIFT_CC(swift)
+bool swift::swift_continuation_cancelScheduled(SplitContinuation *continuation,
+                                               SwiftError *error) {
+  auto *storage = reinterpret_cast<SplitContinuationStorage *>(continuation);
+  SwiftError *expected = nullptr;
+  // Release, so that the job sees the error that it is to throw.
+  if (storage->Outcome.compare_exchange_strong(expected, error,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed))
+    return true;
+
+  // The job has already run, or another cancellation got there first.
+  swift_errorRelease(error);
+  return false;
+}
+
+/// Run a continuation that an executor has given back as a job, which resumes
+/// it (throwing the error that `swift_continuation_cancelScheduled` recorded).
+extern "C" SWIFT_CC(swift)
+void swift_continuation_runCancelled(SplitContinuation *continuation) {
+  swift_job_run(reinterpret_cast<Job *>(continuation),
+                SerialExecutorRef::generic());
+}
+
+/// Called by a scheduler when the timer for a job has fired, before it runs or
+/// enqueues the job.  See `ExecutorJob.claimForTimer()`.
+extern "C" SWIFT_CC(swift)
+bool swift_job_claimForTimer(Job *job) {
+  // Only a split continuation has any state to arbitrate with; for any other
+  // job it is up to the scheduler to make sure that the timer and
+  // cancellation don't both run it.
+  if (!SplitContinuationStorage::classof(job))
+    return true;
+
+  auto *storage = cast<SplitContinuationStorage>(job);
+  SwiftError *expected = nullptr;
+  if (storage->Outcome.compare_exchange_strong(
+          expected, SplitContinuationStorage::fired(),
+          std::memory_order_acq_rel, std::memory_order_acquire))
+    return true;
+
+  // Claiming twice is harmless; anything else is a cancellation.
+  return expected == SplitContinuationStorage::fired();
+}
+
+/// The storage that an executor can use for a continuation that it has been
+/// asked to schedule, and its size in bytes: `nullptr` (and a size of zero) if
+/// the job is not a split continuation that has been prepared for scheduling,
+/// and so doesn't have any.
+extern "C" SWIFT_CC(swift)
+void *swift_job_getScheduledPrivateData(Job *job, size_t *size) {
+  if (!SplitContinuationStorage::classof(job)) {
+    *size = 0;
+    return nullptr;
+  }
+  auto *storage = cast<SplitContinuationStorage>(job);
+  if (!storage->ScheduledStorage) {
+    *size = 0;
+    return nullptr;
+  }
+  *size = ScheduledPrivateDataSize;
+  return storage->ScheduledStorage;
+}
