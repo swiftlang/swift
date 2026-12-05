@@ -39,6 +39,26 @@ static bool isVariableOrResult(MarkUninitializedInst *MUI) {
   return MUI->isVar() || MUI->isOut();
 }
 
+/// Under opaque values, an init accessor's epilog loads each local [out] slot
+/// and returns its value, either directly or as an element of a tuple.
+static bool isLoadForLocalOutReturn(LoadInst *LI) {
+  Operand *use = LI->getSingleUse();
+  if (!use)
+    return false;
+  SILInstruction *user = use->getUser();
+  if (isa<ReturnInst>(user))
+    return true;
+  if (auto *tuple = dyn_cast<TupleInst>(user)) {
+    Operand *tupleUse = tuple->getSingleUse();
+    if (!tupleUse)
+      return false;
+    SILInstruction *tupleUser = tupleUse->getUser();
+    if (isa<ReturnInst>(tupleUser))
+      return true;
+  }
+  return false;
+}
+
 static void gatherDestroysOfContainer(const DIMemoryObjectInfo &memoryInfo,
                                       DIElementUseInfo &useInfo) {
   auto *uninitMemory = memoryInfo.getUninitializedValue();
@@ -854,6 +874,10 @@ void ElementUseCollector::collectUses(SILValue Pointer, unsigned BaseEltNo) {
 
     // Loads are a use of the value.
     if (isa<LoadInst>(User)) {
+      // Under opaque values, the epilog loads each local [out] slot
+      // to return it, which isn't a user-visible use of the property.
+      if (TheMemory.isOut() && isLoadForLocalOutReturn(cast<LoadInst>(User)))
+        continue;
       addElementUses(BaseEltNo, PointeeType, User, DIUseKind::Load);
       continue;
     }
@@ -1758,6 +1782,25 @@ void ElementUseCollector::collectClassSelfUses(
   }
 }
 
+/// Visit the uses of a load of `self` from its box, looking through the
+/// instructions that only re-express the same reference: SILGen borrows
+/// `self`, and casts it, e.g. upcasts it for an inherited member.
+static void visitSelfLoadUsers(SingleValueInstruction *load,
+                               llvm::function_ref<void(Operand *)> visit) {
+  assert((isa<LoadInst, LoadBorrowInst>(load)));
+  llvm::SmallVector<Operand *, 8> worklist(load->getUses());
+  while (!worklist.empty()) {
+    Operand *op = worklist.pop_back_val();
+    SILInstruction *user = op->getUser();
+    if (isa<BeginBorrowInst, UpcastInst, UncheckedRefCastInst>(user)) {
+      llvm::append_range(worklist,
+                         cast<SingleValueInstruction>(user)->getUses());
+      continue;
+    }
+    visit(op);
+  }
+}
+
 //===----------------------------------------------------------------------===//
 //                         DelegatingInitUseCollector
 //===----------------------------------------------------------------------===//
@@ -1874,6 +1917,30 @@ collectDelegatingInitUses(const DIMemoryObjectInfo &TheMemory,
           Kind = DIUseKind::FlowSensitiveSelfIsolation;
         }
       }
+    }
+
+    // Track assign_or_init that sets a property of this loaded `self` as the
+    // use instead of the load, so that DI checks the assignment itself.
+    //
+    // Similarly, end_borrow or destroy_value on the loaded copy, and
+    // value_metatype emitted for a class init accessor also aren't technically
+    // uses of `self`'s value.
+    bool foundAOI = false, hasOtherUse = false;
+    if (Kind == DIUseKind::Escape && isa<LoadInst, LoadBorrowInst>(User)) {
+      visitSelfLoadUsers(cast<SingleValueInstruction>(User), [&](Operand *Op) {
+        SILInstruction *User = Op->getUser();
+        if (auto *AOI = dyn_cast<AssignOrInitInst>(User);
+            AOI && AOI->getSelfOrLocalOperand() == Op->get()) {
+          UseInfo.trackUse(DIMemoryUse(AOI, Kind, 0, 1));
+          foundAOI = true;
+          return;
+        }
+        if (isa<EndBorrowInst, DestroyValueInst, ValueMetatypeInst>(User))
+          return;
+        hasOtherUse = true;
+      });
+      if (foundAOI && !hasOtherUse)
+        continue;
     }
 
     // We can safely handle anything else as an escape.  They should all happen
@@ -2058,9 +2125,7 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
 
   // If we have a load, then this is a use of the box.  Look at the uses of
   // the load to find out more information.
-  llvm::SmallVector<Operand *, 8> Worklist(LI->use_begin(), LI->use_end());
-  while (!Worklist.empty()) {
-    auto *Op = Worklist.pop_back_val();
+  visitSelfLoadUsers(LI, [&](Operand *Op) {
     auto *User = Op->getUser();
 
     // Ignore any method lookup use.
@@ -2068,32 +2133,23 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
         isa<ObjCSuperMethodInst>(User) ||
         isa<ClassMethodInst>(User) ||
         isa<ObjCMethodInst>(User)) {
-      continue;
+      return;
     }
 
     // We ignore retains of self.
     if (isa<StrongRetainInst>(User))
-      continue;
+      return;
 
     // Ignore end_borrow.
     if (isa<EndBorrowInst>(User))
-      continue;
+      return;
 
     // A release of a load from the self box in a class delegating
     // initializer might be releasing an uninitialized self, which requires
     // special processing.
     if (isa<StrongReleaseInst>(User) || isa<DestroyValueInst>(User)) {
       UseInfo.trackDestroy(User);
-      continue;
-    }
-
-    // Look through begin_borrow, upcast and unchecked_ref_cast.
-    if (isa<BeginBorrowInst>(User) ||
-        isa<UpcastInst>(User) ||
-        isa<UncheckedRefCastInst>(User)) {
-      auto I = cast<SingleValueInstruction>(User);
-      llvm::copy(I->getUses(), std::back_inserter(Worklist));
-      continue;
+      return;
     }
 
     // We only track two kinds of uses for delegating initializers:
@@ -2133,17 +2189,17 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
 
         if (auto *li = dyn_cast<LoadInst>(src)) {
           if (li->getOperand() == MUI) {
-            continue;
+            return;
           }
         }
       }
     }
 
     if (isUninitializedMetatypeInst(User))
-      continue;
+      return;
 
     UseInfo.trackUse(DIMemoryUse(User, Kind, 0, 1));
-  }
+  });
 }
 
 //===----------------------------------------------------------------------===//

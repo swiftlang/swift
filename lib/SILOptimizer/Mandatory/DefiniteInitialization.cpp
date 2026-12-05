@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Type.h"
+#include "swift/SIL/SILInstruction.h"
 #define DEBUG_TYPE "definite-init"
 
 #include "DIMemoryUseCollector.h"
@@ -1203,9 +1205,9 @@ void LifetimeChecker::doIt() {
   // before their lifetime ends.
   if (TheMemory.isOut() &&
       !TheMemory.getType().isEmptyTuple(TheMemory.getFunction())) {
-    auto diagnoseMissingInit = [&]() {
+    auto diagnoseMissingInit = [&](unsigned elementIdx) {
       std::string propertyName;
-      TheMemory.getPathStringToElement(0, propertyName);
+      TheMemory.getPathStringToElement(elementIdx, propertyName);
       diagnose(Module, F.getLocation(),
                diag::ivar_not_initialized_by_init_accessor,
                StringRef("'" + propertyName + "'"));
@@ -1214,7 +1216,7 @@ void LifetimeChecker::doIt() {
 
     // No uses means that there was no initialization.
     if (Uses.empty()) {
-      diagnoseMissingInit();
+      diagnoseMissingInit(0);
       return;
     }
 
@@ -1235,8 +1237,11 @@ void LifetimeChecker::doIt() {
         continue;
       }
 
-      if (!isInitializedAtUse(DIMemoryUse(terminator, DIUseKind::Load, 0, 1)))
-        diagnoseMissingInit();
+      // getAnyUninitializedMemberAtInst(Inst, FirstElt, NumElts)
+      int firstUndefElement = getAnyUninitializedMemberAtInst(
+          terminator, 0, TheMemory.getNumElements());
+      if (firstUndefElement >= 0)
+        diagnoseMissingInit(firstUndefElement);
 
       ++returnBB;
     }
@@ -1651,12 +1656,14 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
     // If this is a placeholder use of `assign_or_init` instruction,
     // check whether all of the fields are initialized - if so, call a setter,
     // otherwise call init accessor.
-    if (isa<AssignOrInitInst>(Use.Inst) && Use.NumElements == 0) {
+    if (auto AOI = dyn_cast<AssignOrInitInst>(Use.Inst);
+        AOI && Use.NumElements == 0) {
       auto allFieldsInitialized =
           getAnyUninitializedMemberAtInst(Use.Inst, 0,
                                           TheMemory.getNumElements()) == -1;
-      Use.Kind =
-          allFieldsInitialized ? DIUseKind::Set : DIUseKind::Initialization;
+      Use.Kind = (allFieldsInitialized && !isa<SILUndef>(AOI->getSetter()))
+                     ? DIUseKind::Set
+                     : DIUseKind::Initialization;
     } else {
       Use.Kind = DIUseKind::Initialization;
     }
@@ -1937,12 +1944,20 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
   // the error.
   bool SuperInitDone, FailedSelfUse, FullyUninitialized;
 
+  auto Inst = Use.Inst;
+
   if (isInitializedAtUse(Use, &SuperInitDone, &FailedSelfUse,
                          &FullyUninitialized)) {
+    // In a delegating init, we may have a remaining assign_or_init use with no
+    // specified setter, which is an invalid re-initialization which we must
+    // diagnose.
+    if (auto *AOI = dyn_cast<AssignOrInitInst>(Inst);
+        AOI && isa<SILUndef>(AOI->getSetter()) && shouldEmitError(AOI))
+      diagnose(Module, AOI->getLoc(),
+               diag::immutable_property_already_initialized,
+               AOI->getPropertyName());
     return;
   }
-
-  auto Inst = Use.Inst;
 
   if (FailedSelfUse) {
     emitSelfConsumedDiagnostic(Inst);
