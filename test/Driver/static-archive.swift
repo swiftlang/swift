@@ -21,7 +21,7 @@
 // CHECK-WINDOWS: swift
 // CHECK-WINDOWS: -o [[OBJECTFILE:.*]]
 
-// CHECK-WINDOWS-NEXT: link{{(.exe)?"?}} /lib
+// CHECK-WINDOWS-NEXT: {{(lld-)?}}link{{(.exe)?"?}} /lib
 // CHECK-WINDOWS-DAG: [[OBJECTFILE]]
 // CHECK-WINDOWS: /OUT:{{[^ ]+}}
 

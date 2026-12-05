@@ -24,11 +24,47 @@
 #include "llvm/ProfileData/InstrProf.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/Program.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
 
 using namespace swift;
 using namespace swift::driver;
 using namespace llvm::opt;
 using namespace swift::driver::toolchains;
+
+/// Returns true if the driver is running on a host that is not Windows, in
+/// which case the Microsoft tools (`link.exe`, `lib.exe`) are not available
+/// and the LLVM equivalents (`lld-link`) must be used instead.
+static bool isCrossCompilingFromNonWindowsHost() {
+  return !llvm::Triple(llvm::sys::getProcessTriple()).isOSWindows();
+}
+
+/// Forward the options that describe the location of the Windows SDK and the
+/// Visual C++ tools to the clang linker driver, so that it is able to locate
+/// the import libraries (e.g. `kernel32.lib`, `ucrt.lib`, `msvcrt.lib`).
+///
+/// This is required when cross-compiling from a non-Windows host, where clang
+/// cannot discover the installation through the registry or `vswhere`.
+static void addWindowsSDKLinkerArgs(const ArgList &Args,
+                                    ArgStringList &Arguments) {
+  static const struct {
+    options::ID Option;
+    const char *ClangOption;
+  } kForwardedOptions[] = {
+      {options::OPT_windows_sdk_root, "-Xmicrosoft-windows-sdk-root"},
+      {options::OPT_windows_sdk_version, "-Xmicrosoft-windows-sdk-version"},
+      {options::OPT_visualc_tools_root, "-Xmicrosoft-visualc-tools-root"},
+      {options::OPT_visualc_tools_version, "-Xmicrosoft-visualc-tools-version"},
+  };
+
+  for (const auto &Forwarded : kForwardedOptions) {
+    if (const Arg *A = Args.getLastArg(Forwarded.Option)) {
+      Arguments.push_back(Forwarded.ClangOption);
+      Arguments.push_back(Args.MakeArgString(A->getValue()));
+    }
+  }
+}
 
 std::string toolchains::Windows::sanitizerRuntimeLibName(StringRef Sanitizer,
                                                          bool shared) const {
@@ -85,6 +121,11 @@ toolchains::Windows::constructInvocation(const DynamicLinkJobAction &job,
     if (swift::driver::toolchains::needsInstrProfileRuntime(context.Args)) {
       return true;
     }
+    // `link.exe` is only available on Windows. When cross-compiling from
+    // another host, use lld (`lld-link`) which is a drop-in replacement.
+    if (isCrossCompilingFromNonWindowsHost()) {
+      return true;
+    }
     return false;
   }();
 
@@ -109,6 +150,17 @@ toolchains::Windows::constructInvocation(const DynamicLinkJobAction &job,
 
   if (!Linker.empty())
     Arguments.push_back(context.Args.MakeArgString("-fuse-ld=" + Linker));
+
+  // Allow clang to find the linker (e.g. `lld-link`) in the toolchain
+  // directory.
+  if (const Arg *A = context.Args.getLastArg(options::OPT_tools_directory)) {
+    Arguments.push_back("-B");
+    Arguments.push_back(context.Args.MakeArgString(A->getValue()));
+  }
+
+  // Tell clang where to find the Windows SDK and the Visual C++ tools, so that
+  // the correct library search paths are passed to the linker.
+  addWindowsSDKLinkerArgs(context.Args, Arguments);
 
   if (context.OI.DebugInfoFormat == IRGenDebugInfoFormat::CodeView) {
       Arguments.push_back("-Xlinker");
@@ -224,9 +276,23 @@ toolchains::Windows::constructInvocation(const StaticLinkJobAction &job,
 
   ArgStringList Arguments;
 
-  const char *Linker = "link";
-  if (const Arg *A = context.Args.getLastArg(options::OPT_use_ld))
-    Linker = context.Args.MakeArgString(A->getValue());
+  // `lib.exe` is invoked as `link /lib`. When cross-compiling from a
+  // non-Windows host, `link.exe` is not available; use `lld-link /lib`, which
+  // is LLVM's implementation of `lib.exe` and accepts the same options.
+  const char *Linker =
+      isCrossCompilingFromNonWindowsHost() ? "lld-link" : "link";
+  if (const Arg *A = context.Args.getLastArg(options::OPT_use_ld)) {
+    // `-use-ld=lld` selects lld for the dynamic link, where clang maps it to
+    // `lld-link`. Do the same here so that the option can be used uniformly.
+    Linker = llvm::StringSwitch<const char *>(A->getValue())
+                 .Cases({"lld", "lld.exe"}, "lld-link")
+                 .Default(context.Args.MakeArgString(A->getValue()));
+  } else if (const Arg *A =
+                 context.Args.getLastArg(options::OPT_tools_directory)) {
+    // Prefer the archiver from the toolchain directory, if there is one.
+    if (auto tool = llvm::sys::findProgramByName(Linker, {A->getValue()}))
+      Linker = context.Args.MakeArgString(tool.get());
+  }
 
   Arguments.push_back("/lib");
   Arguments.push_back("-nologo");
