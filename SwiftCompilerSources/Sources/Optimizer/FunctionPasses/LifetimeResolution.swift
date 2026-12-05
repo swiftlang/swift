@@ -341,8 +341,9 @@ private struct MultiDefResolver {
   func transformOperand(_ op: Operand, to request: TransformRequest, wasTake: Bool) -> Operand {
 
     // Whether a copy of a value with the given type is unpermitted.
-    func isUnpermittedCopy(of type: Type) -> Bool {
-      if type.isMoveOnly || wasTake {
+    // `isConsume` is an explicit `consume` in source, which is diagnosed regardless of copyability.
+    func isUnpermittedCopy(of type: Type, isConsume: Bool) -> Bool {
+      if type.isMoveOnly || isConsume {
         return true
       }
 
@@ -368,7 +369,7 @@ private struct MultiDefResolver {
       let allocBuilder = Builder(before: apply, context)
       let alloc = allocBuilder.createAllocStack(type)
       let copyAddr = allocBuilder.createCopyAddr(from: op.value, to: alloc, takeSource: false, initializeDest: true)
-      if isUnpermittedCopy(of: op.value.type) {
+      if isUnpermittedCopy(of: op.value.type, isConsume: false) {
         LifetimeResolutionMarker.markUnpermittedCopy(copyAddr, context)
       }
       op.set(to: alloc, context)
@@ -386,7 +387,7 @@ private struct MultiDefResolver {
       let becomesCopy = newOwnership != .take
       copyAddr.set(isTakeOfSource: !becomesCopy, context)
 
-      if becomesCopy && isUnpermittedCopy(of: copyAddr.type) {
+      if becomesCopy && isUnpermittedCopy(of: copyAddr.type, isConsume: wasTake) {
         LifetimeResolutionMarker.markUnpermittedCopy(copyAddr, context)
       }
 
@@ -402,7 +403,7 @@ private struct MultiDefResolver {
       case let .load(newOwnership):
         load.set(ownership: newOwnership, context)
 
-        if newOwnership == .copy && isUnpermittedCopy(of: load.type) {
+        if newOwnership == .copy && isUnpermittedCopy(of: load.type, isConsume: wasTake) {
           LifetimeResolutionMarker.markUnpermittedCopy(load, context)
         }
 

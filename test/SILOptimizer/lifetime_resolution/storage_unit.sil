@@ -860,8 +860,6 @@ bb0:
 // CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out C
 // CHECK:         [[ALLOC:%.*]] = alloc_stack $C
 // CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*C
-//   The diagnose below is due to the @in being seen as a 'take'. Only of concern if disabling opaque values.
-// CHECK-NEXT:    diagnose [unpermitted_copy] [[ROOT]]
 // CHECK-NEXT:    apply {{%.*}}([[ALLOC]]) : $@convention(thin) (@in C) -> ()
 // CHECK-NEXT:    dealloc_stack [[ALLOC]]
 // CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) (@in C) -> ()
