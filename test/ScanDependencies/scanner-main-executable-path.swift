@@ -1,5 +1,4 @@
 // REQUIRES: CODEGENERATOR=X86
-// UNSUPPORTED: OS=windows-msvc
 
 // Verify that setting the main executable path on a scan invocation allows the
 // scanner to find a GCC installation relative to the compiler binary.
@@ -17,7 +16,7 @@
 // RUN:   > %t/deps-with-path.json
 // RUN: %FileCheck %s --input-file=%t/deps-with-path.json --check-prefix=WITH-PATH
 
-// WITH-PATH: "moduleMapPath": "{{.*}}/toolchain/include/c++/11/module.modulemap"
+// WITH-PATH: "moduleMapPath": "{{.*}}{{/|\\\\}}toolchain{{/|\\\\}}include{{/|\\\\}}c++{{/|\\\\}}11{{/|\\\\}}module.modulemap"
 
 // RUN: %swift-scan-test -action scan_dependency -- \
 // RUN:   %swift_frontend_plain -module-name Cxx -parse-stdlib \
@@ -27,7 +26,7 @@
 // RUN:   > %t/deps-without-path.json
 // RUN: %FileCheck %s --input-file=%t/deps-without-path.json --check-prefix=WITHOUT-PATH
 
-// WITHOUT-PATH-NOT: toolchain/include/c++
+// WITHOUT-PATH-NOT: toolchain{{/|\\\\}}include{{/|\\\\}}c++
 
 //--- main.swift
 import Foo
