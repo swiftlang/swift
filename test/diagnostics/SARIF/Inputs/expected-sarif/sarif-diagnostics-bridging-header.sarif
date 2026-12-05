@@ -23,7 +23,7 @@
                   "index" : 0
                 },
                 "region" : {
-                  "endColumn" : 3,
+                  "endColumn" : 2,
                   "endLine" : 1,
                   "startColumn" : 2,
                   "startLine" : 1
@@ -46,7 +46,7 @@
                   "index" : 0
                 },
                 "region" : {
-                  "endColumn" : 3,
+                  "endColumn" : 2,
                   "endLine" : 2,
                   "startColumn" : 2,
                   "startLine" : 2
