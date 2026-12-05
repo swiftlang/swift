@@ -22,8 +22,7 @@ func testPointers(p: UnsafeMutablePointer<CInt>, cp: UnsafePointer<CInt>) {
 
 // A template type parameter declared with a nullability specifier cannot be
 // replaced by an optional type.
-// TODO: The error is reported in the header, we should emit it at the call
-// site.
 func testOptionalReplacement(optionalPointer: UnsafeMutablePointer<CInt>?) {
   let _ = nullableResult(optionalPointer)
+  // expected-error@-1 {{could not substitute parameters for C++ function template 'nullableResult': optional type 'UnsafeMutablePointer<CInt>?' cannot replace template parameter 'T', which is declared with a nullability specifier}}
 }

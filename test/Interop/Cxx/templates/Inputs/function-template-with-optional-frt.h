@@ -87,10 +87,9 @@ DerivedPtr downcast(BasePtr x) {
 
 // The nullability specifier on the dependent result makes Swift import the
 // template as returning `DerivedPtr?`, so callers have to check the result.
-// expected-note@+3 {{in call to function 'nullableDowncast'}}
-// expected-error@+1 {{could not substitute parameters for C++ function template 'nullableDowncast': optional type 'FRTDerived?' cannot replace template parameter 'DerivedPtr', which is declared with a nullability specifier}}
+// expected-note@+2 {{in call to function 'nullableDowncast'}}
 template <class BasePtr, class DerivedPtr>
-DerivedPtr _Nullable nullableDowncast(BasePtr x) {
+DerivedPtr _Nullable nullableDowncast(BasePtr x) { // expected-note {{C++ function template 'nullableDowncast' declared here}}
   DerivedPtr d = OSDynamicCast(RemovePointer<DerivedPtr>, x);
   return d;
 }
