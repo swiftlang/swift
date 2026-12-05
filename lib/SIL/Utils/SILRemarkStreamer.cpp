@@ -11,7 +11,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/SILRemarkStreamer.h"
+#include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticsFrontend.h"
+#include "swift/Basic/CASOptions.h"
 #include "llvm/IR/LLVMContext.h"
 
 using namespace swift;
@@ -62,6 +64,23 @@ void SILRemarkStreamer::intoLLVMContext(llvm::LLVMContext &Ctx) & {
   owner = Owner::LLVM;
 }
 
+std::optional<std::string>
+SILRemarkStreamer::getRemarksSectionFilename(StringRef filename,
+                                             const ASTContext &Ctx) {
+  // FIXME: With compilation caching, the record path is not part of the cache
+  // key, so a cached object file would refer to the record of the compilation
+  // that stored it. Refer to the record by the CAS ID that the output backend
+  // gives it instead, rather than not referring to it (rdar://194326076).
+  if (Ctx.CASOpts.EnableCaching)
+    return std::nullopt;
+  // The remarks section requires an absolute path (or "-" for stdout).
+  if (filename == "-")
+    return filename.str();
+  llvm::SmallString<128> path(filename);
+  (void)Ctx.SourceMgr.getFileSystem()->makeAbsolute(path);
+  return std::string(path);
+}
+
 std::unique_ptr<SILRemarkStreamer>
 SILRemarkStreamer::create(SILModule &silModule) {
   StringRef filename = silModule.getOptions().OptRecordFile;
@@ -88,8 +107,12 @@ SILRemarkStreamer::create(SILModule &silModule) {
     return nullptr;
   }
 
+  auto sectionFilename =
+      getRemarksSectionFilename(filename, silModule.getASTContext());
   auto mainRS = std::make_unique<llvm::remarks::RemarkStreamer>(
-      std::move(*remarkSerializerOrErr), filename);
+      std::move(*remarkSerializerOrErr),
+      sectionFilename ? std::optional<StringRef>(*sectionFilename)
+                      : std::nullopt);
 
   const auto passes = silModule.getOptions().OptRecordPasses;
   if (!passes.empty()) {

@@ -61,6 +61,12 @@ private:
 public:
   static std::unique_ptr<SILRemarkStreamer> create(SILModule &silModule);
 
+  /// Returns the path of the optimization record \p filename to store in the
+  /// remarks section of the object file, or none if the object file must not
+  /// refer to the record.
+  static std::optional<std::string>
+  getRemarksSectionFilename(StringRef filename, const ASTContext &Ctx);
+
   ~SILRemarkStreamer();
 
 public:

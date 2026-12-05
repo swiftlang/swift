@@ -1481,8 +1481,11 @@ static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsig
 
       // Construct llvmremarkstreamer objects for LLVM remarks originating in
       // the LLVM backend and install it in the remaining LLVMModule(s).
+      // Without a record path for this file (fewer paths than files), its
+      // LLVM remarks are not recorded.
       auto &SILOpts = SIL.getOptions();
-      assert(SILOpts.AuxOptRecordFiles.size() > (*idx - 1));
+      if (*idx - 1 >= SILOpts.AuxOptRecordFiles.size())
+        return;
 
       const auto &filename = SILOpts.AuxOptRecordFiles[*idx - 1];
       auto &diagEngine = SIL.getASTContext().Diags;
@@ -1505,8 +1508,12 @@ static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsig
         return;
       }
 
+      auto sectionFilename = SILRemarkStreamer::getRemarksSectionFilename(
+          filename, SIL.getASTContext());
       auto auxRS = std::make_unique<llvm::remarks::RemarkStreamer>(
-        std::move(*remarkSerializerOrErr), filename);
+          std::move(*remarkSerializerOrErr),
+          sectionFilename ? std::optional<StringRef>(*sectionFilename)
+                          : std::nullopt);
       const auto passes = SILOpts.OptRecordPasses;
       if (!passes.empty()) {
         if (llvm::Error err = auxRS->setFilter(passes)) {
