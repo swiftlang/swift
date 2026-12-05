@@ -108,3 +108,28 @@ extension Bar {
 // CHECK-SAME: $@convention(thin) (Int) -> @lifetime(borrow 0) @owned Dep {
 @_lifetime(borrow i)
 func defaulArgument(i: Int = 0) -> Dep {}
+
+extension Foo {
+    var dep: Dep {
+        @_lifetime(borrow self)
+        borrowing get { dependencyOnSelf() }
+    }
+}
+
+// A base wrapped in parentheses or `try` is borrowed in place.
+
+// CHECK-LABEL: sil {{.*}}@$s{{.*}}9parenBase{{.*}} :
+// CHECK-NOT:     copy_value
+// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
+// CHECK:         apply {{.*}}([[BORROW]]) : {{.*}}(@in_guaranteed Foo)
+func parenBase(_ foo: Foo) {
+    _ = (foo).dep
+}
+
+// CHECK-LABEL: sil {{.*}}@$s{{.*}}7tryBase{{.*}} :
+// CHECK-NOT:     copy_value
+// CHECK:         [[BORROW:%.*]] = store_borrow %0 to
+// CHECK:         apply {{.*}}([[BORROW]]) : {{.*}}(@in_guaranteed Foo)
+func tryBase(_ foo: Foo) throws {
+    _ = (try foo).dep
+}

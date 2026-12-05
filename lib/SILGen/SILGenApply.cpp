@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -3675,6 +3675,7 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     if (auto *underlying = OpaqueExprs.lookup(OV))
       expr = underlying;
   }
+  expr = expr->getSemanticsProvidingExpr();
   if (auto le = dyn_cast<LoadExpr>(expr)) {
     expr = le->getSubExpr();
   }
@@ -3685,6 +3686,36 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
         return ManagedValue::forBorrowedAddressRValue(addr);
       }
     }
+  }
+  // Borrow the base of an optional chain in place, and branch out of the chain
+  // when the optional is nil.
+  if (auto *bind = dyn_cast<BindOptionalExpr>(expr)) {
+    auto optAddr = tryEmitAddressableParameterAsAddress(
+        ArgumentSource(bind->getSubExpr()), ownership);
+    if (!optAddr) {
+      return notAddressable();
+    }
+    if (optAddr.getType().isMoveOnlyWrapped()) {
+      optAddr = ManagedValue::forBorrowedAddressRValue(
+          B.createMoveOnlyWrapperToCopyableAddr(bind, optAddr.getValue()));
+    }
+
+    assert(bind->getDepth() < BindOptionalFailureDests.size());
+    auto failureDepth = BindOptionalFailureDests.size() - bind->getDepth() - 1;
+    auto failureDest = BindOptionalFailureDests[failureDepth];
+    assert(failureDest.isValid() && "too big to fail");
+
+    auto *someBB = createBasicBlock();
+    auto hasValue = emitDoesOptionalHaveValue(bind, optAddr.getValue());
+    auto *noneBB = Cleanups.emitBlockForCleanups(failureDest, bind);
+    B.createCondBranch(bind, hasValue, someBB, noneBB);
+    B.setInsertionPoint(someBB);
+
+    auto wrappedTy = optAddr.getType().getOptionalObjectType().getAddressType();
+    auto wrapped = B.createUncheckedInPlaceEnumDataAddr(
+        bind, optAddr.getValue(), getASTContext().getOptionalSomeDecl(),
+        wrappedTy);
+    return ManagedValue::forBorrowedAddressRValue(wrapped);
   }
   if (auto ae = dyn_cast<ApplyExpr>(expr)) {
     if (auto declRef = ae->getFn()->getReferencedDecl()) {

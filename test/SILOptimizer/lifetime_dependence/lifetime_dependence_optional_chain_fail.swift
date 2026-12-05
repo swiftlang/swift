@@ -1,0 +1,309 @@
+// RUN: %target-swift-frontend %s -emit-sil \
+// RUN:   -o /dev/null \
+// RUN:   -verify \
+// RUN:   -sil-verify-all \
+// RUN:   -strict-memory-safety \
+// RUN:   -module-name test \
+// RUN:   -enable-experimental-feature Lifetimes \
+// RUN:   -enable-experimental-feature AddressableTypes
+
+// REQUIRES: swift_feature_Lifetimes
+// REQUIRES: swift_feature_AddressableTypes
+
+// Rejected forms of Optional chains with a non-Escapable result.
+
+struct View: ~Escapable {
+  var p: Int
+
+  @_lifetime(borrow base)
+  init(_ base: borrowing Base) { p = 0 }
+
+  @_lifetime(&base)
+  init(mutating base: inout Base) { p = 0 }
+
+  @_lifetime(borrow base)
+  init(_ base: borrowing NoncopyableBase) { p = 0 }
+
+  @_lifetime(borrow base)
+  init(_ base: borrowing TrivialBase) { p = 0 }
+
+  @_lifetime(immortal)
+  init() { p = 0 }
+}
+
+struct ConsumingBase: ~Copyable {
+  var id: String
+
+  var consumedView: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+}
+
+@_addressableForDependencies
+struct TrivialBase {
+  var x: Int
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { View(self) }
+  }
+}
+
+@_addressableForDependencies
+struct Base {
+  var id: String
+
+  @_lifetime(&self)
+  mutating func makeMutableView() -> View { View(mutating: &self) }
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { View(self) }
+  }
+}
+
+@_addressableForDependencies
+struct NoncopyableBase: ~Copyable {
+  var id: String
+
+  var view: View {
+    @_lifetime(borrow self)
+    borrowing get { View(self) }
+  }
+}
+
+final class Holder {
+  var base: Base? = nil
+}
+
+struct Computed {
+  var stored: Base?
+  var computed: Base? { stored }
+}
+
+struct Yielded {
+  var stored: Base?
+  var inner: Base? {
+    _read { yield stored }
+  }
+}
+
+var global: Base? = nil
+
+let globalLet: Base? = nil // expected-note {{it depends on the lifetime of variable 'globalLet'}}
+
+struct GlobalOuter {
+  var inner: Base?
+}
+
+var globalOuter = GlobalOuter()
+
+struct Wrapper {
+  var holder: Holder
+}
+
+struct ComputedBaseHolder {
+  var stored: Base
+  var computed: Base { stored }
+}
+
+final class ClassBaseHolder {
+  var base = Base(id: "")
+}
+
+struct ClassBaseHolderWrapper {
+  var holder: ClassBaseHolder
+}
+
+final class ClassLetHolder {
+  let base: Base? = nil // expected-note {{it depends on the lifetime of variable 'base'}}
+}
+
+struct ClassLetWrapper {
+  var holder: ClassLetHolder
+}
+
+func f(_ s: View?) {}
+
+func make() -> Base? { Base(id: "") }
+
+func makeHolder() -> ClassLetHolder { ClassLetHolder() }
+
+// The base is a temporary, to be destroyed after the chain.
+func temporary() {
+  f(make()?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of this parent value}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// The access to the stored property begins inside the chain.
+func classHop(_ w: Wrapper?) {
+  f(w?.holder.base?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on this scoped access to variable 'base'}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// Class storage isn't handled.
+func classProperty(_ h: Holder) {
+  f(h.base?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on this scoped access to variable 'base'}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// Global storage isn't handled.
+func globalOperand() {
+  f(global?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on this scoped access to variable 'global'}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func globalMember() {
+  f(globalOuter.inner?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on this scoped access to variable 'globalOuter'}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func globalLetOperand() {
+  f(globalLet?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A computed property produces a temporary value.
+func computedOperand(_ c: Computed) {
+  f(c.computed?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of this parent value}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func computedMember(_ c: Computed?) {
+  f(c?.computed?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of this parent value}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A computed property after the binding produces a temporary value.
+func computedAfterBinding(_ c: ComputedBaseHolder?) {
+  f(c?.computed.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of this parent value}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// Class storage after the binding isn't handled.
+func classPropertyAfterBinding(_ w: ClassBaseHolderWrapper?) {
+  f(w?.holder.base.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on this scoped access to variable 'base'}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A parenthesized chain is evaluated on its own, so its value is a temporary.
+func parenthesizedChain(_ o: GlobalOuter?) { // expected-note {{it depends on the lifetime of this parent value}}
+  f((o?.inner)?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func yieldedOperand(_ y: Yielded) {
+  f(y.inner?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{it depends on the lifetime of this parent value}}
+  // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// The view holds a read access to the base, prevents consuming.
+func noncopyableConsume(_ b: consuming NoncopyableBase?) {
+  let v = b?.view // expected-note {{conflicting access is here}}
+  _ = consume b // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  f(v)
+}
+
+// A `borrowing` base can't be consumed.
+func noncopyableConsumeBorrowing(_ b: borrowing NoncopyableBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
+  let v = b?.view
+  _ = consume b // expected-note {{consumed here}}
+  f(v)
+}
+
+// The view holds a read access to the base, prevents mutations.
+func noncopyableOverlap(_ b: inout NoncopyableBase?) {
+  g(b?.view, &b) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  // expected-note @-1 {{conflicting access is here}}
+}
+
+func g(_ v: borrowing View?, _ b: inout NoncopyableBase?) {}
+
+// An optional class reference is a temporary copy.
+func classLetOptionalBase(_ h: ClassLetHolder?) { // expected-note {{it depends on the lifetime of argument 'h'}}
+  f(h?.base?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// The class reference is stored inside the optional chain's base.
+func classLetHop(_ w: ClassLetWrapper?) { // expected-note {{it depends on the lifetime of argument 'w'}}
+  f(w?.holder.base?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A class reference returned by a call is a temporary.
+func classLetTemporary() {
+  f(makeHolder().base?.view) // expected-error {{lifetime-dependent value escapes its scope}}
+  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// The view holds a read access to the variable that holds the class reference.
+func classLetReassigned() {
+  var h = ClassLetHolder()
+  let v = h.base?.view // expected-note {{conflicting access is here}}
+  h = ClassLetHolder() // expected-error {{overlapping accesses to 'h', but modification requires exclusive access}}
+  f(v)
+}
+
+// A mutating method in the chain holds a modify access to the base.
+func mutatingConflict(_ b: inout Base?) {
+  let v = b?.makeMutableView() // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  _ = b?.id // expected-note {{conflicting access is here}}
+  f(v)
+}
+
+// A parenthesized argument is borrowed in place, not copied, so the view holds a
+// read access to the base.
+func parenthesizedConflict(_ b: inout Base) {
+  let v = View((b)) // expected-note {{conflicting access is here}}
+  b.id = "" // expected-error {{overlapping accesses to 'b.id', but modification requires exclusive access}}
+  f(v)
+}
+
+// The view keeps the base borrowed, so the base can't be consumed while the
+// view is in use.
+func consumeWhileViewLive() {
+  var b: Base? = nil
+  b = Base(id: "")
+  let v = b?.view // expected-note {{conflicting access is here}}
+  _ = consume b // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  f(v)
+}
+
+func makeTrivial() -> TrivialBase? { TrivialBase(x: 0) }
+
+// A trivial `let` base is borrowed in place for as long as the `let` is in
+// scope.
+func trivialLetEscapes(_ c: Bool) {
+  var v: View? // expected-error {{lifetime-dependent variable 'v' escapes its scope}}
+  if c {
+    let a = makeTrivial() // expected-note {{it depends on the lifetime of variable 'a'}}
+    v = a?.view
+  }
+  f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
+}
+
+func trivialLetEscapesNonOptional(_ c: Bool) {
+  var v: View? // expected-error {{lifetime-dependent variable 'v' escapes its scope}}
+  if c {
+    let a = TrivialBase(x: 0) // expected-note {{it depends on the lifetime of variable 'a'}}
+    v = a.view
+  }
+  f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
+}
+
+// A consuming accessor can't take the payload of a borrowed optional.
+func consumingGetterBorrowing(_ b: borrowing ConsumingBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
+  f(b?.consumedView) // expected-note {{consumed here}}
+}
