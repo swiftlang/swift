@@ -6604,6 +6604,13 @@ public:
   static bool isLastElementImplicitResult(BraceStmt *BS, ASTContext &ctx,
                                           bool mustBeSingleValueStmt);
 
+  /// Whether the given BraceStmt ends by unconditionally transferring control
+  /// elsewhere without producing a value, i.e it ends in a 'throw' or
+  /// 'fallthrough', or in an exhaustive 'if' or 'switch' statement where every
+  /// branch does the same. Such a branch does not need to produce a result for
+  /// a parent SingleValueStmtExpr.
+  static bool endsInJumpWithoutResult(BraceStmt *BS);
+
   /// Retrieves a resulting ThenStmt from the given BraceStmt, or \c nullptr if
   /// the brace does not have a resulting ThenStmt.
   static ThenStmt *getThenStmtFrom(BraceStmt *BS);
