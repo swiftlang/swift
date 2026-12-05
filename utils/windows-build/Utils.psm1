@@ -85,4 +85,30 @@ function Move-Directory($Src, $Dst) {
   }
 }
 
-Export-ModuleMember -Function Invoke-Program, Invoke-IsolatingEnvVars, Copy-File, Copy-Directory, Move-Directory
+# Prints an error with its PowerShell and .NET stack traces.
+function Write-BuildError([System.Management.Automation.ErrorRecord] $ErrorRecord) {
+  function Write-ErrorLines($Text, $Indent = 0) {
+    $IndentString = " " * $Indent
+    $Text.Replace("`r", "") -split "`n" | ForEach-Object {
+      Write-Host "$IndentString$_" -ForegroundColor Red
+    }
+  }
+
+  Write-ErrorLines "Error: $ErrorRecord"
+  Write-ErrorLines $ErrorRecord.ScriptStackTrace -Indent 4
+
+  # Walk the .NET inner exception chain to print all messages and stack traces
+  $Exception = $ErrorRecord.Exception
+  $Indent = 2
+  while ($Exception -is [Exception]) {
+      Write-ErrorLines "From $($Exception.GetType().FullName): $($Exception.Message)" -Indent $Indent
+      if ($null -ne $Exception.StackTrace) {
+          # .NET exceptions stack traces are already indented by 3 spaces
+          Write-ErrorLines $Exception.StackTrace -Indent ($Indent + 1)
+      }
+      $Exception = $Exception.InnerException
+      $Indent += 2
+  }
+}
+
+Export-ModuleMember -Function Invoke-Program, Invoke-IsolatingEnvVars, Copy-File, Copy-Directory, Move-Directory, Write-BuildError
