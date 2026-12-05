@@ -183,7 +183,7 @@
 // CHECK: struct PtrByVal {
 // CHECK:   @available(*, unavailable, message: "use subscript")
 // CHECK:   mutating func __operatorSubscript(_ x: CInt) -> UnsafeMutablePointer<CInt>!
-// CHECK:   subscript(x: CInt) -> UnsafeMutablePointer<CInt>! { mutating get set }
+// CHECK:   subscript(x: CInt) -> UnsafeMutablePointer<CInt>! { mutating get }
 // CHECK: }
 // CHECK: struct RefToPtr {
 // CHECK:   @available(*, unavailable, message: "use subscript")
@@ -193,7 +193,7 @@
 // CHECK: struct PtrToPtr {
 // CHECK:   @available(*, unavailable, message: "use subscript")
 // CHECK:   mutating func __operatorSubscript(_ x: CInt) -> UnsafeMutablePointer<UnsafeMutablePointer<CInt>?>!
-// CHECK:   subscript(x: CInt) -> UnsafeMutablePointer<UnsafeMutablePointer<CInt>?>! { mutating get set }
+// CHECK:   subscript(x: CInt) -> UnsafeMutablePointer<UnsafeMutablePointer<CInt>?>! { mutating get }
 // CHECK: }
 // CHECK: struct ConstOpPtrByVal {
 // CHECK:   @available(*, unavailable, message: "use subscript")

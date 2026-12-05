@@ -421,8 +421,11 @@ OperatorsTestSuite.test("DerivedFromConstIterator.pointee") {
 }
 
 OperatorsTestSuite.test("SubscriptSetterConst") {
-  var setterConst = SubscriptSetterConst()
+  let setterConst = SubscriptSetterConst()
+  // A const operator[] gives non-mutating accessors, so a let can be assigned
+  // through, as a const object can in C++.
   setterConst[0] = 10
+  expectEqual(setterConst[0], 10)
 }
 
 OperatorsTestSuite.test("SubscriptUnnamedParameter") {
