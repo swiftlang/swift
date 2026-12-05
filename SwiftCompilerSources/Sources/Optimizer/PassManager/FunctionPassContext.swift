@@ -98,7 +98,7 @@ struct FunctionPassContext : MutatingContext {
     if bridgedPassContext.specializeKeyPathInst(kpi.bridged) {
       notifyInstructionsChanged()
       notifyCallsChanged()
-      return (previous?.next ?? block.instructions.first) as! KeyPathInst
+      return (previous?.next ?? block.instructions.first) as? KeyPathInst
     }
     return nil
   }
