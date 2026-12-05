@@ -1199,9 +1199,14 @@ public:
   /// will also visit the top-level extensions for any expanded extension
   /// macros. Use this with care since in an ASTWalker it would cause a
   /// non-source-order walk.
+  ///
+  /// When \p recursive is true (`false` by default), the auxiliary
+  /// declarations of each visited auxiliary declaration are visited as well,
+  /// immediately after the auxiliary declaration itself.
   void visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                            bool visitFreestandingExpanded = true,
-                           bool visitExtensions = false) const;
+                           bool visitExtensions = false,
+                           bool recursive = false) const;
 
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 

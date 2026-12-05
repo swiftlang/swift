@@ -193,48 +193,16 @@ static void computeLoweredProperties(NominalTypeDecl *decl,
   }
 }
 
-static void computeLoweredStoredProperties(NominalTypeDecl *decl,
-                                           IterableDeclContext *implDecl) {
-  computeLoweredProperties(decl, implDecl, LoweredPropertiesReason::Stored);
-}
-
-/// Enumerate both the stored properties and missing members,
-/// in a deterministic order.
-static void enumerateStoredPropertiesAndMissing(
-    NominalTypeDecl *decl,
-    IterableDeclContext *implDecl,
-    llvm::function_ref<void(VarDecl *)> _addStoredProperty,
-    llvm::function_ref<void(MissingMemberDecl *)> addMissing) {
-  // Add a variable as a stored properties.
-  llvm::SmallSet<VarDecl *, 8> knownStoredProperties;
-  auto addStoredProperty = [&](VarDecl *var) {
-    if (!var->isStatic() && var->hasStorage()) {
-      if (knownStoredProperties.insert(var).second)
-        _addStoredProperty(var);
-    }
-  };
-  std::function<void(Decl *)> visitMember;
-  visitMember = [&](Decl *member) {
-    if (auto *var = dyn_cast<VarDecl>(member))
-      addStoredProperty(var);
-
-    member->visitAuxiliaryDecls(visitMember);
-
-    if (auto missing = dyn_cast<MissingMemberDecl>(member))
-      if (missing->getNumberOfFieldOffsetVectorEntries() > 0)
-        addMissing(missing);
-  };
-
-  // If we have a distributed actor, find the id and actorSystem
-  // properties. We always want them first, and in a specific
-  // order.
-  if (auto idVar = decl->getDistributedActorIDProperty())
-    visitMember(idVar);
-  if (auto actorSystemVar = decl->getDistributedActorSystemProperty())
-    visitMember(actorSystemVar);
-  implDecl->loadStorageMembers();
-  for (auto *member : implDecl->getCurrentMembersWithoutLoading())
-    visitMember(member);
+/// Visit the members of \p idc that may contribute storage, along with their
+/// auxiliary declarations, in a deterministic order.
+static void visitStorageMembers(IterableDeclContext *idc,
+                                llvm::function_ref<void(Decl *)> visit) {
+  idc->loadStorageMembers();
+  for (auto *member : idc->getCurrentMembersWithoutLoading()) {
+    visit(member);
+    member->visitAuxiliaryDecls(visit, /*visitFreestandingExpanded=*/true,
+                                /*visitExtensions=*/false, /*recursive=*/true);
+  }
 }
 
 static bool isInSourceFile(IterableDeclContext *idc) {
@@ -245,25 +213,10 @@ static bool isInSourceFile(IterableDeclContext *idc) {
 ArrayRef<VarDecl *>
 StoredPropertiesRequest::evaluate(Evaluator &evaluator,
                                   NominalTypeDecl *decl) const {
-  // If this is an imported class with an @_objcImplementation extension, get
-  // members from the extension instead.
-  IterableDeclContext *implDecl = decl->getImplementationContext();
-
-  if (!hasStoredProperties(decl, implDecl))
-    return ArrayRef<VarDecl *>();
-
   SmallVector<VarDecl *, 4> results;
-
-  // Unless we're in a source file we don't have to do anything
-  // special to lower lazy properties and property wrappers.
-  if (isInSourceFile(implDecl))
-    computeLoweredStoredProperties(decl, implDecl);
-
-  enumerateStoredPropertiesAndMissing(decl, implDecl,
-    [&](VarDecl *var) {
+  for (auto *member : decl->getStoredPropertiesAndMissingMemberPlaceholders())
+    if (auto *var = dyn_cast<VarDecl>(member))
       results.push_back(var);
-    },
-    [](MissingMemberDecl *missing) { });
 
   return decl->getASTContext().AllocateCopy(results);
 }
@@ -278,20 +231,41 @@ StoredPropertiesAndMissingMembersRequest::evaluate(Evaluator &evaluator,
   if (!hasStoredProperties(decl, implDecl))
     return ArrayRef<Decl *>();
 
-  SmallVector<Decl *, 4> results;
-
   // Unless we're in a source file we don't have to do anything
   // special to lower lazy properties and property wrappers.
   if (isInSourceFile(implDecl))
-    computeLoweredStoredProperties(decl, implDecl);
+    computeLoweredProperties(decl, implDecl, LoweredPropertiesReason::Stored);
 
-  enumerateStoredPropertiesAndMissing(decl, implDecl,
-    [&](VarDecl *var) {
-      results.push_back(var);
-    },
-    [&](MissingMemberDecl *missing) {
-      results.push_back(missing);
-    });
+  SmallVector<Decl *, 4> results;
+  llvm::SmallPtrSet<VarDecl *, 8> knownStoredProperties;
+  auto visitMember = [&](Decl *member) {
+    if (auto *var = dyn_cast<VarDecl>(member)) {
+      if (!var->isStatic() && var->hasStorage() &&
+          knownStoredProperties.insert(var).second)
+        results.push_back(var);
+    }
+
+    if (auto *missing = dyn_cast<MissingMemberDecl>(member)) {
+      if (missing->getNumberOfFieldOffsetVectorEntries() > 0)
+        results.push_back(missing);
+    }
+  };
+
+  // If we have a distributed actor, find the id and actorSystem
+  // properties. We always want them first, and in a specific
+  // order.
+  if (auto idVar = decl->getDistributedActorIDProperty()) {
+    visitMember(idVar);
+    idVar->visitAuxiliaryDecls(visitMember, /*visitFreestandingExpanded=*/true,
+                               /*visitExtensions=*/false, /*recursive=*/true);
+  }
+  if (auto actorSystemVar = decl->getDistributedActorSystemProperty()) {
+    visitMember(actorSystemVar);
+    actorSystemVar->visitAuxiliaryDecls(
+        visitMember, /*visitFreestandingExpanded=*/true,
+        /*visitExtensions=*/false, /*recursive=*/true);
+  }
+  visitStorageMembers(implDecl, visitMember);
 
   return decl->getASTContext().AllocateCopy(results);
 }
@@ -347,17 +321,10 @@ InitializablePropertiesRequest::evaluate(Evaluator &evaluator,
     }
   };
 
-  std::function<void(Decl *)> visitMember;
-  visitMember = [&](Decl *member) {
+  visitStorageMembers(decl, [&](Decl *member) {
     if (auto *var = dyn_cast<VarDecl>(member))
       maybeAddProperty(var);
-
-    member->visitAuxiliaryDecls(visitMember);
-  };
-
-  decl->loadStorageMembers();
-  for (auto *member : decl->getCurrentMembersWithoutLoading())
-    visitMember(member);
+  });
 
   return decl->getASTContext().AllocateCopy(results);
 }

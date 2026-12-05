@@ -168,7 +168,8 @@ Solution::resolveConcreteDeclRef(ValueDecl *decl,
   // substitution map and update the decl accordingly.
   if (isa_and_nonnull<clang::FunctionTemplateDecl>(decl->getClangDecl())) {
     auto moduleLoader = decl->getASTContext().getClangModuleLoader();
-    return moduleLoader->getCXXFunctionTemplateSpecialization(subst, decl);
+    return moduleLoader->getCXXFunctionTemplateSpecialization(
+        subst, decl, getLoc(locator->getAnchor()));
   }
 
   return ConcreteDeclRef(decl, subst);

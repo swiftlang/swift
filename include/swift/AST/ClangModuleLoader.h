@@ -360,9 +360,12 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) = 0;
 
+  /// Instantiate and import the C++ function template \p decl with \p subst.
+  /// Failures are diagnosed at \p loc, the reference that needs the
+  /// specialization.
   virtual ConcreteDeclRef
-  getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
-                                       ValueDecl *decl) = 0;
+  getCXXFunctionTemplateSpecialization(SubstitutionMap subst, ValueDecl *decl,
+                                       SourceLoc loc) = 0;
 
   /// Try to parse the string as a Clang function type.
   ///
@@ -414,10 +417,12 @@ public:
   virtual SerializableInfo isSerializable(const clang::Type *type,
                                           bool checkCanonical) const = 0;
 
+  /// Instantiate the C++ function template \p func with \p subst. Failures
+  /// are diagnosed at \p loc, the reference that needs the specialization.
   virtual clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) = 0;
+                                 SubstitutionMap subst, SourceLoc loc) = 0;
 
   virtual bool isCXXMethodMutating(const clang::CXXMethodDecl *method) = 0;
 
