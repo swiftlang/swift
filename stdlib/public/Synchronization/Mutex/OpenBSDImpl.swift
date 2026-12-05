@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift Atomics open source project
 //
-// Copyright (c) 2024 Apple Inc. and the Swift project authors
+// Copyright (c) 2024-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -10,7 +10,39 @@
 //
 //===----------------------------------------------------------------------===//
 
-import Glibc
+@usableFromInline
+internal typealias pthread_mutex_t = UnsafeRawPointer?
+
+@usableFromInline
+@_extern(c, "pthread_mutex_init")
+internal func pthread_mutex_init(
+  _: UnsafeMutablePointer<pthread_mutex_t>,
+  _: UnsafeRawPointer?
+) -> CInt
+
+@usableFromInline
+@_extern(c, "pthread_mutex_lock")
+internal func pthread_mutex_lock(
+  _: UnsafeMutablePointer<pthread_mutex_t>
+) -> CInt
+
+@usableFromInline
+@_extern(c, "pthread_mutex_trylock")
+internal func _swift_stdlib_pthread_mutex_trylock(
+  _: UnsafeMutablePointer<pthread_mutex_t>
+) -> CInt
+
+@usableFromInline
+@_extern(c, "pthread_mutex_unlock")
+internal func _swift_stdlib_pthread_mutex_unlock(
+  _: UnsafeMutablePointer<pthread_mutex_t>
+) -> CInt
+
+@usableFromInline
+@_extern(c, "pthread_mutex_destroy")
+internal func pthread_mutex_destroy(
+  _: UnsafeMutablePointer<pthread_mutex_t>
+) -> CInt
 
 @usableFromInline
 @_transparent
