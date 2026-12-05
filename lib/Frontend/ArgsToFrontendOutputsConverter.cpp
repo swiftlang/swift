@@ -16,17 +16,38 @@
 #include "swift/Basic/OutputFileMap.h"
 #include "swift/Option/Options.h"
 #include "swift/Option/SanitizerOptions.h"
-#include "llvm/TargetParser/Triple.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Remarks/RemarkFormat.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/TargetParser/Triple.h"
 
 using namespace swift;
 using namespace llvm::opt;
+
+/// Only the optimization record in the requested format is written (see
+/// SILOptions::OptRecordFormat), so clear the path of the other format.
+/// Otherwise, it looks like an output the compilation should produce.
+static void clearUnusedOptRecordPath(const ArgList &args,
+                                     SupplementaryOutputPaths &paths) {
+  auto format = llvm::remarks::Format::YAML;
+  if (const Arg *A =
+          args.getLastArg(options::OPT_save_optimization_record_EQ)) {
+    // An invalid format is diagnosed with the SIL options.
+    if (auto formatOrErr = llvm::remarks::parseFormat(A->getValue()))
+      format = *formatOrErr;
+    else
+      llvm::consumeError(formatOrErr.takeError());
+  }
+  if (format == llvm::remarks::Format::YAML)
+    paths.BitstreamOptRecordPath.clear();
+  else
+    paths.YAMLOptRecordPath.clear();
+}
 
 bool ArgsToFrontendOutputsConverter::convert(
     std::vector<std::string> &mainOutputs,
@@ -352,6 +373,7 @@ SupplementaryOutputPathsComputer::computeOutputPaths() const {
           defaultSupplementaryOutputPathExcludingExtension, true);
 
         outputs.BitstreamOptRecordPath = bitstreamOptRecordPath;
+        clearUnusedOptRecordPath(Args, outputs);
       }
 
       outputPaths.emplace_back(std::move(outputs));
@@ -756,6 +778,7 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
   sop.BitstreamOptRecordPath = bitstreamOptRecordPath;
   sop.SILOutputPath = SILOutputPath;
   sop.LLVMIROutputPath = LLVMIROutputPath;
+  clearUnusedOptRecordPath(Args, sop);
   return sop;
 }
 

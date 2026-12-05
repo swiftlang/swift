@@ -1460,12 +1460,10 @@ static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsig
                                          llvm::ConstantAsMetadata::get(Value)}));
 
   if (auto *SILstreamer = SIL.getSILRemarkStreamer()) {
-    auto remarkStream = SILstreamer->releaseStream();
-    if (remarkStream) {
-      // Install RemarkStreamer into LLVM and keep the remarks file alive. This is
-      // required even if no LLVM remarks are enabled, because the AsmPrinter
-      // serializes meta information about the remarks into the object file.
-      IGM.RemarkStream = std::move(remarkStream);
+    if (!SILstreamer->isInLLVMContext()) {
+      // Install RemarkStreamer into LLVM. This is required even if no LLVM
+      // remarks are enabled, because the AsmPrinter serializes meta information
+      // about the remarks into the object file.
       SILstreamer->intoLLVMContext(Context);
       auto &RS = *IGM.getLLVMContext().getMainRemarkStreamer();
       if (IGM.getOptions().AnnotateCondFailMessage) {
@@ -1481,27 +1479,19 @@ static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsig
 
       // Construct llvmremarkstreamer objects for LLVM remarks originating in
       // the LLVM backend and install it in the remaining LLVMModule(s).
-      // Without a record path for this file (fewer paths than files), its
+      // Without a record for this file (fewer record paths than files), its
       // LLVM remarks are not recorded.
       auto &SILOpts = SIL.getOptions();
-      if (*idx - 1 >= SILOpts.AuxOptRecordFiles.size())
+      auto *stream = SILstreamer->getAuxStream(*idx - 1);
+      if (!stream)
         return;
 
       const auto &filename = SILOpts.AuxOptRecordFiles[*idx - 1];
       auto &diagEngine = SIL.getASTContext().Diags;
-      std::error_code errorCode;
-      auto file = std::make_unique<llvm::raw_fd_ostream>(filename, errorCode,
-                                                         llvm::sys::fs::OF_None);
-      if (errorCode) {
-        diagEngine.diagnose(SourceLoc(), diag::cannot_open_file, filename,
-                            errorCode.message());
-        return;
-      }
-
       const auto format = SILOpts.OptRecordFormat;
       llvm::Expected<std::unique_ptr<llvm::remarks::RemarkSerializer>>
           remarkSerializerOrErr =
-              llvm::remarks::createRemarkSerializer(format, *file);
+              llvm::remarks::createRemarkSerializer(format, *stream);
       if (llvm::Error err = remarkSerializerOrErr.takeError()) {
         diagEngine.diagnose(SourceLoc(), diag::error_creating_remark_serializer,
                             toString(std::move(err)));
@@ -1527,7 +1517,6 @@ static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsig
       Context.setLLVMRemarkStreamer(
         std::make_unique<llvm::LLVMRemarkStreamer>(
           *Context.getMainRemarkStreamer()));
-      IGM.RemarkStream = std::move(file);
     }
   }
 }
