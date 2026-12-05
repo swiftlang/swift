@@ -1862,17 +1862,6 @@ SILInstruction *SILCombiner::legacyVisitApplyInst(ApplyInst *AI) {
       .getInstruction();
   }
 
-  // (apply (thin_to_thick_function f)) to (apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
-  }
-
   // (apply (witness_method)) -> propagate information about
   // a concrete type from init_existential_addr or init_existential_ref.
   if (auto *WMI = dyn_cast<WitnessMethodInst>(AI->getCallee())) {
@@ -1983,17 +1972,6 @@ SILInstruction *SILCombiner::legacyVisitTryApplyInst(TryApplyInst *AI) {
       }
     }
     // We found a user that we can't handle.
-  }
-
-  // (try_apply (thin_to_thick_function f)) to (try_apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
   }
 
   // (apply (witness_method)) -> propagate information about
