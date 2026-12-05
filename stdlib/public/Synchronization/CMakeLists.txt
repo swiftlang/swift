@@ -158,6 +158,7 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
 
   SWIFT_COMPILE_FLAGS
     ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
+    -Xfrontend -enable-sil-opaque-values
   LINK_FLAGS
     "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
   INSTALL_IN_COMPONENT
@@ -182,7 +183,8 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
   set(_embedded_synchronization_swift_flags
     ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
     "-plugin-path" "${SWIFT_HOST_PLUGINS_DIR}"
-    -enable-experimental-feature LiteralExpressions)
+    -enable-experimental-feature LiteralExpressions
+    -Xfrontend -enable-sil-opaque-values)
 
   # wasm32 builds the full Synchronization library plus its wasm-specific
   # mutex implementation.
