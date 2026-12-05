@@ -28,6 +28,11 @@ sil @barrier : $@convention(thin) () -> ()
 sil @useC_addr : $@convention(thin) (@in_guaranteed C) -> ()
 sil @consumeC_addr : $@convention(thin) (@in C) -> ()
 sil @consumeK_addr : $@convention(thin) (@in K) -> ()
+sil @consumeTwoC_addr : $@convention(thin) (@in C, @in C) -> ()
+sil @useAndConsumeC_addr : $@convention(thin) (@in_guaranteed C, @in C) -> ()
+sil @consumeAndUseC_addr : $@convention(thin) (@in C, @in_guaranteed C) -> ()
+sil @consumeTwoNC_addr : $@convention(thin) (@in NC, @in NC) -> ()
+sil @useAndConsumeNC_addr : $@convention(thin) (@in_guaranteed NC, @in NC) -> ()
 sil @readK_addr : $@yield_once @convention(thin) (@in_guaranteed K) -> @yields @guaranteed K
 sil @produceC : $@convention(thin) () -> @out C
 
@@ -860,8 +865,6 @@ bb0:
 // CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out C
 // CHECK:         [[ALLOC:%.*]] = alloc_stack $C
 // CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*C
-//   The diagnose below is due to the @in being seen as a 'take'. Only of concern if disabling opaque values.
-// CHECK-NEXT:    diagnose [unpermitted_copy] [[ROOT]]
 // CHECK-NEXT:    apply {{%.*}}([[ALLOC]]) : $@convention(thin) (@in C) -> ()
 // CHECK-NEXT:    dealloc_stack [[ALLOC]]
 // CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) (@in C) -> ()
@@ -886,6 +889,148 @@ bb0:
   %t = tuple ()
   return %t
 }
+// Two @in operands of one apply: only one of them takes a copy.
+// CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_two_takes_one_instruction :
+// CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $C
+// CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out C
+// CHECK-NEXT:    [[ALLOC:%.*]] = alloc_stack $C
+// CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*C
+// CHECK-NEXT:    apply {{%.*}}([[ALLOC]], [[ROOT]]) : $@convention(thin) (@in C, @in C) -> ()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    dealloc_stack [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @cpa_indirect_in_apply_two_takes_one_instruction : $@convention(thin) () -> () {
+bb0:
+  %x = alloc_stack [lexical] [var_decl] $C, var, name "x"
+  specify_test "lifetime_resolution_resolve %x"
+  %genC = function_ref @produceC : $@convention(thin) () -> @out C
+  %takeTwoC = function_ref @consumeTwoC_addr : $@convention(thin) (@in C, @in C) -> ()
+
+  apply %genC(%x) : $@convention(thin) () -> @out C
+
+  apply %takeTwoC(%x, %x) : $@convention(thin) (@in C, @in C) -> ()
+
+  destroy_addr %x : $*C
+
+  dealloc_stack %x : $*C
+  %t = tuple ()
+  return %t
+}
+
+// An @in operand of an apply that also borrows the storage takes a copy, whatever the operand order.
+// CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_use_and_take_one_instruction :
+// CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $C
+// CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out C
+// CHECK-NEXT:    [[ALLOC:%.*]] = alloc_stack $C
+// CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*C
+// CHECK-NEXT:    apply {{%.*}}([[ROOT]], [[ALLOC]]) : $@convention(thin) (@in_guaranteed C, @in C) -> ()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    destroy_addr [[ROOT]]
+// CHECK-NEXT:    dealloc_stack [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @cpa_indirect_in_apply_use_and_take_one_instruction : $@convention(thin) () -> () {
+bb0:
+  %x = alloc_stack [lexical] [var_decl] $C, var, name "x"
+  specify_test "lifetime_resolution_resolve %x"
+  %genC = function_ref @produceC : $@convention(thin) () -> @out C
+  %f = function_ref @useAndConsumeC_addr : $@convention(thin) (@in_guaranteed C, @in C) -> ()
+
+  apply %genC(%x) : $@convention(thin) () -> @out C
+
+  apply %f(%x, %x) : $@convention(thin) (@in_guaranteed C, @in C) -> ()
+
+  destroy_addr %x : $*C
+
+  dealloc_stack %x : $*C
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_take_and_use_one_instruction :
+// CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $C
+// CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out C
+// CHECK-NEXT:    [[ALLOC:%.*]] = alloc_stack $C
+// CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*C
+// CHECK-NEXT:    apply {{%.*}}([[ALLOC]], [[ROOT]]) : $@convention(thin) (@in C, @in_guaranteed C) -> ()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    destroy_addr [[ROOT]]
+// CHECK-NEXT:    dealloc_stack [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @cpa_indirect_in_apply_take_and_use_one_instruction : $@convention(thin) () -> () {
+bb0:
+  %x = alloc_stack [lexical] [var_decl] $C, var, name "x"
+  specify_test "lifetime_resolution_resolve %x"
+  %genC = function_ref @produceC : $@convention(thin) () -> @out C
+  %f = function_ref @consumeAndUseC_addr : $@convention(thin) (@in C, @in_guaranteed C) -> ()
+
+  apply %genC(%x) : $@convention(thin) () -> @out C
+
+  apply %f(%x, %x) : $@convention(thin) (@in C, @in_guaranteed C) -> ()
+
+  destroy_addr %x : $*C
+
+  dealloc_stack %x : $*C
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_two_takes_one_instruction_nc :
+// CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $NC
+// CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out NC
+// CHECK-NEXT:    [[ALLOC:%.*]] = alloc_stack $NC
+// CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*NC
+// CHECK-NEXT:    diagnose [unpermitted_copy] [[ROOT]]
+// CHECK-NEXT:    apply {{%.*}}([[ALLOC]], [[ROOT]]) : $@convention(thin) (@in NC, @in NC) -> ()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    dealloc_stack [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @cpa_indirect_in_apply_two_takes_one_instruction_nc : $@convention(thin) () -> () {
+bb0:
+  %x = alloc_stack [lexical] [var_decl] $NC, var, name "x"
+  specify_test "lifetime_resolution_resolve %x"
+  %genNC = function_ref @getNC_addr : $@convention(thin) () -> @out NC
+  %takeTwoNC = function_ref @consumeTwoNC_addr : $@convention(thin) (@in NC, @in NC) -> ()
+
+  apply %genNC(%x) : $@convention(thin) () -> @out NC
+
+  apply %takeTwoNC(%x, %x) : $@convention(thin) (@in NC, @in NC) -> ()
+
+  destroy_addr %x : $*NC
+
+  dealloc_stack %x : $*NC
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_use_and_take_one_instruction_nc :
+// CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $NC
+// CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out NC
+// CHECK-NEXT:    [[ALLOC:%.*]] = alloc_stack $NC
+// CHECK-NEXT:    copy_addr [[ROOT]] to [init] [[ALLOC]] : $*NC
+// CHECK-NEXT:    diagnose [unpermitted_copy] [[ROOT]]
+// CHECK-NEXT:    apply {{%.*}}([[ROOT]], [[ALLOC]]) : $@convention(thin) (@in_guaranteed NC, @in NC) -> ()
+// CHECK-NEXT:    dealloc_stack [[ALLOC]]
+// CHECK-NEXT:    destroy_addr [[ROOT]]
+// CHECK-NEXT:    dealloc_stack [[ROOT]]
+// CHECK:       } // end sil function
+sil [ossa] [unresolved] @cpa_indirect_in_apply_use_and_take_one_instruction_nc : $@convention(thin) () -> () {
+bb0:
+  %x = alloc_stack [lexical] [var_decl] $NC, var, name "x"
+  specify_test "lifetime_resolution_resolve %x"
+  %genNC = function_ref @getNC_addr : $@convention(thin) () -> @out NC
+  %f = function_ref @useAndConsumeNC_addr : $@convention(thin) (@in_guaranteed NC, @in NC) -> ()
+
+  apply %genNC(%x) : $@convention(thin) () -> @out NC
+
+  apply %f(%x, %x) : $@convention(thin) (@in_guaranteed NC, @in NC) -> ()
+
+  destroy_addr %x : $*NC
+
+  dealloc_stack %x : $*NC
+  %t = tuple ()
+  return %t
+}
+
 // CHECK-LABEL: sil [ossa] @cpa_indirect_in_apply_is_take_twice_nc :
 // CHECK:         [[ROOT:%.*]] = alloc_stack [lexical] [var_decl] $NC
 // CHECK:         apply {{%.*}}([[ROOT]]) : $@convention(thin) () -> @out NC

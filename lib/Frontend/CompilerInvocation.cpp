@@ -3519,7 +3519,8 @@ static bool ParseSILArgs(SILOptions &Opts, ArgList &Args,
   Opts.EnableLifetimeResolution =
       Args.hasFlag(OPT_enable_lifetime_resolution,
                    OPT_disable_lifetime_resolution,
-                   Opts.EnableLifetimeResolution);
+                   Opts.EnableLifetimeResolution ||
+                       LangOpts.hasFeature(Feature::NewMoveChecker));
 
   // By default, enable SIL Opaque Values when using LifetimeResolution.
   const bool OpaqueValuesDefaultEnablement = Opts.EnableLifetimeResolution;

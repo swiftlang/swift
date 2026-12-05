@@ -19,6 +19,9 @@ sil @useNC : $@convention(thin) (@guaranteed NC) -> ()
 sil @consumeNC : $@convention(thin) (@owned NC) -> ()
 
 sil @consumeTwoK : $@convention(thin) (@owned Kl, @owned Kl) -> ()
+sil @useAndConsumeK : $@convention(thin) (@guaranteed Kl, @owned Kl) -> ()
+sil @consumeTwoNC : $@convention(thin) (@owned NC, @owned NC) -> ()
+sil @useAndConsumeNC : $@convention(thin) (@guaranteed NC, @owned NC) -> ()
 sil @barrierK : $@convention(thin) () -> ()
 sil @useRawPtr : $@convention(thin) (Builtin.RawPointer) -> ()
 sil @getClosure : $@convention(thin) () -> @owned @callee_guaranteed () -> ()
@@ -26,6 +29,77 @@ sil @useNoEscape : $@convention(thin) (@guaranteed @noescape @callee_guaranteed 
 sil @consumeBox : $@convention(thin) (@owned { var Kl }) -> ()
 
 
+
+// Two consuming operands on the same instruction: exactly one of them must take a copy.
+// CHECK-LABEL: sil [ossa] @test_two_consumes_one_instruction :
+// CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned Kl
+// CHECK-NEXT: [[COPY:%.*]] = copy_value [[V]]
+// CHECK-NEXT: apply {{%.*}}([[COPY]], [[V]]) : $@convention(thin) (@owned Kl, @owned Kl) -> ()
+// CHECK-NEXT: tuple ()
+// CHECK-LABEL: } // end sil function
+sil [ossa] [unresolved] @test_two_consumes_one_instruction : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %consTwoFn = function_ref @consumeTwoK : $@convention(thin) (@owned Kl, @owned Kl) -> ()
+  %0 = apply %getFn() : $@convention(thin) () -> @owned Kl
+  specify_test "lifetime_resolution_resolve %0"
+  apply %consTwoFn(%0, %0) : $@convention(thin) (@owned Kl, @owned Kl) -> ()
+  %t = tuple ()
+  return %t
+}
+
+// A consume can't end the lifetime while the same instruction borrows the value.
+// CHECK-LABEL: sil [ossa] @test_use_and_consume_one_instruction :
+// CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned Kl
+// CHECK-NEXT: [[COPY:%.*]] = copy_value [[V]]
+// CHECK-NEXT: apply {{%.*}}([[V]], [[COPY]]) : $@convention(thin) (@guaranteed Kl, @owned Kl) -> ()
+// CHECK-NEXT: destroy_value [[V]]
+// CHECK-LABEL: } // end sil function
+sil [ossa] [unresolved] @test_use_and_consume_one_instruction : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %fn = function_ref @useAndConsumeK : $@convention(thin) (@guaranteed Kl, @owned Kl) -> ()
+  %0 = apply %getFn() : $@convention(thin) () -> @owned Kl
+  specify_test "lifetime_resolution_resolve %0"
+  apply %fn(%0, %0) : $@convention(thin) (@guaranteed Kl, @owned Kl) -> ()
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @test_two_consumes_one_instruction_noncopyable :
+// CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned NC
+// CHECK-NEXT: [[COPY:%.*]] = copy_value [[V]]
+// CHECK-NEXT: diagnose [unpermitted_copy] [[COPY]]
+// CHECK-NEXT: apply {{%.*}}([[COPY]], [[V]]) : $@convention(thin) (@owned NC, @owned NC) -> ()
+// CHECK-LABEL: } // end sil function
+sil [ossa] [unresolved] @test_two_consumes_one_instruction_noncopyable : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getNC : $@convention(thin) () -> @owned NC
+  %consTwoFn = function_ref @consumeTwoNC : $@convention(thin) (@owned NC, @owned NC) -> ()
+  %0 = apply %getFn() : $@convention(thin) () -> @owned NC
+  specify_test "lifetime_resolution_resolve %0"
+  apply %consTwoFn(%0, %0) : $@convention(thin) (@owned NC, @owned NC) -> ()
+  %t = tuple ()
+  return %t
+}
+
+// CHECK-LABEL: sil [ossa] @test_use_and_consume_one_instruction_noncopyable :
+// CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned NC
+// CHECK-NEXT: [[COPY:%.*]] = copy_value [[V]]
+// CHECK-NEXT: diagnose [unpermitted_copy] [[COPY]]
+// CHECK-NEXT: apply {{%.*}}([[V]], [[COPY]]) : $@convention(thin) (@guaranteed NC, @owned NC) -> ()
+// CHECK-NEXT: destroy_value [[V]]
+// CHECK-LABEL: } // end sil function
+sil [ossa] [unresolved] @test_use_and_consume_one_instruction_noncopyable : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getNC : $@convention(thin) () -> @owned NC
+  %fn = function_ref @useAndConsumeNC : $@convention(thin) (@guaranteed NC, @owned NC) -> ()
+  %0 = apply %getFn() : $@convention(thin) () -> @owned NC
+  specify_test "lifetime_resolution_resolve %0"
+  apply %fn(%0, %0) : $@convention(thin) (@guaranteed NC, @owned NC) -> ()
+  %t = tuple ()
+  return %t
+}
 
 // CHECK-LABEL: sil [ossa] @test_copy_before_interior_consume :
 // CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned Kl

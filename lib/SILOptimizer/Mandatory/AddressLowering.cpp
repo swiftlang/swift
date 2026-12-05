@@ -1528,6 +1528,8 @@ protected:
   bool checkStorageDominates(ArrayRef<SILValue> dominands,
                              ArrayRef<SILValue> incomingValues);
 
+  bool projectsIntoExistential(Operand *use, SILValue userValue) const;
+
   void allocatePhi(PhiValue phi);
 
   void removeAllocation(SILValue value);
@@ -1722,6 +1724,14 @@ bool OpaqueStorageAllocation::findProjectionIntoUseImpl(
       continue;
     }
 
+    // Materializing an address within an existential's payload initializes the
+    // existential, possibly allocating its box. Only the composing use
+    // completes that initialization, so it must be the only way \p value's
+    // lifetime ends.
+    if (value->getSingleConsumingUse() != use &&
+        projectsIntoExistential(use, userValue))
+      continue;
+
     // Recurse through all storage projections to find (1) the point where the
     // storage has been allocated and (2) any opening instructions involved in
     // any of those projections' types.
@@ -1744,6 +1754,23 @@ bool OpaqueStorageAllocation::findProjectionIntoUseImpl(
     return true;
   }
   return false;
+}
+
+/// Return true if projecting into \p use places its operand's storage within
+/// the payload of an existential composed by init_existential_value, either
+/// directly or through the storage of \p userValue.
+bool OpaqueStorageAllocation::projectsIntoExistential(
+    Operand *use, SILValue userValue) const {
+  if (isa<InitExistentialValueInst>(use->getUser()))
+    return true;
+
+  return llvm::any_of(
+      pass.valueStorageMap.getProjections(userValue), [&](auto *pair) {
+        return pair->storage.isComposingUseProjection() &&
+               isa<InitExistentialValueInst>(
+                   pass.valueStorageMap.getProjectedStorage(pair->storage)
+                       .value);
+      });
 }
 
 bool OpaqueStorageAllocation::checkStorageDominates(
@@ -5170,7 +5197,11 @@ void UseRewriter::rewriteDestructure(SILInstruction *destructure) {
 }
 
 static void markStorageLexical(SILValue address) {
-  if (auto base = getAccessBase(address)) {
+  SILValue base = getAccessBase(address);
+  while (auto *initExistential = dyn_cast_or_null<InitExistentialAddrInst>(base))
+    base = getAccessBase(initExistential->getOperand());
+
+  if (base) {
     if (auto *allocStack = dyn_cast<AllocStackInst>(base)) {
       allocStack->setIsLexical();
       return;
