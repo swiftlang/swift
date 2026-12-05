@@ -702,6 +702,8 @@ private struct NCInt: ~Copyable {
   init(_ value: Int) { self.value = value }
 }
 
+extension NCInt: Hashable {}
+
 suite.test("Span init(ofOne:) with noncopyable Element")
 .require(.minimumStdlib(.stdlib_6_5)).code {
   let nc = NCInt(42)
@@ -814,4 +816,65 @@ suite.test("safe bytes round-trip")
   for i in 0..<capacity {
     expectEqual(roundTripped[i], span[i])
   }
+}
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let span1 = Array(0..<4).span
+  let span2 = Array(0..<4).span
+  let span3 = [0, 1, 2, 4].span
+
+  expectFalse(span1.isIdentical(to: span2))
+  checkEquatableHashable(expectedEqual: true, span1, span1)
+  checkEquatableHashable(expectedEqual: true, span1, span2)
+  checkEquatableHashable(expectedEqual: false, span1, span3)
+  checkEquatableHashable(
+    expectedEqual: false, span1, span1.extracting(first: 3)
+  )
+  checkEquatableHashable(expectedEqual: true, Span<Int>(), Array<Int>().span)
+}
+
+suite.test("Equatable and Hashable with noncopyable elements")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let array: [5 of NCInt] = [NCInt(0), NCInt(1), NCInt(0), NCInt(1), NCInt(2)]
+  let span = array.span
+  checkEquatableHashable(
+    expectedEqual: true, span.extracting(0..<2), span.extracting(2..<4)
+  )
+  checkEquatableHashable(
+    expectedEqual: false, span.extracting(0..<2), span.extracting(3..<5)
+  )
+}
+
+suite.test("Equatable and Hashable with floating-point elements")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  let zero: [Double] = [0.0]
+  let negativeZero: [Double] = [-0.0]
+  checkEquatableHashable(expectedEqual: true, zero.span, negativeZero.span)
+
+  let span1 = [Double.nan].span
+  let span2 = [Double.nan].span
+  expectTrue(span1 != span2) // NaN != NaN
+  expectTrue(span1 == span1) // Viewing the same memory region: equal through fast-path
+}
+
+suite.test("hash(into:) includes the count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  let span = Array(0..<3).span
+  var hasher1 = Hasher()
+  hasher1.combine(span.extracting(0..<2))
+  hasher1.combine(span.extracting(2..<3))
+  var hasher2 = Hasher()
+  hasher2.combine(span.extracting(0..<1))
+  hasher2.combine(span.extracting(1..<3))
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
 }
