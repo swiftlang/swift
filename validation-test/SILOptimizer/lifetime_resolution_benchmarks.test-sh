@@ -32,13 +32,10 @@ import sys
 # Files that are expected to fail to compile or run. Listing a file that
 # passes is an error.
 EXCEPTIONAL_FILES = [
-    # Spurious use-before-init / use-after-consume errors
-    pathlib.Path("benchmark/single-source/DictionaryKeysContains.swift"),
     # async let support
     pathlib.Path("benchmark/single-source/Concurrency/ChildTaskCreation.swift"),
     # Uncategorized
     pathlib.Path("benchmark/single-source/ParameterPacks.swift"),
-    pathlib.Path("benchmark/single-source/TaskRegistryStress.swift"),
     pathlib.Path("benchmark/single-source/DictionaryBridge.swift"),
 ]
 
