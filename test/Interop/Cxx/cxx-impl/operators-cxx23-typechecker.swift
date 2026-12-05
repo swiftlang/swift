@@ -17,23 +17,23 @@ import OperatorsCxx23
 
 extension Grid {
   // Overloads are selected by arity...
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   func first() -> Int32 { return width }
 
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   func at(_ i: Int32) -> Int32 { return i }
 
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   func at(_ row: Int32, _ col: Int32) -> Int32 { return row * width + col }
 
   // ...and by parameter types.
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   func at(_ row: Double, _ col: Double) -> Double {
     return row * Double(width) + col
   }
 
   // A reference result is returned as a pointer.
-  @cxx(`operator[]`) @implementation
+  @unsafe @cxx(`operator[]`) @implementation
   mutating func at(_ row: Int32, _ col: Int32, _ layer: Int32) -> UnsafeMutablePointer<Int32> {
     return withUnsafeMutablePointer(to: &width) { $0 }
   }

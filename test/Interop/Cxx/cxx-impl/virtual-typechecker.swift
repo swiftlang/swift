@@ -17,10 +17,10 @@ import Virtual
 // one by a `mutating` method.
 
 extension Shape {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func area() -> Int32 { return sides * sides }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func scale(_ factor: Int32) { sides *= factor }
 }
 
@@ -28,12 +28,12 @@ extension Shape {
 // An override under single inheritance, and the base method.
 
 extension SimpleBase {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func simple() -> Int32 { return stored }
 }
 
 extension SimpleDerived {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func simple() -> Int32 { return stored * 2 }
 }
 
@@ -42,7 +42,7 @@ extension SimpleDerived {
 
 // expected-warning@+1{{'Abstract' is deprecated: abstract C++ classes cannot be used as values in Swift}}
 extension Abstract {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func anchor() -> Int32 { return 7 }
 
   // expected-error@+2{{instance method 'pureMethod()' cannot implement pure virtual C++ method 'pureMethod'}}
@@ -54,7 +54,7 @@ extension Abstract {
 // An override with a covariant return type.
 
 extension CloneDerived {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func clone() -> UnsafeMutablePointer<RetC> {
     return sharedRetC()
   }
@@ -64,13 +64,13 @@ extension CloneDerived {
 // Overrides of both bases' methods under multiple inheritance.
 
 extension MIDerived {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func miAnchor() {}
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func firstA() { a += 100 }
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func fromB() -> Int32 { return a + b }
 }
 
@@ -78,10 +78,10 @@ extension MIDerived {
 // An override of a virtual base's method.
 
 extension VDerived {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public mutating func vAnchor() {}
 
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func vbMethod() -> Int32 { return vd }
 }
 
@@ -115,7 +115,7 @@ extension AbstractEngine {
 // the `int` overloads and leaves the `double` ones to C++.
 
 extension Mixer {
-  @cxx @implementation
+  @unsafe @cxx @implementation
   public func mix(_ amount: Int32) -> Int32 { return level + amount }
 }
 
