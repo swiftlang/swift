@@ -10,7 +10,7 @@ floating-point, or integer values, or use operators like `+`, `-`, `>`, and `==`
 between literals or previously defined macros. This example defines some simple macros
 in a C header:
 
-```occ
+```c
 #define FADE_ANIMATION_DURATION 0.35
 #define VERSION_STRING "2.2.10.0a"
 #define MAX_RESOLUTION 1268
