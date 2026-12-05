@@ -20,9 +20,9 @@ using namespace swift;
 
 SILRemarkStreamer::SILRemarkStreamer(
     std::unique_ptr<llvm::remarks::RemarkStreamer> &&streamer,
-    std::unique_ptr<llvm::raw_fd_ostream> &&stream, const ASTContext &Ctx)
+    ArrayRef<llvm::raw_ostream *> auxStreams, const ASTContext &Ctx)
     : owner(Owner::SILModule), streamer(std::move(streamer)), context(nullptr),
-      remarkStream(std::move(stream)), ctx(Ctx) { }
+      auxStreams(auxStreams.begin(), auxStreams.end()), ctx(Ctx) {}
 
 SILRemarkStreamer::~SILRemarkStreamer() {
   // If we still own the underlying LLVM streamer (i.e. it was never handed off
@@ -82,25 +82,15 @@ SILRemarkStreamer::getRemarksSectionFilename(StringRef filename,
 }
 
 std::unique_ptr<SILRemarkStreamer>
-SILRemarkStreamer::create(SILModule &silModule) {
+SILRemarkStreamer::create(SILModule &silModule, llvm::raw_ostream &stream,
+                          ArrayRef<llvm::raw_ostream *> auxStreams) {
   StringRef filename = silModule.getOptions().OptRecordFile;
   const auto format = silModule.getOptions().OptRecordFormat;
-  if (filename.empty())
-    return nullptr;
 
   auto &diagEngine = silModule.getASTContext().Diags;
-  std::error_code errorCode;
-  auto file = std::make_unique<llvm::raw_fd_ostream>(filename, errorCode,
-                                                     llvm::sys::fs::OF_None);
-  if (errorCode) {
-    diagEngine.diagnose(SourceLoc(), diag::cannot_open_file, filename,
-                        errorCode.message());
-    return nullptr;
-  }
-
   llvm::Expected<std::unique_ptr<llvm::remarks::RemarkSerializer>>
       remarkSerializerOrErr =
-          llvm::remarks::createRemarkSerializer(format, *file);
+          llvm::remarks::createRemarkSerializer(format, stream);
   if (llvm::Error err = remarkSerializerOrErr.takeError()) {
     diagEngine.diagnose(SourceLoc(), diag::error_creating_remark_serializer,
                         toString(std::move(err)));
@@ -127,5 +117,5 @@ SILRemarkStreamer::create(SILModule &silModule) {
   // encapsulating the constructor over elegance.
   // Besides, this isn't going to throw an exception.
   return std::unique_ptr<SILRemarkStreamer>(new SILRemarkStreamer(
-      std::move(mainRS), std::move(file), silModule.getASTContext()));
+      std::move(mainRS), auxStreams, silModule.getASTContext()));
 }

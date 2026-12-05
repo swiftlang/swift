@@ -23,16 +23,20 @@
 // RUN: %llvm-bcanalyzer -dump %t/record.opt.bitstream | %FileCheck %s --check-prefix=BITSTREAM
 // RUN: otool -l %t/test.o | %FileCheck %s --check-prefix=OBJ
 
-/// The object file replayed from the cache has no remarks section either.
+/// A cache hit replays the record, and an object file without a remarks
+/// section.
 // RUN: %target-swift-frontend-plain -c -cache-compile-job -cas-path %t/cas -O \
 // RUN:   -save-optimization-record=bitstream -save-optimization-record-path %t/record-1.opt.bitstream \
 // RUN:   -swift-version 5 -module-name Test \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import \
 // RUN:   @%t/MyApp.cmd %s -o %t/test-1.o -Rcache-compile-job 2>&1 | %FileCheck %s --check-prefix=CACHE-HIT
 // RUN: otool -l %t/test-1.o | %FileCheck %s --check-prefix=OBJ
+// RUN: %llvm-bcanalyzer -dump %t/record-1.opt.bitstream | %FileCheck %s --check-prefix=BITSTREAM
+// RUN: cmp %t/record.opt.bitstream %t/record-1.opt.bitstream
 
 // CACHE-MISS: remark: cache miss for input
-// CACHE-HIT: remark: replay output file '{{.*}}{{/|\\}}test-1.o': id 'llvmcas://{{.*}}'
+// CACHE-HIT-DAG: remark: replay output file '{{.*}}{{/|\\}}test-1.o': id 'llvmcas://{{.*}}'
+// CACHE-HIT-DAG: remark: replay output file '{{.*}}{{/|\\}}record-1.opt.bitstream': id 'llvmcas://{{.*}}'
 
 // BITSTREAM: <Remark
 
