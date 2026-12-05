@@ -4228,6 +4228,8 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
   // Now write function declarations for every function we've
   // emitted a reference to without emitting a function body for.
   auto resilience = SILMod->getSwiftModule()->getResilienceStrategy();
+  bool isEmbedded =
+      SILMod->getASTContext().LangOpts.hasFeature(Feature::Embedded);
   for (const SILFunction &F : *SILMod) {
     auto iter = FuncsToEmit.find(&F);
     if (iter != FuncsToEmit.end()) {
@@ -4239,7 +4241,9 @@ void SILSerializer::writeSILBlock(const SILModule *SILMod) {
       }
     } else if (F.getLinkage() == SILLinkage::Public &&
                resilience != ResilienceStrategy::Resilient &&
-               F.hasArgumentEffects()) {
+               F.hasArgumentEffects() &&
+               !(isEmbedded && F.isSpecialization() &&
+                 !F.isExportedSpecialization())) {
       writeSILFunction(F, true);
     }
   }
