@@ -1,4 +1,3 @@
-// UNSUPPORTED: OS=windows-msvc
 // RUN: %target-swiftc_driver -g \
 // RUN:   -c -file-compilation-dir /path/to \
 // RUN:   %s -o - -emit-ir | %FileCheck --check-prefix=CHECK-ABS %s
@@ -18,6 +17,6 @@
 
 func foo() {}
 
-// CHECK-ABS: !DIFile(filename: "{{.*}}/file_compilation_dir.swift", directory: "/path/to")
+// CHECK-ABS: !DIFile(filename: "{{.*}}{{/|\\\\}}file_compilation_dir.swift", directory: "/path/to")
 // CHECK-REL: !DIFile(filename: "file_compilation_dir.swift", directory: "/path/to")
 // CHECK-REL-CWD: !DIFile(filename: "file_compilation_dir.swift", directory: ".")
