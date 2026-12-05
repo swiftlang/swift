@@ -1645,6 +1645,9 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
 
     case TaskOptionRecordKind::InitialTaskExecutorOwned:
       #if SWIFT_CONCURRENCY_EMBEDDED
+      if (!cast<InitialTaskExecutorOwnedPreferenceTaskOptionRecord>(option)
+               ->hasExecutor())
+        break;
       swift_unreachable("owned TaskExecutor cannot be used in embedded Swift");
       #else
       taskExecutor = cast<InitialTaskExecutorOwnedPreferenceTaskOptionRecord>(option)
