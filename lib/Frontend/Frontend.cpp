@@ -531,7 +531,7 @@ bool CompilerInstance::setupCompileJobBaseKeyIfNeeded(
     return false;
 
   // create baseline key.
-  auto BaseKey = createCompileJobBaseCacheKey(*CAS, Args, *BaseFS);
+  auto BaseKey = createCompileJobBaseCacheKey(*CAS, Args, BaseFS);
   if (!BaseKey) {
     Diagnostics.diagnose(SourceLoc(), diag::error_cas,
                          "creating base cache key",
