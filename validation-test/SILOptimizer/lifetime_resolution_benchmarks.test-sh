@@ -5,11 +5,12 @@
 # REQUIRES: executable_test
 # REQUIRES: OS=macosx
 
-# This test is compiling and building ~200 single-source benchmark programs in parallel and running them.
+# This test is compiling and building ~200 benchmark programs in parallel and running them.
 # REQUIRES: long_test
 
-# Builds every single-source benchmark with -enable-lifetime-resolution, runs
-# it, and checks that neither the compiler nor the benchmark fails.
+# Builds every single-source, cxx-source, and multi-source benchmark with
+# -enable-lifetime-resolution, runs it, and checks that neither the compiler
+# nor the benchmark fails.
 #
 # The benchmarks are run by a minimal driver rather than DriverUtils, which
 # refuses to run against a stdlib with assertions enabled.
@@ -32,13 +33,10 @@ import sys
 # Files that are expected to fail to compile or run. Listing a file that
 # passes is an error.
 EXCEPTIONAL_FILES = [
-    # Spurious use-before-init / use-after-consume errors
-    pathlib.Path("benchmark/single-source/DictionaryKeysContains.swift"),
     # async let support
     pathlib.Path("benchmark/single-source/Concurrency/ChildTaskCreation.swift"),
     # Uncategorized
     pathlib.Path("benchmark/single-source/ParameterPacks.swift"),
-    pathlib.Path("benchmark/single-source/TaskRegistryStress.swift"),
     pathlib.Path("benchmark/single-source/DictionaryBridge.swift"),
 ]
 
@@ -48,17 +46,46 @@ UNSUPPORTED_FILES = [
     pathlib.Path("benchmark/single-source/SimpleArraySpecialization.swift"),
 ]
 
-# Tags skipped by DriverUtils by default in a -DDEBUG build.
-SKIPPED_TAGS = ["skip", "unstable", "long"]
+# Benchmarks with these tags are compiled but not run, as they are too slow
+# without optimization.
+SKIPPED_TAGS = ["long"]
+
+CXX_SOURCE_DIR = pathlib.Path("benchmark/cxx-source")
 
 BENCHMARK_DIRS = [
     pathlib.Path("benchmark/single-source"),
     pathlib.Path("benchmark/single-source/Concurrency"),
+    CXX_SOURCE_DIR,
 ]
+
+# Benchmarks that are a directory of sources forming one module. The sources
+# mirror the ones listed in benchmark/CMakeLists.txt.
+MULTI_SOURCE_DIR = pathlib.Path("benchmark/multi-source")
+MULTI_SOURCE_BENCHMARKS = {
+    "PrimsSplit": ["Prims.swift", "Prims_main.swift"],
+    "Monoids": [
+        "Automaton.swift",
+        "Benchmark.swift",
+        "Enumeration.swift",
+        "Monoids.swift",
+        "Presentation.swift",
+        "RewritingSystem.swift",
+        "Solver.swift",
+        "Strategy.swift",
+        "Trie.swift",
+    ],
+}
 
 EXTRA_FLAGS = {
     "ObjectiveCNoBridgingStubs": ["-Xfrontend", "-disable-swift-bridge-attr"],
 }
+
+# Needed to compile a cxx-source benchmark and to import its module.
+CXX_FLAGS = [
+    "-Xfrontend", "-enable-experimental-cxx-interop",
+    "-Xcc", "-std=c++20",
+    "-Xfrontend", "-validate-tbd-against-ir=none",
+]
 
 SCRIBBLE_MALLOC_SOURCE = pathlib.Path(
     "validation-test/SILOptimizer/Inputs/scribble_malloc.c")
@@ -191,9 +218,18 @@ class Tools:
         out_dir = self.tmp / name
         out_dir.mkdir()
 
+        if source.parent == self.src_root / MULTI_SOURCE_DIR:
+            sources = [source / f for f in MULTI_SOURCE_BENCHMARKS[name]]
+        else:
+            sources = [source]
+
+        cxx_flags = []
+        if source.parent == self.src_root / CXX_SOURCE_DIR:
+            cxx_flags = CXX_FLAGS + ["-I", str(self.utils / "CxxTests")]
+
         self.build_module(
-            "compile", name, [source], out_dir,
-            ["-swift-version", "4"] + EXTRA_FLAGS.get(name, []))
+            "compile", name, sources, out_dir,
+            ["-swift-version", "4"] + EXTRA_FLAGS.get(name, []) + cxx_flags)
 
         main = out_dir / "main.swift"
         skipped = ", ".join(f".{t}" for t in SKIPPED_TAGS)
@@ -216,6 +252,7 @@ class Tools:
             self.build_swift
             + LR_FLAGS
             + self.include_flags
+            + cxx_flags
             + ["-module-name", "BenchmarkMain", "-I", str(out_dir)]
             + [str(main), str(out_dir / f"{name}.o")]
             + self.util_objects
@@ -279,6 +316,9 @@ def find_benchmarks(src_root, only):
             if only and path.stem not in only:
                 continue
             benchmarks.append(rel)
+    for name in MULTI_SOURCE_BENCHMARKS:
+        if not only or name in only:
+            benchmarks.append(MULTI_SOURCE_DIR / name)
     return benchmarks
 
 
