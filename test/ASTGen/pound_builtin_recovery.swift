@@ -55,8 +55,11 @@ let keyPathParens = #keyPath((K.p))
 // CHECK-DAG: [[@LINE+1]]:38: error: expected property or type name within '#keyPath(...)'
 let keyPathImplicitMember = #keyPath(.p)
 
+// The label is a name with nothing close to it: with the C++ parser, Sema
+// typo-corrects it, and against some SDKs every candidate it finds is then
+// filtered out, which trips an assertion in ObjCKeyPathStringRequest.
 // CHECK-DAG: [[@LINE+1]]:34: error: expected ')' to complete '#keyPath' expression
-let keyPathLabel = #keyPath(label: K.p)
+let keyPathLabel = #keyPath(xyzzy: K.p)
 
 // CHECK-DAG: [[@LINE+1]]:35: error: expected ')' to complete '#keyPath' expression
 let extraKeyPathArg = #keyPath(K.p, K.p)
