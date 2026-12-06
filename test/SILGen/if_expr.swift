@@ -190,6 +190,57 @@ func testNested() throws -> Int {
 // CHECK:       dealloc_stack [[RESULT]] : $*Int
 // CHECK:       return [[VAL]] : $Int
 
+// https://github.com/swiftlang/swift/issues/93645
+func testNestedAllThrow() throws -> Int {
+  if .random() {
+    0
+  } else {
+    if .random() {
+      throw Err()
+    } else {
+      throw Err()
+    }
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s7if_expr18testNestedAllThrowSiyKF : $@convention(thin) () -> (Int, @error any Error)
+// CHECK:       [[RESULT:%[0-9]+]] = alloc_stack $Int
+// CHECK:       cond_br {{%[0-9]+}}, [[TRUEBB:bb[0-9]+]], [[FALSEBB:bb[0-9]+]]
+//
+// CHECK:       [[FALSEBB]]:
+// CHECK:       cond_br {{%[0-9]+}}, [[FALSETRUEBB:bb[0-9]+]], [[FALSEFALSEBB:bb[0-9]+]]
+//
+// CHECK:       [[FALSETRUEBB]]:
+// CHECK:       dealloc_stack [[RESULT]] : $*Int
+// CHECK:       br [[THROWBB:bb[0-9]+]]({{%[0-9]+}} : $any Error)
+//
+// CHECK:       [[FALSEFALSEBB]]:
+// CHECK:       dealloc_stack [[RESULT]] : $*Int
+// CHECK:       br [[THROWBB]]({{%[0-9]+}} : $any Error)
+//
+// CHECK:       [[TRUEBB]]:
+// CHECK:       store {{%[0-9]+}} to [trivial] [[RESULT]] : $*Int
+// CHECK:       [[VAL:%[0-9]+]] = load [trivial] [[RESULT]] : $*Int
+// CHECK:       dealloc_stack [[RESULT]] : $*Int
+// CHECK:       return [[VAL]] : $Int
+//
+// CHECK:       [[THROWBB]]([[ERR:%[0-9]+]] : @owned $any Error):
+// CHECK:       throw [[ERR]] : $any Error
+
+func testNestedAllThrowLet() throws -> Int {
+  let x = if .random() {
+    switch Bool.random() {
+    case true:
+      throw Err()
+    case false:
+      throw Err()
+    }
+  } else {
+    1
+  }
+  return x
+}
+
 func testVar() -> Int {
   let x = if .random() { 1 } else { 2 }
   return x
