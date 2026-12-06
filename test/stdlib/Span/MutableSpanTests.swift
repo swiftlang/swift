@@ -1530,3 +1530,65 @@ suite.test("safe mutableBytes property")
   }(array.mutableSpan)
   expectEqual(array[0], 42)
 }
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var array1 = Array(0..<4)
+  var array2 = Array(0..<4)
+  var array3 = Array(0..<3)
+  var span1 = array1.mutableSpan
+  let span2 = array2.mutableSpan
+  let span3 = array3.mutableSpan
+
+  checkEquatableHashable(expectedEqual: true, span1, span1)
+  checkEquatableHashable(expectedEqual: true, span1, span2)
+  checkEquatableHashable(expectedEqual: false, span1, span3)
+  span1[3] = 42
+  checkEquatableHashable(expectedEqual: false, span1, span2)
+  span1[3] = 3
+  checkEquatableHashable(expectedEqual: true, span1, span2)
+
+  var empty: [Int] = []
+  checkEquatableHashable(
+    expectedEqual: true, MutableSpan<Int>(), empty.mutableSpan
+  )
+}
+
+private struct NCInt: ~Copyable, Hashable {
+  var value: Int
+}
+
+suite.test("Equatable and Hashable with noncopyable elements")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var array1: [3 of NCInt] = [NCInt(value: 0), NCInt(value: 1), NCInt(value: 2)]
+  var array2: [3 of NCInt] = [NCInt(value: 0), NCInt(value: 1), NCInt(value: 2)]
+  var span1 = array1.mutableSpan
+  let span2 = array2.mutableSpan
+  checkEquatableHashable(expectedEqual: true, span1, span2)
+  span1[0].value = 42
+  checkEquatableHashable(expectedEqual: false, span1, span2)
+}
+
+suite.test("hash(into:) includes the count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  var array1 = Array(0..<3)
+  var array2 = Array(0..<3)
+  var span1 = array1.mutableSpan
+  var span2 = array2.mutableSpan
+  expectTrue(span1 == span2)
+
+  var hasher1 = Hasher()
+  hasher1.combine(span1._mutatingExtracting(0..<2))
+  hasher1.combine(span1._mutatingExtracting(2..<3))
+  var hasher2 = Hasher()
+  hasher2.combine(span2._mutatingExtracting(0..<1))
+  hasher2.combine(span2._mutatingExtracting(1..<3))
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
+}

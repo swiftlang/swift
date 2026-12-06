@@ -493,3 +493,47 @@ suite.test("OutputRawSpan Sendability")
 .require(.stdlib_6_2).code {
   send(OutputRawSpan())
 }
+
+suite.test("Equatable and Hashable")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  var allocation1 = Allocation(byteCount: 4)
+  var allocation2 = Allocation(byteCount: 8)
+  allocation1.initialize { bytes1 in
+    allocation2.initialize { bytes2 in
+      checkEquatableHashable(expectedEqual: true, bytes1, bytes1)
+      checkEquatableHashable(expectedEqual: true, bytes1, bytes2)
+      checkEquatableHashable(expectedEqual: true, bytes1, OutputRawSpan())
+      for i: UInt8 in 0..<3 {
+        bytes1.append(i)
+        bytes2.append(i)
+      }
+      checkEquatableHashable(expectedEqual: true, bytes1, bytes2)
+      bytes2.append(3)
+      checkEquatableHashable(expectedEqual: false, bytes1, bytes2)
+    }
+  }
+}
+
+suite.test("hash(into:) includes the byte count")
+.require(.stdlib_6_5).code {
+  guard #available(SwiftStdlib 6.5, *) else { return }
+
+  func hashOutputRawSpan(of values: [UInt8], into hasher: inout Hasher) {
+    var allocation = Allocation(byteCount: values.count)
+    allocation.initialize { bytes in
+      for value in values { bytes.append(value) }
+      hasher.combine(bytes)
+    }
+  }
+
+  // Hashing [0, 1] then [2] vs [0] then [1, 2]
+  var hasher1 = Hasher()
+  hashOutputRawSpan(of: [0, 1], into: &hasher1)
+  hashOutputRawSpan(of: [2], into: &hasher1)
+  var hasher2 = Hasher()
+  hashOutputRawSpan(of: [0], into: &hasher2)
+  hashOutputRawSpan(of: [1, 2], into: &hasher2)
+  expectNotEqual(hasher1.finalize(), hasher2.finalize())
+}

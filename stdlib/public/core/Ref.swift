@@ -66,3 +66,42 @@ extension Ref where Value: ~Copyable {
     }
   }
 }
+
+@available(SwiftStdlib 6.5, *)
+extension Ref: Equatable where Value: Equatable & ~Copyable {}
+
+@available(SwiftStdlib 6.5, *)
+extension Ref: Hashable where Value: Hashable & ~Copyable {}
+
+@available(SwiftStdlib 6.2, *)
+extension Ref where Value: Equatable & ~Copyable {
+  /// Returns a Boolean value indicating whether two references refer to equal
+  /// values.
+  ///
+  /// `==` compares the referenced values, not where they are stored. Two
+  /// references to different values are equal when the values are equal:
+  ///
+  ///     let number1 = 1
+  ///     let anotherNumber1 = 1
+  ///     Ref(number1) == Ref(anotherNumber1) // true
+  ///
+  /// - Parameters:
+  ///   - lhs: A reference to compare.
+  ///   - rhs: Another reference to compare.
+  @export(implementation)
+  public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
+    lhs.value == rhs.value
+  }
+}
+
+@available(SwiftStdlib 6.2, *)
+extension Ref where Value: Hashable & ~Copyable {
+  /// Hashes the referenced value by feeding it into the given hasher.
+  ///
+  /// - Parameter hasher: The hasher to use when combining the referenced
+  ///   value.
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    self.value.hash(into: &hasher)
+  }
+}
