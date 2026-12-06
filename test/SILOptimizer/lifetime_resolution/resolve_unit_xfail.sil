@@ -16,27 +16,7 @@ class Sub : Kl {}
 sil @getK : $@convention(thin) () -> @owned Kl
 sil @useK : $@convention(thin) (@guaranteed Kl) -> ()
 sil @consumeK : $@convention(thin) (@owned Kl) -> ()
-sil @consumeTwoK : $@convention(thin) (@owned Kl, @owned Kl) -> ()
 sil @barrierK : $@convention(thin) () -> ()
-
-
-// Two consuming operands on the same instruction: exactly one of them must take a copy,
-// otherwise %0 is consumed twice.
-// CHECK-LABEL: sil [ossa] @test_two_consumes_one_instruction :
-// CHECK:      [[V:%.*]] = apply {{%.*}}() : $@convention(thin) () -> @owned Kl
-// CHECK-NEXT: [[COPY:%.*]] = copy_value [[V]]
-// CHECK-NEXT: apply {{%.*}}({{.*}}[[COPY]]{{.*}}) : $@convention(thin) (@owned Kl, @owned Kl) -> ()
-// CHECK-LABEL: } // end sil function
-sil [ossa] [unresolved] @test_two_consumes_one_instruction : $@convention(thin) () -> () {
-bb0:
-  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
-  %consTwoFn = function_ref @consumeTwoK : $@convention(thin) (@owned Kl, @owned Kl) -> ()
-  %0 = apply %getFn() : $@convention(thin) () -> @owned Kl
-  specify_test "lifetime_resolution_resolve %0"
-  apply %consTwoFn(%0, %0) : $@convention(thin) (@owned Kl, @owned Kl) -> ()
-  %t = tuple ()
-  return %t
-}
 
 
 // The contents of a borrowed box must be initialized at a dead end too.

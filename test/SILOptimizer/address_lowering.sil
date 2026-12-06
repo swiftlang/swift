@@ -4175,3 +4175,135 @@ bb1(%1 : @owned $(T, AnyObject)):
 bb2(%11 : @owned $any Error):
   throw %11 : $any Error
 }
+
+// The variable takes the payload into storage projected from an existential.
+// CHECK-LABEL: sil [ossa] @zzeVarBindsPayloadIntoExistential : $@convention(thin) <T where T : P> (@in Optional<T>) -> () {
+// CHECK:       bb0(%0 : $*Optional<T>):
+// CHECK-NEXT:    [[EXIST:%[^ ]+]] = alloc_stack [lexical] $any P
+// CHECK:       bb2:
+// CHECK:         [[PAYLOAD:%[^ ]+]] = unchecked_inplace_enum_data_addr %0 : $*Optional<T>, #Optional.some!enumelt
+// CHECK-NEXT:    [[VAR:%[^ ]+]] = init_existential_addr [[EXIST]] : $*any P, $T
+// CHECK-NEXT:    copy_addr [take] [[PAYLOAD]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'zzeVarBindsPayloadIntoExistential'
+sil [ossa] @zzeVarBindsPayloadIntoExistential : $@convention(thin) <T where T : P> (@in Optional<T>) -> () {
+bb0(%0 : @owned $Optional<T>):
+  %1 = alloc_stack [lexical] $any P
+  switch_enum %0 : $Optional<T>, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  dealloc_stack %1 : $*any P
+  br bb3
+
+bb2(%4 : @owned $T):
+  %5 = move_value [lexical] [var_decl] %4 : $T
+  %6 = init_existential_value %5 : $T, $T, $any P
+  store %6 to [init] %1 : $*any P
+  %8 = load [take] %1 : $*any P
+  %9 = function_ref @sink : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %10 = apply %9<any P>(%8) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  destroy_value %8 : $any P
+  dealloc_stack %1 : $*any P
+  br bb3
+
+bb3:
+  %14 = tuple ()
+  return %14 : $()
+}
+
+// A value consumed into an existential on only some paths gets its own storage,
+// so that the existential is only initialized where it is formed.
+// CHECK-LABEL: sil [ossa] @zzfExistentialPayloadDestroyedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+// CHECK:         [[VAL:%[^ ]+]] = alloc_stack $T
+// CHECK:         [[EXIST:%[^ ]+]] = alloc_stack $Any
+// CHECK:         apply {{%[^ ]+}}<T>([[VAL]])
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_addr [[VAL]] : $*T
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    [[PAYLOAD:%[^ ]+]] = init_existential_addr [[EXIST]] : $*Any, $T
+// CHECK-NEXT:    copy_addr [take] [[VAL]] to [init] [[PAYLOAD]] : $*T
+// CHECK-LABEL: } // end sil function 'zzfExistentialPayloadDestroyedOnOtherPath'
+sil [ossa] @zzfExistentialPayloadDestroyedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @getT : $@convention(thin) <T> () -> @out T
+  %2 = apply %1<T>() : $@convention(thin) <T> () -> @out T
+  cond_br %0, bb1, bb2
+
+bb1:
+  %4 = init_existential_value %2 : $T, $T, $Any
+  %5 = function_ref @takeIn : $@convention(thin) <T> (@in T) -> ()
+  %6 = apply %5<Any>(%4) : $@convention(thin) <T> (@in T) -> ()
+  br bb3
+
+bb2:
+  destroy_value %2 : $T
+  br bb3
+
+bb3:
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @zzgExistentialPayloadConsumedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+// CHECK:         [[VAL:%[^ ]+]] = alloc_stack $T
+// CHECK:         [[EXIST:%[^ ]+]] = alloc_stack $Any
+// CHECK:       bb1:
+// CHECK-NEXT:    apply {{%[^ ]+}}<T>([[VAL]])
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    [[PAYLOAD:%[^ ]+]] = init_existential_addr [[EXIST]] : $*Any, $T
+// CHECK-NEXT:    copy_addr [take] [[VAL]] to [init] [[PAYLOAD]] : $*T
+// CHECK-LABEL: } // end sil function 'zzgExistentialPayloadConsumedOnOtherPath'
+sil [ossa] @zzgExistentialPayloadConsumedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @getT : $@convention(thin) <T> () -> @out T
+  %2 = apply %1<T>() : $@convention(thin) <T> () -> @out T
+  %3 = function_ref @takeIn : $@convention(thin) <T> (@in T) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %5 = init_existential_value %2 : $T, $T, $Any
+  %6 = apply %3<Any>(%5) : $@convention(thin) <T> (@in T) -> ()
+  br bb3
+
+bb2:
+  %8 = apply %3<T>(%2) : $@convention(thin) <T> (@in T) -> ()
+  br bb3
+
+bb3:
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// CHECK-LABEL: sil [ossa] @zzhNestedExistentialPayloadDestroyedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+// CHECK:         [[VAL:%[^ ]+]] = alloc_stack $T
+// CHECK:         [[EXIST:%[^ ]+]] = alloc_stack $Any
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_addr [[VAL]] : $*T
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    [[PAYLOAD:%[^ ]+]] = init_existential_addr [[EXIST]] : $*Any, $Box<T>
+// CHECK-NEXT:    [[FIELD:%[^ ]+]] = struct_element_addr [[PAYLOAD]] : $*Box<T>, #Box.t
+// CHECK-NEXT:    copy_addr [take] [[VAL]] to [init] [[FIELD]] : $*T
+// CHECK-LABEL: } // end sil function 'zzhNestedExistentialPayloadDestroyedOnOtherPath'
+sil [ossa] @zzhNestedExistentialPayloadDestroyedOnOtherPath : $@convention(thin) <T> (Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1):
+  %1 = function_ref @getT : $@convention(thin) <T> () -> @out T
+  %2 = apply %1<T>() : $@convention(thin) <T> () -> @out T
+  cond_br %0, bb1, bb2
+
+bb1:
+  %4 = struct $Box<T> (%2 : $T)
+  %5 = init_existential_value %4 : $Box<T>, $Box<T>, $Any
+  %6 = function_ref @takeIn : $@convention(thin) <T> (@in T) -> ()
+  %7 = apply %6<Any>(%5) : $@convention(thin) <T> (@in T) -> ()
+  br bb3
+
+bb2:
+  destroy_value %2 : $T
+  br bb3
+
+bb3:
+  %11 = tuple ()
+  return %11 : $()
+}

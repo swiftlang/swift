@@ -341,8 +341,9 @@ private struct MultiDefResolver {
   func transformOperand(_ op: Operand, to request: TransformRequest, wasTake: Bool) -> Operand {
 
     // Whether a copy of a value with the given type is unpermitted.
-    func isUnpermittedCopy(of type: Type) -> Bool {
-      if type.isMoveOnly || wasTake {
+    // `isConsume` is an explicit `consume` in source, which is diagnosed regardless of copyability.
+    func isUnpermittedCopy(of type: Type, isConsume: Bool) -> Bool {
+      if type.isMoveOnly || isConsume {
         return true
       }
 
@@ -368,7 +369,7 @@ private struct MultiDefResolver {
       let allocBuilder = Builder(before: apply, context)
       let alloc = allocBuilder.createAllocStack(type)
       let copyAddr = allocBuilder.createCopyAddr(from: op.value, to: alloc, takeSource: false, initializeDest: true)
-      if isUnpermittedCopy(of: op.value.type) {
+      if isUnpermittedCopy(of: op.value.type, isConsume: false) {
         LifetimeResolutionMarker.markUnpermittedCopy(copyAddr, context)
       }
       op.set(to: alloc, context)
@@ -386,7 +387,7 @@ private struct MultiDefResolver {
       let becomesCopy = newOwnership != .take
       copyAddr.set(isTakeOfSource: !becomesCopy, context)
 
-      if becomesCopy && isUnpermittedCopy(of: copyAddr.type) {
+      if becomesCopy && isUnpermittedCopy(of: copyAddr.type, isConsume: wasTake) {
         LifetimeResolutionMarker.markUnpermittedCopy(copyAddr, context)
       }
 
@@ -402,7 +403,7 @@ private struct MultiDefResolver {
       case let .load(newOwnership):
         load.set(ownership: newOwnership, context)
 
-        if newOwnership == .copy && isUnpermittedCopy(of: load.type) {
+        if newOwnership == .copy && isUnpermittedCopy(of: load.type, isConsume: wasTake) {
           LifetimeResolutionMarker.markUnpermittedCopy(load, context)
         }
 
@@ -1356,7 +1357,19 @@ private struct MultiDefResolver {
     // Ensure uses are in a faithful block-local order.
     mutating func finalize() {
       guard !finalized else { return }
-      list.sort(by: { $0.kind.inst.strictlyDominatesInBlock($1.kind.inst) })
+      list.sort { a, b in
+        if a.kind.inst == b.kind.inst {
+          switch (a.kind, b.kind) {
+          // Break ties by operand index, so the last take of an instruction is the one that remains a take.
+          case let (.take(opA, _), .take(opB, _)): return opA.index < opB.index
+          // A take precedes other uses of its instruction, so their demand reaches it and it becomes a copy.
+          case (.take, _): return true
+          // Other uses keep their relative order and stay below any take of the same instruction.
+          default: return false
+          }
+        }
+        return a.kind.inst.strictlyDominatesInBlock(b.kind.inst)
+      }
       finalized = true
     }
   }

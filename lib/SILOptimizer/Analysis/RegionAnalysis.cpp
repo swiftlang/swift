@@ -208,6 +208,9 @@ struct AddressBaseComputingVisitor
       return v->getOperand();
     }
 
+    if (auto *v = dyn_cast<ValueToAddressInst>(value))
+      return v->getOperand();
+
     // If we have an unknown non-access, then set immutable prefix projection
     // path to false to be conservative.
     setPrefixProjectionPathState(false /*is immutable*/);
@@ -347,6 +350,7 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::BeginAccessInst:
   case SILInstructionKind::BeginCOWMutationInst:
   case SILInstructionKind::BeginDeallocRefInst:
+  case SILInstructionKind::BorrowedFromInst:
   case SILInstructionKind::BridgeObjectToRefInst:
   case SILInstructionKind::CopyValueInst:
   case SILInstructionKind::CopyableToMoveOnlyWrapperAddrInst:
@@ -377,6 +381,7 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::UnownedCopyValueInst:
   case SILInstructionKind::UnownedToRefInst:
   case SILInstructionKind::UpcastInst:
+  case SILInstructionKind::ValueToAddressInst:
   case SILInstructionKind::ValueToBridgeObjectInst:
   case SILInstructionKind::WeakCopyValueInst:
   case SILInstructionKind::StrongCopyWeakValueInst:
@@ -3863,7 +3868,7 @@ public:
       return;
 
     case TranslationSemantics::LookThrough:
-      assert(inst->getNumRealOperands() == 1);
+      assert(inst->getNumRealOperands() == 1 || isa<BorrowedFromInst>(inst));
       assert((isStaticallyLookThroughInst(inst) ||
               isLookThroughIfOperandAndResultNonSendable(inst)) &&
              "Out of sync... should return true for one of these categories!");
@@ -4167,6 +4172,7 @@ CONSTANT_TRANSLATION(InitEnumDataAddrInst, LookThrough)
 CONSTANT_TRANSLATION(OpenExistentialAddrInst, LookThrough)
 CONSTANT_TRANSLATION(UncheckedRefCastInst, LookThrough)
 CONSTANT_TRANSLATION(UpcastInst, LookThrough)
+CONSTANT_TRANSLATION(ValueToAddressInst, LookThrough)
 CONSTANT_TRANSLATION(MarkUnresolvedNonCopyableValueInst, LookThrough)
 CONSTANT_TRANSLATION(MarkUnresolvedReferenceBindingInst, LookThrough)
 CONSTANT_TRANSLATION(CopyableToMoveOnlyWrapperValueInst, LookThrough)
@@ -4399,12 +4405,6 @@ CONSTANT_TRANSLATION(DeallocPackMetadataInst, Asserting)
 
 // This should be removed by DI which runs before us in the pass pipeline.
 CONSTANT_TRANSLATION(AssignOrInitInst, Asserting)
-
-// This should be removed by AddressLowering which runs before us in the pass
-// pipeline.
-// TODO: replace this entry with real semantics when moving AddressLowering
-// later.
-CONSTANT_TRANSLATION(ValueToAddressInst, Asserting)
 
 // We should never hit this since it can only appear as a final instruction in a
 // global variable static initializer list.
