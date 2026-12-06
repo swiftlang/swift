@@ -134,10 +134,20 @@ func tryEliminateOpenedPackElementTypes(
     return changed
   }
 
+  // The opened environments whose users must be cloned, each paired with the
+  // instruction that defines it for type-dependent operands.
+  var clonedEnvs: [(GenericEnvironment, Instruction)] =
+    mappedOpenInsts.map { ($0.openedGenericEnvironment, $0) }
+
   for inst in function.instructions {
-    if instUsesMappedArchetype(inst: inst, from: mappedOpenInsts) {
+    if instUsesMappedArchetype(inst: inst, from: clonedEnvs) {
       cloner.setInsertionPoint(before: inst)
       let clone = cloner.clone(instruction: inst)
+      // Cloning an open_pack_element opens a new environment. The users of the
+      // original one must be cloned as well to be remapped to it.
+      if let opei = inst as? OpenPackElementInst {
+        clonedEnvs.append((opei.openedGenericEnvironment, clone))
+      }
       for (origResult, newResult) in zip(inst.results, clone.results) {
         origResult.uses.replaceAll(with: newResult, context)
       }
@@ -153,16 +163,16 @@ func tryEliminateOpenedPackElementTypes(
   return true
 }
 
-private func instUsesMappedArchetype(inst: Instruction, from mappedOpenInsts: [OpenPackElementInst])
-  -> Bool
-{
-  for opei in mappedOpenInsts {
+private func instUsesMappedArchetype(
+  inst: Instruction, from clonedEnvs: [(GenericEnvironment, Instruction)]
+) -> Bool {
+  for (env, definingInst) in clonedEnvs {
     let hasElementArchetype = { (value: Value) in
-      value.type.canonicalType.hasLocalArchetype(from: opei.openedGenericEnvironment)
+      value.type.canonicalType.hasLocalArchetype(from: env)
     }
     if inst.definedOperands.map({ $0.value }).contains(where: hasElementArchetype)
       || inst.typeDependentOperands.contains(where: { operand in
-        operand.value.definingInstruction == opei
+        operand.value.definingInstruction == definingInst
       })
       || inst.results.contains(where: hasElementArchetype)
     {
