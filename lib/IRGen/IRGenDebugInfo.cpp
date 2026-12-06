@@ -688,6 +688,15 @@ private:
           llvm::sys::path::append(FileBuf, *FileIt);
         Dir = DirBuf;
         File = FileBuf;
+        // A prefix map which names more of the file's path than the path
+        // shares with the current directory matches neither part. Keep the
+        // path whole then.
+        if (DebugPrefixMap.remapPath(Dir) == Dir &&
+            DebugPrefixMap.remapPath(NormalizedFile) !=
+                StringRef(NormalizedFile)) {
+          Dir = {};
+          File = NormalizedFile;
+        }
       }
     } else {
       File = NormalizedFile;
