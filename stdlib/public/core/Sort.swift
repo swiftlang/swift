@@ -871,6 +871,10 @@ extension UnsafeMutableBufferPointer {
     by areInIncreasingOrder: (Element, Element) throws -> Bool
   ) rethrows {
     var elements = unsafe MutableSpan(_unsafeElements: self)
+    if count <= _minimumMergeRunLength(count) {
+      try elements._insertionSort(within: 0..<count, by: areInIncreasingOrder)
+      return
+    }
     try elements._stableSortImpl(by: areInIncreasingOrder)
   }
 }
