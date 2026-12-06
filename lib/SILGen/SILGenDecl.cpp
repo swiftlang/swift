@@ -2799,7 +2799,11 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
   auto value = foundVarLoc->second.value;
   auto access = foundVarLoc->second.access;
   auto *state = getAddressableBufferInfo(decl)->getState();
-  
+
+  if (value->getType().getAs<ReferenceStorageType>()) {
+    return SILValue();
+  }
+
   SILType fullyAbstractedTy = getLoweredType(AbstractionPattern::getOpaque(),
                                      decl->getTypeInContext()->getRValueType());
   
@@ -2882,7 +2886,20 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     if (isa<ParamDecl>(decl)) {
       B.setInsertionPoint(allocStack->getNextInstruction());
     } else if (auto inst = value->getDefiningInstruction()) {
-      B.setInsertionPoint(inst->getParent(), std::next(inst->getIterator()));
+      // The store has to follow both the value and the buffer.
+      auto *allocInst = cast<AllocStackInst>(allocStack);
+      SILInstruction *insertAfter = inst;
+      if (allocInst->getParent() == inst->getParent()) {
+        for (auto &next : llvm::make_range(std::next(inst->getIterator()),
+                                           inst->getParent()->end())) {
+          if (&next == allocInst) {
+            insertAfter = allocInst;
+            break;
+          }
+        }
+      }
+      B.setInsertionPoint(insertAfter->getParent(),
+                          std::next(insertAfter->getIterator()));
     } else if (auto arg = dyn_cast<SILArgument>(value)) {
       if (auto farg = dyn_cast<SILFunctionArgument>(value);
           farg && farg->isClosureCapture()) {
