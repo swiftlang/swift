@@ -24,6 +24,7 @@ echo set SKIP_UPDATE_CHECKOUT=%SKIP_UPDATE_CHECKOUT%>> %TEMP%\call-build.cmd
 echo set REPO_SCHEME=%REPO_SCHEME%>> %TEMP%\call-build.cmd
 echo set WINDOWS_SDKS=%WINDOWS_SDKS%>> %TEMP%\call-build.cmd
 echo set HOST_ARCH_NAME=%HOST_ARCH_NAME%>> %TEMP%\call-build.cmd
+echo set USE_BUILD_PS1=%USE_BUILD_PS1%>> %TEMP%\call-build.cmd
 echo "%~f0">> %TEMP%\call-build.cmd
 start /i /b /wait cmd.exe /env=default /c "%TEMP%\call-build.cmd"
 set ec=%errorlevel%
@@ -97,8 +98,13 @@ if not "%DEBUG_INFO%"=="" set "DebugInfoArg=-DebugInfo"
 
 call :CloneRepositories || (exit /b 1)
 
+:: CI builds with windows-build\BuildMulti.ps1, which takes the arguments of
+:: build.ps1. Set USE_BUILD_PS1 to build with build.ps1 instead.
+set "BuildScript=%~dp0windows-build\BuildMulti.ps1"
+if defined USE_BUILD_PS1 set "BuildScript=%~dp0build.ps1"
+
 :: We only have write access to BuildRoot, so use that as the image root.
-powershell.exe -ExecutionPolicy RemoteSigned -File %~dp0build.ps1 ^
+powershell.exe -ExecutionPolicy RemoteSigned -File %BuildScript% ^
   %HostArchNameArg% ^
   -SourceCache %SourceRoot% ^
   -BinaryCache %BuildRoot% ^
