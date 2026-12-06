@@ -3,7 +3,8 @@
 import StdEnableSharedFromThis
 
 func s(_ _: SharableFromThis) {}
-// The notes explaining why these are not importable land in the C++ standard
-// library headers, so they are ignored above rather than matched here.
-func f(_ _: MalformedFoo) {} // expected-error {{cannot find type 'MalformedFoo' in scope}}
-func i(_ _: MalformedInt) {} // expected-error {{cannot find type 'MalformedInt' in scope}}
+// std::enable_shared_from_this can only be used as a base class. The notes
+// pointing to its protected destructor land in the C++ standard library
+// headers, so they are ignored above rather than matched here.
+func f(_ _: MalformedFoo) {} // expected-error {{because its destructor is protected}}
+func i(_ _: MalformedInt) {} // expected-error {{because its destructor is protected}}
