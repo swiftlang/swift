@@ -60,6 +60,11 @@ module WinSDK.Shared [system] {
     export *
   }
 
+  module WinDef {
+    header "shared/windef.h"
+    export *
+  }
+
   module WinError {
     header "shared/winerror.h"
     export *
