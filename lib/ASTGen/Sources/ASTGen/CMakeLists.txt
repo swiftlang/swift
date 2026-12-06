@@ -14,17 +14,17 @@ endif()
 # so that ASTGen can emit the compiler's existing diagnostics rather than
 # ad-hoc strings. The generated file refers to each diagnostic symbolically, as
 # `swift.DiagID.<id>`, so a stale or misgenerated binding is a build error.
+#
+# The generator compiles DiagnosticsParse.def in, so depending on the tool
+# covers changes to the .def file. When cross-compiling, the tool runs from
+# the build machine's tools in SWIFT_NATIVE_SWIFT_TOOLS_PATH.
 set(_astgen_generated_diagnostics
   "${CMAKE_CURRENT_BINARY_DIR}/DiagnosticsParse.swift")
 add_custom_command(
   OUTPUT "${_astgen_generated_diagnostics}"
-  COMMAND "${Python3_EXECUTABLE}"
-    "${SWIFT_SOURCE_DIR}/utils/generate_swift_diagnostics.py"
-    "${SWIFT_SOURCE_DIR}/include/swift/AST/DiagnosticsParse.def"
+  COMMAND "${SWIFT_NATIVE_SWIFT_TOOLS_PATH}/swift-def-to-swift-converter"
     -o "${_astgen_generated_diagnostics}"
-  DEPENDS
-    "${SWIFT_SOURCE_DIR}/utils/generate_swift_diagnostics.py"
-    "${SWIFT_SOURCE_DIR}/include/swift/AST/DiagnosticsParse.def"
+  DEPENDS swift-def-to-swift-converter
   COMMENT "Generating Swift diagnostic bindings from DiagnosticsParse.def"
   VERBATIM)
 
