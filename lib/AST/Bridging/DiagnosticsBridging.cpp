@@ -184,7 +184,7 @@ BridgedStringRef BridgedWarningGroupBehaviorRule_getGroupName(BridgedWarningGrou
 
 swift::WarningGroupBehavior
 BridgedWarningGroupBehaviorRule_getBehavior(BridgedWarningGroupBehaviorRule rule) {
-  return rule.unbridged()->getBehavior();
+  return rule.unbridged()->getValue();
 }
 
 SwiftInt BridgedDiagnosticGroupLinks_getCount() {

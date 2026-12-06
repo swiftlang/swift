@@ -105,6 +105,7 @@ class BridgedDiagnosticArgument;
 // Forward declare the underlying AST node type for each wrapper.
 namespace swift {
 #define AST_BRIDGING_WRAPPER(Name) class Name;
+#define AST_BRIDGING_FORWARD_DECLARE
 #include "swift/AST/ASTBridgingWrappers.def"
 } // end namespace swift
 

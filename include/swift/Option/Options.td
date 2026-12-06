@@ -1019,6 +1019,18 @@ def Wwarning : Separate<["-"], "Wwarning">,
   MetaVarName<"<diagnostic_group>">,
   HelpText<"Treat this warning group as warning">;
 
+def Waudit : Separate<["-"], "Waudit">,
+  Group<warning_treating_Group>,
+  Flags<[FrontendOption, HelpHidden]>,
+  MetaVarName<"<diagnostic_group>">,
+  HelpText<"Enable auditing for this warning group">;
+
+def Wno_audit : Separate<["-"], "Wno-audit">,
+  Group<warning_treating_Group>,
+  Flags<[FrontendOption, HelpHidden]>,
+  MetaVarName<"<diagnostic_group>">,
+  HelpText<"Disable auditing for this warning group">;
+
 def suppress_notes : Flag<["-"], "suppress-notes">,
   Flags<[FrontendOption]>,
   HelpText<"Suppress all notes">;
