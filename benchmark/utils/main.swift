@@ -20,6 +20,7 @@ import AnyHashableWithAClass
 import Array2D
 import ArrayAppend
 import ArrayCastTest
+import ArrayHashing
 import ArrayInClass
 import ArrayLiteral
 import ArrayOfGenericPOD
@@ -249,6 +250,7 @@ register(AnyHashableWithAClass.benchmarks)
 register(Array2D.benchmarks)
 register(ArrayAppend.benchmarks)
 register(ArrayCastTest.benchmarks)
+register(ArrayHashing.benchmarks)
 register(ArrayInClass.benchmarks)
 register(ArrayLiteral.benchmarks)
 register(ArrayOfGenericPOD.benchmarks)

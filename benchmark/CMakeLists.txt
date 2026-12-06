@@ -32,6 +32,7 @@ set(SWIFT_BENCH_MODULES
     single-source/Array2D
     single-source/ArrayAppend
     single-source/ArrayCastTest
+    single-source/ArrayHashing
     single-source/ArrayInClass
     single-source/ArrayLiteral
     single-source/ArrayOfGenericPOD
