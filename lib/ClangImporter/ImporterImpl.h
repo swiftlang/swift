@@ -2673,7 +2673,8 @@ DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
 }
 
 /// Whether we should suppress the import of the given Clang declaration.
-bool shouldSuppressDeclImport(const clang::Decl *decl);
+bool shouldSuppressDeclImport(clang::Sema &clangSema,
+                              const clang::Decl *decl);
 
 /// Identifies certain UIKit constants that used to have overlay equivalents,
 /// but are now renamed using the swift_name attribute.

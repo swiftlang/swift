@@ -81,6 +81,8 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Sema/Lookup.h"
+#include "clang/Sema/Sema.h"
+#include "clang/Sema/SemaObjC.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
@@ -924,17 +926,19 @@ static bool shouldAlsoImportAsClassMethod(FuncDecl *method) {
   auto objcMethod = cast_or_null<clang::ObjCMethodDecl>(method->getClangDecl());
   if (!objcMethod)
     return false;
-  return !objcClass->getClassMethod(objcMethod->getSelector(),
-                                    /*AllowHidden=*/true);
+  return !objcClass->getClassMethod(objcMethod->getSelector());
 }
 
+/// Determine whether \p interface adopts \p proto, only counting the
+/// categories that are visible.
 static bool
-classImplementsProtocol(const clang::ObjCInterfaceDecl *constInterface,
+classImplementsProtocol(clang::Sema &clangSema,
+                        const clang::ObjCInterfaceDecl *interface,
                         const clang::ObjCProtocolDecl *constProto,
                         bool checkCategories) {
-  auto interface = const_cast<clang::ObjCInterfaceDecl *>(constInterface);
   auto proto = const_cast<clang::ObjCProtocolDecl *>(constProto);
-  return interface->ClassImplementsProtocol(proto, checkCategories);
+  return clangSema.ObjC().ClassImplementsProtocol(interface, proto,
+                                                  checkCategories);
 }
 
 static void
@@ -9010,10 +9014,10 @@ ConstructorDecl *SwiftDeclConverter::importConstructor(
     } else {
       // If the class in which this initializer was declared conforms to a
       // protocol that requires this initializer, then this initializer is
-      // required.
+      // required. Only count the visible categories.
       SmallPtrSet<clang::ObjCProtocolDecl *, 8> objcProtocols;
-      objcParent->getASTContext().CollectInheritedProtocols(objcParent,
-                                                            objcProtocols);
+      Impl.getClangSema().ObjC().CollectInheritedProtocols(objcParent,
+                                                           objcProtocols);
       for (auto objcProto : objcProtocols) {
         for (auto decl : objcProto->lookup(objcMethod->getSelector())) {
           if (cast<clang::ObjCMethodDecl>(decl)->isInstanceMethod()) {
@@ -9212,7 +9216,8 @@ SwiftDeclConverter::importSubscript(Decl *decl,
   if (objcMethod->hasAttr<clang::SwiftPrivateAttr>())
     return nullptr;
 
-  // Figure out where to look for the counterpart.
+  // Figure out where to look for the counterpart. Only search the visible
+  // categories and protocol definitions.
   const clang::ObjCInterfaceDecl *interface = nullptr;
   const clang::ObjCProtocolDecl *protocol =
       dyn_cast<clang::ObjCProtocolDecl>(objcMethod->getDeclContext());
@@ -9220,10 +9225,11 @@ SwiftDeclConverter::importSubscript(Decl *decl,
     interface = objcMethod->getClassInterface();
   auto lookupInstanceMethod = [&](
       clang::Selector Sel) -> const clang::ObjCMethodDecl * {
+    auto &clangObjC = Impl.getClangSema().ObjC();
     if (interface)
-      return interface->lookupInstanceMethod(Sel);
+      return clangObjC.LookupInstanceMethod(interface, Sel);
 
-    return protocol->lookupInstanceMethod(Sel);
+    return clangObjC.LookupInstanceMethod(protocol, Sel);
   };
 
   auto findCounterpart = [&](clang::Selector sel) -> FuncDecl * {
@@ -9680,10 +9686,12 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
     // the protocol, or (for categories) if the class itself adopts it
     // in its main @interface.
     if (decl != interfaceDecl)
-      if (classImplementsProtocol(interfaceDecl, clangProto, false))
+      if (classImplementsProtocol(Impl.getClangSema(), interfaceDecl,
+                                  clangProto, false))
         continue;
     if (auto superInterface = interfaceDecl->getSuperClass())
-      if (classImplementsProtocol(superInterface, clangProto, true))
+      if (classImplementsProtocol(Impl.getClangSema(), superInterface,
+                                  clangProto, true))
         continue;
 
     auto importProtocolRequirement = [&](Decl *member) {
@@ -11403,7 +11411,9 @@ ClangImporter::Implementation::importDeclImpl(const clang::NamedDecl *ClangDecl,
       }
     }
     if (auto method = dyn_cast<clang::ObjCMethodDecl>(ClangDecl)) {
-      if (method->isDesignatedInitializerForTheInterface()) {
+      // Only count the designated initializers in visible class extensions.
+      if (getClangSema().ObjC().IsDesignatedInitializerForTheInterface(
+              method)) {
         const clang::ObjCInterfaceDecl *theClass = method->getClassInterface();
         assert(theClass && "cannot be a protocol method here");
         // Only allow this to affect declarations in the same top-level module
@@ -12604,7 +12614,7 @@ void ClangImporter::Implementation::insertMembersAndAlternates(
 
     // If this declaration shouldn't be visible, don't add it to
     // the list.
-    if (shouldSuppressDeclImport(nd))
+    if (shouldSuppressDeclImport(getClangSema(), nd))
       return true;
 
     if (member->getDeclContext() == expectedDC)
