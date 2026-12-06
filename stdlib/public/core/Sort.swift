@@ -426,19 +426,21 @@ extension MutableSpan {
       // Look backwards for `self[i]`'s position in the sorted sequence,
       // moving each element forward to make room.
       repeat {
-        let j = i - 1
+        let j = i &- 1
         
         // If `self[i]` doesn't belong before `self[j]`, we've found
         // its position.
-        if try !areInIncreasingOrder(self[i], self[j]) {
+        if try unsafe !areInIncreasingOrder(
+          self[unchecked: i], self[unchecked: j]
+        ) {
           break
         }
         
-        swapAt(i, j)
+        unsafe swapAt(unchecked: i, unchecked: j)
         i = j
       } while i != range.lowerBound
       
-      sortedEnd += 1
+      sortedEnd &+= 1
     }
   }
   
@@ -454,7 +456,7 @@ extension MutableSpan {
     
     // One element is trivially already-sorted, so the actual sort can
     // start on the second element.
-    let sortedEnd = range.lowerBound + 1
+    let sortedEnd = range.lowerBound &+ 1
     try _insertionSort(
       within: range, sortedEnd: sortedEnd, by: areInIncreasingOrder)
   }
@@ -467,9 +469,9 @@ extension MutableSpan {
     var f = range.lowerBound
     var l = range.upperBound
     while f < l {
-      l -= 1
-      swapAt(f, l)
-      f += 1
+      l &-= 1
+      unsafe swapAt(unchecked: f, unchecked: l)
+      f &+= 1
     }
   }
 
@@ -665,7 +667,7 @@ extension Span {
     _internalInvariant(start < self.count)
 
     var previous = start
-    var current = start + 1
+    var current = start &+ 1
     guard current < self.count else {
       // This is a one-element run, so treating it as ascending saves a
       // meaningless call to `reverse()`.
@@ -675,16 +677,17 @@ extension Span {
     // Check whether the run beginning at `start` is ascending or descending.
     // An ascending run can include consecutive equal elements, but because a
     // descending run will be reversed, it must be strictly descending.
-    let isDescending =
-      try areInIncreasingOrder(self[current], self[previous])
+    let isDescending = try unsafe areInIncreasingOrder(
+      self[unchecked: current], self[unchecked: previous])
     
     // Advance `current` until there's a break in the ascending / descending
     // pattern.
     repeat {
       previous = current
-      current += 1
-    } while try current < self.count &&
-      isDescending == areInIncreasingOrder(self[current], self[previous])
+      current &+= 1
+    } while try unsafe current < self.count &&
+      isDescending == areInIncreasingOrder(
+        self[unchecked: current], self[unchecked: previous])
       
     return(current, isDescending)
   }
