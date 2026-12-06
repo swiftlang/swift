@@ -99,6 +99,9 @@ public:
   void operator delete(void *ptr) {}
 };
 
+// FRTAnnotated is annotated itself, but its retain/release operations are
+// methods of FRTBase. Those are only usable through FRTAnnotated's definition,
+// which is unreachable from Swift, so FRTAnnotated is imported as unusable.
 class FRTAnnotated : public FRTBase<FRTAnnotated> {
   FRTAnnotated(const FRTAnnotated &) = delete;
   FRTAnnotated &operator=(const FRTAnnotated &) = delete;
@@ -151,7 +154,7 @@ import CxxModule
 let _ = makeFRTBasic()
 let _ = makeFRTDerived() // expected-error {{contains foreign reference type 'FRTDerived', whose definition is not reachable}}
 let _ = makeFRTOps()
-let _ = makeFRTAnnotated()
+let _ = makeFRTAnnotated() // expected-error {{contains foreign reference type 'FRTAnnotated', whose definition is not reachable}}
 
 let _: FRTDerived? = nil // expected-error {{foreign reference type 'FRTDerived' has unreachable definition}}
                          // expected-error@-1 {{contains foreign reference type 'FRTDerived', whose definition is not reachable}}
@@ -160,13 +163,8 @@ let _: FRTDerived? = nil // expected-error {{foreign reference type 'FRTDerived'
 import CxxModule
 
 // This works because we support FRTs of forward-declared classes, as long as
-// they aren't FRTs as a result of inheritance.
+// they aren't FRTs as a result of inheritance, and their retain/release
+// operations are their own members.
 func makeBasic() -> FRTBasic {
   return makeFRTBasic()
-}
-
-// This still works because even though FRTAnnotated inherits from an FRT base,
-// it has been re-annotated.
-func makeAnnotated() -> FRTAnnotated {
-  return makeFRTAnnotated()
 }
