@@ -135,6 +135,23 @@ public:
   bool isCached() const { return true; }
 };
 
+/// Determine whether a source file is in "script mode".
+class IsScriptModeRequest
+    : public SimpleRequest<IsScriptModeRequest, bool(const SourceFile *),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+private:
+  friend SimpleRequest;
+
+  bool evaluate(Evaluator &evaluator, const SourceFile *SF) const;
+
+public:
+  // Cached.
+  bool isCached() const { return true; }
+};
+
 /// Parse the top-level items of a SourceFile.
 class ParseTopLevelDeclsRequest
     : public SimpleRequest<

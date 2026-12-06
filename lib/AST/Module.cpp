@@ -2166,6 +2166,11 @@ bool SourceFile::registerMainDecl(ValueDecl *mainDecl, SourceLoc diagLoc) {
   return false;
 }
 
+bool SourceFile::isScriptMode() const {
+  return evaluateOrDefault(getASTContext().evaluator, IsScriptModeRequest{this},
+                           false);
+}
+
 NominalTypeDecl *ModuleDecl::getMainTypeDecl() const {
   if (!EntryPointInfo.hasEntryPoint())
     return nullptr;
@@ -3644,12 +3649,6 @@ SourceFile::SourceFile(ModuleDecl &M, SourceFileKind K,
 
   assert(!IsPrimary || M.isMainModule() &&
          "A primary cannot appear outside the main module");
-
-  if (isScriptMode()) {
-    bool problem = M.registerEntryPointFile(this, SourceLoc(), std::nullopt);
-    assert(!problem && "multiple main files?");
-    (void)problem;
-  }
 
   if (Kind == SourceFileKind::MacroExpansion)
     M.addMacroExpansionFile(this);
