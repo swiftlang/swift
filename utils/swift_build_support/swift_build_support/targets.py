@@ -181,8 +181,11 @@ class AndroidPlatform(Platform):
         return options
 
     def ndk_toolchain_path(self, args):
+        target = StdlibDeploymentTarget.host_target().name
+        if target == 'linux-aarch64':
+            target = 'linux-arm64'
         return '%s/toolchains/llvm/prebuilt/%s' % (
-            args.android_ndk, StdlibDeploymentTarget.host_target().name)
+            args.android_ndk, target)
 
     def swiftpm_config(self, args, output_dir, swift_toolchain, resource_path):
         config_file = '%s/swiftpm-android-%s.json' % (output_dir, args.android_arch)
