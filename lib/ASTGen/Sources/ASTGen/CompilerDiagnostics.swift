@@ -24,7 +24,7 @@
 //
 // The per-diagnostic entry points are generated into `DiagnosticsParse.swift`
 // from `include/swift/AST/DiagnosticsParse.def`; see
-// `utils/generate_swift_diagnostics.py`.
+// `tools/swift-def-to-swift-converter`.
 //
 //===----------------------------------------------------------------------===//
 
