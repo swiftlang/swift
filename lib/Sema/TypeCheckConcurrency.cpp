@@ -5615,6 +5615,18 @@ getIsolationFromWitnessedRequirements(ValueDecl *value) {
         llvm_unreachable("requirement cannot have erased isolation");
 
       case ActorIsolation::NonisolatedNonsending: {
+        auto &ctx = dc->getASTContext();
+        // If requirement isn't explicitly stated to be `nonisolated` or
+        // `nonisolated(nonsending)` in this mode, don't use it as a source
+        // of inference. This is the behavior we have for implicit `nonisolated`
+        // without the flag enabled - it's treated as "unspecified".
+        if (ctx.LangOpts.hasFeature(Feature::NonisolatedNonsendingByDefault)) {
+          auto *nonisolated =
+              requirement->getAttrs().getAttribute<NonisolatedAttr>();
+          if (!nonisolated || nonisolated->isImplicit())
+            continue;
+        }
+
         if (value->isAsync())
           break;
 
@@ -6303,11 +6315,20 @@ static void addAttributesForActorIsolation(Decl *decl,
                                            ActorIsolation isolation) {
   ASTContext &ctx = decl->getASTContext();
   switch (isolation) {
-  case ActorIsolation::NonisolatedNonsending:
+  case ActorIsolation::NonisolatedNonsending: {
+    // Protocol requirements are exempt because they are a source of
+    // inference and adding the attribute would get it printed which
+    // would result in a behavior difference when a witness attempts
+    // to infer isolation from such a requirement in a module that
+    // doesn't have NonisolatedNonsendingByDefault enabled.
+    if (isa<ProtocolDecl>(decl->getDeclContext()))
+      break;
+
     decl->addAttribute(new (ctx) NonisolatedAttr(
         /*atLoc=*/{}, /*range=*/{}, NonIsolatedModifier::NonSending,
         /*implicit=*/true));
     break;
+  }
   case ActorIsolation::Nonisolated:
   case ActorIsolation::NonisolatedConcurrent:
   case ActorIsolation::NonisolatedUnsafe: {
@@ -6620,8 +6641,7 @@ computeDefaultInferredActorIsolation(ValueDecl *value) {
   // If we have an async function or storage... by default we inherit isolation.
   if (ctx.LangOpts.hasFeature(Feature::NonisolatedNonsendingByDefault)) {
     if (value->isAsync() && value->getModuleContext() == ctx.MainModule) {
-      return {
-          {ActorIsolation::forNonisolatedNonsending(), {}}, nullptr, {}};
+      return {{ActorIsolation::forNonisolatedNonsending(), {}}, nullptr, {}};
     }
   }
 
