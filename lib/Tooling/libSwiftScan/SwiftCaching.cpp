@@ -351,7 +351,7 @@ static llvm::Expected<std::string>
 computeCacheKey(llvm::cas::ObjectStore &CAS, llvm::ArrayRef<const char *> Args,
                 llvm::StringRef InputPath) {
   auto BaseKey = swift::createCompileJobBaseCacheKey(
-      CAS, Args, *llvm::vfs::createPhysicalFileSystem());
+      CAS, Args, llvm::vfs::createPhysicalFileSystem());
   if (!BaseKey)
     return BaseKey.takeError();
 
@@ -397,7 +397,7 @@ computeCacheKeysFromIndices(llvm::cas::ObjectStore &CAS,
                             llvm::ArrayRef<const char *> Args,
                             llvm::ArrayRef<unsigned> InputIndices) {
   auto BaseKey = swift::createCompileJobBaseCacheKey(
-      CAS, Args, *llvm::vfs::createPhysicalFileSystem());
+      CAS, Args, llvm::vfs::createPhysicalFileSystem());
   if (!BaseKey)
     return BaseKey.takeError();
 
