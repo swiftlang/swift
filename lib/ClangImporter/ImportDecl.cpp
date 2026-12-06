@@ -1008,6 +1008,66 @@ static bool areRecordFieldsComplete(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+/// Whether Clang can declare the special members of \a record (see
+/// CanDeclareSpecialMemberFunction in SemaLookup.cpp).
+static bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
+  return !record->isDependentContext() && areRecordFieldsComplete(record);
+}
+
+/// Whether \a record's C++ default constructor is imported, including an
+/// implicit one that is not declared yet (see declareImplicitConstructors()).
+static bool hasImportedDefaultConstructor(const clang::CXXRecordDecl *record) {
+  if (!record->hasDefaultConstructor())
+    return false;
+  if (!record->ctors().empty())
+    return true;
+  return record->needsImplicitDefaultConstructor() &&
+         canDeclareSpecialMembers(record);
+}
+
+void ClangImporter::Implementation::declareImplicitConstructors(
+    const clang::CXXRecordDecl *record) {
+  // LLDB can import C++ records without C++ interop (e.g., from DWARF), where
+  // declaring their members can crash Clang's Sema.
+  if (!SwiftContext.LangOpts.EnableCXXInterop)
+    return;
+
+  record = record->getDefinition();
+  if (!record)
+    return;
+
+  bool needsDefaultCtor = record->needsImplicitDefaultConstructor(),
+       hasInheritedCtors = record->hasInheritedConstructor();
+  if ((!needsDefaultCtor && !hasInheritedCtors) ||
+      !canDeclareSpecialMembers(record))
+    return;
+
+  if (needsDefaultCtor) {
+    getClangSema().DeclareImplicitDefaultConstructor(
+        const_cast<clang::CXXRecordDecl *>(record));
+  }
+
+  if (hasInheritedCtors) {
+    // findInheritingConstructor() adds the constructors it declares to the
+    // record, so collect the shadows of the using-declarations before calling
+    // it. (It returns the existing constructor if it has already declared one.)
+    llvm::SmallVector<clang::ConstructorUsingShadowDecl *, 4> shadows;
+    for (auto *member : record->decls())
+      if (auto *shadow = dyn_cast<clang::ConstructorUsingShadowDecl>(member))
+        shadows.push_back(shadow);
+
+    for (auto *shadow : shadows) {
+      auto *baseCtor =
+          dyn_cast<clang::CXXConstructorDecl>(shadow->getTargetDecl());
+      if (!baseCtor || baseCtor->isDeleted() || baseCtor->isCopyConstructor() ||
+          baseCtor->isMoveConstructor())
+        continue;
+      getClangSema().findInheritingConstructor(shadow->getLocation(), baseCtor,
+                                               shadow);
+    }
+  }
+}
+
 static bool hasComputedPropertyAttr(const clang::Decl *decl) {
   return hasSwiftAttribute(decl, {"import_computed_property"});
 }
@@ -3471,11 +3531,10 @@ namespace {
       }
 
       bool needsEmptyInitializer = true;
-      if (cxxRecordDecl) {
+      if (cxxRecordDecl && Impl.SwiftContext.LangOpts.EnableCXXInterop) {
         needsEmptyInitializer = cxxRecordDecl->isCompleteDefinition() &&
                                 !cxxRecordDecl->isAbstract() &&
-                                (!cxxRecordDecl->hasDefaultConstructor() ||
-                                 cxxRecordDecl->ctors().empty());
+                                !hasImportedDefaultConstructor(cxxRecordDecl);
       }
 
       // TODO: builtin "zeroInitializer" does not work with non-escapable
@@ -3579,35 +3638,6 @@ namespace {
         });
 
         Impl.applyAvailabilityFloor(valueCtor);
-      }
-
-      if (!isa<StructDecl>(result)) {
-        assert(
-            isa<ClassDecl>(result) &&
-            "Expected result to be a ClassDecl as it cannot be a StructDecl");
-        // When we add full support for C foreign reference types then we
-        // should synthesize static factories for them as well
-        if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
-          bool hasUserProvidedStaticFactory = llvm::any_of(
-              cxxRecordDecl->methods(), [](const clang::CXXMethodDecl *method) {
-                return method->isStatic() &&
-                       llvm::any_of(
-                           method->specific_attrs<clang::SwiftNameAttr>(),
-                           [](const auto *attr) {
-                             return attr->getName().starts_with("init(");
-                           });
-              });
-          if (!hasUserProvidedStaticFactory) {
-            auto generatedCxxMethodDecls =
-                synthesizer.synthesizeStaticFactoryForCXXForeignRef(
-                    cxxRecordDecl);
-            for (auto *methodDecl : generatedCxxMethodDecls) {
-              if (Decl *importedInitDecl =
-                      Impl.importDecl(methodDecl, Impl.CurrentVersion))
-                result->addMember(importedInitDecl);
-            }
-          }
-        }
       }
 
       if (auto structResult = dyn_cast<StructDecl>(result)) {
@@ -3836,45 +3866,10 @@ namespace {
         return nullptr;
 
       auto &clangSema = Impl.getClangSema();
-      // Make Clang declare any implicit constructors it may need (copy,
-      // default). Make sure we only do this if the class has been fully defined
-      // with complete fields, and we're not in a dependent context(this is
-      // equivalent to the logic in CanDeclareSpecialMemberFunction in Clang's
-      // SemaLookup.cpp).
+      // Declare the implicit special members we look for among the record's
+      // members, which Clang only declares lazily.
       assert(!decl->isBeingDefined() && "can only import fully defined decls");
-      if (!decl->isDependentContext() && areRecordFieldsComplete(decl)) {
-        if (decl->hasInheritedConstructor()) {
-          for (auto member : decl->decls()) {
-            if (auto usingDecl = dyn_cast<clang::UsingDecl>(member)) {
-              for (auto usingShadowDecl : usingDecl->shadows()) {
-                if (auto ctorUsingShadowDecl =
-                        dyn_cast<clang::ConstructorUsingShadowDecl>(
-                            usingShadowDecl)) {
-                  auto baseCtorDecl = dyn_cast<clang::CXXConstructorDecl>(
-                      ctorUsingShadowDecl->getTargetDecl());
-                  if (!baseCtorDecl || baseCtorDecl->isDeleted() ||
-                      baseCtorDecl->isCopyConstructor() ||
-                      baseCtorDecl->isMoveConstructor())
-                    continue;
-                  auto loc = ctorUsingShadowDecl->getLocation();
-
-                  auto derivedCtorDecl = clangSema.findInheritingConstructor(
-                      loc, baseCtorDecl, ctorUsingShadowDecl);
-                  if (!derivedCtorDecl->isDefined() &&
-                      !derivedCtorDecl->isDeleted())
-                    clangSema.DefineInheritingConstructor(loc, derivedCtorDecl);
-                }
-              }
-            }
-          }
-        }
-        // Declare the implicit default constructor so that it can be looked up
-        // in lookupClangConstructors() (which defines it)
-        if (decl->needsImplicitDefaultConstructor()) {
-          clangSema.DeclareImplicitDefaultConstructor(
-              const_cast<clang::CXXRecordDecl *>(decl));
-        }
-
+      if (canDeclareSpecialMembers(decl)) {
         // If the C++ struct is annotated as non-copyable, we should not try to
         // instantiate its copy constructor.
         bool isExplicitlyNonCopyable = hasNonCopyableAttr(decl);
@@ -12198,6 +12193,10 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
                          baseRecord &&
                          importer::getPrivateFileIDAttrs(baseRecord).empty();
 
+  if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(clangRecord);
+      cxxRecord && !storage && !inheritance)
+    Impl.declareImplicitConstructors(cxxRecord);
+
   // Import all of the members.
   llvm::SmallVector<Decl *, 16> members;
   for (const clang::Decl *m : clangRecord->decls()) {
@@ -12395,6 +12394,8 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportOperatorBool(swiftDecl);
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
+    if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
+      (void)Impl.lookupAndImportSynthesizedFactories(classDecl);
   }
 }
 } // namespace
