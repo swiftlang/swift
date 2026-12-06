@@ -44,6 +44,8 @@ enum CompilerDiagnosticArgument {
   case integer(Int)
   case unsigned(UInt)
   case boolean(Bool)
+  case staticSpelling(BridgedStaticSpelling)
+  case declAttribute(BridgedDeclAttribute)
 
   /// Bridge this argument, using `bridgeText` to get storage for a string's
   /// UTF-8 that outlives the emission of the diagnostic.
@@ -64,6 +66,10 @@ enum CompilerDiagnosticArgument {
       // diagnostic declared as taking `bool` is formatted through the integer
       // path, which is what `%select` expects.
       return BridgedDiagnosticArgument(value ? 1 : 0)
+    case .staticSpelling(let value):
+      return .staticSpelling(value)
+    case .declAttribute(let value):
+      return .declAttribute(value)
     }
   }
 }
@@ -80,9 +86,20 @@ struct CompilerDiagnostic {
   let id: swift.DiagID
   let arguments: [CompilerDiagnosticArgument]
 
+  /// If nonzero, the diagnostic is only a warning in language modes before this
+  /// major version, like `InFlightDiagnostic::warnUntilLanguageMode`.
+  var warnUntilMajor: Int = 0
+
   init(_ id: swift.DiagID, _ arguments: [CompilerDiagnosticArgument] = []) {
     self.id = id
     self.arguments = arguments
+  }
+
+  /// This diagnostic, as a warning until the given language mode.
+  func warnUntilLanguageMode(_ major: Int) -> Self {
+    var copy = self
+    copy.warnUntilMajor = major
+    return copy
   }
 }
 
@@ -96,6 +113,11 @@ struct CompilerDiagnosticFixIt {
     self.range = range
     self.replacement = replacement
   }
+
+  /// A fix-it that deletes the source text of `range`.
+  init(remove range: CharSourceRange) {
+    self.init(replace: range, with: "")
+  }
 }
 
 extension ASTGenVisitor {
@@ -106,9 +128,19 @@ extension ASTGenVisitor {
     highlight: Syntax? = nil,
     fixIts: [CompilerDiagnosticFixIt] = []
   ) {
+    // A diagnostic that points to the first bad token is reported at the end of
+    // the previous token when the bad token starts a line.
+    var loc = self.generateSourceLoc(node)
+    if self.diagnosticEngine.pointsToFirstBadToken(diagnostic.id),
+      let token = node.firstToken(viewMode: .sourceAccurate),
+      token.leadingTrivia.contains(where: { $0.isNewline }),
+      let previous = token.previousToken(viewMode: .sourceAccurate)
+    {
+      loc = SourceLoc(at: previous.endPositionBeforeTrailingTrivia, in: self.base)
+    }
     self.diagnose(
       diagnostic,
-      at: self.generateSourceLoc(node),
+      at: loc,
       highlight: highlight,
       fixIts: fixIts
     )
@@ -122,9 +154,10 @@ extension ASTGenVisitor {
     _ diagnostic: CompilerDiagnostic,
     at loc: SourceLoc,
     highlight: Syntax? = nil,
+    highlightRange explicitRange: CharSourceRange? = nil,
     fixIts: [CompilerDiagnosticFixIt] = []
   ) {
-    let highlightRange = highlight.map { self.generateCharSourceRange($0) }
+    let highlightRange = explicitRange ?? highlight.map { self.generateCharSourceRange($0) }
 
     // Copy the text of the string arguments and fix-it replacements into one
     // buffer that only lives for the duration of the call. Nothing needs it
@@ -166,15 +199,49 @@ extension ASTGenVisitor {
             BridgedArrayRef(data: arguments.baseAddress, count: arguments.count),
             highlightAt: highlightRange?.getStart() ?? nil,
             highlightLength: highlightRange?.getByteLength() ?? 0,
-            fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count)
+            fixIts: BridgedArrayRef(data: fixIts.baseAddress, count: fixIts.count),
+            warnUntilMajor: diagnostic.warnUntilMajor
           )
         }
       }
     }
   }
 
+  /// A fix-it that deletes `node`, tidying up the whitespace around the hole the
+  /// way `InFlightDiagnostic::fixItRemove(SourceRange)` does: if only whitespace
+  /// precedes the node on its line and a newline follows it, the whole line goes;
+  /// if a space follows it and whitespace precedes it, that one space goes too.
+  func tidyRemovalFixIt(_ node: some SyntaxProtocol) -> CompilerDiagnosticFixIt {
+    let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
+    let end = node.endPositionBeforeTrailingTrivia.utf8Offset
+    let after: UInt8? = end < self.base.count ? self.base[end] : nil
+    let before: UInt8? = start > 0 ? self.base[start - 1] : nil
+    func isSpace(_ c: UInt8?) -> Bool {
+      guard let c else { return false }
+      return c == UInt8(ascii: " ") || c == UInt8(ascii: "\t") || c == UInt8(ascii: "\n") || c == UInt8(ascii: "\r")
+    }
+
+    var removalStart = start
+    var length = end - start
+    if after == UInt8(ascii: "\n") || after == UInt8(ascii: "\r") {
+      var lineStart = start
+      while lineStart > 0, self.base[lineStart - 1] != UInt8(ascii: "\n"), self.base[lineStart - 1] != UInt8(ascii: "\r") {
+        lineStart -= 1
+      }
+      if self.base[lineStart..<start].allSatisfy({ isSpace($0) }) {
+        removalStart = lineStart
+        length = (start - lineStart) + length + 1
+      }
+    } else if after == UInt8(ascii: " "), isSpace(before) {
+      length += 1
+    }
+    return .init(
+      remove: self.generateCharSourceRange(
+        start: AbsolutePosition(utf8Offset: removalStart), length: SourceLength(utf8Length: length)))
+  }
+
   /// The character range covering `node`, excluding trivia.
-  fileprivate func generateCharSourceRange(_ node: some SyntaxProtocol) -> CharSourceRange {
+  func generateCharSourceRange(_ node: some SyntaxProtocol) -> CharSourceRange {
     self.generateCharSourceRange(
       start: node.positionAfterSkippingLeadingTrivia,
       length: node.trimmedLength

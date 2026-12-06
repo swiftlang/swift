@@ -14,7 +14,7 @@ import ASTBridging
 import SwiftDiagnostics
 import SwiftIfConfig
 @_spi(ExperimentalLanguageFeatures) import SwiftWarningControl
-@_spi(ExperimentalLanguageFeatures) import SwiftParser
+@_spi(ExperimentalLanguageFeatures) @_spi(Compiler) import SwiftParser
 import SwiftParserDiagnostics
 @_spi(Compiler) import SwiftSyntax
 
@@ -33,6 +33,14 @@ public struct ExportedSourceFile {
 
   /// The syntax tree for the complete source file.
   public let syntax: Syntax
+
+  /// How this buffer came to exist: `.none` for a real source file, or the kind
+  /// of macro expansion or other generated source it holds.
+  ///
+  /// The C++ parser reads the equivalent off the `SourceFile` it is parsing, as
+  /// `SF.Kind`. Consulting the *enclosing declaration's* file instead gives the
+  /// wrong answer inside a generated buffer.
+  public let generatedKind: BridgedGeneratedSourceFileKind
 
   /// A source location converter to convert `AbsolutePosition`s in `syntax` to line/column locations.
   public lazy var sourceLocationConverter: SourceLocationConverter = SourceLocationConverter(
@@ -104,13 +112,23 @@ extension Parser.LanguageFeatures {
     mapFeature(.TrailingComma, to: .trailingComma)
     mapFeature(.CoroutineAccessors, to: .coroutineAccessors)
     mapFeature(.OldOwnershipOperatorSpellings, to: .oldOwnershipOperatorSpellings)
-    mapFeature(.KeyPathWithMethodMembers, to: .keypathWithMethodMembers)
+    // The C++ parser always reads `\T.method()` as a key path component and
+    // leaves it to the type checker to reject it without the feature. Doing the
+    // same avoids a spurious "consecutive statements" error.
+    insert(.keypathWithMethodMembers)
     mapFeature(.BorrowAndMutateAccessors, to: .borrowAndMutateAccessors)
     mapFeature(.LiteralExpressions, to: .literalExpressions)
     mapFeature(.OnceFunctions, to: .onceFunctions)
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
-    mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
+    // Likewise, the C++ parser always reads `-> yield T` as a yield result and
+    // leaves it to the type checker to require the feature.
+    insert(.singleYieldFunctions)
+    // Bare slash regex literals are on for the parser unless the language mode
+    // predates Swift 6 and the feature was not asked for.
+    if context.majorLanguageVersion < 6, !context.langOpts.hasFeature(.BareSlashRegexLiterals) {
+      insert(.disableBareSlashRegexLiterals)
+    }
   }
 }
 
@@ -189,7 +207,20 @@ public func parseSourceFile(
     parsed = Syntax(AttributeClauseFileSyntax.parse(from: &parser))
 
   case .bodyMacroExpansion:
-    parsed = Syntax(CodeBlockFileSyntax.parse(from: &parser))
+    let block = CodeBlockFileSyntax.parse(from: &parser)
+    if block.body.leftBrace.presence == .present {
+      parsed = Syntax(block)
+    } else {
+      // The C++ parser produces no body, and no diagnostics, for an expansion
+      // that does not start with '{' (such as an empty one). Model that with an
+      // empty source file rather than a code block missing its braces.
+      var emptyParser = Parser(
+        "",
+        swiftVersion: Parser.SwiftVersion(from: ctx),
+        languageFeatures: Parser.LanguageFeatures(from: ctx)
+      )
+      parsed = Syntax(SourceFileSyntax.parse(from: &emptyParser))
+    }
   }
 
   let exportedPtr = UnsafeMutablePointer<ExportedSourceFile>.allocate(capacity: 1)
@@ -200,7 +231,8 @@ public func parseSourceFile(
       buffer: buffer,
       moduleName: moduleName,
       fileName: fileName,
-      syntax: parsed
+      syntax: parsed,
+      generatedKind: kind
     )
   )
 
@@ -246,6 +278,7 @@ public func emitParserDiagnostics(
     var anyDiags = false
 
     let downgrade = downgradePlaceholderErrorsToWarnings != 0
+    let isSwift6 = ctx.langOpts.isLanguageModeAtLeast(major: 6, minor: 0)
     sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgrade
     let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
     // If the diagnostic is in an unparsed #if region, don't emit it.
@@ -255,13 +288,13 @@ public func emitParserDiagnostics(
     if delayFunctionBodies != 0 {
       // Diagnostics inside bodies built on demand wait for the body.
       sourceFile.pointee.holdBackDelayedDiagnostics(&diags) {
-        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade)
+        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade, isSwift6: isSwift6)
       }
     }
 
     let diagnosticEngine = BridgedDiagnosticEngine(raw: diagEnginePtr)
     for diag in diags {
-      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade)
+      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade, isSwift6: isSwift6)
       if emitOnlyErrors != 0, diagnosticSeverity != .error {
         continue
       }
@@ -283,14 +316,19 @@ public func emitParserDiagnostics(
 /// a warning in a playground or with `-warn-on-editor-placeholder`.
 func parserDiagnosticSeverity(
   _ diagnostic: Diagnostic,
-  downgradePlaceholderErrorsToWarnings: Bool
+  downgradePlaceholderErrorsToWarnings: Bool,
+  isSwift6: Bool
 ) -> DiagnosticSeverity {
   if downgradePlaceholderErrorsToWarnings,
     diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
   {
     return .warning
   }
-  return diagnostic.diagMessage.severity
+  return severityForParserDiagnostic(
+    diagnostic,
+    default: diagnostic.diagMessage.severity,
+    isSwift6: isSwift6
+  )
 }
 
 /// Find a token in the given source file at the given location.

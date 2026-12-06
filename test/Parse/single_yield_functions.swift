@@ -30,8 +30,8 @@ func outer() {
 // escaped with backticks.
 struct yield {}
 func returnsYieldType() -> `yield` { return `yield`() }
-func missingYieldType() -> yield {} // expected-error {{expected type for function result}}
-func takesMissingYieldType(_ f: () -> yield) {} // expected-error {{expected type for function result}}
+func missingYieldType() -> yield {} // expected-cparser-error {{expected type for function result}} expected-astgen-error {{expected yielded type in yield type}}
+func takesMissingYieldType(_ f: () -> yield) {} // expected-cparser-error {{expected type for function result}} expected-astgen-error {{expected yielded type in yield type}}
 
 struct Invalid {
   static func +(a: Invalid, b: Invalid) -> yield Klass { fatalError() } // expected-error {{operator functions cannot be single-yield functions}}

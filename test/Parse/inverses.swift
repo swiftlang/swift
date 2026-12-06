@@ -83,8 +83,8 @@ func superb(_ thing: some ~Copyable, thing2: some ~Clone) {}
 func ownership1(_ t: borrowing any ~Equatable) {} // expected-error {{type 'Equatable' cannot be suppressed}}
 
 func ownership2(_ t: ~ borrowing Int) {} // expected-error {{cannot find type 'borrowing' in scope}}
-                                         // expected-error@-1 {{unnamed parameters must be written with the empty name '_'}}
-                                         // expected-error@-2 {{expected ',' separator}}
+                                         // expected-cparser-error@-1 {{unnamed parameters must be written with the empty name '_'}} expected-astgen-error@-1 {{expected identifier and ':' in parameter}}
+                                         // expected-cparser-error@-2 {{expected ',' separator}} expected-astgen-error@-2 {{expected ',' in parameter}}
 
 func ownership3(_ t: consuming some ~Clone) {}
 

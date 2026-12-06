@@ -57,6 +57,8 @@ ARGUMENT_TYPES = {
     'bool': ('Bool', 'boolean'),
     'unsigned': ('UInt', 'unsigned'),
     'int': ('Int', 'integer'),
+    'StaticSpellingKind': ('BridgedStaticSpelling', 'staticSpelling'),
+    'DeclAttribute': ('BridgedDeclAttribute', 'declAttribute'),
 }
 
 DIAGNOSTIC_MACROS = {
@@ -288,6 +290,11 @@ def generate(diagnostics, def_name, generator_name):
         '// (`diag::expected_expr`).',
         '//',
         '//===----------------------------------------------------------------------===//',
+        '',
+        # Needed for any bridged argument type that appears in a signature below,
+        # e.g. `BridgedStaticSpelling`. `swift.DiagID` itself is never named here:
+        # it is inferred from `CompilerDiagnostic.init`'s parameter type.
+        'import ASTBridging',
         '',
         'extension CompilerDiagnostic {',
     ]

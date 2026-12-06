@@ -92,13 +92,13 @@ try let multi1 = foo(), multi2 = bar() // expected-error {{'try' must be placed 
                                        // expected-note@-1 {{did you mean to use 'try'?}} {{18-18=try }} expected-note@-1 {{did you mean to use 'try'?}} {{34-34=try }}
                                        // expected-note@-2 {{did you mean to handle error as optional value?}} {{18-18=try? }} expected-note@-2 {{did you mean to handle error as optional value?}} {{34-34=try? }}
                                        // expected-note@-3 {{did you mean to disable error propagation?}} {{18-18=try! }} expected-note@-3 {{did you mean to disable error propagation?}} {{34-34=try! }}
-class TryDecl { // expected-note {{in declaration of 'TryDecl'}}
+class TryDecl { // expected-cparser-note {{in declaration of 'TryDecl'}}
   try let singleLet = foo() // expected-error {{'try' must be placed on the initial value expression}} {{3-7=}} {{23-23=try }}
                             // expected-error @-1 {{call can throw, but errors cannot be thrown out of a property initializer}}
   try var singleVar = foo() // expected-error {{'try' must be placed on the initial value expression}} {{3-7=}} {{23-23=try }}
                             // expected-error @-1 {{call can throw, but errors cannot be thrown out of a property initializer}}
 
-  try // expected-error {{expected declaration}}
+  try // expected-cparser-error {{expected declaration}} expected-astgen-error {{'try' cannot be used with 'func'}}
   func method() {}
 }
 
@@ -107,7 +107,7 @@ func test() throws -> Int {
     try break // expected-error {{'try' cannot be used with 'break'}}
   }
   
-  try throw // expected-error {{'try' must be placed on the thrown expression}} {{+1:3-3=try }} {{3-7=}} expected-error {{expected expression in 'throw' statement}}
+  try throw // expected-cparser-error {{'try' must be placed on the thrown expression}} {{+1:3-3=try }} {{3-7=}} expected-astgen-error {{'try' must be placed on the thrown expression}} expected-cparser-error {{expected expression in 'throw' statement}} expected-astgen-error {{expected expression after 'try'}}
   ; // Reset parser.
   
   try return // expected-error {{'try' cannot be used with 'return'}} expected-error {{non-void function should return a value}}
