@@ -8,7 +8,7 @@ Swift imports any function declared in a C header as a Swift global function.
 
 For example, consider the following C function declarations:
 
-```occ
+```c
 int product(int multiplier, int multiplicand);
 int quotient(int dividend, int divisor, int *remainder);
 
