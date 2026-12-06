@@ -4057,6 +4057,11 @@ public:
   }
 
   PreWalkAction walkToDeclPre(Decl *D) override {
+    // We don't need to collect local decls in skipped bodies.
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+      if (AFD->isBodySkipped())
+        return Action::SkipNode();
+    }
     switch (D->getKind()) {
     case DeclKind::Enum:
     case DeclKind::Struct:
