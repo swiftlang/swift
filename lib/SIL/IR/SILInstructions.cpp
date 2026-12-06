@@ -714,17 +714,17 @@ void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
 
   bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
 
-  // For address-only types, keep the address type and prependDeref flag.
-  // For loadable types, use the object type and strip prependDeref.
+  // For address-only types, use the address type.
+  // For loadable types, use the object type.
   SILValue undef =
       SILUndef::get(getFunction(), addressOnly ? origType.getAddressType()
                                                : origType.getObjectType());
   operandRef.set(undef);
 
-  // Strip prependDeref (unless address-only).
+  // An address undef needs prependDeref and an object undef must not have it,
+  // whatever the old operand had (a debug_value of an alloc_box has none).
   // The stored DIExpr only contains fragments, which we want to keep.
-  if (!addressOnly)
-    sharedUInt8().DebugValueInst.prependDeref = false;
+  sharedUInt8().DebugValueInst.prependDeref = addressOnly;
 }
 
 SILType DebugValueInst::getVarType() const {

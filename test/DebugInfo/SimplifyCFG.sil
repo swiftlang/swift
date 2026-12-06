@@ -275,6 +275,36 @@ bb4:
   cond_br %1, bb1, bb2
 }
 
+// A killed variable of address-only type held in an alloc_box becomes an
+// address, which needs the deref that the box operand does not have.
+
+// CHECK-LABEL: sil @test_cond_br_join_address_only_box
+// CHECK:         debug_value undef : $*Any, let, name "boxed", expr op_deref
+// CHECK: } // end sil function 'test_cond_br_join_address_only_box'
+
+sil @test_cond_br_join_address_only_box : $@convention(thin) (@in Any, Builtin.Int1) -> () {
+bb0(%0 : $*Any, %1 : $Builtin.Int1):
+  %2 = alloc_box ${ let Any }, let, name "boxed"
+  %3 = project_box %2 : ${ let Any }, 0
+  copy_addr [take] %0 to [init] %3 : $*Any
+  br bb4
+
+bb1:
+  debug_value %2 : ${ let Any }, let, (name "boxed", loc "t.swift":10:5), type $Any
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  strong_release %2 : ${ let Any }
+  %4 = tuple ()
+  return %4 : $()
+
+bb4:
+  cond_br %1, bb1, bb2
+}
+
 // Folding a switch_enum on an enum instruction erases the dead enum. Its debug
 // value is salvaged into a debug reconstruction block.
 

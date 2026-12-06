@@ -678,8 +678,8 @@ SILBuilder::createKilledDebugValue(SILLocation Loc, SILDebugVariable Var,
   if (!debugValue)
     return nullptr;
   // Kill the operand, replacing the operand with an undef whose type category
-  // (address or object) matches the vartype, and stripping the op_deref if
-  // the type is an object.
+  // (address or object) matches the vartype, with an op_deref only if the
+  // type is an address.
   debugValue->killOperand(0, type);
   return debugValue;
 }
