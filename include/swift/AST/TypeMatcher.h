@@ -381,16 +381,18 @@ private:
         return mismatch(firstFunc, secondType, sugaredFirstType);
       }
 
-      if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
-                                 firstFunc->getPatternSubstitutions(),
-                                 secondFunc->getPatternSubstitutions())) {
-        return false;
-      }
+      if (Matcher.asDerived().considerSILFunctionTypeSubstitutions()) {
+        if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
+                                   firstFunc->getPatternSubstitutions(),
+                                   secondFunc->getPatternSubstitutions())) {
+          return false;
+        }
 
-      if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
-                                 firstFunc->getInvocationSubstitutions(),
-                                 secondFunc->getInvocationSubstitutions())) {
-        return false;
+        if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
+                                   firstFunc->getInvocationSubstitutions(),
+                                   secondFunc->getInvocationSubstitutions())) {
+          return false;
+        }
       }
 
       for (auto [param1, param2] : llvm::zip(firstFunc->getParameters(),
@@ -586,6 +588,8 @@ private:
   bool alwaysMismatchTypeParameters() const { return false; }
 
   bool allowSendableFunctionMismatch() const { return false; }
+
+  bool considerSILFunctionTypeSubstitutions() const { return true; }
 
   void pushPosition(Position pos) {}
   void popPosition(Position pos) {}
