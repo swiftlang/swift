@@ -28,12 +28,14 @@ final class Tracked: Codable, @unchecked Sendable, CustomStringConvertible {
   var description: String { "Tracked(\(id))" }
 }
 
-// Arguments decoded before a failing decode must be destroyed (guaranteed
-// direct and indirect parameters).
+// Arguments decoded before a failing decode must be destroyed, for guaranteed
+// and for `sending` (+1, direct owned and indirect `@in`) parameters.
 
 distributed actor Greeter {
   distributed func guaranteed(_ a: Tracked, _ b: Tracked, _ x: Int) -> Int { x }
   distributed func generic<T: Codable & Sendable>(_ a: T, _ b: T, _ c: Tracked) -> Int { 2 }
+  distributed func owned(_ a: sending Tracked, _ b: Tracked) -> Int { 1 }
+  distributed func genericSending<T: Codable & Sendable>(_ a: T, _ b: sending T, _ c: Tracked) -> Int { 2 }
 }
 
 func attempt(_ name: String, _ system: FakeRoundtripActorSystem, failAt: Int?,
@@ -65,5 +67,16 @@ func attempt(_ name: String, _ system: FakeRoundtripActorSystem, failAt: Int?,
     // CHECK: generic failAt=- ok live=0
     // CHECK: generic failAt=1 threw live=0
     // CHECK: generic failAt=2 threw live=0
+    for f in [nil, 1] as [Int?] {
+      await attempt("owned", system, failAt: f) { _ = try await $0.owned(Tracked(1), Tracked(2)) }
+    }
+    // CHECK: owned failAt=- {{ok|threw}} live=0
+    // CHECK: owned failAt=1 {{ok|threw}} live=0
+    for f in [nil, 1, 2] as [Int?] {
+      await attempt("genericSending", system, failAt: f) { _ = try await $0.genericSending(Tracked(1), Tracked(2), Tracked(3)) }
+    }
+    // CHECK: genericSending failAt=- {{ok|threw}} live=0
+    // CHECK: genericSending failAt=1 {{ok|threw}} live=0
+    // CHECK: genericSending failAt=2 {{ok|threw}} live=0
   }
 }
