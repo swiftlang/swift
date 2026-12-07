@@ -16,6 +16,7 @@
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/FineGrainedDependencies.h"
 #include "swift/Basic/LLVM.h"
+#include "swift/Basic/StableHasher.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 
 using namespace swift;
@@ -61,10 +62,31 @@ void AbstractSourceFileDepGraphFactory::addADefinedDecl(
 
   auto nodePair =
       g.findExistingNodePairOrCreateAndAddIfNew(interfaceKey, fingerprint);
-  // Since the current type fingerprints only include tokens in the body,
-  // when the interface hash changes, it is possible that the type in the
-  // file has changed.
+  // A type's fingerprint covers the tokens of its header and body, but not
+  // the declarations that those tokens refer to, such as a typealias in
+  // another file. When the interface hash changes, it is possible that the
+  // type in the file has changed.
   g.addArc(g.getSourceFileNodePair().getInterface(), nodePair.getInterface());
+}
+
+std::optional<Fingerprint>
+AbstractSourceFileDepGraphFactory::getFingerprintIncludingHeader(
+    const IterableDeclContext *idc) {
+  auto bodyFingerprint = idc->getBodyFingerprint();
+  if (!bodyFingerprint)
+    return std::nullopt;
+
+  // A declaration that wasn't parsed with token hashing has no header
+  // fingerprint: one from another module, or one parsed by ASTGen. Its body
+  // fingerprint is all that's known about it.
+  auto headerFingerprint = idc->getHeaderFingerprint();
+  if (!headerFingerprint)
+    return bodyFingerprint;
+
+  StableHasher hasher = StableHasher::defaultHasher();
+  hasher.combine(*headerFingerprint);
+  hasher.combine(*bodyFingerprint);
+  return Fingerprint{std::move(hasher)};
 }
 
 void AbstractSourceFileDepGraphFactory::addAUsedDecl(

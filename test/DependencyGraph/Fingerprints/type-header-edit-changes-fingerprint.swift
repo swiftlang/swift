@@ -1,8 +1,6 @@
 // An edit to a type's header must change its fingerprint in both graphs:
-// `final`, a conformance, or a global-actor attribute. Today the fingerprint
-// covers only the body, so only the arc catches the edit, and removing the arc
-// would miss it.
-// XFAIL: *
+// `final`, a conformance, or a global-actor attribute. Otherwise only the arc
+// catches the edit, and removing the arc would miss it.
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
