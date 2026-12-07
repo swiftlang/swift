@@ -118,9 +118,10 @@ distributed actor Greeter {
   // CHECK: } // end sil function '$s4main7GreeterC7trivialyS2i_SbtYaKFTETwF'
   distributed func trivial(_ x: Int, _ y: Bool) -> Int { x }
 
-  // Generic distributed methods are not supported yet, IRGen emits their
-  // accessor.
-  // CHECK-NOT: @$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF
+  // Generic distributed methods, see distributed_accessor_silgen_body_generic.swift
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 : Decodable, τ_0_0 : Encodable, τ_0_0 : Sendable><τ_1_0 where τ_1_0 : DistributedTargetInvocationDecoder> (@inout τ_1_0, Builtin.RawPointer, @guaranteed Greeter) -> @error any Error {
+  // CHECK: try_apply {{%.*}}<τ_0_0>(
+  // CHECK: } // end sil function '$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF'
   distributed func generic<T: Codable & Sendable>(_ t: T) -> Int { 1 }
 }
 
@@ -131,5 +132,8 @@ distributed actor Greeter {
 // IR-NOT: define
 // IR: call {{.*}} @"$s4main7GreeterC7trivialyS2i_SbtYaKFTETwF"(ptr swiftasync {{%.*}}, ptr noalias %1, ptr %3, ptr %7, ptr %8, ptr %9)
 
-// The accessor of the generic method is still entirely emitted by IRGen
-// IRGEN-NOT: $s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF
+// The accessor of the generic method binds `T` from the runtime's
+// substitution and witness table buffers.
+// IRGEN-LABEL: define {{.*}} @"$s4main7GreeterC7genericySixYaKSeRzSERzlFTETF"(ptr swiftasync %0, ptr noalias %1, ptr %2, ptr %3, ptr %4, ptr %5, i64 %6, ptr %7, ptr %8, ptr %9)
+// IRGEN: icmp ne i64 %6, 2
+// IRGEN: call {{.*}} @"$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF"(ptr swiftasync {{%.*}}, ptr noalias %1, ptr %3, ptr %7, ptr %substitution, ptr %8, ptr %witness-table, ptr %witness-table1, ptr %9)

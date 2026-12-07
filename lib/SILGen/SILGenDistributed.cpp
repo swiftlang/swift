@@ -639,6 +639,50 @@ static CanType getDecodedParameterType(FuncDecl *thunk, unsigned index) {
       ->getCanonicalType();
 }
 
+/// Whether the generic parameters of a distributed thunk can be bound by the
+/// accessor entry point from the runtime's substitution and witness table
+/// buffers.
+static bool
+isSupportedDistributedAccessorBodyGenericSignature(GenericSignature sig) {
+  if (!sig)
+    return true;
+
+  for (auto *param : sig.getGenericParams()) {
+    // Value generics and parameter packs are not supported.
+    if (param->isValue() || param->isParameterPack())
+      return false;
+
+    // The runtime only passes the metadata of key generic parameters, but
+    // the encoder records the substitutions of all generic parameters, so
+    // they would end up in the wrong slots for parameters that are made
+    // concrete or equal to another one by a same-type requirement.
+    if (sig->isConcreteType(param) ||
+        !sig.getReducedType(param)->isEqual(param))
+      return false;
+  }
+
+  // Only conformance requirements are supported.
+  for (auto req : sig.getRequirements()) {
+    switch (req.getKind()) {
+    case RequirementKind::Conformance:
+      break;
+    case RequirementKind::SameType:
+      // Same-type requirements between dependent member types and concrete
+      // types (e.g. `ActorSystem.SerializationRequirement == any Codable`)
+      // don't affect the key generic parameters.
+      if (req.getFirstType()->is<GenericTypeParamType>() ||
+          req.getSecondType()->is<GenericTypeParamType>())
+        return false;
+      break;
+    case RequirementKind::Superclass:
+    case RequirementKind::Layout:
+    case RequirementKind::SameShape:
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   auto &C = getASTContext();
   if (!C.LangOpts.EnableDistributedSILGenAccessors)
@@ -663,10 +707,11 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (!actor || !actor->isDistributedActor())
     return false;
 
-  // Generic actors and generic distributed methods are not supported yet,
-  // the accessor entry point would have to bind the generic parameters from
-  // the runtime's substitution and witness table buffers.
-  if (thunk->isGenericContext())
+  // The accessor entry point binds the generic parameters of the body from
+  // the runtime's substitution and witness table buffers. These only have one
+  // entry per key generic parameter and conformance requirement.
+  if (!isSupportedDistributedAccessorBodyGenericSignature(
+          thunk->getGenericSignature()))
     return false;
 
   // Targets with a `@Resolvable` protocol parameter or result are dispatched
@@ -683,7 +728,7 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   // of the actor, which the accessor does not support yet.
   if (thunkTy->maybeGetIsolatedParameter())
     return false;
-  if (thunkTy->isCoroutine() || !thunkTy->isAsync() || thunkTy->isPolymorphic())
+  if (thunkTy->isCoroutine() || !thunkTy->isAsync())
     return false;
 
   auto errorTy = C.getErrorExistentialType();
@@ -753,25 +798,30 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
     }
 
     auto paramTy = getDecodedParameterType(thunk, i);
-    if (paramTy->hasTypeParameter() || paramTy->hasArchetype() ||
-        paramTy->hasOpaqueArchetype() || paramTy->isNoncopyable() ||
-        !paramTy->isEscapable())
+    if (paramTy->hasArchetype() || paramTy->hasOpaqueArchetype() ||
+        paramTy->hasParameterPack())
+      return false;
+    auto contextParamTy =
+        thunk->mapTypeIntoEnvironment(paramTy)->getCanonicalType();
+    if (contextParamTy->isNoncopyable() || !contextParamTy->isEscapable())
       return false;
 
     // `decodeNextArgument` returns the argument indirectly, at the most
     // general abstraction pattern. It must be the same type as the one the
     // thunk takes.
     auto &slotTL =
-        Types.getTypeLowering(AbstractionPattern::getOpaque(), paramTy,
+        Types.getTypeLowering(AbstractionPattern::getOpaque(), contextParamTy,
                               expansion);
-    if (slotTL.getLoweredType().getASTType() != params[i].getInterfaceType())
+    if (slotTL.getLoweredType().mapTypeOutOfEnvironment().getASTType() !=
+        params[i].getInterfaceType())
       return false;
 
     // The concrete `decodeNextArgument` statically requires the argument to
     // conform to the serialization requirement.
     if (decodeFn) {
-      auto subs = SubstitutionMap::get(decodeFn->getGenericSignature(),
-                                       {paramTy}, LookUpConformanceInModule());
+      auto subs =
+          SubstitutionMap::get(decodeFn->getGenericSignature(),
+                               {contextParamTy}, LookUpConformanceInModule());
       for (auto conformance : subs.getConformances())
         if (conformance.isInvalid())
           return false;
@@ -784,7 +834,7 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
 void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   // Generate code equivalent to:
   //
-  //   func accessorBody<D: DistributedTargetInvocationDecoder>(
+  //   func accessorBody<Thunk generic params..., D: DistributedTargetInvocationDecoder>(
   //       decoder: inout D, result: Builtin.RawPointer, actor: Actor
   //   ) async throws {
   //     let arg0: Arg0 = try decoder.decodeNextArgument()
@@ -821,9 +871,13 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   // ==== The distributed thunk to call
   auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
   auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
+  // The generic signature of the body is the one of the thunk, plus `D`.
+  SubstitutionMap thunkSubs;
+  if (auto thunkSig = thunk->getGenericSignature())
+    thunkSubs = SubstitutionMap::get(thunkSig, F.getForwardingSubstitutionMap());
   auto thunkTy = thunkFn->getLoweredFunctionTypeInContext(expansion);
-  assert(!thunkTy->isPolymorphic() &&
-         "generic distributed accessor bodies are not supported yet");
+  if (thunkTy->isPolymorphic())
+    thunkTy = thunkTy->substGenericArgs(SGM.M, thunkSubs, expansion);
   SILFunctionConventions thunkConv(thunkTy,
                                    SILAddressConventions::forFunction(F));
   auto params = getDecodedParameters(thunkTy);
@@ -1007,7 +1061,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
       resultTy, resultTy.isTrivial(F) ? OwnershipKind::None
                                       : OwnershipKind::Owned);
   auto *thunkErrorBB = createErrorBlock();
-  B.createTryApply(loc, thunkFnRef, SubstitutionMap(), thunkArgs, returnBB,
+  B.createTryApply(loc, thunkFnRef, thunkSubs, thunkArgs, returnBB,
                    thunkErrorBB);
 
   /// Destroy the arguments the thunk did not take ownership of and

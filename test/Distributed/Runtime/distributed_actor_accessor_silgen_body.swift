@@ -62,8 +62,7 @@ distributed actor Greeter {
   distributed func string(_ s: String) -> String { s + s }
   distributed func throwing(_ t: Tracked) throws -> Int { throw Boom() }
 
-  // Not supported by the SILGen emitted accessor body yet, uses the IRGen
-  // emitted accessor.
+  // The accessor entry point binds `T` from the runtime's buffers
   distributed func generic<T: Codable & Sendable>(_ a: T, _ b: Tracked) -> Int { 2 }
 }
 
