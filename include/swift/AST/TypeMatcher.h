@@ -358,6 +358,18 @@ private:
                        thrownError2, thrownError1))
         return false;
 
+      // Compare the global actor types.
+      Type globalActor1 = firstFunc->getExtInfo().getGlobalActor();
+      Type globalActor2 = secondFunc->getExtInfo().getGlobalActor();
+      if (globalActor1 || globalActor2) {
+        if ((bool) globalActor1 != (bool) globalActor2)
+          return mismatch(firstFunc.getPointer(), secondType, sugaredFirstFunc);
+
+        if (!this->visit(globalActor1->getCanonicalType(),
+                         globalActor2, globalActor1))
+          return false;
+      }
+
       return this->visit(firstFunc.getResult(), secondFunc->getResult(),
                          sugaredFirstFunc->getResult());
     }
