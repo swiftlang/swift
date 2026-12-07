@@ -3,8 +3,8 @@
 // A noncopyable let of an address-only type, captured by a sending closure,
 // lives in a box that is destroyed before the await in the defer. The
 // debug_value that MovedAsyncVarDebugInfoPropagator adds after that await is
-// killed, and its undef must be an address with an op_deref. This used to
-// fail the SIL verifier.
+// killed, and its undef must be an address with an op_deref, as the SIL
+// verifier requires.
 
 // REQUIRES: concurrency
 

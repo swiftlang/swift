@@ -261,3 +261,44 @@ bb0(%0 : $*Any):
   %ret = tuple ()
   return %ret : $()
 }
+
+// =============================================================================
+// alloc_box of a loadable type: the undef is an object without op_deref.
+// =============================================================================
+
+// CHECK-LABEL: sil [ossa] @test_loadable_box
+// CHECK:         destroy_value %1
+// CHECK:         debug_value undef : $Int, let, name "after", type $Int
+// CHECK-NOT:     op_deref
+// CHECK-LABEL: } // end sil function 'test_loadable_box'
+sil [ossa] @test_loadable_box : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = alloc_box ${ let Int }, let, name "after"
+  %2 = project_box %1 : ${ let Int }, 0
+  store %0 to [trivial] %2 : $*Int
+  destroy_value %1 : ${ let Int }
+  debug_value %1 : ${ let Int }, let, name "after", type $Int
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// =============================================================================
+// A trace debug_value, which the verifier does not check, can already have an
+// op_deref on an alloc_box.
+// =============================================================================
+
+// CHECK-LABEL: sil [ossa] @test_trace_box_with_deref
+// CHECK:         destroy_value %1
+// CHECK:         debug_value [trace] undef : $Int, let, name "after", type $Int
+// CHECK-NOT:     op_deref
+// CHECK-LABEL: } // end sil function 'test_trace_box_with_deref'
+sil [ossa] @test_trace_box_with_deref : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  %1 = alloc_box ${ let Int }, let, name "after"
+  %2 = project_box %1 : ${ let Int }, 0
+  store %0 to [trivial] %2 : $*Int
+  destroy_value %1 : ${ let Int }
+  debug_value [trace] %1 : ${ let Int }, let, name "after", type $Int, expr op_deref
+  %ret = tuple ()
+  return %ret : $()
+}

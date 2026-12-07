@@ -709,22 +709,27 @@ void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
   // refer to the project_box. Undef debug_values, however, should always
   // have the type of the variable.
   if (!operandType)
-    if (auto *abi = dyn_cast<AllocBoxInst>(operand))
+    if (auto *abi = dyn_cast<AllocBoxInst>(operand)) {
       origType = abi->getAddressType().getObjectType();
+      // The box content is described through an implicit deref. Make it
+      // explicit; it is stripped below for loadable types.
+      if (!hasDeref())
+        prependDeref(operandIdx);
+    }
 
   bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
 
-  // For address-only types, use the address type.
-  // For loadable types, use the object type.
+  // For address-only types, keep the address type and prependDeref flag.
+  // For loadable types, use the object type and strip prependDeref.
   SILValue undef =
       SILUndef::get(getFunction(), addressOnly ? origType.getAddressType()
                                                : origType.getObjectType());
   operandRef.set(undef);
 
-  // An address undef needs prependDeref and an object undef must not have it,
-  // whatever the old operand had (a debug_value of an alloc_box has none).
+  // Strip prependDeref (unless address-only).
   // The stored DIExpr only contains fragments, which we want to keep.
-  sharedUInt8().DebugValueInst.prependDeref = addressOnly;
+  if (!addressOnly)
+    sharedUInt8().DebugValueInst.prependDeref = false;
 }
 
 SILType DebugValueInst::getVarType() const {
