@@ -23,7 +23,7 @@
 
 // --- Check the out-of-line method definitions in the scaffolding ---
 
-// CHECK: #if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && __cplusplus >= 201703L
+// CHECK: #if __cplusplus >= 201703L
 // CHECK-LABEL: // Out-of-line SwiftExistentialType methods.
 
 // CHECK: SwiftExistentialType<Tags...>::_getVWT() const noexcept {

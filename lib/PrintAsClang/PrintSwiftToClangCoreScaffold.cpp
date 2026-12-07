@@ -284,9 +284,10 @@ void printPrimitiveGenericTypeTraits(raw_ostream &os, ASTContext &astContext,
 
 static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   // Mirrors the shim's __cplusplus gate so the same generated header still
-  // compiles as C++14 (which never declares the wrappers).
-  os << "#if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && "
-        "__cplusplus >= 201703L\n";
+  // compiles as C++14 (which never declares the wrappers). No
+  // defined(SWIFT_CXX_EXISTENTIAL_INTEROP) check: this text is only emitted
+  // when the feature is on, and then the #define above always precedes it.
+  os << "#if __cplusplus >= 201703L\n";
   os << "// Out-of-line SwiftExistentialType methods.\n";
   os << "// Needs the complete VWT declared above.\n\n";
 
@@ -466,7 +467,7 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  return result;\n";
   os << "}\n\n";
 
-  os << "#endif // SWIFT_CXX_EXISTENTIAL_INTEROP && __cplusplus >= 201703L\n\n";
+  os << "#endif // __cplusplus >= 201703L\n\n";
 }
 
 void swift::printSwiftToClangCoreScaffold(SwiftToClangInteropContext &ctx,
