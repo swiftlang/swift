@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{9}
+
 \chapter{Extensions}\label{chap:extensions}
 
 \lettrine{E}{xtensions add members} to existing nominal type declarations. We refer to this nominal type declaration as the \IndexDefinition{extended type}\emph{extended type} of the extension. The extended type can originate from the same \index{source file}source file, another source file of the main module, or most generally, some other module. Extensions themselves are \IndexDefinition{extension declaration}declarations, but they are \emph{not} \index{value declaration}value declarations in the sense of \ChapRef{chap:decls}, meaning the extension itself cannot be referenced by name. Instead, the members of an extension become visible as members of the extended type to \index{qualified lookup}qualified name lookup.
@@ -28,13 +30,13 @@ Let's begin by taking a closer look at \index{generic parameter list}generic par
 \begin{quote}
 \begin{tikzpicture}[node distance=5mm and 5mm,text height=1.5ex,text depth=.25ex]
 
-\node (SourceFile) [SourceFile] {source file};
+\node (SourceFile) [sourcefile] {source file};
 
-\node (Outer) [below=of SourceFile,xshift=4em,decl, outer sep=0.2em] {struct \texttt{Outer}};
-\node (OuterGP) [right=of Outer,xshift=2em,OtherEntity] {generic parameter list \texttt{<T>}};
+\node (Outer) [below=of SourceFile,xshift=5em,decl, outer sep=0.2em] {\texttt{struct Outer}};
+\node (OuterGP) [right=of Outer,xshift=1em,genericparamlist] {generic parameter list \texttt{<T>}};
 
-\node (Middle) [below=of Outer,xshift=4em,decl, outer sep=0.2em] {struct \texttt{Middle}};
-\node (MiddleGP) [right=of Middle,xshift=2em,OtherEntity] {generic parameter list \texttt{<U>}};
+\node (Middle) [below=of Outer,xshift=5em,decl, outer sep=0.2em] {\texttt{struct Middle}};
+\node (MiddleGP) [right=of Middle,xshift=1em,genericparamlist] {generic parameter list \texttt{<U>}};
 
 \draw [arrow] (Middle.west) -| (Outer.south);
 \draw [arrow] (Outer.west) -| (SourceFile.south);
@@ -51,12 +53,12 @@ Since all generic parameters in a single generic parameter list have the same de
 \begin{quote}
 \begin{tikzpicture}[every node/.style={draw,rectangle},node distance=5mm and 5mm,text height=1.5ex,text depth=.25ex]
 
-\node (SourceFile) [SourceFile] {source file};
+\node (SourceFile) [sourcefile] {source file};
 
-\node (Middle) at (0, -2) [xshift=6.5em,decl, outer sep=0.2em] {extension \texttt{Outer.Middle}};
+\node (Middle) at (0, -2) [xshift=7.5em,decl, outer sep=0.2em] {\texttt{extension Outer.Middle}};
 
-\node (MiddleGP) [right=of Middle,xshift=2em,OtherEntity] {generic parameter list \texttt{<U>}};
-\node (OuterGP) [above=of MiddleGP,OtherEntity] {generic parameter list \texttt{<T>}};
+\node (MiddleGP) [right=of Middle,xshift=1em,genericparamlist] {generic parameter list \texttt{<U>}};
+\node (OuterGP) [above=of MiddleGP,genericparamlist] {generic parameter list \texttt{<T>}};
 
 \draw [arrow] (Middle.west) -| (SourceFile.south);
 
@@ -76,14 +78,14 @@ If an extension declares a nested generic type, the depth of the nested type's g
 \begin{quote}
 \begin{tikzpicture}[every node/.style={draw,rectangle},node distance=5mm and 5mm,text height=1.5ex,text depth=.25ex]
 
-\node (SourceFile) [SourceFile] {source file};
+\node (SourceFile) [sourcefile] {source file};
 
-\node (Middle) at (0, -2) [xshift=6.5em,decl, outer sep=0.2em] {extension \texttt{Outer.Middle}};
-\node (Inner) [below=of Middle,xshift=4em,decl, outer sep=0.2em] {struct \texttt{Inner}};
-\node (InnerGP) [right=of Inner,xshift=2em,OtherEntity] {generic parameter list \texttt{<V>}};
+\node (Middle) at (0, -2) [xshift=7.5em,decl, outer sep=0.2em] {\texttt{extension Outer.Middle}};
+\node (Inner) [below=of Middle,xshift=5em,decl, outer sep=0.2em] {\texttt{struct Inner}};
+\node (InnerGP) [right=of Inner,xshift=0.5em,genericparamlist] {generic parameter list \texttt{<V>}};
 
-\node (MiddleGP) [right=of Middle,xshift=2em,OtherEntity] {generic parameter list \texttt{<U>}};
-\node (OuterGP) [above=of MiddleGP,OtherEntity] {generic parameter list \texttt{<T>}};
+\node (MiddleGP) [right=of Middle,xshift=1em,genericparamlist] {generic parameter list \texttt{<U>}};
+\node (OuterGP) [above=of MiddleGP,genericparamlist] {generic parameter list \texttt{<T>}};
 
 \draw [arrow] (Middle.west) -| (SourceFile.south);
 \draw [arrow] (Inner.west) -| (Middle.south);
@@ -694,9 +696,9 @@ In a valid program, we expect every substitution map to correctly model its inpu
 Let $\Sigma$ be a substitution map with \index{input generic signature}input generic signature~$G$, and \index{fully-concrete type}fully concrete replacement types, meaning they do not contain any type parameters. We say that $\Sigma$ is \IndexDefinition{well-formed substitution map}\emph{well-formed}, if for each derived requirement~$R$ of~$G$, the \index{substituted requirement}substituted requirement $R\otimes\Sigma$ is satisfied according to \AlgRef{reqissatisfied}.
 \end{definition}
 
-The restriction on the replacement types above is not a real limitation, by the way; as we saw in \SecRef{checking generic arguments}, we can first compose $\Sigma$ with the \index{forwarding substitution map}forwarding substitution map~$1_{\EquivClass{H}}$ for some generic signature~$H$, to replace type parameters with archetypes.)
+The restriction on the replacement types above is not a real limitation; as we saw in \SecRef{checking generic arguments}, we can first compose $\Sigma$ with the \index{forwarding substitution map}forwarding substitution map~$1_{\EquivClass{H}}$ for some generic signature~$H$, to replace type parameters with archetypes.
 
-The difficulty with this definition is that whenever $G$ has an \index{generic signature!infinite}infinite theory of derived requirements, we cannot directly check if~$\Sigma$ is well-formed. Recall that \AlgRef{check generic arguments algorithm} can only verify that $\Sigma$ satisfies the \emph{explicit} requirements of~$G$, and this by itself is not sufficient. Indeed, it is easy to write down a substitution map that satisfies all explicit requirements of its generic signature, but not all derived requirements, because one of the conformances stored in the substitution map does not satisfy the \index{associated requirement}associated requirements of its protocol.
+The difficulty is that whenever $G$ has an \index{generic signature!infinite}infinite theory of derived requirements, we cannot directly check if~$\Sigma$ is well-formed. Recall that \AlgRef{check generic arguments algorithm} can only verify that $\Sigma$ satisfies the \emph{explicit} requirements of~$G$. This by itself is not sufficient, because we can state a substitution map that satisfies all explicit requirements of $G$, but not all derived requirements, because one of the conformances stored in the substitution map does not satisfy the \index{associated requirement}associated requirements of its protocol.
 
 \begin{example}
 The \texttt{Bad} type conforms to \texttt{Sequence}, but the \texttt{Iterator} \index{type witness}type witness in this conformance does not conform to \texttt{IteratorProtocol}:
@@ -706,11 +708,12 @@ struct Bad: Sequence {
 }
 \end{Verbatim}
 The substitution map
-$\Sigma:=\SubstMapC{\SubstType{\rT}{Bad}}{\SubstConf{\rT}{Bad}{Sequence}}$ satisfies all of the explicit requirements of its generic signature, but it does not satisfy the derived requirement $\ConfReq{\rT.[Sequence]Iterator}{IteratorProtocol}$. However, this is not a problem, because we still \index{diagnostic!conformance checker}diagnose an error when we \index{conformance checker}check the conformance, so the program is rejected anyway.
+$\Sigma:=\SubstMapC{\SubstType{\rT}{Bad}}{\SubstConf{\rT}{Bad}{Sequence}}$ satisfies all of the explicit requirements of its generic signature, but it does not satisfy the derived requirement $\ConfReq{\rT.[Sequence]Iterator}{IteratorProtocol}$.
 \end{example}
+However, in the above example, we still \index{diagnostic!conformance checker}diagnose an error when \index{conformance checker}checking the conformance, so the entire program is still rejected.
 
 \begin{example}
-Unfortunately, we can write down a substitution map that is not well-formed, and yet \AlgRef{check generic arguments algorithm} does not produce any diagnostics at all, including during conformance checking. This reveals a \index{limitation!conditional conformance}soundness hole with conditional conformances that remains unfixed for the time being. We start with two protocols, and a generic struct:
+Unfortunately, we can also state a substitution map that is not well-formed, and yet \AlgRef{check generic arguments algorithm} does not produce any diagnostics at all, including during conformance checking. This reveals a \index{limitation!conditional conformance}soundness hole with conditional conformances that remains unfixed for now. We start with two protocols, and a generic struct:
 \VerbInput{extensions/soundness_hole_setup.swift}
 If \texttt{BrewPub} conforms to these protocols unconditionally, Swift's \index{redeclaration checking}redeclaration checking rules prevent us from declaring the two conformances with distinct type witnesses:
 \VerbInput{extensions/soundness_hole_unconditional_attempt.swift}
@@ -723,7 +726,7 @@ Here is the generic signature of \texttt{both()}:
 \texttt{<\rT\ where \rT:~Bar, \rT:~Pub>}:
 \end{quote}
 
-All that remains is to choose a generic argument type for \texttt{BrewPub} that satisfies the conditional requirements of both conformances. One candidate type is \texttt{Int}, which conforms to \texttt{Equatable} and \texttt{Numeric}. We pass an instance of \texttt{BrewPub<Int>} to \texttt{both()}:
+All that remains is to choose a generic argument type for \texttt{BrewPub} that satisfies the conditional requirements of both conformances. One candidate is \texttt{Int}, which conforms to \texttt{Comparable} and \texttt{Hashable}. We pass an instance of \texttt{BrewPub<Int>} to \texttt{both()}:
 \begin{Verbatim}
 let result = both(BrewPub<Int>())
 \end{Verbatim}
@@ -741,19 +744,19 @@ Now, applying $\Sigma$ to \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer} proj
 \texttt{\rT.[Pub]Beer}\otimes\Sigma = \AssocType{Pub}{Beer}\otimes\ConfReq{BrewPub<Int>}{Pub} = \texttt{Float}
 \end{gather*}
 
-In the generic signature of \texttt{both()}, we can derive a same-type requirement between the \index{bound dependent member type!equivalence}bound dependent member types \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer}, because both are equivalent to the \index{unbound dependent member type!equivalence}unbound dependent type \texttt{\rT.Beer}. This means that within the body of \texttt{both()}, we can freely assume the calls to \texttt{brew()} and \texttt{pour()} return the same type. However, in reality, the first call returns a \texttt{String}, while the second call returns a \texttt{Float}. This results in undefined behavior. The complete example is shown in \ListingRef{listing:unsound conditional conformance}, and the reader can verify it produces a segmentation fault at runtime.
+In the generic signature of \texttt{both()}, we can derive a same-type requirement between the \index{bound dependent member type!equivalence}bound dependent member types \texttt{\rT.[Bar]Beer} and \texttt{\rT.[Pub]Beer}, because both are equivalent to the \index{unbound dependent member type!equivalence}unbound dependent type \texttt{\rT.Beer}. This means that within the body of \texttt{both()}, we assume the calls to \texttt{brew()} and \texttt{pour()} return the same type. However, in reality, the first call returns a \texttt{String}, while the second call returns a \texttt{Float}. This results in undefined behavior. The complete program is shown in \ListingRef{listing:unsound conditional conformance}, and the reader can verify it crashes with a segmentation fault when run.
 \end{example}
 
 \begin{listing}\captionabove{Unsound behavior with conditional conformances}\label{listing:unsound conditional conformance}
 \VerbInput{extensions/soundness_hole_full.swift}
 \end{listing}
 
-There are two potential solutions to this soundness problem in the implementation of conditional conformances:
+There are two possible ways of fixing this soundness hole:
 \begin{enumerate}
 \item We could tighten the rules for \index{redeclaration checking}redeclaration checking of type aliases in constrained extensions, requiring that all such type aliases have canonically equal underlying types. This would \textsl{reject the conditional conformances} above as invalid.
 \item We could extend \AlgRef{check generic arguments algorithm} to detect conformances having incompatible type witnesses in the given substitution map. This would instead \textsl{reject the call} to \texttt{both()} written above.
 \end{enumerate}
-The second approach is more desirable, and we will revisit this problem in \ChapRef{chap:minimization}.
+The second approach is more desirable, because it would also detect situations where the two conditional conformances are declared in distinct modules where neither one imports the other.
 
 \section{Source Code Reference}\label{src:extensions}
 

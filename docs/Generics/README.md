@@ -47,7 +47,9 @@ pdflatex generics
 
 ## Reading the PDF
 
-The book makes use of internal hyperlinks so it is best to use PDF reader with support for PDF bookmarks and back/forward history. Preview.app on macOS fits the bill; you can add Back/Forward buttons to the toolbar with **View** > **Customize Toolbar**. However, the font size and link targets are probably too small for a smartphone display, so I recommend using something bigger.
+The book makes use of internal hyperlinks so it is best to use PDF reader with support for PDF bookmarks and back/forward history. Preview.app on macOS fits the bill; you can add Back/Forward buttons to the toolbar with **View** > **Customize Toolbar**.
+
+The font size and link targets are probably too small for a smartphone display, so I recommend using something bigger.
 
 ## Current Status
 

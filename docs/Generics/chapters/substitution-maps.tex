@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{5}
+
 \chapter{Substitution Maps}\label{chap:substitution maps}
 
 \lettrine{S}{ubstitution maps} are the semantic objects that describe \emph{references} to generic declarations. If we think of a generic signature as a \emph{contract} between a declaration and its client, then the previous chapter's derived requirements formalism gave us one side of this contract. Within the \emph{body} of a generic declaration, we start from the assumption that the concrete replacement types, whatever they might be, must satisfy the generic signature's explicit requirements, and from this, we derive various consequences which then hold. In this chapter, we turn our attention to the client's side of this contract, which leads to the study of \emph{type substitution}.
@@ -623,7 +625,7 @@ For example, we could define \emph{the category of interface types} as follows:
 \end{itemize}
 This happens to be a \emph{concrete} category, where every object is a set and every morphism is a function between sets, but this need not be the case in general. In programming, we often encounter category theory when working with data structures and higher-order functions; an excellent introduction to the topic is \cite{catprogrammer}.
 
-\section{Subclassing}\label{sec:subclassing}
+\section{Generic Classes}\label{sec:generic classes}
 
 The Swift language supports \IndexDefinition{subclassing}\emph{subclassing}, or \index{inheritance|see{subclassing}}\emph{inheritance}. After some preliminaries, we will use the type substitution algebra to describe the interaction between subclassing and generics. This will be useful when we discuss the semantics of \index{superclass requirements}superclass requirements in later chapters. Since superclass requirements are not an essential part of the core Swift generics model, the reader can safely skip this section on a first reading.
 
@@ -648,9 +650,9 @@ f.eat()                 // vtable-dispatched call to Apple.eat()
 In the \index{expression type checker}expression type checker, \texttt{Apple}~and~\texttt{Banana} are \index{subtype relation}\emph{subtypes} of~\texttt{Fruit}. (We discuss subtyping in \SecRef{sec:existential erasure}.) This allows us to assign the result of the \texttt{Apple()}~constructor call to our variable of type~\texttt{Fruit}. We can visualize this with a \index{class hierarchy diagram}class hierarchy diagram:
 \begin{center}
 \begin{tikzpicture}[node distance=0.75cm]
-\node (Fruit) [class] {\texttt{\vphantom{p}Fruit}};
-\node (Apple) [class, below left=of Fruit, xshift=2em] {\texttt{Apple}};
-\node (Banana) [class, below right=of Fruit, xshift=-2em] {\texttt{\vphantom{p}Banana}};
+\node (Fruit) [decl] {\texttt{\vphantom{p}Fruit}};
+\node (Apple) [decl, below left=of Fruit, xshift=2em] {\texttt{Apple}};
+\node (Banana) [decl, below right=of Fruit, xshift=-2em] {\texttt{\vphantom{p}Banana}};
 \draw [arrow] (Apple) -- (Fruit);
 \draw [arrow] (Banana) -- (Fruit);
 \end{tikzpicture}
@@ -672,10 +674,10 @@ class Pear<T>: Fruit {
 With \texttt{Pear} as above, we can form various \index{generic class type}generic class types, such as \texttt{Pear<Int>}, \texttt{Pear<Bool>}, and so on; these are all obtained by applying a \index{substitution map}substitution map to the \index{declared interface type!class declaration}declared interface type \texttt{Pear<\rT>}. The key fact about this example is that every \index{specialized type}specialization of \texttt{Pear} has the same superclass type, \texttt{Fruit}, because \texttt{Pear}'s superclass type does not depend on its generic parameter \rT. Thus, as far as the expression type checker is concerned, all specializations of \texttt{Pear} are \index{subtype relation}subtypes of~\texttt{Fruit}. Our complete class hierarchy diagram is now infinite, but here is one part of it:
 \begin{center}
 \begin{tikzpicture}
-\node (Fruit) [class] {\texttt{\vphantom{p}Fruit}};
-\node (PearInt) [class, below left=of Fruit] {\texttt{\vphantom{p}Pear<Int>}};
-\node (PearString) [class, below=of Fruit] {\texttt{\vphantom{p}Pear<Bool>}};
-\node (PearT) [class, below right=of Fruit] {\texttt{\vphantom{p}Pear<\rT>}};
+\node (Fruit) [decl] {\texttt{\vphantom{p}Fruit}};
+\node (PearInt) [decl, below left=of Fruit] {\texttt{\vphantom{p}Pear<Int>}};
+\node (PearString) [decl, below=of Fruit] {\texttt{\vphantom{p}Pear<Bool>}};
+\node (PearT) [decl, below right=of Fruit] {\texttt{\vphantom{p}Pear<\rT>}};
 \draw [arrow] (PearInt) -- (Fruit);
 \draw [arrow] (PearString) -- (Fruit);
 \draw [arrow] (PearT) -- (Fruit);
@@ -698,7 +700,7 @@ class Mango<U>: StoneFruit<Array<U>> {}
 \end{Verbatim}
 In certain situations, we don't care about generic arguments at all, and we say that the \IndexDefinition{superclass declaration}\emph{superclass declaration} of \texttt{Mango} is \texttt{StoneFruit}. However, the full relationship is expressed by the fact that the superclass \emph{type} of \texttt{Mango} is \texttt{StoneFruit<Array<\rT>>}.  We can also obtain the superclass type of a \index{class type!superclass type}class \emph{type}---a reference to a class declaration specialized with a list of generic arguments. This is defined in terms of applying a substitution map to the superclass type of a class declaration.
 
-\begin{algorithm}[Get superclass type]\label{superclass type of type} Takes a class type~\tC\ as input. Returns the superclass type of~\tC, or null if \tC\ does not have a superclass type.
+\begin{algorithm}[Get superclass type]\label{alg:superclass type of type} Takes a class type~\tC\ as input. Returns the superclass type of~\tC, or null if \tC\ does not have a superclass type.
 \begin{enumerate}
 \item Let $c$ be the class declaration of \tC. If $c$ doesn't have a superclass type, return null.
 \item Let \texttt{S} be the superclass type of $c$.
@@ -714,11 +716,11 @@ The class type \texttt{Mango<Int>} is formed by applying the substitution map $\
 The below class hierarchy diagram shows the relationship (or lack thereof) between the two types \texttt{Mango<Int>} and \texttt{Mango<Bool>}:
 \begin{center}
 \begin{tikzpicture}
-\node (StoneFruitInt) [class] {\texttt{\vphantom{p}StoneFruit<Array<Int>>}};
-\node (MangoInt) [class, below=of StoneFruitInt] {\texttt{Mango<Int>}};
+\node (StoneFruitInt) [decl] {\texttt{\vphantom{p}StoneFruit<Array<Int>>}};
+\node (MangoInt) [decl, below=of StoneFruitInt] {\texttt{Mango<Int>}};
 
-\node (StoneFruitBool) [class, right=of StoneFruitInt] {\texttt{\vphantom{p}StoneFruit<Array<Bool>>}};
-\node (MangoBool) [class, below=of StoneFruitBool] {\texttt{Mango<Bool>}};
+\node (StoneFruitBool) [decl, right=of StoneFruitInt] {\texttt{\vphantom{p}StoneFruit<Array<Bool>>}};
+\node (MangoBool) [decl, below=of StoneFruitBool] {\texttt{Mango<Bool>}};
 
 \draw [arrow] (MangoInt) -- (StoneFruitInt);
 \draw [arrow] (MangoBool) -- (StoneFruitBool);
@@ -726,7 +728,7 @@ The below class hierarchy diagram shows the relationship (or lack thereof) betwe
 \end{center}
 Now, consider the superclass type of \texttt{Mango<\rT>}. We saw at the beginning of this chapter that the context substitution map of the declared interface type is the \index{identity substitution map!superclass type}identity substitution map. Indeed, since $\texttt{Mango<\rT>} \otimes \SubstMap{\SubstType{\rT}{\rT}} = \texttt{Mango<\rT>}$, the superclass type of \texttt{Mango<\rT>} is \texttt{StoneFruit<Array<\rT>>}, which is the same as the superclass type of the declaration of \texttt{Mango}.
 \end{example}
-Suppose that the class type \tC\ given to \AlgRef{superclass type of type} is an \index{interface type!superclass type}interface type for some generic signature~$H$, so that $\tC\in\TypeObj{H}$. If $G$~is the generic signature of~$c$ in Step~1, then $\Sigma\in\SubMapObj{G}{H}$ in Step~3. We already said that \texttt{S}, the superclass type of $c$, is an element of $\TypeObj{G}$, so our result $\texttt{S}\otimes\Sigma\in\TypeObj{H}$. That is, the superclass type of \tC, if it exists, is again an interface type for~$H$.
+Suppose that the class type \tC\ given to \AlgRef{alg:superclass type of type} is an \index{interface type!superclass type}interface type for some generic signature~$H$, so that $\tC\in\TypeObj{H}$. If $G$~is the generic signature of~$c$ in Step~1, then $\Sigma\in\SubMapObj{G}{H}$ in Step~3. We already said that \texttt{S}, the superclass type of $c$, is an element of $\TypeObj{G}$, so our result $\texttt{S}\otimes\Sigma\in\TypeObj{H}$. That is, the superclass type of \tC, if it exists, is again an interface type for~$H$.
 
 Not every interface type has a superclass type. Thus, for every generic signature $G$, we get the following \emph{partial} mapping of \index{set!types}sets, which we denote by ``\textsf{superclass}'':
 \[
@@ -791,7 +793,7 @@ We get the same result if we apply ``\textsf{superclass}'' twice to \texttt{Bot}
 
 We can generalize this as follows. We are given a class type together with the parent \index{class declaration}class declaration of some referenced member, so we must walk up the class hierarchy and collect substitutions along the way, until we reach the parent class.
 
-\begin{algorithm}[Get superclass type for declaration]\label{superclassfordecl} As input, takes a class type \tC\ and a class declaration $d$. Returns the superclass type of \tC\ for $d$.
+\begin{algorithm}[Get superclass type for declaration]\label{alg:superclass type for decl} As input, takes a class type \tC\ and a class declaration $d$. Returns the superclass type of \tC\ for $d$.
 \begin{enumerate}
 \item Let $c$ be the class declaration of \tC. If~$c=d$, return \tC.
 \item Let \texttt{S} be the superclass type of $c$. Signal an invariant violation if it doesn't have one. (That would indicate $d$~is not a superclass of the original class type~\tC, in which case members of $d$ should not be visible as members of \tC.)
@@ -807,7 +809,7 @@ This wraps up our discussion of subclassing for now. In later chapters, we will 
 \item \SecRef{sec:local requirements} explains how archetypes behave when their type parameter is subject to a superclass requirement.
 \item \SecRef{identtyperepr} explains how type resolution resolves a reference to a member type declared in the superclass of a base type.
 \item \SecRef{checking generic arguments} explains how we can check if a substitution map satisfies a superclass requirement.
-\item \SecRef{requirement desugaring} and \SecRef{minimal requirements} explain what it means for the user's program to state a superclass requirement that is either redundant or in conflict with some other requirement.
+\item \SecRef{sec:requirement desugaring} and \SecRef{minimal requirements} explain what it means for the user's program to state a superclass requirement that is either redundant or in conflict with some other requirement.
 \end{itemize}
 
 \section{SIL Type Lowering}\label{sec:type lowering}
@@ -821,7 +823,7 @@ Most formal types are also lowered types, and SIL type lowering simply returns t
 
 A SIL function type makes explicit whether each \IndexDefinition{lowered parameter}lowered parameter and \IndexDefinition{lowered result}result can be passed in registers, in which case we say the lowered type of the parameter or result is \IndexDefinition{loadable type}\emph{loadable}, or if it must be passed indirectly, in which case we say its lowered type is \IndexDefinition{address-only type}\emph{address-only}. We refer to this property of a lowered type as its \IndexDefinition{category of lowered type}\emph{category}. Almost all lowered types are loadable. The exceptions are the following:
 \begin{enumerate}
-\item \index{type parameter type!SIL type lowering}Type parameter types and \index{archetype type!SIL type lowering}archetype types are address-only when they are not subject to an \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} layout constraint (\SecRef{sec:requirements}).
+\item \index{type parameter!SIL type lowering}Type parameter types and \index{archetype type!SIL type lowering}archetype types are address-only when they are not subject to an \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} layout constraint (\SecRef{sec:requirements}).
 
 (Values of such type have an unknown size at compile time.)
 
@@ -884,7 +886,7 @@ enum IndirectOptional<Wrapped> {
   indirect case some(Wrapped)
 }
 \end{Verbatim}
-Instead of storing the payload inline, an \texttt{indirect} enum case is represented by a single reference-counted pointer that refers to a heap-allocated box. For this reason, both \texttt{IndirectOptional<Int>} and \texttt{IndirectOptional<AddressOnly>} are loadable.
+Instead of storing the payload inline, an \texttt{indirect} enum case is represented by a single reference-counted pointer that refers to a \index{heap allocation}heap-allocated box. For this reason, both \texttt{IndirectOptional<Int>} and \texttt{IndirectOptional<AddressOnly>} are loadable.
 \end{example}
 
 \begin{example}
@@ -896,7 +898,7 @@ Hence, both \texttt{Phantom<Int>} and \texttt{Phantom<AddressOnly>} are loadable
 \end{example}
 
 \begin{example}
-When a type contains \index{type parameter type!SIL type lowering}type parameters, its category depends on the referencing generic context:
+When a type contains \index{type parameter!SIL type lowering}type parameters, its category depends on the referencing generic context:
 \begin{Verbatim}
 func f<T, U: AnyObject>(_ t: T, _ u: U) {
   let x: Optional<T> = ...  // address-only
@@ -928,7 +930,7 @@ Otherwise, if all substituted stored property types are loadable, return ``loada
 \item Check if the \index{enum declaration!SIL type lowering}enum declaration is \texttt{indirect}; if so, return ``loadable.''
 \item Otherwise, proceed as in the struct case, but only consider those enum cases \emph{not} declared as \index{indirect enum case}\texttt{indirect}.
 
-(The lowered type of an \index{indirect enum case}\texttt{indirect} case is always a reference-counted pointer to a \index{heap-allocated box}heap-allocated box, and such a pointer is loadable. If the enum itself is \texttt{indirect}, we proceed as if each case was \texttt{indirect}.)
+(The lowered type of an \index{indirect enum case}\texttt{indirect} case is always a reference-counted pointer to a \index{heap allocation}heap-allocated box, and such a pointer is loadable. If the enum itself is \texttt{indirect}, we proceed as if each case was \texttt{indirect}.)
 \end{enumerate}
 
 \item If \tX\ is a \index{tuple type!SIL type lowering}\textbf{tuple type}, recursively check if each element type of \tX\ is address-only. If any are address-only, return ``address-only.'' Otherwise, return ``loadable.''
@@ -1255,8 +1257,8 @@ See also \SecRef{src:declarations}.
 
 \apiref{Type}{class}
 \begin{itemize}
-\item \texttt{getSuperclass()} returns this \IndexSource{class type}class type's \IndexSource{superclass type}superclass type. This is \AlgRef{superclass type of type}.
-\item \texttt{getSuperclassForDecl()} implements \AlgRef{superclassfordecl}.
+\item \texttt{getSuperclass()} returns this \IndexSource{class type}class type's \IndexSource{superclass type}superclass type. This is \AlgRef{alg:superclass type of type}.
+\item \texttt{getSuperclassForDecl()} implements \AlgRef{alg:superclass type for decl}.
 \end{itemize}
 
 \subsection*{SIL Types}

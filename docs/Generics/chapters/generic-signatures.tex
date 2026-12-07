@@ -2,13 +2,15 @@
 
 \begin{document}
 
+\setcounter{chapter}{4}
+
 \chapter{Generic Signatures}\label{chap:generic signatures}
 
 \index{opaque parameter}
 \lettrine{G}{eneric signatures} are semantic objects that describe the type checking behavior of \index{generic declaration}generic declarations. Declarations can nest, and outer generic parameters are visible inside inner declarations, so a \IndexDefinition{generic signature}generic signature is a ``flat'' representation that collects all \emph{generic parameter types} and \emph{requirements} that apply in the declaration's scope. This abstracts away the concrete syntax described in the previous chapter:
 \begin{itemize}
 \item The list of generic parameter types begins with all outer generic parameters, which are followed by generic parameters from the explicit generic parameter list \texttt{<...>}, together with any generic parameter types implicitly introduced by opaque parameter declarations, like the ``\texttt{some P}'' in ``\verb|func f(_: some P)|''.
-\item The list of requirements in a generic signature includes the requirements stated by outer generic declarations, as well as any requirements from generic parameter \index{inheritance clause!generic parameter declaration}inheritance clauses, the trailing \Index{where clause@\texttt{where} clause}\texttt{where} clause, and opaque parameters. A fourth mechanism, called requirement inference, will be described in \SecRef{requirementinference}.
+\item The list of requirements in a generic signature includes the requirements stated by outer generic declarations, as well as any requirements from generic parameter \index{inheritance clause!generic parameter declaration}inheritance clauses, the trailing \Index{where clause@\texttt{where} clause}\texttt{where} clause, and opaque parameters. A fourth mechanism, called requirement inference, will be described in \SecRef{sec:requirement inference}.
 \end{itemize}
 
 The following notation for generic signatures is used throughout this book, as well as in the compiler's debugging output:
@@ -18,7 +20,7 @@ The following notation for generic signatures is used throughout this book, as w
 
 The requirements in a generic signature have the same semantic representation as the requirements in a trailing \texttt{where} clause, given in \DefRef{requirement def}, with a few additional properties. A generic signature always omits any redundant requirements from the list, and the remaining ones are rewritten to be ``as simple as possible.'' We will fully explain this in \ChapRef{chap:building generic signatures}, when we see how the generic signature of a declaration is built from the syntactic forms described in the previous chapter, but for now, we're just going to assume we're working with an existing generic signature that was given to us.
 
-After some preliminaries, we will go on to introduce a formal system for reasoning about requirements and type parameters in \SecRef{derived req}. This makes precise the earlier concept of the \index{interface type}\emph{interface type} of a declaration---it contains type parameters whose validity can be derived from the declaration's generic signature. \SecRef{sec:queries} describes \emph{generic signature queries}, which are fundamental primitives in the implementation, used by the rest of the compiler to answer questions about generic signatures. These questions will be precisely stated using our formal system.
+After some preliminaries, we will go on to introduce a formal system for reasoning about requirements and type parameters in \SecRef{sec:derived requirements}. This makes precise the earlier concept of the \index{interface type}\emph{interface type} of a declaration---it contains type parameters whose validity can be derived from the declaration's generic signature. \SecRef{sec:queries} describes \emph{generic signature queries}, which are fundamental primitives in the implementation, used by the rest of the compiler to answer questions about generic signatures. These questions will be precisely stated using our formal system.
 
 \paragraph{Debugging.} The \IndexFlag{debug-generic-signatures}\texttt{-debug-generic-signatures} frontend flag gives us a glimpse into the generics implementation by printing the generic signature of each declaration being type checked. Here is a simple program with three nested generic declarations:
 \begin{Verbatim}
@@ -160,7 +162,7 @@ We will formalize what this means first, by defining the set of \emph{derived re
 Our decision procedure will also tell us that \texttt{\rT.Iterator.Element} is a valid type parameter, but something like \texttt{\rT.Element.Iterator} is not.
 \end{example}
 
-\section{Derived Requirements}\label{derived req}
+\section{Derived Requirements}\label{sec:derived requirements}
 
 The next three sections define the \IndexDefinition{derived requirement}\emph{derived requirements} and \IndexDefinition{valid type parameter}\emph{valid type parameters} of a generic signature. This will allow us to precisely state those questions the compiler must be able to answer about generic signatures while type checking generic declarations.
 
@@ -979,7 +981,7 @@ A more complete treatment of equivalence relations and partial orders can be fou
 
 \section{Generic Signature Queries}\label{sec:queries}
 
-In the Swift compiler, we answer questions about the derived requirements and valid type parameters of a generic signature with \IndexDefinition{generic signature query}\emph{generic signature queries}. We can think of each query as a mathematical \index{function}function which takes a generic signature and at least one other piece of data, and then returns some property of this signature. In this section, we will formalize the behavior of these queries using the notation developed earlier in this chapter. Their implementation is then discussed in \SecRef{sec:queries impl}.
+In the Swift compiler, we answer questions about the derived requirements and valid type parameters of a generic signature with \IndexDefinition{generic signature query}\emph{generic signature queries}. We can think of each query as a mathematical \index{function}function which takes a generic signature and at least one other piece of data, and then returns some property of this signature. In this section, we will formalize the behavior of these queries using the notation developed earlier in this chapter. The implementation is discussed in \SecRef{sec:rqm normal form}, \SecRef{sec:associated types}, and \SecRef{sec:queries impl}.
 
 \paragraph{Basic queries.} We saw that the equivalence class structure of a generic signature is generated by conformance requirements, and same-type requirements between type parameters. The first four queries allow us to answer questions about this structure, and their behavior is completely defined by the derived requirements formalism.
 
@@ -1005,7 +1007,7 @@ In the Swift compiler, we answer questions about the derived requirements and va
 {G,\,\tT}
 {type parameter \tT.}
 {All protocols~\tP\ such that $G\vdash\TP$.}
-{Produce a list of all protocols this type parameter is known to conform to.
+{Produce a list of all protocols this type parameter conforms to, omitting any protocol that some other protocol \index{protocol inheritance!generic signature query}inherits from.
 \end{itemize}
 
 From a theoretical point of view, the two fundamental queries are $\Query{requiresProtocol}{}$ and $\Query{areReducedTypeParametersEqual}{}$. The other two, $\Query{isValidTypeParameter}{}$ and $\Query{getRequiredProtocols}{}$, while primitive in the implementation, can be formalized in terms of the others. Here is $\Query{isValidTypeParameter}{G,\,\tT}$:
@@ -1019,7 +1021,7 @@ As for $\Query{getRequiredProtocols}{}$, because the ``for all'' quantifier is s
 
 The $\Query{getRequiredProtocols}{}$ query is used when type checking a \index{member reference expression}member reference expression like ``\texttt{foo.bar}'' where the type of ``\texttt{foo}'' is a type parameter, because we resolve ``\texttt{bar}'' by a \index{qualified lookup}qualified name lookup into this list of protocols. This list is minimal in the sense that no protocol inherits from any other, because qualified lookup recursively visits all \index{protocol inheritance!name lookup}inherited protocols anyway. The protocols are also sorted using \AlgRef{linear protocol order}.}
 
-\begin{example}
+\begin{example}\label{ex:basic queries}
 Let $G$ be the generic signature from \ExRef{motivating derived reqs}:
 \begin{quote}
 \begin{verbatim}
@@ -1028,7 +1030,7 @@ Let $G$ be the generic signature from \ExRef{motivating derived reqs}:
                     τ_0_0.Element == τ_0_1.Element>
 \end{verbatim}
 \end{quote}
-\begin{enumerate}
+\begin{itemize}
 \item $\Query{requiresProtocol}{G,\, \texttt{\rT.Element},\,\texttt{Equatable}}$ is true.
 \item $\Query{requiresProtocol}{G,\, \texttt{\rT.Iterator.Element},\, \texttt{Equatable}}$ is true.
 \item $\Query{requiresProtocol}{G,\, \texttt{\rT.Iterator},\, \texttt{Equatable}}$ is false.
@@ -1038,11 +1040,10 @@ Let $G$ be the generic signature from \ExRef{motivating derived reqs}:
 \item $\Query{isValidTypeParameter}{G,\, \texttt{\rT.Iterator.Element}}$ is true.
 \item $\Query{isValidTypeParameter}{G,\, \texttt{\rT.Element.Iterator}}$ is false.
 \item $\Query{getRequiredProtocols}{G,\, \texttt{\rT.Iterator}}$ is $\{\texttt{IteratorProtocol}\}$.
-\end{enumerate}
+\end{itemize}
 \end{example}
 
-\paragraph{Concrete types.} The next two queries concern concrete \index{same-type requirement!generic signature query}same-type requirements. We can ask if a type parameter is fixed to a concrete type, and then we can ask for this concrete type. (We use ``$\vdash$'' below, but recall from \SecRef{derived req} that we \index{limitation!of derived requirements}don't have a complete set of inference rules to describe the implemented behavior of concrete same-type requirements.)
-
+\paragraph{Concrete type queries.} The next two queries concern concrete \index{same-type requirement!generic signature query}same-type requirements. While we use the ``$\vdash$'' notation below, recall from \SecRef{sec:derived requirements} that we \index{limitation!of derived requirements}don't have a complete set of inference rules to describe the implemented behavior of concrete same-type requirements.
 \begin{itemize}
 \QueryDef{isConcreteType}
 {G, \tT}
@@ -1054,60 +1055,26 @@ Let $G$ be the generic signature from \ExRef{motivating derived reqs}:
 {G, \tT}
 {type parameter \tT.}
 {some concrete type \tX\ such that $G\vdash\TX$.}
-{Output the fixed concrete type of a type parameter.}
+{Output the fixed concrete type of a type parameter, or null if there isn't one.}
 \end{itemize}
+The above queries are rarely invoked directly, because it is better to compute reduced types instead. We will see examples in \SecRef{sec:queries impl}.
 
-\begin{example}\label{concrete type query example}
-Let $G$ be the generic signature,
-\begin{quote}
-\begin{verbatim}
-<τ_0_0 where τ_0_0: Foo, τ_0_0.[Foo]B == Int>
-\end{verbatim}
-\end{quote}
-with protocol \texttt{Foo} as below:
-\begin{Verbatim}
-protocol Foo {
-  associatedtype A where A == Array<B>
-  associatedtype B
-}
-\end{Verbatim}
-\begin{enumerate}
-\item $\Query{isConcreteType}{G,\,\texttt{\rT.[Foo]A}}$ is true.
-\item $\Query{getConcreteType}{G,\,\texttt{\rT.[Foo]A}}$ is \texttt{Array<\rT.[Foo]B>}.
-\item $\Query{getConcreteType}{G,\,\texttt{\rT.[Foo]B}}$ is \texttt{Int}.
-\end{enumerate}
-\end{example}
+\paragraph{Reduced type queries.} We now generalize reduced type equality of type parameters to get an \index{equivalence relation!interface types}equivalence relation on interface types, that is, those types that \emph{contain} type parameters. This equivalence relation, known as \emph{reduced type equality of interface types}, can be characterized by its two defining properties.
 
-\paragraph{Reduced types.} We can now generalize reduced type equality of type parameters to get an \index{equivalence relation!interface types}equivalence relation on interface types, that is, those types that \emph{contain} type parameters. This equivalence relation, known as \emph{reduced type equality of interface types}, can be characterized by its two defining properties.
+The first property is that if a generic signature fixes a type parameter to a concrete type, an interface type containing this type parameter is equivalent to one where this type parameter has been replaced by its concrete type.
 
-The first property is that if a generic signature fixes a type parameter to a concrete type, an interface type containing this type parameter is then equivalent to one where this type parameter has been replaced by its concrete type. In the previous example, \texttt{\rT.[Foo]A} was fixed to \texttt{Array<\rT.[Foo]B>}, and \texttt{\rT.[Foo]B} was fixed to \texttt{Int}, so the following three interface types are equivalent in that signature:
-\begin{gather*}
-\texttt{\rT.[Foo]A}\\
-\texttt{Array<\rT.[Foo]B>}\\
-\texttt{Array<Int>}
-\end{gather*}
-The second property is that replacing a type parameter with an equivalent type parameter, anywhere that it appears in an interface type, will always produce an equivalent interface type. Consider this signature, with the same protocol~\texttt{Foo} as before, but instead of fixing \texttt{\rT.[Foo]B} to \texttt{Int}, we say that \texttt{\rT.[Foo]B} is equivalent to \rU:
-\begin{quote}
-\begin{verbatim}
-<τ_0_0, τ_0_1 where τ_0_0: Foo, τ_0_1 == τ_0_0.[Foo]B>
-\end{verbatim}
-\end{quote}
-In this generic signature, the following three interface types are equivalent:
-\begin{gather*}
-\texttt{\rT.[Foo]A}\\
-\texttt{Array<\rT.[Foo]B>}\\
-\texttt{Array<\rU>}
-\end{gather*}
+The second property is that if two type parameters are equivalent, then an interface type containing the first parameter is equivalent to an otherwise identical interface type that contains the second type parameter in the same position.
 
-The ``most reduced'' type in such an equivalence class satisfies the following conditions:
+Every equivalence class of interface types then contains a reduced type that satisfies the below conditions.
 
 \begin{definition}\label{def:reduced type}
-Let $G$ be a generic signature. An interface type is a \IndexDefinition{reduced type}\emph{reduced type} of~$G$ if the following two conditions hold for each type parameter it contains:
+Let $G$ be a generic signature. An interface type is a \IndexDefinition{reduced type}\emph{reduced type} of~$G$ if the following three conditions hold:
 \begin{enumerate}
-\item Every such type parameter is a reduced type parameter of $G$.
+\item The type is a \index{canonical type}canonical type, so it does not contain \index{sugared type}sugared types.
+\item Every type parameter it contains is a reduced type parameter of $G$.
 \item No such type parameter is fixed to a concrete type by $G$.
 \end{enumerate}
-In particular, a \index{fully-concrete type!reduced type}fully-concrete type, one without type parameters, is reduced.
+In particular, a \index{fully-concrete type!reduced type}fully-concrete canonical type, one without type parameters, is reduced.
 \end{definition}
 
 The following pair of generic signature queries decide reduced type equality:
@@ -1122,11 +1089,19 @@ The following pair of generic signature queries decide reduced type equality:
 {G,\,\tT}
 {interface type \tT.}
 {the reduced type of \tT.}
-{Compute the reduced type of an interface type (\DefRef{def:reduced type}). This always outputs a \index{canonical type!reduced type}canonical type, so any type sugar in the original type is lost.}
+{Compute the reduced type of an interface type. This always outputs a \index{canonical type!reduced type}canonical type, so any type sugar in the original type is lost.}
 \end{itemize}
 
+\begin{example}
+Let $G$ be the same generic signature as \ExRef{ex:basic queries}. In this generic signature:
+\begin{itemize}
+\item $\Query{getReducedType}{\texttt{\rT.Iterator.Element}} = \texttt{\rT.[Sequence]Element}$.
+\item $\Query{getReducedType}{\texttt{\rU.Iterator.Element}} = \texttt{\rT.[Sequence]Element}$.
+\end{itemize}
+\end{example}
+
 \begin{example}\label{ex:reduced type vs reduced parameter}
-Reduced type equality on interface types is a \index{coarser relation}\emph{coarser} relation than reduced type equality on type parameters; two equivalent type parameters are also equivalent as interface types, but the converse does \emph{not} hold. Let~$G$ be this generic signature, and note that $\SameReq{\rT}{\rU}$ \emph{cannot} be derived from $G$:
+However, reduced type equality on interface types is a \index{coarser relation}\emph{coarser} relation than reduced type equality on type parameters; two equivalent type parameters are also equivalent as interface types, but the converse does \emph{not} hold. Let~$G$ be this generic signature, and note that $\SameReq{\rT}{\rU}$ \emph{cannot} be derived from $G$:
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_0_1 where τ_0_0 == Int, τ_0_1 == Int>
@@ -1140,20 +1115,16 @@ Reduced type equality on interface types is a \index{coarser relation}\emph{coar
 Thus, \rT\ and \rU\ are equivalent as interface types, but not as type parameters.
 \end{example}
 
-\paragraph{Other requirements.} The final set of queries concern superclass and layout requirements. Once again, we note that ``$\vdash$'' is aspirational, because not all implemented behaviors of these requirement kinds are described by our formal system.
+We will see more examples in \SecRef{sec:queries impl}.
+
+\paragraph{Class queries.} The final set of queries concern superclass and layout requirements. Once again, we note that ``$\vdash$'' is aspirational, because not all implemented behaviors of these requirement kinds are described by our formal system.
 
 \begin{itemize}
-\QueryDef{getSuperclassBound}
-{G, \tT}
-{type parameter \tT.}
-{some concrete class type \tC\ such that $G\vdash\TC$.}
-{Output the \index{superclass requirement!generic signature query}superclass bound, if the type parameter has one.}
-
 \QueryDef{requiresClass}
 {G, \tT}
 {type parameter \tT.}
 {true or false: $G\vdash\TAnyObject$?}
-{Decide if \tT\ has a \index{layout requirement!generic signature query}single \index{reference count}reference-counted pointer representation.}
+{Decide if \tT\ has a \index{layout requirement!generic signature query}single \index{reference counting}reference-counted pointer representation.}
 
 \QueryDef{getLayoutConstraint}
 {G, \tT}
@@ -1163,10 +1134,15 @@ Thus, \rT\ and \rU\ are equivalent as interface types, but not as type parameter
 
 The \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} layout constraint is the only one that can be explicitly written in source. A second kind of layout constraint, \verb|_NativeClass|, is implied by a superclass requirement to a native Swift class (one not \index{superclass type}inheriting from \texttt{NSObject}). The \verb|_NativeClass| layout constraint implies the \texttt{AnyObject} layout constraint.
 
-The two differ in how reference counting operations are lowered in \index{IRGen}IRGen. Classes of unknown ancestry use the \index{Objective-C}Objective-C runtime entry points, whereas native class instances use different entry points in the Swift runtime.
+The two differ in how \index{reference counting}reference counting operations are lowered in \index{IRGen}IRGen. Classes of unknown ancestry use the \index{Objective-C}Objective-C runtime entry points, whereas native class instances use different entry points in the Swift runtime.
+
+\QueryDef{getSuperclassBound}
+{G, \tT}
+{type parameter \tT.}
+{some concrete class type \tC\ such that $G\vdash\TC$.}
 \end{itemize}
 
-\begin{example}
+\begin{example}\label{ex:layout query example}
 Let $G$ be the generic signature,
 \begin{quote}
 \begin{verbatim}
@@ -1177,7 +1153,7 @@ together with the three declarations:
 \begin{Verbatim}
 class Shape {}
 protocol Form: AnyObject {}
-protocol Entity: Shape, Form {}
+protocol Entity: Shape {}
 \end{Verbatim}
 
 \begin{enumerate}
@@ -1305,25 +1281,28 @@ The backing storage of a generic signature. Instances of this class are allocate
 \end{itemize}
 The generic signature queries from \SecRef{sec:queries} are methods on \texttt{GenericSignatureImpl}:
 \begin{itemize}
-\item Predicate queries:
+\item Basic queries:
 \begin{itemize}
-\item \IndexQuerySource{isValidTypeParameter}\texttt{isValidTypeParameter()}
 \item \IndexQuerySource{requiresProtocol}\texttt{requiresProtocol()}
-\item \IndexQuerySource{requiresClass}\texttt{requiresClass()}
-\item \IndexQuerySource{isConcreteType}\texttt{isConcreteType()}
-\end{itemize}
-\item Property queries:
-\begin{itemize}
+\item \IndexQuerySource{areReducedTypeParametersEqual}\texttt{areReducedTypeParametersEqual()}
+\item \IndexQuerySource{isValidTypeParameter}\texttt{isValidTypeParameter()}
 \item \IndexQuerySource{getRequiredProtocols}\texttt{getRequiredProtocols()}
-\item \IndexQuerySource{getSuperclassBound}\texttt{getSuperclassBound()}
+\end{itemize}
+\item Concrete type queries:
+\begin{itemize}
+\item \IndexQuerySource{isConcreteType}\texttt{isConcreteType()}
 \item \IndexQuerySource{getConcreteType}\texttt{getConcreteType()}
-\item \IndexQuerySource{getLayoutConstraint}\texttt{getLayoutConstraint()}
 \end{itemize}
 \item Reduced type queries:
 \begin{itemize}
-\item \IndexQuerySource{areReducedTypeParametersEqual}\texttt{areReducedTypeParametersEqual()}
 \item \IndexQuerySource{isReducedType}\texttt{isReducedType()}
 \item \IndexQuerySource{getReducedType}\texttt{getReducedType()}
+\end{itemize}
+\item Class queries:
+\begin{itemize}
+\item \IndexQuerySource{requiresClass}\texttt{requiresClass()}
+\item \IndexQuerySource{getLayoutConstraint}\texttt{getLayoutConstraint()}
+\item \IndexQuerySource{getSuperclassBound}\texttt{getSuperclassBound()}
 \end{itemize}
 \end{itemize}
 
