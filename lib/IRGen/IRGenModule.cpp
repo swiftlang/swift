@@ -1605,6 +1605,18 @@ ModuleDecl *IRGenModule::getSwiftModule() const {
   return IRGen.SIL.getSwiftModule();
 }
 
+std::string IRGenModule::getFileIDString(StringRef filePath) {
+  if (!FileIDsByFilePath)
+    FileIDsByFilePath =
+        getSwiftModule()->computeFileIDMap(/*shouldDiagnose=*/false);
+
+  auto result = FileIDsByFilePath->find(filePath);
+  if (result != FileIDsByFilePath->end())
+    return std::get<0>(result->second);
+
+  return filePath.str();
+}
+
 AvailabilityRange IRGenModule::getAvailabilityRange() const {
   return AvailabilityRange::forDeploymentTarget(Context);
 }

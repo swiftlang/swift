@@ -27,6 +27,7 @@
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTNode.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/SIL/SILModule.h"
@@ -1812,18 +1813,20 @@ emitIsUniqueCall(llvm::Value *value, ReferenceCounting style, SourceLoc loc, boo
 
 llvm::Value *IRGenFunction::emitIsEscapingClosureCall(
     llvm::Value *value, SourceLoc sourceLoc, unsigned verificationType) {
-  auto loc = SILLocation::decode(sourceLoc, IGM.Context.SourceMgr);
+  auto &SM = IGM.Context.SourceMgr;
+  if (sourceLoc.isValid())
+    sourceLoc = getLocInOutermostSourceFile(SM, sourceLoc);
+  auto loc = SILLocation::decode(sourceLoc, SM);
   auto line = llvm::ConstantInt::get(IGM.Int32Ty, loc.line);
   auto col = llvm::ConstantInt::get(IGM.Int32Ty, loc.column);
 
-  // Only output the filepath in debug mode. It is going to leak into the
+  // Only output the file ID in debug mode. It is going to leak into the
   // executable. This is the same behavior as asserts.
   bool shouldOptimize = IGM.IRGen.Opts.shouldOptimize();
-  auto filename = shouldOptimize
-                      ? IGM.getAddrOfGlobalString("")
-                      : IGM.getAddrOfGlobalString(loc.filename);
-  auto filenameLength = llvm::ConstantInt::get(
-      IGM.Int32Ty, shouldOptimize ? 0 : loc.filename.size());
+  std::string fileID =
+      shouldOptimize ? "" : IGM.getFileIDString(loc.filename);
+  auto filename = IGM.getAddrOfGlobalString(fileID);
+  auto filenameLength = llvm::ConstantInt::get(IGM.Int32Ty, fileID.size());
   auto type = llvm::ConstantInt::get(IGM.Int32Ty, verificationType);
   llvm::CallInst *call = Builder.CreateCall(
       IGM.getIsEscapingClosureAtFileLocationFunctionPointer(),
