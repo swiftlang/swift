@@ -2415,6 +2415,12 @@ AssociatedTypeInference::getPotentialTypeWitnessesByMatchingTypes(ValueDecl *req
     /// Structural mismatches imply that the witness cannot match.
     bool mismatch(TypeBase *firstType, TypeBase *secondType,
                   Type sugaredFirstType) {
+      if (auto *firstDepMember = dyn_cast<DependentMemberType>(firstType)) {
+        return mismatch(firstDepMember, secondType, sugaredFirstType);
+      } else if (auto *selfParamType = dyn_cast<GenericTypeParamType>(firstType)) {
+        return mismatch(selfParamType, secondType, sugaredFirstType);
+      }
+
       // If either type hit an error, don't stop yet.
       if (firstType->hasError() || secondType->hasError())
         return true;
@@ -2471,25 +2477,6 @@ AssociatedTypeInference::getPotentialTypeWitnessesByMatchingTypes(ValueDecl *req
       return true;
     }
 
-    bool allowSendableFunctionMismatch() const {
-      // Allow mismatches on `@Sendable` only if the witness comes
-      // from ObjC as a very narrow fix to avoid introducing new
-      // ambiguities like this:
-      //
-      // protocol P {
-      //   associatedtype T
-      //   func test(_: (T) -> Void)
-      // }
-      //
-      // struct S : P {
-      //   func test(_: @Sendable (Int) -> Void) {}
-      //   func test(_: (Int) -> Void) {}
-      // }
-      //
-      // Currently, there is only one binding for `T` - `Int`.
-      return Inferred.Witness && Inferred.Witness->hasClangNode();
-    }
-
     bool mismatch(GenericTypeParamType *selfParamType,
                   TypeBase *secondType, Type sugaredFirstType) {
       if (selfParamType->isEqual(Conformance->getProtocol()->getSelfInterfaceType())) {
@@ -2511,6 +2498,25 @@ AssociatedTypeInference::getPotentialTypeWitnessesByMatchingTypes(ValueDecl *req
         return false;
 
       return true;
+    }
+
+    bool allowSendableFunctionMismatch() const {
+      // Allow mismatches on `@Sendable` only if the witness comes
+      // from ObjC as a very narrow fix to avoid introducing new
+      // ambiguities like this:
+      //
+      // protocol P {
+      //   associatedtype T
+      //   func test(_: (T) -> Void)
+      // }
+      //
+      // struct S : P {
+      //   func test(_: @Sendable (Int) -> Void) {}
+      //   func test(_: (Int) -> Void) {}
+      // }
+      //
+      // Currently, there is only one binding for `T` - `Int`.
+      return Inferred.Witness && Inferred.Witness->hasClangNode();
     }
 
     // We still want to visit the mismatch for eg, `Self.A := Self.A`, because
