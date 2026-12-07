@@ -523,6 +523,8 @@ public struct FakeInvocationEncoder : DistributedTargetInvocationEncoder {
 // This is a 'final class' on purpose, to see that we retain the ad-hoc witness
 // for 'decodeNextArgument'; Do not change it to just a class!
 @available(SwiftStdlib 5.7, *)
+public struct FakeDecodeFailure: Error {}
+
 public final class FakeInvocationDecoder: DistributedTargetInvocationDecoder {
   public typealias SerializationRequirement = Codable
 
@@ -532,6 +534,10 @@ public final class FakeInvocationDecoder: DistributedTargetInvocationDecoder {
   var errorType: Any.Type? = nil
 
   var argumentIndex: Int = 0
+
+  /// When set, decoding the argument at this index throws `FakeDecodeFailure`.
+  /// Used to test cleanup of already decoded arguments in distributed accessors.
+  nonisolated(unsafe) public static var failDecodingArgumentAt: Int? = nil
 
   public init(
     args: [Any],
@@ -551,6 +557,9 @@ public final class FakeInvocationDecoder: DistributedTargetInvocationDecoder {
   }
 
   public func decodeNextArgument<Argument: SerializationRequirement>() throws -> Argument {
+    if argumentIndex == FakeInvocationDecoder.failDecodingArgumentAt {
+      throw FakeDecodeFailure()
+    }
     guard argumentIndex < arguments.count else {
       fatalError("Attempted to decode more arguments than stored! Index: \(argumentIndex), args: \(arguments)")
     }
