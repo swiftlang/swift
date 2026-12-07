@@ -2,7 +2,7 @@
 %
 % This source file is part of the Swift.org open source project
 %
-% Copyright (c) 2021 - 2024 Apple Inc. and the Swift project authors
+% Copyright (c) 2021 - 2026 Apple Inc. and the Swift project authors
 % Licensed under Apache License v2.0 with Runtime Library Exception
 %
 % See https://swift.org/LICENSE.txt for license information
@@ -113,7 +113,6 @@
 \usepackage[edges]{forest}
 \usepackage{tikz-cd}
 \usetikzlibrary{positioning,shapes,arrows,trees,calc,fit,backgrounds,shapes.multipart}
-\tikzstyle{class}=[rounded corners,draw=black,thick,anchor=west,outer sep=0.2em]
 \tikzstyle{stage}=[rounded corners, draw=darkgray, thick, fill=lightgray, text centered, outer sep=0.2em]
 \tikzstyle{data}=[draw=darkgray, thick, fill=light-gray, text centered, outer sep=0.2em]
 \tikzstyle{arrow}=[->,>=stealth]
@@ -123,10 +122,10 @@
 \tikzstyle{genericenvpart}=[rounded corners, fill=light-gray]
 \tikzstyle{abstractvertex}=[circle, fill=gray, outer sep=0.1em]
 \tikzstyle{abstractvertex2}=[circle, fill=lightgray, outer sep=0.1em]
-\tikzstyle{SourceFile}=[draw=black,thick,fill=lightgray, outer sep=0.2em]
 \tikzstyle{decl}=[draw=black,thick, outer sep=0.2em]
 \tikzstyle{type}=[rounded corners,draw=black,thick,fill=lighter-gray,outer sep=0.2em]
-\tikzstyle{OtherEntity}=[draw=black,thick,fill=lighter-gray, outer sep=0.2em]
+\tikzstyle{sourcefile}=[draw=black,thick,fill=lightgray, outer sep=0.2em]
+\tikzstyle{genericparamlist}=[draw=black,thick,fill=lighter-gray, outer sep=0.2em]
 
 % \DeclareMathOperator, \boxed, etc
 \usepackage{mathtools}
@@ -500,8 +499,12 @@
 \newcommand{\protosym}[1]{[\texttt{#1}]}
 \newcommand{\assocsym}[2]{[\texttt{#1}|\texttt{#2}]}
 \newcommand{\layoutsym}[1]{[\mathsf{layout}\colon\texttt{#1}]}
-\newcommand{\supersym}[1]{[\mathsf{superclass}\colon #1]}
-\newcommand{\concretesym}[1]{[\mathsf{concrete}\colon #1]}
+\newcommand{\supersym}[1]{[\mathsf{super}\colon \texttt{#1}]}
+\newcommand{\supersubstsym}[2]{[\mathsf{super}\colon \texttt{#1};\,#2]}
+\newcommand{\concretesym}[1]{[\mathsf{concrete}\colon \texttt{#1}]}
+\newcommand{\concretesubstsym}[2]{[\mathsf{concrete}\colon \texttt{#1};\,#2]}
+\newcommand{\concreteconfsym}[2]{\concretesym{#1:~#2}}
+\newcommand{\concreteconfsubstsym}[3]{\concretesubstsym{#1:~#2}{#3}}
 
 \newcommand{\Term}{\mathsf{term}}
 \newcommand{\Rule}{\mathsf{rule}}
@@ -510,7 +513,9 @@
 \newcommand{\RuleP}[1]{\mathsf{rule}_{\texttt{#1}}}
 
 \newcommand{\Type}{\mathsf{type}}
+\newcommand{\TypeP}[1]{\mathsf{type}_{\texttt{#1}}}
 
+\newcommand{\pM}{\protosym{M}}
 \newcommand{\pN}{\protosym{N}}
 \newcommand{\pO}{\protosym{O}}
 \newcommand{\pP}{\protosym{P}}
@@ -538,6 +543,9 @@
 \newcommand{\pEquatable}{\protosym{Equatable}}
 \newcommand{\pComparable}{\protosym{Comparable}}
 
+\newcommand{\lAnyObject}{\layoutsym{AnyObject}}
+\newcommand{\lNativeClass}{\layoutsym{\char`_NativeClass}}
+
 \newcommand{\ConfRule}[2]{#1 \cdot #2 \Eq #1}
 \newcommand{\SameRule}[2]{#1 \Eq #2}
 \newcommand{\AssocRule}[2]{\protosym{#1}\cdot\texttt{#2} \Eq \assocsym{#1}{#2}}
@@ -549,6 +557,8 @@
 
 \newcommand{\InheritAssocIntro}[3]{\protosym{#1}\cdot\assocsym{#2}{#3}\Red\assocsym{#1}{#3}}
 \newcommand{\InheritAssocIntroInv}[3]{\assocsym{#1}{#3}\Red\protosym{#1}\cdot\assocsym{#2}{#3}}
+
+\newcommand{\PropertyRule}[2]{#1\cdot #2\Red #1}
 
 \newcommand{\ProtoConf}[2]{#1\cdot\protosym{#2}\Red #1}
 \newcommand{\ProtoConfInv}[2]{#1\Red #1\cdot\protosym{#2}}
@@ -691,6 +701,8 @@
 % Standard library protocols
 \newcommand{\IndexProto}[1]{\Index{#1 protocol@\texttt{#1} protocol}}
 
+\newcommand{\IndexGSB}{\Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}}
+
 % Normally a seealso index entry elides the page number, but sometimes we want index entries that look like this:
 %
 % foo, 123
@@ -816,7 +828,7 @@
 \endgroup
 
 % Index
-\indexprologue{\noindent A \textbf{bold} page number is where the concept is first defined; an \textit{italic} page number is where the implementation is shown in a ``Source Code Reference'' section. A plain page number is where the concept is used.\par}
+\indexprologue{\noindent A \textbf{bold} page number is where the concept is first defined; an \textit{italic} page number is where the implementation is mentioned in a ``Source Code Reference'' section. A plain page number is where the concept is discussed.\par}
 \printindex
 
 % Command Line Flags

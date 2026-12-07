@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{17}
+
 \chapter{Completion}\label{chap:completion}
 
 \IndexDefinition{Knuth-Bendix algorithm}%
@@ -21,7 +23,7 @@ This chapter begins with a self-contained description of the Knuth-Bendix algori
 We will then see two more algorithms to simplify the rewriting system in \SecRef{sec:rule simplification}.
 
 \paragraph{Local confluence.}
-Our ultimate goal is to construct a list of rules whose \index{reduction relation}reduction relation $\Red$ satisfies the \index{Church-Rosser property}Church-Rosser property, which as we recall, means that if $x\Eq y$ are two \index{monoid congruence}equivalent words, then $x\Red z$ and $y\Red z$ for some word $z$. By \ThmRef{church rosser theorem}, this is equivalent to the reduction relation being \index{terminating reduction relation}terminating and \index{confluence}confluent. As we saw in \SecRef{sec:normal form algorithm}, termination can be established using a reduction order. While confluence is difficult to verify directly, a related concept is easier to check.
+Our ultimate goal is to transform a monoid presentation $\AR$ into one whose \index{reduction relation}reduction relation $\Red$ is \index{terminating reduction relation}terminating and \index{confluence}confluent. By \ThmRef{church rosser theorem}, the latter implies that whenever $x \Eq y$, we have $x \Red z$ and $y \Red z$, for some $z$. As we saw in \SecRef{sec:normal form algorithm}, termination can be established by orienting the rules of~$R$ with a reduction order. On the other hand, confluence is difficult to verify directly. However, a related concept turns out to be easier to check.
 \begin{definition}
 A pair of \index{positive rewrite step}positive rewrite steps $(s_1, s_2)$ with $\Src(s_1)=\Src(s_2)$ is called a \IndexDefinition{critical pair}\index{critical pair resolution!see{resolving a critical pair}}\emph{critical pair}.
 \end{definition}
@@ -50,7 +52,7 @@ Since $s_1$ and $s_2$ rewrite disjoint \index{factor}factors of $t$, an orthogon
 \[
 \begin{tikzcd}
 &uxu'\arrow[ld, Rightarrow, "s_1:=(u\Red v)xu'"']\arrow[rd, Rightarrow, "s_2:=ux(u'\Red v')"]\\
-vxu'\arrow[rd, Rightarrow, "s_1' := vx(u'\Red v')"']&&uxv'\arrow[ld, Rightarrow, "s_2':=(v\Red v)xv'"]\\
+vxu'\arrow[rd, Rightarrow, "s_1' := vx(u'\Red v')"']&&uxv'\arrow[ld, Rightarrow, "s_2':=(u\Red v)xv'"]\\
 &vxv'
 \end{tikzcd}
 \]
@@ -283,7 +285,7 @@ Takes a word $t$, a position $i$ such that $0\leq i<|t|$, and a callback. For ea
 \begin{enumerate}
 \item (Initialize) Let $N$ be the root node of the rule trie.
 \item (End) If $i=|t|$, we've reached the end of our word. Perform a pre-order traversal of all child nodes of $N$, and for those children that have an associated rewrite rule, invoke the callback with that rule (this is the case where $t[i:]$ is a prefix of each~$u$).
-\item (Traverse) Let $M := \TChild{N}{s[i]}$. If $M$ is null, there are no more keys to check. Return.
+\item (Traverse) Let $M := \TChild{N}{t[i]}$. If $M$ is null, there are no more keys to check. Return.
 \item (Child) If $\TValue{M}$ points at a rule $(u, v)$, invoke the callback with this rule (in this case, $u$ is a prefix of $t[i:]$).
 \item (Advance) Set $N \leftarrow M$. Set $i \leftarrow i+1$. Go back to Step~2.
 \end{enumerate}
@@ -357,12 +359,12 @@ The above implies that we can derive the conformance requirement $\GP \vdash\Con
 \]
 The term $\aPA \cdot \aQB$ corresponds to the \index{bound type parameter!in requirement machine}bound type parameter \texttt{Self.[P]A.[Q]B}. This must be a valid type parameter of the protocol generic signature $\GP$. Since it is a valid type parameter, \texttt{Self.[P]A} must conform to $\tQ$ in this generic signature. Once again, we must have $\GP \vdash\ConfReq{Self.A}{Q}$, and thus $\tQ$ is a protocol dependency of $\tP$.
 
-Thus, suppose we're constructing a requirement machine, and we have two imported rules that overlap. By \DefRef{overlappingrules}, the initial symbol of the second rule's left-hand side must occur in the first rule's left-hand side. But this means that the first rule's root protocol must depend on the second rule's root protocol, as per the above discussion. We conclude that either both protocols are in the same component, or the first protocol component depends on the second. Either way, will have already considered this overlap when constructing the protocol machine for the second protocol component.
+Thus, suppose we're constructing a requirement machine, and we have two imported rules that overlap. By \DefRef{overlappingrules}, the initial symbol of the second rule's left-hand side must occur in the first rule's left-hand side. But this means that the first rule's root protocol must depend on the second rule's root protocol, as per the above discussion. We conclude that either both protocols are in the same component, or the first protocol component depends on the second. Either way, we will have already considered this overlap when constructing the protocol machine for the second protocol component.
 
 Next, to remove case 2 from consideration, we argue that an imported rule cannot ever overlap with a local rule. If the current requirement machine is a generic signature machine, both sides of our local rule would start with a \index{generic parameter symbol}generic parameter symbol. Since the left-hand side of an imported rule cannot contain a generic parameter symbol, no such overlap can occur. On the other hand, if the current requirement machine is a protocol machine, the root protocol of the local rule would be a dependency of the root protocol of the imported rule, by the same argument as in case 1. Once again, this is impossible by construction.
 
 \paragraph{The main loop.}
-The next algorithm scans the left-hand side of each local rule with \AlgRef{overlap trie lookup} and collects the results in a list. We check the \textbf{left-simplified}, \textbf{right-simplified}, and \textbf{substitution-simplified} flags that were introduced in \SecRef{sec:rqm rules}. The first two will be set by a pair of algorithms in \SecRef{sec:rule simplification}, and the third one is set by the algorithm in \SecRef{sec:concrete types}. In a conventional implementation of Knuth-Bendix, all rules are ``local rules,'' and the \textbf{substitution-simplified} is not present.
+The next algorithm scans the left-hand side of each local rule with \AlgRef{overlap trie lookup} and collects the results in a list. We check the \textbf{left-simplified}, \textbf{right-simplified}, and \textbf{substitution-simplified} flags that were introduced in \SecRef{sec:rqm rules}. The first two will be set by a pair of algorithms in \SecRef{sec:rule simplification}, and the third one is set by the algorithm in \SecRef{sec:concrete types}. In a conventional implementation of Knuth-Bendix, all rules are ``local rules,'' and the \textbf{substitution-simplified} flag is not present.
 
 \begin{algorithm}[Find overlapping rules]\label{find overlapping rule algo}
 Takes the list of local rules as input, and outputs a list of overlaps to check. 
@@ -383,7 +385,7 @@ Takes the list of local rules as input, and outputs a list of overlaps to check.
 \end{enumerate}
 \end{algorithm}
 
-Since we may invoke the above algorithm multiple times, in the real implementation we also avoid repeated work by maintaining a set of all visited overlaps across invocations. This set can be checked and updated in Step~7d.
+Since we may invoke the above algorithm multiple times, in the real implementation we also avoid repeated work by maintaining a set of all visited overlaps across invocations. This set can be checked and updated in Step~7b.
 
 Finally, we get to the main loop of the Knuth-Bendix completion procedure. We repeatedly scan the left-hand sides of all local rules for overlaps, and resolve any critical pairs we discover. If no more non-trivial critical pairs remain, we have our hallowed finite complete rewriting system, and we're done.
 
@@ -394,7 +396,7 @@ However, it is possible that the ``repeatedly'' part might not terminate, if eve
 \item Clear the flag.
 \item Build a list of overlaps with \AlgRef{find overlapping rule algo}.
 \item Left-simplify all rules with \AlgRef{alg:simplify left}.
-\item For each overlap in the list produced by Step~1, resolve the critical pair with \AlgRef{critical pair algo}. If this algorithm reports that a rule was added, set the flag.
+\item For each overlap in the list produced by Step~2, resolve the critical pair with \AlgRef{critical pair algo}. If that algorithm reports that a rule was added, set the flag.
 \item Right-simplify all rewrite rules with \AlgRef{alg:simplify right}.
 \item Substitution-simplify all rewrite rules with \AlgRef{alg:simplify subst}.
 \item Check if the rule count, rule length, or concrete nesting limits have been exceeded; if so, report failure.
@@ -406,7 +408,7 @@ However, it is possible that the ``repeatedly'' part might not terminate, if eve
 \begin{itemize}
 \item \IndexFlag{requirement-machine-max-rule-count} \texttt{-requirement-machine-max-rule-count=<value>} sets the maximum number of local rules to \texttt{value}. The default is a maximum of 4000 local rules. Imported rules do not count toward this total, so this is hard to hit with realistic code.
 
-\item \IndexFlag{requirement-machine-max-rule-length} \texttt{-requirement-machine-max-rule-length=<value>} sets the maximum length of the terms in a rule to \texttt{value}. To compute the actual quantity, we add the length of the longest \emph{user-written} rule; so the restriction in on the relative ``growth'' and not on the length of a type parameter written by the user. The default value is 12.
+\item \IndexFlag{requirement-machine-max-rule-length} \texttt{-requirement-machine-max-rule-length=<value>} sets the maximum length of the terms that appear in a rule to \texttt{value}. To compute the actual quantity, we add the length of the longest \emph{user-written} rule before we begin completion. The default value is 12.
 
 \item \IndexFlag{requirement-machine-max-concrete-nesting} \texttt{-requirement-machine-max-concrete-nesting=<value>} sets the upper bound on nested concrete types to \texttt{value}, to prevent \index{substitution simplification}substitution simplification from constructing an infinite type like \texttt{G<G<G<...>>>}. As with the limit on rule length, we first add the maximum nesting depth of all user-written rules to get the actual limit. The default value is 30.
 \end{itemize}
@@ -418,7 +420,7 @@ The following protocol presents the monoid $\mathbb{Z}_{14}$. The initial set of
 \VerbInput{completion/Z14.swift}
 \end{example}
 
-If completion fails to build a rewriting system for a \index{requirement minimization}minimization machine, we have a source location associated with some protocol or generic declaration. We diagnose an error at this source location, and minimization outputs an empty list of requirements, allowing the remainder of compilation to proceed and possibly produce more errors. However, if completion fails with a query machine, we don't have a good source location for diagnostics, so the compiler dumps the entire rewriting system so far, and aborts with a fatal error. The latter scenario is unusual; if we successfully constructed a rewriting system from user-written requirements, we should be able construct a rewriting system from those requirements again when we build a query machine.
+If completion fails to build a rewriting system for a \index{requirement minimization}minimization machine, we have a source location associated with some protocol or generic declaration. We diagnose an error at this source location, and minimization outputs an empty list of requirements, allowing the remainder of compilation to proceed and possibly produce more errors. However, if completion fails with a query machine, we don't have a good source location for diagnostics, so the compiler dumps the entire rewriting system so far, and aborts with a fatal error. The latter scenario is unusual; if we successfully constructed a rewriting system from user-written requirements, we should be able to construct a rewriting system from those requirements again when we build a query machine.
 
 \paragraph{Debugging flags.}
 A pair of debugging options are helpful for understanding the Knuth-Bendix completion procedure; both can also be set together by separating the options with commas in a single \texttt{-debug-requirement-machine=} flag. Be warned that they produce a large volume of output:
@@ -434,9 +436,9 @@ We impose two further conditions on our \index{complete presentation}\index{fini
 \item No rule has a left-hand side that can be reduced by any other rule.
 \item No rule has a right-hand side that can be reduced by any other rule.
 \end{enumerate}
-Sometimes, such rewriting system are referred to as ``normalized,'' ``canonical,'' or ``inter-reduced'' in the literature. Any finite complete rewriting system can be transformed into one that satisfies these conditions by applying a pair of simplification passes, which we will now describe.
+Such rewriting systems are variously known as ``normalized,'' ``canonical,'' or ``inter-reduced'' in the literature. Any finite complete rewriting system can be transformed into one that satisfies these conditions by applying a pair of simplification passes, which we will now describe.
 
-\paragraph{Left-hand side simplification.} If the left-hand side of a rewrite rule $(u, v)$ contains the left-hand side of another rule $(u', v')$, so that $u=xu'y$ for some $x$, $z \in A^*$, we have an \index{overlapping rules}overlap of the first kind in the sense of \DefRef{overlappingrules}. Once we resolve this critical pair, both ways of reducing the overlap word $u:=xu'z$ must ultimately yield the same result, say $t \in A^*$, and so we don't need the first rule $(u, v)$ at all:
+\paragraph{Left-hand side simplification.} If the left-hand side of a rewrite rule $(u, v)$ contains the left-hand side of another rule $(u', v')$, so that $u=xu'z$ for some $x$, $z \in A^*$, we have an \index{overlapping rules}overlap of the first kind in the sense of \DefRef{overlappingrules}. Once we resolve this critical pair, both ways of reducing the overlap word $u:=xu'z$ must ultimately yield the same result, say $t \in A^*$, and so we don't need the first rule $(u, v)$ at all:
 \begin{ceqn}
 \[
 \begin{tikzcd}
@@ -451,7 +453,7 @@ v\arrow[d, Rightarrow]&&xv'z\arrow[d, Rightarrow]\\
 \]
 \end{ceqn}
 
-The \IndexDefinition{left-hand side simplification}left-hand side simplification algorithm looks at each rule, and obsoletes the rule if it's left-hand side contains the left-hand side of some other rule. Our implementation of \index{proof logging}proof logging uses the indices of rules as stable indices elsewhere, so we don't actually delete rules from the rule array. Instead, we set the \index{left-simplified rule}\textbf{left-simplified} flag, and only remove the rule from the \index{rule trie}\index{trie}rule trie. This algorithm only needs to consider local rules, because imported rules were already simplified when we constructed the rewriting system for their original protocol components.
+The \IndexDefinition{left-hand side simplification}left-hand side simplification algorithm looks at each rule, and obsoletes the rule if its left-hand side contains the left-hand side of some other rule. Our implementation of \index{proof logging}proof logging uses the indices of rules as stable indices elsewhere, so we don't actually delete rules from the rule array. Instead, we set the \index{left-simplified rule}\textbf{left-simplified} flag, and only remove the rule from the \index{rule trie}\index{trie}rule trie. This algorithm only needs to consider local rules, because imported rules were already simplified when we constructed the rewriting system for their original protocol components.
 \begin{algorithm}[Simplify left-hand sides]\label{alg:simplify left}
 Takes the list of local rules as input. Has side effects.
 \begin{enumerate}
@@ -460,7 +462,7 @@ Takes the list of local rules as input. Has side effects.
 \item (Skip) If the rule was previously marked \textbf{left-simplified} or \textbf{right-simplified}, go to Step~9. Otherwise, set $j \leftarrow 0$.
 \item (Inner check) If $j=|u|$, go to Step~9.
 \item (Search) Look up $u[j:]$ in the \index{rule trie}rule \index{trie}trie using \AlgRef{trie lookup algo}, where $u[j:]$ is the suffix of $u$ with length $|u|-j$.
-\item (Decide) If the trie lookup returns no results, or if it returns $(u, v)$ itself (which can only happen if $j=0$), go to Step~9.
+\item (Check) If the trie lookup returns no results, or if it returns $(u, v)$ itself (which can only happen if $j=0$), go to Step~8.
 \item (Mark) Otherwise, mark $(u, v)$ as \textbf{left-simplified} and go to Step~9.
 \item (Inner loop) Set $j\leftarrow j+1$ and go back to Step~4.
 \item (Outer loop) Set $i\leftarrow i+1$ and go back to Step~2.
@@ -587,7 +589,7 @@ Takes a generic signature $G$ and a type parameter \tT\ as input. Outputs true i
 \end{algorithm}
 
 \begin{example}\label{overlap of first kind example}
-Let's build on our previous example and look at how unbound type parameters reduce when they appear in requirements. We add a new protocol \tR, and declare a \index{constrained extension}constrained \index{protocol extension}protocol extension of \tP\ where \texttt{Self.A.B} conforms to \tR:
+Let's build on \ExRef{assoc type completion example}, and look at how unbound type parameters reduce when they appear in requirements. We add a new protocol \tR, and declare a \index{constrained extension}constrained \index{protocol extension}protocol extension of \tP\ where \texttt{Self.A.B} conforms to \tR:
 \VerbInput{completion/assoc2.swift}
 To build a rewriting system for the generic signature of the above \index{protocol extension}protocol extension, we take the 6 rules from the previous example, and add rule 7 corresponding to the user-written requirement $\ConfReq{\rT.A.B}{R}$:
 \begin{gather*}
@@ -609,7 +611,7 @@ Reducing the overlap term with each rule proceeds as follows:
 \end{tikzcd}
 \]
 \end{ceqn}
-The first term reduces to $\rT \cdot \aPA \cdot \aQB$ via rules $\CRule{4}$ and $\CRule{6}$ as in the previous example. The second term reduces to $\rT \cdot \aPA \cdot \aQB \cdot \pR$ by rule $\CRule{6}$. Neither side can be reduced further at this point, so we have a non-trivial critical pair. After orienting the two sides, we add the new rule $\CRule{8}$:
+The first term reduces to $\rT \cdot \aPA \cdot \aQB$ via rules $\CRule{4}$ and $\CRule{6}$ as in the previous example. The second term reduces to $\rT \cdot \aPA \cdot \aQB \cdot \pR$ by rule $\CRule{4}$. Neither side can be reduced further at this point, so we have a non-trivial critical pair. After orienting the two sides, we add the new rule $\CRule{8}$:
 \begin{gather*}
 \ProtoConf{\rT\cdot\aPA\cdot\aQB}{R}\tag{$\CRule{8}$}
 \end{gather*}
@@ -657,7 +659,7 @@ Completion then adds two more rules. Rule $\CRule{5}$ is added when resolving th
 
 Rule $\CRule{6}$ takes on a new form we haven't seen before. It arises in the following way. Rule~4 overlaps with rule~2 on the term $\rT\cdot\protosym{P2}\cdot\nA$:
 \begin{align*}
-\rT.&\protosym{P2}\\
+\rT \cdot {} &\protosym{P2}\\
 &\protosym{P2}\cdot\nA
 \end{align*}
 The first term in the critical pair reduces to $\rT\cdot\assocsym{P1}{A}$ via rule 4 and rule $\CRule{5}$, and the other reduces to $\rT\cdot\assocsym{P2}{A}$ via rule 2:
@@ -702,7 +704,7 @@ Here is the requirement machine for the protocol generic signature $G_{\texttt{B
 \ProtoConf{\rT}{Top}\tag{$\CRule{6}$}
 \end{gather*}
 
-Let's go through its construction step by step. First up, \texttt{Top} is trivial, so the protocol machine for \texttt{Top} does not have any rules in it at all. The protocol machine for \texttt{Mid} has one rule, corresponding to the associated requirement $\AssocConfReq{Self}{Top}{Bot}$. This rule's left-hand side does not overlap with itself, so the rewriting system for \texttt{Mid} is already complete.
+Let's go through its construction step by step. First up, \texttt{Top} is trivial, so the protocol machine for \texttt{Top} does not have any rules in it at all. The protocol machine for \texttt{Mid} has one rule, corresponding to the associated requirement $\AssocConfReq{Self}{Top}{Mid}$. This rule's left-hand side does not overlap with itself, so the rewriting system for \texttt{Mid} is already complete.
 
 The protocol machine for \texttt{Bot} is more interesting. We import rule 1 from \texttt{Mid}, and add rule~2, corresponding to the associated requirement $\AssocConfReq{Self}{Mid}{Bot}$. Rule~2 overlaps with rule~1 on the term $\protosym{Bot} \cdot \protosym{Mid} \cdot \protosym{Top}$:
 \begin{align*}
@@ -747,7 +749,7 @@ Observe that the three conformance rules 4, $\CRule{5}$, and $\CRule{6}$ corresp
 \begin{example}\label{ex:associated type inheritance completion}
 Next, we will look at \index{inherited associated type}inheritance from a protocol with an associated type. In the below snippet, the \texttt{Top} protocol declares an associated type \nA, and \texttt{Bot} inherits directly from \texttt{Top}:
 \VerbInput{completion/inheritance2.swift}
-We're going to examine the requirement machine for the generic signature $G_\texttt{Bot}$, which is built up from rules imported from \texttt{Mid} and \texttt{Bot}, followed by the generic signature's local rules:
+We're going to examine the requirement machine for the generic signature $G_\texttt{Bot}$, which is built up from rules imported from \texttt{Top} and \texttt{Bot}, followed by the generic signature's local rules:
 \begin{gather*}
 \AssocIntro{Top}{A}\tag{1}\\
 \midrule
@@ -764,14 +766,14 @@ The structure of some of the rules above should be familiar by now. We're going 
 
 Recall that \AlgRef{rules for protocol algo} introduces associated type rules for each inherited associated type as well as those directly stated in the protocol. This explains rule~2.
 
-Rule~3 overlaps with rule~1 on the term $\protosym{Top} \cdot \protosym{Bot} \cdot \nA$. When we resolve this critical pair, we get the funny-looking rule $\CRule{4}$:
+Rule~3 overlaps with rule~1 on the term $\protosym{Bot} \cdot \protosym{Top} \cdot \nA$. When we resolve this critical pair, we get the funny-looking rule $\CRule{4}$ in the protocol machine for \texttt{Bot}:
 \begin{ceqn}
 \[
 \begin{tikzcd}[column sep=-2em]
-& \protosym{Top} \cdot \protosym{Bot} \cdot \nA
+& \protosym{Bot} \cdot \protosym{Top} \cdot \nA
 \arrow[ld, Rightarrow]\arrow[rd, Rightarrow] \\
-\protosym{Top} \cdot \nA \arrow[rd, Rightarrow] && \protosym{Top} \cdot \assocsym{Bot}{A} \arrow[ld, Rightarrow, dashed] \\
-& \assocsym{Top}{A}
+\protosym{Bot} \cdot \nA \arrow[rd, Rightarrow] && \protosym{Bot} \cdot \assocsym{Top}{A} \arrow[ld, Rightarrow, dashed] \\
+& \assocsym{Bot}{A}
 \end{tikzcd}
 \]
 \end{ceqn}
@@ -786,7 +788,7 @@ In the requirement machine for the generic signature itself, rule~5 overlaps wit
 \end{tikzcd}
 \]
 \end{ceqn}
-Rule~5 also overlaps with~$\CRule{4}$, on the term $\rT \cdot \protosym{Bot} \cdot \assocsym{Top}{A}$. Resolving this critical pair yields rule $\CRule{8}$. Notice the orientation of the rule. Recall that the \index{reduction order!in requirement machine}reduction order on \index{associated type symbol}associated type symbols (\AlgRef{associated type reduction order}) prefers inherited associated types, which is why we have $\assocsym{Bot}{A} < \assocsym{Top}{A}$:
+Rule~5 also overlaps with~$\CRule{4}$, on the term $\rT \cdot \protosym{Bot} \cdot \assocsym{Top}{A}$. Resolving this critical pair yields rule $\CRule{8}$. Notice the orientation of the rule. Recall that the \index{reduction order!in requirement machine}reduction order on \index{associated type symbol}associated type symbols (\AlgRef{associated type reduction order}) prefers inherited associated types, so we have $\assocsym{Bot}{A} < \assocsym{Top}{A}$, even if we renamed \texttt{Bot} to \texttt{ZBot} or similar:
 \begin{ceqn}
 \[
 \begin{tikzcd}[column sep=-2.5em]
@@ -809,7 +811,7 @@ Finally, rule~$\CRule{6}$ overlaps with rule~1 on the term $\rT \cdot \protosym{
 \]
 \end{ceqn}
 
-In this example, the relationship between \index{type parameter}type parameters and \index{term!in requirement machine}terms is more subtle than we've previously seen. In the derived requirements theory, the \index{equivalence class!of terms}equivalence class of \texttt{\rT.A} contains only one other type parameter, \texttt{\rT.[Top]A}, which is the \index{reduced type parameter!versus reduced term}reduced type parameter in this equivalence class. On the other hand, in the rewriting system, we have \emph{three} equivalent terms: $\rT\cdot\assocsym{Top}{A}$, $\rT\cdot\assocsym{Bot}{A}$, and $\rT\cdot\nA$; we have two distinct \index{associated type symbol}associated type symbols, $\assocsym{Top}{A}$ and $\assocsym{Bot}{A}$, which both correspond to the same associated type \emph{declaration} in the source language. Applying the normal form algorithm to either of these three terms outputs the reduced term $\rT \cdot \assocsym{Bot}{A}$.
+In this example, the relationship between \index{type parameter}type parameters and \index{term!in requirement machine}terms is more subtle than we've previously seen. In the derived requirements theory, the \index{equivalence class!of terms}equivalence class of \texttt{\rT.A} contains only one other type parameter, \texttt{\rT.[Top]A}, which is the \index{reduced type parameter!versus reduced term}reduced type parameter in this equivalence class. On the other hand, in the rewriting system, we have \emph{three} equivalent terms: $\rT\cdot\assocsym{Top}{A}$, $\rT\cdot\assocsym{Bot}{A}$, and $\rT\cdot\nA$; we have two distinct \index{associated type symbol}associated type symbols, $\assocsym{Top}{A}$ and $\assocsym{Bot}{A}$, which both correspond to the same associated type \emph{declaration} in the source language. Applying the normal form algorithm to any of these three terms outputs the reduced term $\rT \cdot \assocsym{Bot}{A}$.
 
 Observe that applying \AlgRef{build term generic} to the \index{reduced type parameter}reduced type parameter \texttt{\rT.[Top]A} outputs $\rT\cdot\assocsym{Top}{A}$, so the image of a reduced type parameter under the $\Term$ mapping is not necessarily itself a reduced term:
 \begin{center}
@@ -935,7 +937,7 @@ struct Y: S {
 
 \medskip
 
-Now, let's open up the requirement machine for $G_{\texttt{S}}$. We start with three associated type rules, and three rules for each associated requirement. To avoid various derivations that would be the same as in previous examples, this time we will start with the bound type parameter form of each associated requirement, which would be the case if we constructed this protocol machine from a serialized requirement signature:
+Now, let's open up the requirement machine for $G_{\texttt{S}}$. We start with three associated type rules, and one rule for each associated requirement. To avoid various derivations that would be the same as in previous examples, this time we will start with the bound type parameter form of each associated requirement, which would be the case if we constructed this protocol machine from a serialized requirement signature:
 \begin{gather*}
 \AssocIntro{S}{A}\tag{1}\\
 \AssocIntro{S}{B}\tag{2}\\
@@ -954,7 +956,8 @@ The first set of critical pairs involve the conformance rule~4, which overlaps w
 \begin{tikzcd}[column sep=-2em]
 & \assocsym{S}{C} \cdot \protosym{S} \cdot \nA
 \arrow[ld, Rightarrow]\arrow[rd, Rightarrow] \\
-\assocsym{S}{C} \cdot \nA \arrow[rr, Rightarrow, dashed] && \assocsym{S}{C} \cdot \assocsym{S}{A}
+\assocsym{S}{C} \cdot \nA \arrow[rd, Rightarrow, dashed] && \assocsym{S}{C} \cdot \assocsym{S}{A} \arrow[ld, Rightarrow] \\
+& \assocsym{S}{B}
 \end{tikzcd}
 \quad
 \begin{tikzcd}[column sep=-2em]
@@ -974,10 +977,11 @@ The first set of critical pairs involve the conformance rule~4, which overlaps w
 \end{ceqn}
 So far, we get three new rules:
 \begin{gather*}
-\assocsym{S}{C} \cdot \nA \Red \assocsym{S}{C} \cdot \assocsym{S}{A} \tag{$\CRule{7}$} \\
+\assocsym{S}{C} \cdot \nA \Red \assocsym{S}{B} \tag{$\CRule{7}$} \\
 \assocsym{S}{C} \cdot \nB \Red \assocsym{S}{A} \tag{$\CRule{8}$} \\
 \assocsym{S}{C} \cdot \nC \Red \protosym{S} \tag{$\CRule{9}$}
 \end{gather*}
+
 Next, Rule~5 overlaps with rule 4:
 \begin{ceqn}
 \[
@@ -1004,25 +1008,37 @@ The second conformance path gives us another way to derive the same conformance 
 
 Rule $\CRule{10}$ is called an \IndexDefinition{identity conformance rule}\emph{identity conformance rule}. Unlike other conformance rules, the identity conformance rule does not appear in the protocol's \index{requirement signature!identity conformance rule}requirement signature. To avoid redundant work in the requirement minimization algorithm, we always mark the identity conformance rule as \index{permanent rule}\textbf{permanent}, if we happen to discover it during completion.
 
-Returning to our example, we have to consider some critical pairs involving the identity conformance rule $\CRule{10}$, and the associated type introduction rules 1, 2, and 3. They resolve as follows:
+The identity conformance rule $\CRule{10}$ overlaps with itself, and the critical pair is trivial:
+\begin{ceqn}
+\[
+\begin{tikzcd}
+\protosym{S}\cdot\protosym{S}\cdot\protosym{S}\arrow[d, Rightarrow, xshift=-10pt]\arrow[d, Rightarrow, xshift=10pt]\\
+\protosym{S}\cdot\protosym{S}
+\end{tikzcd}
+\]
+\end{ceqn}
+What is more interesting is that $\CRule{10}$ also overlaps with rules 1, 2, and 3:
 \begin{ceqn}
 \[
 \begin{tikzcd}[column sep=-1em]
 & \protosym{S} \cdot \protosym{S} \cdot \nA
 \arrow[ld, Rightarrow]\arrow[rd, Rightarrow] \\
-\protosym{S} \cdot \nA && \protosym{S} \cdot \assocsym{S}{A} \arrow[ll, Rightarrow, dashed]
+\protosym{S} \cdot \nA \arrow[rd, Rightarrow] && \protosym{S} \cdot \assocsym{S}{A} \arrow[ld, Rightarrow, dashed] \\
+& \assocsym{S}{A}
 \end{tikzcd}
 \qquad
 \begin{tikzcd}[column sep=-1em]
 & \protosym{S} \cdot \protosym{S} \cdot \nB
 \arrow[ld, Rightarrow]\arrow[rd, Rightarrow] \\
-\protosym{S} \cdot \nB && \protosym{S} \cdot \assocsym{S}{B} \arrow[ll, Rightarrow, dashed]
+\protosym{S} \cdot \nB \arrow[rd, Rightarrow] && \protosym{S} \cdot \assocsym{S}{B} \arrow[ld, Rightarrow, dashed] \\
+& \assocsym{S}{B}
 \end{tikzcd}
 \qquad
 \begin{tikzcd}[column sep=-1em]
 & \protosym{S} \cdot \protosym{S} \cdot \nC
 \arrow[ld, Rightarrow]\arrow[rd, Rightarrow] \\
-\protosym{S} \cdot \nC && \protosym{S} \cdot \assocsym{S}{C} \arrow[ll, Rightarrow, dashed]
+\protosym{S} \cdot \nC \arrow[rd, Rightarrow] && \protosym{S} \cdot \assocsym{S}{C} \arrow[ld, Rightarrow, dashed] \\
+& \assocsym{S}{C}
 \end{tikzcd}
 \]
 \end{ceqn}
@@ -1033,7 +1049,7 @@ We get three more rules from the above:
 \protosym{S}\cdot\assocsym{S}{C}\Red\assocsym{S}{C}\tag{$\CRule{13}$}
 \end{gather*}
 
-Now, the main event. Rule~5 also overlaps with rule~6. We resolve this critical pair like so, using rule $\CRule{11}$, which was a consequence of the identity conformance rule:
+Now, the main event. Rule~5 also overlaps with rule~6, and we reduce the left-hand side with rule $\CRule{11}$:
 \begin{ceqn}
 \[
 \begin{tikzcd}[column sep=-2em]
@@ -1049,16 +1065,7 @@ This is how we get a rewrite rule representing the derived same-type requirement
 \assocsym{S}{C} \cdot \assocsym{S}{B} \Red \assocsym{S}{A} \tag{$\CRule{14}$}
 \end{gather*}
 
-An identity conformance rule also overlaps with itself, and the resulting critical pair is always trivial:
-\begin{ceqn}
-\[
-\begin{tikzcd}
-\protosym{S}\cdot\protosym{S}\cdot\protosym{S}\arrow[d, Rightarrow, xshift=-10pt]\arrow[d, Rightarrow, xshift=10pt]\\
-\protosym{S}\cdot\protosym{S}
-\end{tikzcd}
-\]
-\end{ceqn}
-There are a few remaining critical pairs, but they are also trivial, so we have a finite complete rewriting system for the protocol machine of \texttt{S}.
+All remaining critical pairs are trivial, so we have a finite complete rewriting system for the protocol machine of \texttt{S}.
 
 Finally, the requirement machine for the generic signature $G_{\texttt{S}}$ adds four more rules:
 \begin{gather*}
@@ -1067,29 +1074,17 @@ Finally, the requirement machine for the generic signature $G_{\texttt{S}}$ adds
 \rT \cdot \nB \Red \rT \cdot \assocsym{S}{B} \tag{$\CRule{17}$} \\
 \rT \cdot \nC \Red \rT \cdot \assocsym{S}{C} \tag{$\CRule{18}$}
 \end{gather*}
-We don't need to discuss how $\CRule{16}$, $\CRule{17}$, and $\CRule{18}$ are derived since they are entirely analogous to previous examples. Now, it is easy to see that for example, both $\rT \cdot \nC \cdot \nB$ and $\rT \cdot \nA$ reduce to the same term, $\rT \cdot \assocsym{S}{A}$, proving the equality between the two type parameters.
+We don't need to discuss how $\CRule{16}$, $\CRule{17}$, and $\CRule{18}$ are derived since they are entirely analogous to previous examples. Now, it is easy to see that, for example, $\rT \cdot \nC \cdot \nB$ and $\rT \cdot \nA$ both reduce to the same term, $\rT \cdot \assocsym{S}{A}$, proving the equality between the two type parameters.
 
-Completion of protocol \texttt{S} demonstrates the Requirement Machine's ability to discover complex equivalences between type parameters. This example originated in a developer's bug report from 2020 \cite{sr12120}; \index{history}at the time, it broke the older \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} implementation of generics in the Swift compiler.
+Completion of protocol \texttt{S} demonstrates the Requirement Machine's ability to discover complex equivalences between type parameters. This example originated in a developer's bug report from 2020 \cite{sr12120}; \index{history}at the time, it broke the older \IndexGSB\texttt{GenericSignatureBuilder} implementation of generics in the Swift compiler.
 
 This example also illustrates a difference between Swift and \index{Rust}Rust generics. If we attempt to express this design using trait bounds in Rust, the Rust compiler's generics implementation is unable to prove the derived requirement:
-\begin{Verbatim}
-trait S {
-  type A;
-  type B;
-  type C: S<A = Self::B, C = Self>;
-}
-
-fn f<T: S>(val: <T::C as S>::B) {
-  let val2: T::A = val;
-  // note: expected associated type `<T as S>::A'
-  // found associated type `<<T as S>::C as S>::B'
-}
-\end{Verbatim}
+\VerbInput{completion/twist.rs}
 \end{example}
 
 \section{Recursive Conformances}\label{sec:recursive conformances redux}
 
-Having seen some examples where completion is applied to a generic signature with a finite set of type parameters, and another example with an infinite set of type parameters but a finite set of equivalence classes, we move on to generic signatures with an \index{generic signature!infinite}\index{infinite generic signature}infinite set of equivalence classes. This will demonstrate the true purpose of the still mysterious associated type symbols, as well some details about our reduction order. Indeed, with each prior example from this chapter, completion would have still finished successfully without adding symbols and with any reduction order, but as we will see shortly, this is no longer the case once we have an infinite set of equivalence classes.
+Having seen some examples where completion is applied to a generic signature with a finite set of type parameters, and another example with an infinite set of type parameters but a finite set of equivalence classes, we move on to generic signatures with an \index{generic signature!infinite}\index{infinite generic signature}infinite set of equivalence classes. This will demonstrate the true purpose of the still mysterious associated type symbols, and clarify some details about our reduction order. Indeed, with each prior example from this chapter, completion would have still finished successfully without adding symbols and with any reduction order, but as we will see shortly, this is no longer the case once we have an infinite set of equivalence classes.
 
 \paragraph{Tietze transformations.} First, we must address an even more fundamental issue. We add these \index{associated type symbol!Tietze transformation}associated type symbols paired with \index{associated type rule!Tietze transformation}associated type rules, then the \index{Knuth-Bendix algorithm!Tietze transformation}Knuth-Bendix algorithm adds new rules, and the simplification passes from \SecRef{sec:rule simplification} remove rules. How can we be sure that our end result even presents a \index{monoid isomorphism}monoid isomorphic to the one we started with? As it turns out, if two finite monoid presentations define isomorphic monoids, we can obtain one from the other by something akin to a rewriting process on monoid presentations.
 
@@ -1116,7 +1111,7 @@ Suppose that $\AR$ and $\Pres{C}{S}$ are two monoid presentations, with $A$, $C$
 In short, while our process of introducing new symbols followed by completion certainly changes the reduction relation $\Red$, it does not change the monoid congruence $\Eq$.
 
 \begin{example}\label{ex:protocol n fcrs}
-The first of the two examples in this section is \IndexProto{N}protocol \tN, previously discussed in \ExRef{protocol n example}, \ExRef{protocol n graph}, and \ExRef{ex:protocol n fcrs}:
+The first of the two examples in this section is \IndexProto{N}protocol \tN, previously discussed in \ExRef{protocol n example}, \ExRef{protocol n graph}, and \ExRef{ex:protocol dependency graph}:
 \VerbInput{generic-signatures/N.swift}
 Recall that in the protocol generic signature $G_\tN$, the type parameters \rT, \texttt{\rT.A}, \texttt{\rT.A.A}, \texttt{\rT.A.A.A}, \ldots{} are all distinct, and they all again conform to \tN.
 
@@ -1297,7 +1292,7 @@ We will see that successful completion requires both of the above. As before, we
 
 \smallskip
 
-(\emph{First attempt.}) Let's keep the associated type symbol $\aNA$ with associated type rule $\AssocIntro{A}{N}$, but skip introducing the second symbol $\aOA$ and its associated type rule $\AssocIntro{A}{O}$. We take the finite complete rewriting system for protocol \tN\ from the previous example, and add two rules, corresponding to $\AssocConfReq{Self}{N}{O}$ and $\AssocConfReq{Self.A}{O}{O}$:
+(\emph{First attempt.}) Let's keep the associated type symbol $\aNA$ with associated type rule $\AssocIntro{N}{A}$, but skip introducing the second symbol $\aOA$ and its associated type rule $\AssocIntro{O}{A}$. We take the finite complete rewriting system for protocol \tN\ from the previous example, and add two rules, corresponding to $\AssocConfReq{Self}{N}{O}$ and $\AssocConfReq{Self.A}{O}{O}$:
 \begin{gather*}
 \AssocIntro{N}{A}\tag{1}\\
 \ProtoConf{\aNA}{N}\tag{2}\\
@@ -1322,7 +1317,7 @@ This form of recursion thus demonstrates why we must introduce associated type s
 
 \smallskip
 
-(\emph{Second attempt.}) We now add both $\aNA$ and $\aOA$, but we use the wrong reduction order that only compares protocol names lexicographically, instead of checking their inheritance depth first. Under this order, we have $\pN < \pO$ and $\aNA < \aOA$. (This is why we named our protocol ``\tO''; if it was named ``\texttt{M}'' for example, the example would work on accident even with the wrong order.)
+(\emph{Second attempt.}) We now add both $\aNA$ and $\aOA$, but we use the wrong reduction order that only compares protocol names lexicographically, instead of checking their inheritance depth first. Under this order, we have $\pN < \pO$ and $\aNA < \aOA$. (This is why we named our protocol ``\tO''; if it was named ``\texttt{M}'' for example, the example would work by accident even with the wrong order.)
 
 We start with the following:
 \begin{gather*}
@@ -1400,7 +1395,7 @@ Let $A^*$ be the \index{free monoid}free monoid over some set $A$, and let $X$, 
 \item If $n \geq 0$, then $X^n$ is the concatenation of $X$ with itself $n$ times, which is the set of all words formed by concatenating any $n$ elements taken from $X$, with repetitions allowed. In particular, $X^0=\{\varepsilon\}$ is the singleton set consisting of the \index{empty word}empty word, while $X^1=X$.
 \item The \IndexDefinition{Kleene star}\emph{Kleene star} of $X$, denoted by $X^*$, is the set of all words that can be formed by concatenating elements of $X$ any number of times:
 \[
-X^* := X^0 \cup X^1 \cup X^2 \cdots \cup X^n \cup \cdots
+X^* := X^0 \cup X^1 \cup X^2 \cup \cdots
 \]
 \item We also define $X^+ := XX^* = X^* \setminus \{\varepsilon\}$; this is the set of all words formed by concatenating elements of $X$ one or more times.
 \end{enumerate}
@@ -1439,6 +1434,8 @@ Let $X$, $Y \subseteq A^*$ be any two regular languages.
 Also, the empty set $\varnothing$ and the entire set $A^*$ are both regular.
 \end{lemma}
 
+The next lemma is very important. Notice the resemblance to \PropRef{prop:conformance path pump}.
+
 \begin{lemma}[Pumping lemma]\label{pumping lemma}
 If $X \subseteq A^*$ is a regular language, there exists a natural number $\Ell > 0$ such that any word $u \in X$ with $|u| \geq \Ell$ has a factorization:
 \[
@@ -1450,7 +1447,7 @@ xy^nz \in X
 \]
 \end{lemma}
 
-The proof can be found in \cite{transductions}, but the general idea is the following. When $X$ is finite, we set $\Ell$ to be longer than the longest word in $X$, and the conclusion is vacuously true. Otherwise, if $X$ is infinite, we can always find a word $u \in X$ whose length exceeds the number of states in the finite state machine for $X$. This finite state machine must visit at least one state more than once while reading~$u$, but it cannot ``remember'' the fact that it visited the same state more than once, so we can repeat the sequence of symbols visited along such a path any number of times to obtain longer elements of $X$. This gives us the factor $y$ in the statement of the lemma.
+The proof can be found in \cite{transductions}, but the general idea is the following. When $X$ is finite, we set $\Ell$ to be longer than the longest word in $X$, and the conclusion is vacuously true. Otherwise, if $X$ is infinite, we can always find a word $u \in X$ whose length exceeds the number of states in a state machine that accepts $X$. This state machine must visit at least one state more than once while reading~$u$, but it cannot ``remember'' the fact that it visited the same state more than once, so we can repeat the sequence of symbols visited along such a path any number of times to obtain longer elements of $X$. This gives us the factor $y$ in the statement of the lemma.
 
 \begin{remark}
 Our statement of the pumping lemma yields a factorization ``from the start'' with $|xy| \leq \Ell$. However, by part~3 of \LemmaRef{lemma:regular language closure}, regular languages are closed under reversal, which implies a symmetric form of the pumping lemma where the factorization is ``from the end'' instead, so $|yz| \leq \Ell$. In the next section, we will refer to this as applying the pumping lemma ``from the start'' or ``from the end.''
@@ -1474,7 +1471,7 @@ Let $\AR$ be any monoid presentation, with $R$ not necessarily finite.
 \begin{proof}
 For the first part, we prove the contrapositive statement. If $y \not\in \Irr(R)$, then $y=y'uy''$ for some $(u, v) \in R$, in which case $xyz=xy'uy''z$ also certainly contains this left-hand side from $R$, and thus $xyz \not\in \Irr(R)$.
 
-For the second part, let $R = \{ (u_1, v_1), \, \ldots, \, (u_n, v_n) \}$. we can express the complement of $\Irr(R)$ in $A^*$ as follows:
+For the second part, let $R = \{ (u_1, v_1), \, \ldots, \, (u_n, v_n) \}$. We can express the complement of $\Irr(R)$ in $A^*$ as follows:
 \[
 A^* \setminus \Irr(R) = (A^* \cdot u_1 \cdot A^*) \cup \cdots \cup (A^* \cdot u_n \cdot A^*)
 \]
@@ -1486,7 +1483,7 @@ In \ExRef{ex:protocol n fcrs}, we saw this finite complete presentation:
 \[
 \Pres{n,a,c}{na \Eq c, cn \Eq c, ca \Eq cc}
 \]
-The \emph{reducible} words with respect to this presentation are those that contain at least one occurrence of $pa$, $cp$, or $ca$. This the irreducible words are those where $p$ does not follow $c$, and $a$ does not follow $p$ or $c$, which is precisely this regular set:
+The \emph{reducible} words with respect to this presentation are those that contain at least one occurrence of $na$, $cn$, or $ca$. Thus the irreducible words are those where $n$ does not follow $c$, and $a$ does not follow $n$ or $c$, which is precisely this regular set:
 \[
 a^* \cdot n^* \cdot c^*
 \]
@@ -1519,7 +1516,7 @@ Here is the generic signature of the struct \texttt{G}:
 <τ_0_0 where τ_0_0: P, τ_0_0: Q>
 \end{verbatim}
 \end{quote}
-An interesting fact is that the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} from \IndexSwift{5.5}Swift~5.5 and earlier accepted this generic signature, and this was perhaps the only regression in functionality that came with the introduction of the Requirement Machine. Let's take a closer look!
+An interesting fact is that the \IndexGSB\texttt{GenericSignatureBuilder} from \IndexSwift{5.5}Swift~5.5 and earlier accepted this generic signature, and this was perhaps the only regression in functionality that came with the introduction of the Requirement Machine. Let's take a closer look!
 
 Much like the generic signatures of protocol \tN\ from \ExRef{ex:protocol n fcrs} and protocol \tO\ from \ExRef{ex:protocol o fcrs}, here we have an infinite set of distinct type parameters: \rT, \texttt{\rT.A}, \texttt{\rT.A.A}, \texttt{\rT.A.A.A}, and so on. However, unlike protocol \tN, every type parameter now conforms to two protocols, and unlike protocol \tO, these two protocols are not related by protocol inheritance. We have four requirements in total, one from each protocol and then two on the signature itself:
 \begin{gather*}
@@ -1568,13 +1565,13 @@ We define $\RInf \subset A^* \times A^*$ to consist of the following:
 \begin{itemize}
 \item For all $n \geq 1$:
 \begin{gather*}
-pa^np \Red pa^n \tag{$1_n$} \\
-qa^nq \Red qa^n \tag{$2_n$}
+(pa^np,\, pa^n) \tag{$1_n$} \\
+(qa^nq,\, qa^n) \tag{$2_n$}
 \end{gather*}
 \item For all $n \geq 0$:
 \begin{gather*}
-ta^np \Red ta^n \tag{$3_n$} \\
-ta^nq \Red ta^n \tag{$4_n$}
+(ta^np,\, ta^n) \tag{$3_n$} \\
+(ta^nq,\, ta^n) \tag{$4_n$}
 \end{gather*}
 \end{itemize}
 The \index{reduction relation}reduction relation $\Red_{\RInf}$ generated by $\RInf$ will be denoted by $\Red$.
@@ -1675,12 +1672,12 @@ qa^{m+n}q \arrow[rd, Rightarrow, "(2_{m+n})"'] && qa^mqa^n \arrow[ld, Rightarrow
 $3_m$ vs.~$1_n$: & $4_m$ vs.~$2_n$: \\[\medskipamount]
 \begin{tikzcd}[column sep=0em]
 & ta^mpa^np \arrow[ld, Rightarrow, "(3_m) \WR a^np"'] \arrow[rd, Rightarrow, "ta^m \WL (1_n)"] \\
-ta^{m+n}p \arrow[rd, Rightarrow, "(3_{m+n})"'] && ta^mpa^n \arrow[ld, Rightarrow, "(1_m) \WR a^n"] \\
+ta^{m+n}p \arrow[rd, Rightarrow, "(3_{m+n})"'] && ta^mpa^n \arrow[ld, Rightarrow, "(3_m) \WR a^n"] \\
 & ta^{m+n}
 \end{tikzcd}
 &
 \begin{tikzcd}[column sep=0em]
-& ta^mqa^nq \arrow[ld, Rightarrow, "(4_m) \WR a^nq"'] \arrow[rd, Rightarrow, "ta^m \WL (3_n)"] \\
+& ta^mqa^nq \arrow[ld, Rightarrow, "(4_m) \WR a^nq"'] \arrow[rd, Rightarrow, "ta^m \WL (2_n)"] \\
 ta^{m+n}q \arrow[rd, Rightarrow, "(4_{m+n})"'] && ta^mqa^n \arrow[ld, Rightarrow, "(4_m) \WR a^n"] \\
 & ta^{m+n}
 \end{tikzcd}\\
@@ -1796,15 +1793,14 @@ We prove each claim in turn.
 \end{proof}
 
 \begin{definition}
-Let $x \in A^*$. We say that $x$ is a \emph{singleton equivalence class} of $\Eq$ if $x \Eq y$ actually implies that $x=y$.
+Let $x \in A^*$. We say that $x$ is in a \emph{singleton equivalence class} of $\Eq$ if $x \Eq y$ actually implies that $x=y$.
 \end{definition}
 
 \begin{lemma}[Monoid congruence]\label{lemma:tpqa word problem}
 We use four properties of $\Eq$:
 \begin{enumerate}
-\item An $x \in A^*$ is a singleton equivalence class of $\Eq$ if and only if $x \in a^* \cdot \PAndQ^*$.
+\item An $x \in A^*$ is in a singleton equivalence class of $\Eq$ if and only if $x \in a^* \cdot \PAndQ^*$.
 \item An $x \in A^*$ is equivalent to $ta^n$ if and only if $x=ty$ for some $y \in \PQA^*$ with $\Rank(y)=n$.
-\item If $x \in A^*$ and $\Deg(x) = 0$, then $xs \NotEq x$ for at least one $s \in \PAndQ$.
 \item If $x \in A^*$ and $\Deg(x) > 0$, then $xs \Eq x$ for both $s \in \PAndQ$.
 \end{enumerate}
 \end{lemma}
@@ -1813,7 +1809,7 @@ We prove each claim in turn.
 
 \smallskip
 
-(1.) An $x \in A^*$ is a singleton equivalence class of $\Eq$ if and only if $x$ does not contain either side of any rule in $R$, which is true if and only if $x$ has no occurrences of $t$ at all, and no occurrences of $a$ following $p$ or $q$. This is precisely the regular set above.
+(1.) An $x \in A^*$ is in a singleton equivalence class of $\Eq$ if and only if $x$ does not contain either side of any rule in $R$, which is true if and only if $x$ has no occurrences of $t$ at all, and no occurrences of $a$ following $p$ or $q$. This is precisely the regular set above.
 
 \smallskip
 
@@ -1823,11 +1819,7 @@ Conversely, if $x=ty$ with $y \in \PQA^*$ and $\Rank(y)=n$, repeated application
 
 \smallskip
 
-(3.) If $\Deg(x) = 0$, then $x \in \PQA^*$ and $\Tail(x) \in \PQA$ by \LemmaRef{lemma:tpqa deg}. We pick an $s \in \PAndQ$ such that $\Tail(x) \neq s$. Then $\Tail(xs) = s$, and so $xs \NotEq x$ by \LemmaRef{lemma:tpqa well defined}.
-
-\smallskip
-
-(4.) If $\Deg(x) > 0$, then $x=ytz$ for some $y \in A^*$, $z \in \PQA^*$. By the second claim, $tz \Eq ta^n$ where $n=\Rank(z)$. Now let $s \in \PAndQ$. Making use of the identity $ta^ns \Eq ta^n$, we see that $xs = ytzs \Eq yta^ns \Eq yta^n \Eq ytz = x$.
+(3.) If $\Deg(x) > 0$, then $x=ytz$ for some $y \in A^*$, $z \in \PQA^*$. By the second claim, $tz \Eq ta^n$ where $n=\Rank(z)$. Now let $s \in \PAndQ$. Making use of the identity $ta^ns \Eq ta^n$, we see that $xs = ytzs \Eq yta^ns \Eq yta^n \Eq ytz = x$.
 \end{proof}
 
 \paragraph{Finite complete presentations of $M$.}
@@ -1871,7 +1863,7 @@ Since $\Pres{C}{S}$ is complete, $\Irr(S)$ contains one unique representative fr
 Without loss of generality, we make three assumptions about $\Pres{C}{S}$ to simplify our proof.
 \begin{enumerate}
 \item
-We assume that no rule in $S$ has a left-hand side that contains the left-hand side of any other rule. That is, we say that $S$ does not contain any overlaps of the first kind (\DefRef{overlappingrules}). For if any such rules were to appear in a complete presentation that is handed to us, we could apply \AlgRef{alg:simplify left} to remove them, without changing the reduction relation $\Red_S$.
+We assume that no rule in $S$ has a left-hand side that contains the left-hand side of any other rule. That is, we say that $S$ does not contain any overlaps of the first kind (\DefRef{overlappingrules}). For if any such rules were to appear in a complete presentation that is handed to us, we could apply \AlgRef{alg:simplify left} to remove them with no change to $\Eq_S$ or $\Irr(S)$, while preserving  confluence of $\Red$.
 
 \item
 We similarly assume that the right-hand side of each rule in $S$ is irreducible by~$\Red_S$. Otherwise, we could apply \AlgRef{alg:simplify right} to replace the right-hand side with its $S$-normal form if necessary.
@@ -1886,7 +1878,7 @@ The first two assumptions then imply that $(\alpha, \varepsilon) \in S$, and $\a
 Next, we look at the $S$-normal forms of the words $ta^n$ for $n \geq 0$ and prove a couple of technical results that will be needed for the final stage of our proof.
 
 \begin{definition}[Letters that start with $t$]
-Let $T$ be the set of all $\tau \in C$ where $\Phi(\tau)) \Eq ta^n$ for some $n \geq 0$.
+Let $T$ be the set of all $\tau \in C$ where $\Phi(\tau) \Eq ta^n$ for some $n \geq 0$.
 \end{definition}
 
 \begin{lemma}[Words that start with $t$]\label{lemma:t a decoding}
@@ -1939,26 +1931,26 @@ Thus, any positive rewrite path over $S$ with source $\tau \sigma \cdot \Pi(s)$ 
 \begin{definition}[Reduction strategy]\label{def:rightmost strategy}
 Recall that on each iteration of the \index{normal form algorithm}normal form algorithm, we scan the input string for occurrences of a left-hand side of a rule. It may be that the input string contains more than one such occurrence, in which case we are presented with a choice. The specific choice of reduction made by the normal form algorithm is referred to as the \IndexDefinition{reduction strategy}\emph{reduction strategy}:
 \begin{itemize}
-\item The \IndexDefinition{leftmost reduction strategy}\emph{leftmost} reduction strategy rewrites the first occurrence of a left-hand side.
-\item The \IndexDefinition{rightmost reduction strategy}\emph{rightmost} reduction strategy rewrites the last occurrence of a left-hand side.
+\item The \IndexDefinition{leftmost reduction strategy}\emph{leftmost} reduction strategy rewrites the occurrence of a left-hand side that starts first.
+\item The \IndexDefinition{rightmost reduction strategy}\emph{rightmost} reduction strategy rewrites the occurrence of a left-hand side that starts last.
 \end{itemize}
 \end{definition}
 
 With a confluent and terminating reduction relation, every possible reduction strategy will always yield the same normal form when iterated to fixed point. For this reason, we left the strategy unspecified when we first encountered the normal form algorithm (\AlgRef{alg:normal form}). The implementation of the normal form algorithm in the Requirement Machine (\AlgRef{alg:trie normal form}) used the leftmost reduction strategy.
 
-However, in the present context, by making a specific choice of reduction strategy, we can obtain a positive rewrite path with a certain property that we need.
+The rightmost strategy, however, enjoys a specific property that we need in our proof.
 
 \begin{lemma}[Rightmost strategy]\label{lemma:rightmost}
 Suppose that $\lambda \in C^*$, and we have a positive rewrite path from $\lambda$ to $\Lambda(\lambda)$ constructed by the rightmost strategy. If $\mu (\zeta \Red \eta) \nu$ is a rewrite step in this path, and~$\zeta'$ is a proper suffix of $\zeta$, then $\zeta' \nu \in \Irr(S)$.
 \end{lemma}
 \begin{proof}
-We assume that no left-hand side in $S$ contains any other left-hand side, by part 1 of \RemarkRef{remark:c s assumptions}. Therefore, $\zeta' \in \Irr(S)$, since $\zeta'$ is a proper suffix of a left-hand side $\zeta$. Thus, if $\zeta' \nu$ were to contain the left-hand side of some other rule from~$S$, this left-hand side would either straddle the boundary between $\zeta'$ and $\nu$, or be contained entirely within $\nu$. In either case, the source of our rewrite step, $\mu \zeta \nu$, would contain another reduction with a right whisker that is a proper suffix of $\nu$. This contradicts our assumption that the positive rewrite path was constructed via the rightmost strategy.
+If $\zeta' \nu$ were to contain the left-hand side of some other rule from~$S$, the source of our rewrite step, $\mu \zeta \nu$, would contain a left-hand side that starts after the left whisker $\mu$, contradicting our choice of rightmost reduction strategy.
 \end{proof}
 
-Recall the discussion of regular languages from \SecRef{sec:regular languages}. Since we assumed $S$ to be finite, we know that $\Irr(S)$ is a regular language by \LemmaRef{irr r facts}, and we can apply \LemmaRef{pumping lemma}, the \index{pumping lemma}pumping lemma, to irreducible words of sufficient length to construct longer irreducible words. We will use this to construct two infinite families of irreducible words in $\Irr(S)$, which we then overlap using \LemmaRef{lemma:irreducible overlap} to get an even longer irreducible word. This will yield a contradiction, because we will find that this word is equivalent to a proper prefix of itself.
+Recall the discussion of regular languages from \SecRef{sec:regular languages}. Since we assumed $S$ to be finite, we know that $\Irr(S)$ is a regular language by \LemmaRef{irr r facts}.
 
 \begin{definition}[Important constants]
-Let $\Ell$ denote the pumping length of $\Irr(S)$, and let $\Enn$ denote the length of the longest left-hand side in $S$.
+Let $\Ell$ denote the pumping length of $\Irr(S)$ from \LemmaRef{pumping lemma}, and let $\Enn$ denote the length of the longest left-hand side in $S$.
 \end{definition}
 
 \begin{lemma}[The first pump]\label{lemma:tpqa first pump}
@@ -1980,13 +1972,11 @@ Now, consider the irreducible word $\Lambda(\Pi(ta^n)) \in \Irr(S)$. By \LemmaRe
 \[
 \Lambda(\Pi(t a^n))=\tau \sigma
 \]
-Since $\Phi(\tau\sigma) \Eq ta^n$, part 4 of \LemmaRef{lemma:tpqa word problem} says that $\Phi(\tau\sigma) \cdot s \Eq \Phi(\tau\sigma)$ for both $s \in \PAndQ$, or in other words:
+Since $\Phi(\tau\sigma) \Eq ta^n$, part 3 of \LemmaRef{lemma:tpqa word problem} says that $\Phi(\tau\sigma) \cdot s \Eq \Phi(\tau\sigma)$ for both $s \in \PAndQ$, or in other words:
 \[
 \tau\sigma \cdot \Pi(s) \Eq_S \tau\sigma
 \]
-On the other hand, if we look at the suffix $\sigma$ in isolation, part 3 of the same lemma tells us that we cannot have $\sigma \cdot \Pi(s) \Eq \sigma$ for both $s \in \PAndQ$, since $\Deg(\sigma)=0$. Henceforth, we fix an $s \in \PAndQ$ such that $\sigma \cdot \Pi(s) \NotEq \sigma$, which implies that $\Tail(\sigma) \neq s$.
-
-We compute the normal form of $\tau \sigma \cdot \Pi(s)$ using the rightmost reduction strategy from \DefRef{def:rightmost strategy}. We get a positive rewrite path. By \LemmaRef{lemma:tpqa tail change}, this rewrite path has a step of the form $( \tau' \zeta \Red \tau'' \eta ) \nu$, where $\tau'$, $\tau'' \in T$, $\zeta$, $\eta$, $\nu \in C^*$, and:
+We fix an $s \in \PAndQ$ such that $\Tail(\sigma) \neq s$, and compute the normal form of $\tau \sigma \cdot \Pi(s)$ using the rightmost reduction strategy from \DefRef{def:rightmost strategy}. We get a positive rewrite path from $\tau \sigma \cdot \Pi(s)$ to $\tau \sigma$. By \LemmaRef{lemma:tpqa tail change}, this rewrite path has a step of the form $( \tau' \zeta \Red \tau'' \eta ) \nu$, where $\tau'$, $\tau'' \in T$, $\zeta$, $\eta$, $\nu \in C^*$, and:
 \begin{gather*}
 \Tail(\zeta) = s\\
 \Tail(\eta) \neq s\\
@@ -2004,7 +1994,7 @@ where:
 %\item $|\nu_1\nu_2| \leq \Ell$,
 \item $\zeta \nu_0 \cdot \nu_1^n \cdot \nu_2 \in \Irr(S)$ for all $n \geq 0$.
 \end{enumerate}
-Since a prefix of an irreducible word is irreducible by \LemmaRef{irr r facts}, we can chop off the suffix $\nu_2$ from $\nu_0 \nu_1^n \nu_2$, and conclude that for all $n \geq 0$:
+Since a prefix of an irreducible word is irreducible by \LemmaRef{irr r facts}, we can chop off the suffix $\nu_2$ from $\zeta \nu_0 \cdot \nu_1^n \cdot \nu_2$, and conclude that for all $n \geq 0$:
 \[
 \zeta \nu_0 \cdot \nu_1^n \in \Irr(S)
 \]
@@ -2013,8 +2003,9 @@ We set:
 \lambda := \zeta \nu_0 \\
 \mu := \nu_1
 \end{gather*}
-We make use of \LemmaRef{lemma:tpqa tail}. From $\Tail(\nu) = a$, we get $\Phi(\nu) = \Phi(\nu_0\nu_1\nu_2) \in a^+$, and:
+We make use of \LemmaRef{lemma:tpqa tail}. From $\Tail(\nu) = a$, we get:
 \begin{gather*}
+\Phi(\nu) = \Phi(\nu_0\nu_1\nu_2) \in a^+ \\
 \Phi(\mu) = \Phi(\nu_1) \in a^+
 \end{gather*}
 From $\Tail(\zeta)=s$ and $\Phi(\nu_0) \in a^*$, we get that:
@@ -2053,11 +2044,11 @@ Let $s \in \PAndQ$. There exist $\alpha$, $\beta$, $\gamma \in C^*$ such that:
 \renewcommand{\arraystretch}{1.3}
 We will first construct three words $\alpha'$, $\beta'$, $\gamma$, and then fiddle around to get the desired words $\alpha$, $\beta$, $\gamma$. (Note that $\gamma$ remains unchanged.)
 
-By part 1 of \LemmaRef{lemma:tpqa word problem}, $a^i s^j$ is a singleton equivalence class of $\Eq$ for all $i$, $j > 0$. Thus, the irreducible words $\Lambda(\Pi(a^i s^j))$ are all distinct for distinct $(i, j$), and not only is it true that $\Phi(\Lambda(\Pi(a^i s^j))) \Eq a^i s^j$, but in fact $\Phi(\Lambda(\Pi(a^i s^j))) = a^i s^j$.
+By part 1 of \LemmaRef{lemma:tpqa word problem}, $a^i s^j$ is in a singleton equivalence class of $\Eq$ for all $i$, $j > 0$. Thus, the irreducible words $\Lambda(\Pi(a^i s^j))$ are all distinct for distinct $(i, j$), and not only is it true that $\Phi(\Lambda(\Pi(a^i s^j))) \Eq a^i s^j$, but in fact $\Phi(\Lambda(\Pi(a^i s^j))) = a^i s^j$.
 
 Since the alphabet $C$ is finite, the irreducible words $\Lambda(\Pi(a^i s^j))$ become arbitrarily long as we increase $i$ and $j$. It follows that for sufficiently large $i$ and $j$, we have:
 \[
-\Lambda(\Pi(a^i s a^j)) = \alpha' \beta' \gamma
+\Lambda(\Pi(a^i s^j)) = \alpha' \beta' \gamma
 \]
 where:
 \begin{enumerate}
@@ -2065,19 +2056,6 @@ where:
 \item $\Phi(\beta') \in a^* \cdot s^*$.
 \item $\Phi(\gamma) \in s^+$.
 \end{enumerate}
-Here is a picture:
-\begin{ceqn}
-\[
-\begin{array}{|c|c|c|}
-\hline
-\alpha' & \beta' & \gamma \\
-\hline
-\hline
-a^+ & a^* \cdot s^* & s^+ \\
-\hline
-\end{array}
-\]
-\end{ceqn}
 Applying \index{pumping lemma}the pumping lemma ``from the start'' to the word $\alpha' \beta' \gamma$ yields a factorization:
 \[
 \alpha' \beta' \gamma = \alpha_0 \alpha_1 \alpha_2 \beta' \gamma
@@ -2093,9 +2071,9 @@ We chop off the prefix $\alpha_0$, and conclude that $\alpha_1^n \cdot \alpha_2 
 \alpha := \alpha_1 \\
 \beta := \alpha_2 \beta'
 \end{gather*}
-From $\Phi(\alpha) \in a^+$, we get that $\Phi(\alpha_0)$, $\Phi(\alpha_2) \in a^*$, and furthermore since $|\alpha_1|>0$:
+From $\Phi(\alpha') \in a^+$, we get that $\Phi(\alpha_0)$, $\Phi(\alpha_2) \in a^*$, and furthermore, since $|\alpha_1|>0$:
 \[
-\Phi(\alpha_1) \in a^+
+\Phi(\alpha) = \Phi(\alpha_1) \in a^+
 \]
 By concatenation of regular sets:
 \[
@@ -2152,7 +2130,7 @@ But $\Phi(\alpha)$ and $\Phi(\mu)$ are elements of $a^+$, hence:
 \[
 \Phi(\mu^{\Rank(\alpha)}) = \Phi(\alpha^{\Rank(\mu)}) = a^{\Rank(\alpha) \cdot \Rank(\mu)}
 \]
-Furthermore, $\alpha$, $\mu \in \Irr(S)$, and when two irreducible words decode to the same word, they're identical:
+Furthermore, $\alpha^n$, $\mu^n \in \Irr(S)$ for all $n \geq 0$, and when two irreducible words decode to the same word, they're identical, therefore:
 \[
 \alpha^{\Rank(\mu)} = \mu^{\Rank(\alpha)}
 \]
@@ -2165,7 +2143,7 @@ We have two irreducible words, the first ending in $\delta$ and the second start
 \lambda \cdot {} & \delta & {} \in \Irr(S) \\
 & \delta \cdot \beta \gamma & {} \in \Irr(S)
 \end{alignat*}
-Since $|\delta| \geq \Enn$, we can apply \LemmaRef{lemma:irreducible overlap}:
+Since $|\delta| \geq \Enn$, we can apply \LemmaRef{lemma:irreducible overlap}, and conclude that:
 \[
 \lambda \cdot \delta \cdot \beta \gamma \in \Irr(S)
 \]

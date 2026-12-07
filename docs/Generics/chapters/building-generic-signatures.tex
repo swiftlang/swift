@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{10}
+
 \chapter{Building Generic Signatures}\label{chap:building generic signatures}
 
 \lettrine{B}{uilding a generic signature} from user-written requirements is something we glossed over before, and it's time to detail it now. We're going to fill in missing steps between the syntax for declaring generic parameters and stating requirements of \SecRef{generic params}~and~\SecRef{sec:requirements}, and the \index{generic signature}generic signature of \ChapRef{chap:generic signatures}, a semantic representation of the generic parameters and requirements of a declaration.
@@ -47,7 +49,7 @@ This enables a shorthand syntax for declaring a \index{constrained extension}con
 
 \item A list of types eligible for \index{requirement inference}requirement inference.
 
-If we're building the generic signature of a function or subscript declaration, this consists of the declaration's parameter and return types; otherwise, it is empty (\SecRef{requirementinference}).
+If we're building the generic signature of a function or subscript declaration, this consists of the declaration's parameter and return types; otherwise, it is empty (\SecRef{sec:requirement inference}).
 
 \item A \index{source location}source location for diagnostics.
 \end{enumerate}
@@ -58,9 +60,9 @@ If we're building the generic signature of a function or subscript declaration, 
 
 Diagnostics are emitted here if type resolution fails.
 
-\item \textbf{Requirement inference} (\SecRef{requirementinference}) allows certain requirements to be omitted in source if they can be inferred. These inferred requirements are added to the list of user-written requirements.
+\item \textbf{Requirement inference} (\SecRef{sec:requirement inference}) allows certain requirements to be omitted in source if they can be inferred. These inferred requirements are added to the list of user-written requirements.
 
-\item \textbf{Decomposition and desugaring} (\SecRef{requirement desugaring}) transforms requirements collected by the first two stages, rewriting conformance and same-type requirements into a simpler form, and detecting trivial requirements that are \index{satisfied requirement}always or never satisfied.
+\item \textbf{Decomposition and desugaring} (\SecRef{sec:requirement desugaring}) transforms requirements collected by the first two stages, rewriting conformance and same-type requirements into a simpler form, and detecting trivial requirements that are \index{satisfied requirement}always or never satisfied.
 
 Diagnostics are emitted here if a requirement is always unsatisfied as written.
 
@@ -223,7 +225,7 @@ public protocol SIMDStorage {
 \end{Verbatim}
 However, these requirements are not stated in \texttt{SIMDScalar}'s inheritance clause. Since the inheritance clause of a protocol is part of the Swift \index{ABI}ABI, this omission cannot be fixed at this point, so the type checker specifically muffles the warning when building the standard library.
 
-\section{Requirement Inference}\label{requirementinference}
+\section{Requirement Inference}\label{sec:requirement inference}
 
 Consider a function that returns the unique elements of a collection:
 \begin{Verbatim}
@@ -239,7 +241,7 @@ The sole \index{substituted requirement}substituted requirement is satisfied (\S
 func uniqueElements<S: Sequence>(_ seq: S) -> Set<S.Element>
     /* where S.Element: Hashable */ {...}
 \end{Verbatim}
-These \emph{inferred requirements} are not the derived requirements in the sense of \SecRef{derived req}. They appear in the generic signature, along with user-written requirements; they are not consequences of other requirements. Both declarations of \texttt{uniqueElements()} above really are identical, and in particular they have the \emph{same} generic signature with an explicit conformance requirement $\ConfReq{\rT.Element}{Hashable}$. Consumers of generic signatures do not know or care about requirement inference.
+These \emph{inferred requirements} are not the derived requirements in the sense of \SecRef{sec:derived requirements}. They appear in the generic signature, along with user-written requirements; they are not consequences of other requirements. Both declarations of \texttt{uniqueElements()} above really are identical, and in particular they have the \emph{same} generic signature with an explicit conformance requirement $\ConfReq{\rT.Element}{Hashable}$. Consumers of generic signatures do not know or care about requirement inference.
 
 \paragraph{Inferred requirements.} When building the generic signature of a declaration, we collect inferred requirements by visiting \index{type representation}type representations written in the following specific positions:
 \begin{enumerate}
@@ -358,7 +360,7 @@ protocol Cloud {
 
 The technical reason for this restriction is the following. Before we can build the requirement signature of a protocol, we must construct the \index{protocol dependency graph}\emph{protocol dependency graph}. This graph, which we will meet in \SecRef{sec:recursive conformances}, encodes the relation between each protocol, and any protocols that appear on the right-hand sides of its \index{associated conformance requirement!protocol dependency}associated conformance requirements. A key property is that this graph can be recovered by performing name lookup operations alone, without queries against other requirement signatures or generic signatures. If we could infer requirements in protocols, this would no longer hold; we could define \texttt{Cloud} as above without explicit mention of \texttt{Hashable}, so our protocol dependency graph would have a ``non-obvious'' edge relation.
 
-\section{Decomposition and Desugaring}\label{requirement desugaring}
+\section{Decomposition and Desugaring}\label{sec:requirement desugaring}
 
 Before proceeding to requirement minimization, we eliminate some unneeded generality in the specification of requirements. To backtrack a little, here is where we are:
 \begin{itemize}
@@ -460,7 +462,7 @@ For two concrete types to be equivalent under all substitutions, they can only d
 
 If the two types in a same-type requirement do not match, we have a conflict, so we \index{diagnostic!invalid same-type requirement}diagnose an error and give up. Otherwise, the types have an equal number of children; we walk the children in parallel and construct a simpler set of same-type requirements equivalent to the original. This is a recursive process; some of these requirements might need further desugaring, or lead to conflicts, and so on.
 
-\begin{algorithm}[Desugar same-type requirement]\label{desugar same type algo} Takes an arbitrary same-type requirement as input. Outputs a list of \index{same-type requirement!desugaring}desugared requirements and a list of conflicting requirements.
+\begin{algorithm}[Desugar same-type requirement]\label{alg:desugar same type} Takes an arbitrary same-type requirement as input. Outputs a list of \index{same-type requirement!desugaring}desugared requirements and a list of conflicting requirements.
 \begin{enumerate}
 \item Initialize empty output and conflict lists.
 \item Add the input requirement to the worklist.
@@ -492,11 +494,11 @@ Takes an arbitrary requirement as input. Outputs a list of desugared requirement
 \item For a \index{superclass requirement!desugaring}\textbf{superclass requirement} $\TC$:
 \begin{enumerate}
 \item If \tT\ and \tC\ are two specializations of the same \index{generic class type}\index{class declaration}class declaration, add the same-type requirement $\SameReq{T}{C}$ to the worklist.
-\item If \tT\ does not have a \index{superclass type}superclass type (\SecRef{sec:subclassing}), then \tT\ cannot be a subclass of~\tC; add $\TC$ to the conflict list.
+\item If \tT\ does not have a \index{superclass type}superclass type (\SecRef{sec:generic classes}), then \tT\ cannot be a subclass of~\tC; add $\TC$ to the conflict list.
 \item Otherwise, let $\tTp$ be the superclass type of \tT. Add the superclass requirement $\ConfReq{$\tTp$}{C}$ to the worklist.
 \end{enumerate}
 \item For a \index{layout requirement!desugaring}\textbf{layout requirement} $\TAnyObject$, any type parameters contained in the concrete type \tT\ have no bearing on the outcome. It suffices to apply \AlgRef{reqissatisfied}. If unsatisfied, add $\TAnyObject$ to the conflict list.
-\item For a \index{same-type requirement!desugaring}\textbf{same-type requirement} $\TU$, apply \AlgRef{desugar same type algo} and add the results to the output and conflict lists.
+\item For a \index{same-type requirement!desugaring}\textbf{same-type requirement} $\TU$, apply \AlgRef{alg:desugar same type} and add the results to the output and conflict lists.
 \end{enumerate}
 \item (Loop) If the worklist is empty, return. Otherwise, go back to Step~3.
 \end{enumerate}
@@ -514,7 +516,7 @@ A \IndexDefinition{desugared requirement}\emph{desugared requirement} is a requi
 
 After desugaring and decomposition, our user-written requirements are now in a form where we can reason about them with the \index{derived requirement!well-formed}derived requirements formalism. So far, we have not attempted to impose any restrictions on the explicit requirements from which all else is derived, other than those requirements being \emph{syntactically} well-formed. In the next section, we will precisely state the invariants of a generic signature, but first, we need to extend our theory with a notion of \emph{semantically} well-formed requirements. It turns out we need this to \index{diagnostic!malformed generic signature}diagnose certain malformed generic signatures.
 
-To motivate our notion of well-formedness, let's return to the idea of a \index{valid type parameter!prefix}\emph{valid type parameter} from \SecRef{derived req}. Specifically, we're going to look at prefixes of valid type parameters. Consider the type parameter \texttt{\rT.Element.Element} below:
+To motivate our notion of well-formedness, let's return to the idea of a \index{valid type parameter!prefix}\emph{valid type parameter} from \SecRef{sec:derived requirements}. Specifically, we're going to look at prefixes of valid type parameters. Consider the type parameter \texttt{\rT.Element.Element} below:
 \begin{Verbatim}
 struct Concat<C: Collection> where C.Element: Collection {
   let x: C.Element.Element = ...
@@ -847,7 +849,7 @@ This completes the induction. To prove the second part of the theorem, we furthe
 
 The last step shown in \FigRef{inferred generic signature request figure}~and~\ref{abstract generic signature request figure} is called \IndexDefinition{requirement minimization}\emph{requirement minimization}. To finish building our generic signature, we must transform the list of desugared requirements into a list of \emph{minimal} requirements. These minimal requirements are then given to the \index{generic signature constructor}primitive constructor, together with the list of generic parameter types collected at the start of the process, and we have our generic signature!
 
-Because of the central role that generic signatures play in the Swift \index{ABI}ABI, it is worth describing the requirement minimization problem in the abstract, which is our goal in the present section. The implementation itself will be revealed in \PartRef{part:rqm}, when we build a \emph{finite complete rewriting system} from desugared requirements (\SecRef{sec:rqm rules}) and then perform the minimization procedure (\ChapRef{chap:minimization}). The material in this section was based on~\cite{gensig}, an earlier write-up about the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder}.
+Because of the central role that generic signatures play in the Swift \index{ABI}ABI, it is worth describing the requirement minimization problem in the abstract, which is our goal in the present section. The implementation itself will be revealed in \PartRef{part:rqm}, when we build a \emph{finite complete rewriting system} from desugared requirements (\SecRef{sec:rqm rules}) and then perform the minimization procedure (\ChapRef{chap:minimization}). The material in this section was based on~\cite{gensig}, an earlier write-up about the \IndexGSB\texttt{GenericSignatureBuilder}.
 
 We can summarize the key behaviors of requirement minimization:
 \begin{enumerate}
@@ -1013,7 +1015,7 @@ And vice versa:
 \end{gather*}
 This shows that \texttt{Hook1} and \texttt{Hook2} actually have the same minimal generic signature, which \texttt{-debug-generic-signatures} will confirm.
 
-There's a bit of history behind this test case. Our derivation of $\ConfReq{T}{N}$ involved the same-type requirement $\SameReq{T}{T.A}$, which contains a member type of \tT. This was too difficult for the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} to reason about, so we only accepted \texttt{Hook2} but not \texttt{Hook1}, despite \texttt{Hook1} being the one whose requirements are written in reduced form according to the rules of the Swift~\index{ABI}ABI. This bug was fixed with the Requirement Machine.
+There's a bit of history behind this test case. Our derivation of $\ConfReq{T}{N}$ involved the same-type requirement $\SameReq{T}{T.A}$, which contains a member type of \tT. This was too difficult for the \IndexGSB\texttt{GenericSignatureBuilder} to reason about, so we only accepted \texttt{Hook2} but not \texttt{Hook1}, despite \texttt{Hook1} being the one whose requirements are written in reduced form according to the rules of the Swift~\index{ABI}ABI. This bug was fixed with the Requirement Machine.
 
 \paragraph{Minimal requirements.} Here is another variant of a function we saw earlier:
 \begin{Verbatim}
@@ -1114,7 +1116,7 @@ We are no longer able to derive $\ConfReq{T}{N}$ from the \emph{remaining} requi
 \end{verbatim}
 \end{quote}
 
-The fact that \texttt{Knot2} has a distinct generic signature from the other two was actually due to a quirk of the \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder}, and this behavior is now part of the Swift \index{ABI}ABI. The stronger form of requirement minimization that guarantees uniqueness would actually be \emph{simpler} to implement. A minor complication caused by the legacy behavior will be explained in \SecRef{sec:minimal conformances}.
+The fact that \texttt{Knot2} has a distinct generic signature from the other two was actually due to a quirk of the \IndexGSB\texttt{GenericSignatureBuilder}, and this behavior is now part of the Swift \index{ABI}ABI. The stronger form of requirement minimization that guarantees uniqueness would actually be \emph{simpler} to implement. A minor complication caused by the legacy behavior will be explained in \SecRef{sec:minimal conformances}.
 
 There is another downside, from a theoretical standpoint. With type parameters, we are able to \index{reduced type equality}check equivalence by comparing their reduced types. However, we cannot check two lists of requirements for ``theory equivalence'' by comparing minimal generic signatures, because they are not unique. In practice though, nothing seems to call for this equivalence check; this is unlike type parameters, which are checked for reduced type equality all over the place.
 
@@ -1378,6 +1380,7 @@ Recursively walks a \texttt{Type} and constructs \texttt{StructuralRequirement} 
 
 Key source files:
 \begin{itemize}
+\item \SourceFile{include/swift/AST/TypeMatcher.h}
 \item \SourceFile{lib/AST/RequirementMachine/Diagnostics.h}
 \item \SourceFile{lib/AST/RequirementMachine/RequirementLowering.h}
 \item \SourceFile{lib/AST/RequirementMachine/RequirementLowering.cpp}
@@ -1389,8 +1392,8 @@ The \texttt{realizeRequirement()} and \texttt{realizeInheritedRequirements()} fu
 \apiref{rewriting::desugarRequirement()}{function}
 Establishes the invariants in \DefRef{desugaredrequirementdef}, splitting up conformance requirements and simplifying requirements where the subject type is a concrete type.
 
-\apiref{RequirementError}{class}
-Represents a redundant or conflicting requirement detected by requirement desugaring or minimization.
+\apiref{TypeMatcher}{template class}
+A template visitor class for walking the structure of two types in parallel and handling mismatches. This is used by the implementation of same-type requirement desugaring (\AlgRef{alg:desugar same type}).
 
 \subsection*{Requirement Minimization}
 

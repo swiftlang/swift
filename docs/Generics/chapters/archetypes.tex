@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{7}
+
 \chapter{Archetypes}\label{chap:archetypes}
 
 \lettrine{A}{n archetype encapsulates} a reduced type parameter and a generic signature, two semantic objects we met in \ChapRef{chap:generic signatures}. This representation is self-describing, so it can answer questions about protocol conformance and such without further context. An archetype thus behaves like a concrete type in many ways; it is the ``most general'' concrete type that satisfies the requirements of its type parameter. (Recall that a type parameter is essentially a \emph{name} that requires a separate generic signature to interpret.) Archetypes are created by mapping type parameters into a \emph{generic environment}, an object derived from a generic signature. Multiple environments can be instantiated from a single generic signature, each one generating a distinct family of archetypes. Exactly one of those is the \IndexDefinition{primary generic environment}\emph{primary} generic environment, whose archetypes are called \IndexDefinition{primary archetype}\emph{primary archetypes}. We will discuss these first.
