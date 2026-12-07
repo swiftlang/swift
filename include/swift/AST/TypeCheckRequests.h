@@ -5504,7 +5504,8 @@ public:
   void cacheResult(std::optional<SubstitutionMap>) const;
 };
 
-/// Collect all local type declarations in the SourceFile.
+/// Collect all local type declarations in the SourceFile, excluding skipped
+/// function bodies.
 class LocalTypeDeclsRequest
     : public SimpleRequest<LocalTypeDeclsRequest,
                            ArrayRef<TypeDecl *>(SourceFile *),

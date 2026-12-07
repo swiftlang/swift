@@ -408,11 +408,8 @@ void SILGenTopLevel::visitSourceFile(SourceFile *SF) {
     visit(D);
   }
 
-  for (TypeDecl *TD : SF->getLocalTypeDecls()) {
-    if (TD->getDeclContext()->getInnermostSkippedFunctionContext())
-      continue;
+  for (TypeDecl *TD : SF->getLocalTypeDecls())
     visit(TD);
-  }
 }
 
 void SILGenTopLevel::visitNominalTypeDecl(NominalTypeDecl *NTD) {

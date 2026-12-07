@@ -7842,11 +7842,6 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       if (shouldSkipDecl(TD))
         continue;
 
-      // FIXME: We should delay parsing function bodies so these type decls
-      //        don't even get added to the file.
-      if (TD->getDeclContext()->getInnermostSkippedFunctionContext())
-        continue;
-
       hasLocalTypes = true;
 
       std::string MangledName =

@@ -4056,6 +4056,9 @@ public:
     return MacroWalking::Expansion;
   }
 
+  // We don't need to collect local decls in skipped bodies.
+  bool shouldWalkIntoSkippedBodies() const override { return false; }
+
   PreWalkAction walkToDeclPre(Decl *D) override {
     switch (D->getKind()) {
     case DeclKind::Enum:
