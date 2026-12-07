@@ -2,12 +2,15 @@
 // RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=OFF
 // RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IRGEN
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
 
 // With -enable-distributed-silgen-accessors, SILGen emits the body of the
-// distributed accessor of each supported distributed thunk.
+// distributed accessor of each supported distributed thunk. The IRGen emitted
+// accessor only calls into it.
 
 import Distributed
 
@@ -120,3 +123,13 @@ distributed actor Greeter {
   // CHECK-NOT: @$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF
   distributed func generic<T: Codable & Sendable>(_ t: T) -> Int { 1 }
 }
+
+// The IRGen emitted accessor is a thin entry point passing the decoder, the
+// result buffer, the actor, and the decoder's type metadata and witness
+// table to the body.
+// IR-LABEL: define {{.*}} @"$s4main7GreeterC7trivialyS2i_SbtYaKFTETF"(ptr swiftasync %0, ptr noalias %1, ptr %2, ptr %3, ptr %4, ptr %5, i64 %6, ptr %7, ptr %8, ptr %9)
+// IR-NOT: define
+// IR: call {{.*}} @"$s4main7GreeterC7trivialyS2i_SbtYaKFTETwF"(ptr swiftasync {{%.*}}, ptr noalias %1, ptr %3, ptr %7, ptr %8, ptr %9)
+
+// The accessor of the generic method is still entirely emitted by IRGen
+// IRGEN-NOT: $s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF

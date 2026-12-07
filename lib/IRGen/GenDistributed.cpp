@@ -301,9 +301,14 @@ class DistributedAccessor {
   /// one of the following arguments failed.
   SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> ConsumedArguments;
 
+  /// The SILGen emitted body of this accessor, if any. If set, the accessor
+  /// is only an entry point that calls the body, which decodes the arguments,
+  /// calls the target and initializes the result buffer.
+  SILFunction *Body;
+
 public:
   DistributedAccessor(IRGenFunction &IGF, ThunkOrRequirement target,
-                      SILFunction *dispatchTo,
+                      SILFunction *dispatchTo, SILFunction *body,
                       CanSILFunctionType accessorTy);
 
   CanSILFunctionType getTargetType() const { return Target.getType(); }
@@ -324,6 +329,12 @@ private:
   void lookupWitnessTables(llvm::Value *value,
                            ArrayRef<ProtocolDecl *> protocols,
                            Explosion &witnessTables);
+
+  /// Emit a call to the SILGen emitted accessor body, and return from the
+  /// accessor.
+  void emitCallToBody(llvm::Value *decoder, llvm::Value *resultBuffer,
+                      llvm::Value *actorSelf, llvm::Value *decoderType,
+                      llvm::Value *decoderWitnessTable);
 
   /// True when the accessor itself takes a leading `isolated (any Actor)?` parameter.
   bool hasIsolatedActorParameter() const {
@@ -500,6 +511,44 @@ IRGenModule::getAddrOfDistributedTargetAccessor(
   return createFunction(*this, link, signature);
 }
 
+/// Find the SILGen emitted body of the distributed accessor for the given
+/// distributed thunk, see `SILDeclRef::Kind::DistributedAccessorBody`.
+///
+/// Returns null if SILGen did not emit one, or if the accessor entry point
+/// cannot call it yet. The accessor is then entirely emitted by IRGen.
+static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
+                                                SILFunction *thunk) {
+  if (!IGM.Context.LangOpts.EnableDistributedSILGenAccessors)
+    return nullptr;
+
+  auto thunkRef = thunk->getDeclRef();
+  if (!thunkRef || !thunkRef.isDistributedThunk())
+    return nullptr;
+
+  auto *body = IGM.getSILModule().lookUpFunction(
+      thunkRef.getDistributedAccessorBodyDeclRef());
+  if (!body || body->isExternalDeclaration())
+    return nullptr;
+
+  // The entry point only binds the decoder type `D` yet, which the body
+  // takes as its type metadata and its conformance to
+  // `DistributedTargetInvocationDecoder`.
+  auto bodyTy = body->getLoweredFunctionType();
+  auto sig = bodyTy->getInvocationGenericSignature();
+  if (!sig || sig.getGenericParams().size() != 1)
+    return nullptr;
+
+  llvm::SmallVector<llvm::Type *, 4> genericArgTypes;
+  llvm::SmallVector<PolymorphicSignatureExpandedTypeSource, 4> sources;
+  auto expanded =
+      expandPolymorphicSignature(IGM, bodyTy, genericArgTypes, &sources);
+  if (expanded.numTypeMetadataPtrs != 1 || expanded.numWitnessTablePtrs != 1 ||
+      expanded.numShapes != 0 || sources.size() != 2)
+    return nullptr;
+
+  return body;
+}
+
 void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // Embedded Swift, dispatch is handled without accessible records, skip emitting them.
   if (Context.LangOpts.hasFeature(Feature::Embedded))
@@ -544,6 +593,14 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
       targetHasIsolatedActorParameter &&
       isDistributedAccessorIsolationFeatureAvailable(Context);
 
+  // If SILGen emitted the body of the accessor, the accessor is only an
+  // entry point calling it.
+  SILFunction *body = nullptr;
+  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+    if (!dispatchTo && !targetHasIsolatedActorParameter)
+      body = findDistributedAccessorBody(*this, thunk);
+  }
+
   auto *f = getAddrOfDistributedTargetAccessor(
     accessorRef, ForDefinition, hasIsolatedActorParameter);
 
@@ -552,7 +609,7 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
 
   IRGenFunction IGF(*this, f);
   auto accessor = DistributedAccessor(
-      IGF, target, dispatchTo,
+      IGF, target, dispatchTo, body,
       getAccessorType(*this, hasIsolatedActorParameter));
   accessor.emit();
 
@@ -576,8 +633,9 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
 DistributedAccessor::DistributedAccessor(IRGenFunction &IGF,
                                          ThunkOrRequirement target,
                                          SILFunction *dispatchTo,
+                                         SILFunction *body,
                                          CanSILFunctionType accessorTy)
-    : IGM(IGF.IGM), IGF(IGF), Target(IGF, target, dispatchTo),
+    : IGM(IGF.IGM), IGF(IGF), Target(IGF, target, dispatchTo), Body(body),
       AccessorType(accessorTy),
       AsyncLayout(getAsyncContextLayout(IGM, AccessorType, AccessorType,
                                         SubstitutionMap())) {
@@ -1111,6 +1169,14 @@ void DistributedAccessor::emit() {
     emitAsyncFunctionPointer(IGM, IGF.CurFn, entity, AsyncLayout.getSize());
   }
 
+  // The SILGen emitted body does all of the work, the runtime provided
+  // argument types, substitutions and witness tables are not needed.
+  if (Body) {
+    emitCallToBody(argDecoder, resultBuffer, actorSelf, decoderType,
+                   decoderProtocolWitness);
+    return;
+  }
+
   auto *typedResultBuffer = IGF.Builder.CreateBitCast(resultBuffer, IGM.PtrTy);
 
   if (targetConv.getNumIndirectSILResults()) {
@@ -1285,6 +1351,54 @@ void DistributedAccessor::emit() {
     // (if any) back to the caller.
     emitReturn(targetError);
   }
+}
+
+void DistributedAccessor::emitCallToBody(llvm::Value *decoder,
+                                         llvm::Value *resultBuffer,
+                                         llvm::Value *actorSelf,
+                                         llvm::Value *decoderType,
+                                         llvm::Value *decoderWitnessTable) {
+  // The body is:
+  //
+  //   sil private @...TETwF : $@convention(thin) @async
+  //       <D where D : DistributedTargetInvocationDecoder>
+  //       (@inout D, Builtin.RawPointer, @guaranteed Actor)
+  //       -> @error any Error
+  auto bodyTy = Body->getLoweredFunctionType();
+  auto fpKind = classifyFunctionPointerKind(Body);
+  auto signature = IGM.getSignature(bodyTy, fpKind);
+  auto *asyncFnPtr = llvm::ConstantExpr::getBitCast(
+      IGM.getAddrOfAsyncFunctionPointer(Body), IGM.PtrTy);
+  auto fnPtr = FunctionPointer::forDirect(
+      FunctionPointer::Kind(bodyTy), asyncFnPtr,
+      IGM.getAddrOfSILFunction(Body, NotForDefinition), signature);
+
+  CalleeInfo info{bodyTy, bodyTy, SubstitutionMap()};
+  Callee callee(std::move(info), fnPtr);
+  auto emission =
+      getCallEmission(IGF, callee.getSwiftContext(), std::move(callee));
+
+  Explosion args;
+  args.add(decoder);
+  args.add(resultBuffer);
+  args.add(actorSelf);
+  // The generic arguments of the body: `D` and `D: DistributedTargetInvocationDecoder`
+  args.add(decoderType);
+  args.add(decoderWitnessTable);
+
+  emission->begin();
+  emission->setArgs(args, /*isOutlined=*/false, /*witnessMetadata=*/nullptr);
+
+  Explosion result;
+  emission->emitToExplosion(result, /*isOutlined=*/false);
+  assert(result.empty());
+
+  Address errorSlot =
+      emission->getCalleeErrorSlot(getErrorType(), /*isCalleeAsync=*/true);
+  llvm::Value *error = IGF.Builder.CreateLoad(errorSlot);
+  emission->end();
+
+  emitReturn(error);
 }
 
 FunctionPointer AccessorTarget::getPointerToTarget(llvm::Value *actorSelf) {
