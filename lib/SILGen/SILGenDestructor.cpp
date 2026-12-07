@@ -15,6 +15,7 @@
 #include "RValue.h"
 #include "SILGenFunction.h"
 #include "SwitchEnumBuilder.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
@@ -424,8 +425,9 @@ static bool availabilityPredatesIsolatedDeinit(DestructorDecl *dd) {
   if (ctx.LangOpts.DisableAvailabilityChecking)
     return false;
 
-  auto deploymentAvailability = AvailabilityRange::forDeploymentTarget(ctx);
-  return !deploymentAvailability.isContainedIn(ctx.getIsolatedDeinitAvailability());
+  auto declAvailability =
+      AvailabilityContext::forDeclSignature(dd).getPlatformRange();
+  return !declAvailability.isContainedIn(ctx.getIsolatedDeinitAvailability());
 }
 
 void SILGenFunction::emitIsolatingDestructor(DestructorDecl *dd) {

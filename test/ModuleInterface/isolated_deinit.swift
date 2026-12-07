@@ -2,7 +2,7 @@
 
 // RUN: %target-swift-frontend -emit-module %s \
 // RUN:   -module-name A \
-// RUN:   -target %target-swift-6.1-abi-triple \
+// RUN:   -target %target-swift-6.3-abi-triple \
 // RUN:   -enable-library-evolution \
 // RUN:     -emit-module-path %t/A.swiftmodule \
 // RUN:     -emit-module-interface-path %t/A.swiftinterface
@@ -14,7 +14,7 @@
 
 // RUN: %target-swift-frontend -emit-module %s \
 // RUN:   -module-name B \
-// RUN:   -target %target-swift-6.1-abi-triple \
+// RUN:   -target %target-swift-6.3-abi-triple \
 // RUN:   -enable-library-evolution \
 // RUN:   -default-isolation MainActor \
 // RUN:     -emit-module-path %t/B.swiftmodule \
