@@ -693,6 +693,10 @@ bool BridgedDeclContext_allowsDestructorDecl(BridgedDeclContext dc);
 SWIFT_NAME("getter:BridgedDeclContext.isProtocolContext(self:)")
 bool BridgedDeclContext_isProtocolContext(BridgedDeclContext dc);
 
+/// Whether this context is an enum, where 'case' elements are allowed.
+SWIFT_NAME("getter:BridgedDeclContext.isEnumContext(self:)")
+bool BridgedDeclContext_isEnumContext(BridgedDeclContext dc);
+
 /// Whether this context is a coroutine function (a `_read`/`_modify`
 /// accessor, ...), inside which `yield` is a keyword.
 SWIFT_NAME("getter:BridgedDeclContext.isCoroutineFunction(self:)")

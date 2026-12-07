@@ -76,3 +76,7 @@ bool BridgedDeclContext_isCoroutineFunction(BridgedDeclContext cDeclContext) {
 bool BridgedDeclContext_isProtocolContext(BridgedDeclContext cDeclContext) {
   return isa<ProtocolDecl>(cDeclContext.unbridged());
 }
+
+bool BridgedDeclContext_isEnumContext(BridgedDeclContext cDeclContext) {
+  return isa<EnumDecl>(cDeclContext.unbridged());
+}

@@ -56,8 +56,11 @@ extension ASTGenVisitor {
     case .enumCaseDecl(let node):
       let decl = self.generate(enumCaseDecl: node)
       // Only an enum can contain 'case' elements; the C++ parser builds no
-      // declaration for one anywhere else.
-      guard self.isDirectlyInEnumBody(node) else {
+      // declaration for one anywhere else. A member macro's expansion has no
+      // enclosing enum in its syntax tree, but is generated in the context of
+      // the declaration the macro is attached to, which is what the C++ parser
+      // goes by (`getMemberParseDeclOptions`).
+      guard self.isDirectlyInEnumBody(node) || self.declContext.isEnumContext else {
         self.diagnose(.disallowedEnumElement, at: node.caseKeyword)
         return nil
       }
