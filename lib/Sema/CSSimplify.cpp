@@ -7388,17 +7388,30 @@ static bool isTupleWithUnresolvedPackExpansion(Type type) {
   return false;
 }
 
-static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-    ConstraintSystem &cs, Type type) {
-  if (!type->is<DependentMemberType>())
+/// Whether \p type is a tuple with an unresolved pack expansion element, or a
+/// dependent member type whose root references an unresolved pack expansion
+/// type variable, once fixed types are substituted.
+static bool hasUnresolvedPackExpansionForMatching(ConstraintSystem &cs,
+                                                  Type type) {
+  if (!type->hasTypeVariable())
     return false;
 
   // FIXME: It's really unfortunate we need to use `simplifyType` here since
   // this is called from `matchTypes`. We need to completely simplify the type
   // though since pack expansions can be present in fixed types for nested
   // type vars.
-  return containsUnresolvedPackExpansionTypeVariable(
-      cs.simplifyType(type->getDependentMemberRoot()));
+  if (type->is<DependentMemberType>()) {
+    return containsUnresolvedPackExpansionTypeVariable(
+        cs.simplifyType(type->getDependentMemberRoot()));
+  }
+
+  // Check the original tuple too, because a pack expansion element can
+  // disappear under substitution (e.g. an empty pack) while the other side of
+  // the match still needs to be wrapped in a tuple.
+  if (!type->is<TupleType>())
+    return false;
+  return isTupleWithUnresolvedPackExpansion(type) ||
+         isTupleWithUnresolvedPackExpansion(cs.simplifyType(type));
 }
 
 ConstraintSystem::ImpliedResultConversionKind
@@ -7723,10 +7736,13 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
   // reference to `V` would get a type `S<Pack{$T}>.V` and simplified version
   // would be `Optional<Pack{$T1}>` instead of `Pack{repeat Optional<$T2>}`
   // because `$T1` is treated as a substitution for `each T` until bound.
-  if (isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType1) ||
-      isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType2)) {
+  bool hasUnresolvedPackExpansion1 =
+      hasUnresolvedPackExpansionForMatching(*this, origType1);
+  bool hasUnresolvedPackExpansion2 =
+      hasUnresolvedPackExpansionForMatching(*this, origType2);
+
+  if ((hasUnresolvedPackExpansion1 && origType1->is<DependentMemberType>()) ||
+      (hasUnresolvedPackExpansion2 && origType2->is<DependentMemberType>())) {
     // It's important to preserve the original types here because any attempt
     // at simplification or canonicalization wouldn't produce a correct type
     // until pack expansion type variables are bound.
@@ -7760,8 +7776,7 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
   // them. If they
   //  are valid wrapping targets, they will be tuple-wrapped after the lvalue is
   //  converted.
-  if (isTupleWithUnresolvedPackExpansion(origType1) ||
-      isTupleWithUnresolvedPackExpansion(origType2)) {
+  if (hasUnresolvedPackExpansion1 || hasUnresolvedPackExpansion2) {
     auto isTypeVariableWrappedInOptional = [](Type type) {
       if (type->getOptionalObjectType()) {
         return type->lookThroughAllOptionalTypes()->isTypeVariableOrMember();

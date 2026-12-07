@@ -116,6 +116,17 @@ let implicitMemberArguments: some P<S4> = tuple(
   forward: { S4(a: $0.0, b: $0.1, c: $0.2, d: $0.3) },
   backward: { ($0.a, $0.b, $0.c, $0.d) })
 
+// The element type of a sequence is a tuple of member types of a pack.
+struct ZipSequence<each T: Sequence>: Sequence, IteratorProtocol {
+  init(_ t: repeat each T) {}
+  mutating func next() -> (repeat (each T).Element)? { nil }
+}
+
+func testSequenceElement() {
+  let _: [(Int, String)] = ZipSequence([1], ["a"]).map { $0 }
+  _ = ZipSequence([1], ["a"]).map { (x: (Int, String)) in x }
+}
+
 func testMismatch() {
   _ = tuple(Leaf<Int>(), Leaf<String>(), Leaf<Bool>(), Leaf<Double>()).map {
     // expected-error@-1 {{cannot convert value of type '((Int, String, Bool, Int)) -> Int' to expected argument type '((Leaf<Int>.Value, Leaf<String>.Value, Leaf<Bool>.Value, Leaf<Double>.Value)) -> Int'}}
