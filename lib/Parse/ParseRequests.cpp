@@ -168,6 +168,15 @@ ParseMembersRequest::evaluate(Evaluator &evaluator,
       ctx.AllocateCopy(llvm::ArrayRef(fingerprintAndMembers.members))};
 }
 
+std::optional<Fingerprint>
+DeclHeaderFingerprintRequest::evaluate(Evaluator &evaluator,
+                                       IterableDeclContext *idc) const {
+  // parseMemberDeclList caches the result for every header that it parses
+  // with token hashing enabled. A declaration in a source file that reaches
+  // this point, such as one parsed by ASTGen, has no header hash.
+  return std::nullopt;
+}
+
 BodyAndFingerprint
 ParseAbstractFunctionBodyRequest::evaluate(Evaluator &evaluator,
                                            AbstractFunctionDecl *afd) const {

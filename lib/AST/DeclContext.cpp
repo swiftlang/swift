@@ -1479,6 +1479,17 @@ std::optional<Fingerprint> IterableDeclContext::getBodyFingerprint() const {
   return fileUnit->loadFingerprint(this);
 }
 
+std::optional<Fingerprint> IterableDeclContext::getHeaderFingerprint() const {
+  // Only the parser records a header hash, so a declaration outside a source
+  // file has none.
+  if (!isa<SourceFile>(getAsGenericContext()->getModuleScopeContext()))
+    return std::nullopt;
+  auto mutableThis = const_cast<IterableDeclContext *>(this);
+  return evaluateOrDefault(getASTContext().evaluator,
+                           DeclHeaderFingerprintRequest{mutableThis},
+                           std::nullopt);
+}
+
 /// Return the DeclContext to compare when checking private access in
 /// Swift 4 mode. The context returned is the type declaration if the context
 /// and the type declaration are in the same file, otherwise it is the types

@@ -1096,6 +1096,11 @@ public:
   /// available.
   std::optional<Fingerprint> getBodyFingerprint() const;
 
+  /// Return a hash of all tokens in the header for dependency analysis, if
+  /// available: the attributes, modifiers, keyword, name, generic parameters,
+  /// inheritance clause, and where clause, through the opening brace.
+  std::optional<Fingerprint> getHeaderFingerprint() const;
+
 private:
   /// Add a member to the list for iteration purposes, but do not notify the
   /// subclass that we have done so.

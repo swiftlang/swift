@@ -564,6 +564,10 @@ void Parser::recordTokenHash(StringRef token) {
     // Add null byte to separate tokens.
     CurrentTokenHash->combine(uint8_t{0});
   }
+  for (auto &headerHash : DeclHeaderHashes) {
+    headerHash.combine(token);
+    headerHash.combine(uint8_t{0});
+  }
 }
 
 void Parser::consumeExtraToken(Token Extra) {
