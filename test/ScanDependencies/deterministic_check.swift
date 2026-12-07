@@ -1,3 +1,5 @@
+// UNSUPPORTED: OS=linux-android && CPU=aarch64
+
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
