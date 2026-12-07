@@ -25,13 +25,25 @@ extension ASTGenVisitor {
     var staticLoc: SourceLoc
   }
 
-  func generateDeclAttributes(_ node: some WithAttributesSyntax & WithModifiersSyntax, allowStatic: Bool) -> DeclAttributesResult {
+  /// Generate the attributes and modifiers of `node`.
+  ///
+  /// `attachComments` attaches the comments before `node` as a
+  /// `RawDocCommentAttr`, as the C++ parser does for a declaration it parses.
+  /// It must be off for attributes that end up on a declaration parsed
+  /// elsewhere, such as a member attribute macro's expansion, whose comments
+  /// are in the expansion's buffer rather than the declaration's.
+  func generateDeclAttributes(
+    _ node: some WithAttributesSyntax & WithModifiersSyntax,
+    allowStatic: Bool,
+    attachComments: Bool = true
+  ) -> DeclAttributesResult {
     var attrs = BridgedDeclAttributes()
     var staticSpelling: BridgedStaticSpelling = .none
     var staticLoc: SourceLoc = nil
 
     // Comments.
     COMMENT: if
+      attachComments,
       self.ctx.langOpts.attachCommentsToDecls,
       let firstTok = node.firstToken(viewMode: .sourceAccurate)
     {
@@ -4152,7 +4164,10 @@ extension ASTGenVisitor {
 
 extension ASTGenVisitor {
   func generate(generatedAttributeClauseFile node: AttributeClauseFileSyntax) -> BridgedDecl {
-    let attrs = self.generateDeclAttributes(node, allowStatic: false)
+    // These attributes are added to a declaration that has been parsed
+    // already, so a comment in the expansion is not that declaration's: the
+    // C++ parser's `parseExpandedAttributeList` attaches none.
+    let attrs = self.generateDeclAttributes(node, allowStatic: false, attachComments: false)
 
     // Attach the attribute list to a implicit 'MissingDecl' as the placeholder.
     let decl = BridgedMissingDecl.create(
