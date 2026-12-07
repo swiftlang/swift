@@ -2854,17 +2854,12 @@ static CanSILFunctionType getSILFunctionType(
 
     // Coroutines are always native, so fetch the native abstraction pattern.
     auto sig = origFd->getGenericSignatureOfContext().getCanonicalSignature();
-    const auto *origYL = origFd->getYields();
-    assert(origYL->size() == 1 && "only support a single yield type");
-    
-    yieldFlags = origYL->front().getFlags();
-    auto origYieldType =
-        origYL->front().getInterfaceType(origFd)->getInOutObjectType();
-    auto reducedYieldType = sig.getReducedType(origYieldType);
+    auto origYield = origFd->getSingleYieldType();
+    yieldFlags = origYield.getFlags();
+    auto reducedYieldType = sig.getReducedType(origYield.getType());
     coroutineOrigYieldType = AbstractionPattern(sig, reducedYieldType);
 
-    Type valueType =
-        fd->getYields()->front().getInterfaceType(fd)->getInOutObjectType();
+    Type valueType = fd->getSingleYieldType().getType();
 
     if (reqtSubs) {
       valueType = valueType.subst(*reqtSubs);

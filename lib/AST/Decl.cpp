@@ -12851,7 +12851,7 @@ bool FuncDecl::isSingleYieldFunction() const {
 }
 
 AnyFunctionType::Yield FuncDecl::getSingleYieldType() const {
-  ASSERT(isSingleYieldFunction());
+  ASSERT(getYields() && getYields()->size() == 1);
   SmallVector<AnyFunctionType::Yield, 1> yields;
   getYieldInterfaceTypes(yields);
   return yields.front();
