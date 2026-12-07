@@ -284,6 +284,11 @@ class DistributedAccessor {
   /// Underlying distributed method for this accessor.
   AccessorTarget Target;
 
+  /// The SILGen emitted body of this accessor, if any. If set, the accessor
+  /// is only an entry point that calls the body, which decodes the arguments,
+  /// calls the target and initializes the result buffer.
+  SILFunction *Body;
+
   /// The interface type of this accessor function.
   CanSILFunctionType AccessorType;
   /// The asynchronous context associated with this accessor.
@@ -300,11 +305,6 @@ class DistributedAccessor {
   /// the accessor returns before the target is called, i.e. if decoding of
   /// one of the following arguments failed.
   SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> ConsumedArguments;
-
-  /// The SILGen emitted body of this accessor, if any. If set, the accessor
-  /// is only an entry point that calls the body, which decodes the arguments,
-  /// calls the target and initializes the result buffer.
-  SILFunction *Body;
 
 public:
   DistributedAccessor(IRGenFunction &IGF, ThunkOrRequirement target,
