@@ -8407,7 +8407,7 @@ ERROR(non_exhaustive_switch_unknown_only,none,
       "switch covers known cases, but %0 may have additional unknown values"
       "%select{|, possibly added in future versions}1", (Type, bool))
 
-GROUPED_ERROR(exhaustive_switch_replace_default_with_unknown,StrictExhaustiveSwitches,none,
+GROUPED_WARNING(exhaustive_switch_replace_default_with_unknown,StrictExhaustiveSwitches,none,
       "switch covers all known cases of %0 before reaching 'default'; "
       "replace with '@unknown default'",
       (Type))
