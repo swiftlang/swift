@@ -19,6 +19,8 @@
 #define SWIFT_AST_TYPE_MATCHER_H
 
 #include "swift/AST/CanTypeVisitor.h"
+#include "swift/AST/SILLayout.h"
+#include "swift/AST/Types.h"
 
 namespace swift {
 
@@ -59,6 +61,7 @@ public:
 
 private:
   class MatchVisitor : public CanTypeVisitor<MatchVisitor, bool, Type, Type> {
+    using Base = CanTypeVisitor<MatchVisitor, bool, Type, Type>;
     TypeMatcher &Matcher;
 
   public:
@@ -69,6 +72,13 @@ private:
                   Type sugaredFirstType) {
       return Matcher.asDerived().mismatch(firstType, secondType.getPointer(),
                                           sugaredFirstType);
+    }
+
+    bool visit(CanType firstType, Type secondType, Type sugaredFirstType) {
+      if (firstType->getKind() != secondType->getDesugaredType()->getKind())
+        return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+
+      return Base::visit(firstType, secondType, sugaredFirstType);
     }
 
 #define TRIVIAL_CASE(TheType)                                              \
@@ -91,203 +101,160 @@ private:
     TRIVIAL_CASE(BuiltinGenericType)
     TRIVIAL_CASE(IntegerType)
     TRIVIAL_CASE(HiddenType)
+    TRIVIAL_CASE(ModuleType)
 #define SINGLETON_TYPE(SHORT_ID, ID) TRIVIAL_CASE(ID##Type)
 #include "swift/AST/TypeNodes.def"
 
     bool visitTupleType(CanTupleType firstTuple, Type secondType,
                         Type sugaredFirstType) {
-      if (auto secondTuple = secondType->getAs<TupleType>()) {
-        auto sugaredFirstTuple = sugaredFirstType->getAs<TupleType>();
-        if (firstTuple->getNumElements() != secondTuple->getNumElements())
+      auto secondTuple = secondType->castTo<TupleType>();
+      auto sugaredFirstTuple = sugaredFirstType->getAs<TupleType>();
+      if (firstTuple->getNumElements() != secondTuple->getNumElements())
+        return mismatch(firstTuple.getPointer(), secondTuple,
+                        sugaredFirstType);
+
+      for (unsigned i = 0, n = firstTuple->getNumElements(); i != n; ++i) {
+        const auto &firstElt = firstTuple->getElements()[i];
+        const auto &secondElt = secondTuple->getElements()[i];
+
+        if (firstElt.getName() != secondElt.getName()) {
           return mismatch(firstTuple.getPointer(), secondTuple,
                           sugaredFirstType);
-
-        for (unsigned i = 0, n = firstTuple->getNumElements(); i != n; ++i) {
-          const auto &firstElt = firstTuple->getElements()[i];
-          const auto &secondElt = secondTuple->getElements()[i];
-
-          if (firstElt.getName() != secondElt.getName()) {
-            return mismatch(firstTuple.getPointer(), secondTuple,
-                            sugaredFirstType);
-          }
-
-          // Recurse on the tuple elements.
-          if (!this->visit(firstTuple.getElementType(i), secondElt.getType(),
-                           sugaredFirstTuple->getElementType(i)))
-            return false;
         }
 
-        return true;
+        // Recurse on the tuple elements.
+        if (!this->visit(firstTuple.getElementType(i), secondElt.getType(),
+                         sugaredFirstTuple->getElementType(i)))
+          return false;
       }
 
-      // Tuple/non-tuple mismatch.
-      return mismatch(firstTuple.getPointer(), secondType, sugaredFirstType);
+      return true;
     }
 
     bool visitSILPackType(CanSILPackType firstPack, Type secondType,
                           Type sugaredFirstType) {
-      if (auto secondPack = secondType->getAs<SILPackType>()) {
-        if (firstPack->getNumElements() != secondPack->getNumElements())
-          return mismatch(firstPack.getPointer(), secondPack,
-                          sugaredFirstType);
+      auto secondPack = secondType->castTo<SILPackType>();
+      if (firstPack->getNumElements() != secondPack->getNumElements())
+        return mismatch(firstPack.getPointer(), secondPack,
+                        sugaredFirstType);
 
-        for (unsigned i = 0, n = firstPack->getNumElements(); i != n; ++i) {
-          // Recurse on the pack elements.  There's no need to preserve
-          // sugar for SIL types.
-          if (!this->visit(firstPack->getElementType(i),
-                           secondPack->getElementType(i),
-                           firstPack->getElementType(i)))
-            return false;
-        }
-
-        return true;
+      for (auto [firstElt, secondElt] : llvm::zip(firstPack->getElementTypes(),
+                                                  secondPack->getElementTypes())) {
+        // Recurse on the pack elements.  There's no need to preserve
+        // sugar for SIL types.
+        if (!this->visit(firstElt, secondElt, firstElt))
+          return false;
       }
 
-      // Pack/non-pack mismatch.
-      return mismatch(firstPack.getPointer(), secondType, sugaredFirstType);
+      return true;
     }
 
-    bool visitPackType(CanPackType firstTuple, Type secondType,
+    bool visitPackType(CanPackType firstPack, Type secondType,
                        Type sugaredFirstType) {
-      if (auto secondTuple = secondType->getAs<PackType>()) {
-        auto sugaredFirstTuple = sugaredFirstType->getAs<PackType>();
-        if (firstTuple->getNumElements() != secondTuple->getNumElements())
-          return mismatch(firstTuple.getPointer(), secondTuple,
-                          sugaredFirstType);
+      auto secondPack = secondType->castTo<PackType>();
+      auto sugaredFirstPack = sugaredFirstType->getAs<PackType>();
+      if (firstPack->getNumElements() != secondPack->getNumElements())
+        return mismatch(firstPack.getPointer(), secondPack,
+                        sugaredFirstType);
 
-        for (unsigned i = 0, n = firstTuple->getNumElements(); i != n; ++i) {
-          Type secondElt = secondTuple->getElementType(i);
+      for (unsigned i = 0, n = firstPack->getNumElements(); i != n; ++i) {
+        Type secondElt = secondPack->getElementType(i);
 
-          // Recurse on the pack elements.
-          if (!this->visit(firstTuple.getElementType(i), secondElt,
-                           sugaredFirstTuple->getElementType(i)))
-            return false;
-        }
-
-        return true;
+        // Recurse on the pack elements.
+        if (!this->visit(firstPack.getElementType(i), secondElt,
+                         sugaredFirstPack->getElementType(i)))
+          return false;
       }
 
-      // Pack/non-pack mismatch.
-      return mismatch(firstTuple.getPointer(), secondType, sugaredFirstType);
+      return true;
     }
 
     bool visitPackExpansionType(CanPackExpansionType firstPE, Type secondType,
                                 Type sugaredFirstType) {
-      if (auto secondExpansion = secondType->getAs<PackExpansionType>()) {
-        if (!this->visit(firstPE.getPatternType(),
-                         secondExpansion->getPatternType(),
-                         sugaredFirstType->castTo<PackExpansionType>()
-                           ->getPatternType())) {
-          return false;
-        }
-
-        Matcher.asDerived().pushPosition(Position::Shape);
-        if (!this->visit(firstPE.getCountType(),
-                         secondExpansion->getCountType(),
-                         sugaredFirstType->castTo<PackExpansionType>()
-                           ->getCountType())) {
-          return false;
-        }
-        Matcher.asDerived().popPosition(Position::Shape);
-
-        return true;
+      auto secondExpansion = secondType->castTo<PackExpansionType>();
+      if (!this->visit(firstPE.getPatternType(),
+                       secondExpansion->getPatternType(),
+                       sugaredFirstType->castTo<PackExpansionType>()
+                         ->getPatternType())) {
+        return false;
       }
 
-      return mismatch(firstPE.getPointer(), secondType, sugaredFirstType);
+      Matcher.asDerived().pushPosition(Position::Shape);
+      if (!this->visit(firstPE.getCountType(),
+                       secondExpansion->getCountType(),
+                       sugaredFirstType->castTo<PackExpansionType>()
+                         ->getCountType())) {
+        return false;
+      }
+      Matcher.asDerived().popPosition(Position::Shape);
+
+      return true;
     }
 
     bool visitPackElementType(CanPackElementType firstElement, Type secondType,
                               Type sugaredFirstType) {
-      if (auto secondElement = secondType->getAs<PackElementType>()) {
-        return this->visit(firstElement.getPackType(),
-                           secondElement->getPackType(),
-                           sugaredFirstType->castTo<PackElementType>()
-                             ->getPackType());
-      }
-
-      return mismatch(firstElement.getPointer(), secondType, sugaredFirstType);
+      auto secondElement = secondType->castTo<PackElementType>();
+      return this->visit(firstElement.getPackType(),
+                         secondElement->getPackType(),
+                         sugaredFirstType->castTo<PackElementType>()
+                           ->getPackType());
     }
 
     bool visitReferenceStorageType(CanReferenceStorageType firstStorage,
                                    Type secondType, Type sugaredFirstType) {
-      if (firstStorage->getKind() == secondType->getDesugaredType()->getKind()) {
-        auto secondStorage = secondType->castTo<ReferenceStorageType>();
-        return this->visit(firstStorage.getReferentType(),
-                           secondStorage->getReferentType(),
-                           sugaredFirstType->castTo<ReferenceStorageType>()
-                             ->getReferentType());
-      }
-
-      return mismatch(firstStorage.getPointer(), secondType, sugaredFirstType);
+      auto secondStorage = secondType->castTo<ReferenceStorageType>();
+      return this->visit(firstStorage.getReferentType(),
+                         secondStorage->getReferentType(),
+                         sugaredFirstType->castTo<ReferenceStorageType>()
+                           ->getReferentType());
     }
 
     bool visitNominalType(CanNominalType firstNominal,
                           Type secondType, Type sugaredFirstType) {
-      if (firstNominal->getKind() == secondType->getDesugaredType()->getKind()) {
-        auto secondNominal = secondType->castTo<NominalType>();
-        if (firstNominal->getDecl() != secondNominal->getDecl())
-          return mismatch(firstNominal.getPointer(), secondNominal,
-                          sugaredFirstType);
+      auto secondNominal = secondType->castTo<NominalType>();
+      if (firstNominal->getDecl() != secondNominal->getDecl())
+        return mismatch(firstNominal.getPointer(), secondNominal,
+                        sugaredFirstType);
 
-        auto sugaredFirstNominal = sugaredFirstType->castTo<NominalType>();
-        if (auto firstParent = firstNominal.getParent()) {
-          if (!this->visit(firstParent,
-                           secondNominal->getParent(),
-                           sugaredFirstNominal->getParent()))
-            return false;
-        }
-
-        for (unsigned i = 0, n = firstNominal->getGenericArgs().size();
-             i != n; ++i) {
-          if (!this->visit(firstNominal.getGenericArgs()[i],
-                           secondNominal->getGenericArgs()[i],
-                           sugaredFirstNominal->getGenericArgs()[i]))
-            return false;
-        }
-
-        return true;
+      auto sugaredFirstNominal = sugaredFirstType->castTo<NominalType>();
+      if (auto firstParent = firstNominal.getParent()) {
+        if (!this->visit(firstParent,
+                         secondNominal->getParent(),
+                         sugaredFirstNominal->getParent()))
+          return false;
       }
 
-      return mismatch(firstNominal.getPointer(), secondType, sugaredFirstType);
+      for (unsigned i = 0, n = firstNominal->getGenericArgs().size();
+           i != n; ++i) {
+        if (!this->visit(firstNominal.getGenericArgs()[i],
+                         secondNominal->getGenericArgs()[i],
+                         sugaredFirstNominal->getGenericArgs()[i]))
+          return false;
+      }
+
+      return true;
     }
 
     bool visitAnyMetatypeType(CanAnyMetatypeType firstMeta,
                               Type secondType, Type sugaredFirstType) {
-      if (firstMeta->getKind() == secondType->getDesugaredType()->getKind()) {
-        auto secondMeta = secondType->castTo<AnyMetatypeType>();
-        return this->visit(firstMeta.getInstanceType(),
-                           secondMeta->getInstanceType(),
-                           sugaredFirstType->castTo<AnyMetatypeType>()
-                             ->getInstanceType());
-      }
-
-      return mismatch(firstMeta.getPointer(), secondType, sugaredFirstType);
+      auto secondMeta = secondType->castTo<AnyMetatypeType>();
+      return this->visit(firstMeta.getInstanceType(),
+                         secondMeta->getInstanceType(),
+                         sugaredFirstType->castTo<AnyMetatypeType>()
+                           ->getInstanceType());
     }
-
-    TRIVIAL_CASE(ModuleType)
 
     bool visitArchetypeType(CanArchetypeType firstArchetype,
                             Type secondType,
                             Type sugaredFirstType) {
       if (auto firstOpaqueArchetype = dyn_cast<OpaqueTypeArchetypeType>(firstArchetype)) {
-        if (auto secondOpaqueArchetype = secondType->getAs<OpaqueTypeArchetypeType>()) {
-          if (firstOpaqueArchetype->getDecl() == secondOpaqueArchetype->getDecl()) {
-            auto firstSubMap = firstOpaqueArchetype->getSubstitutions();
-            auto secondSubMap = secondOpaqueArchetype->getSubstitutions();
-            assert(firstSubMap.getReplacementTypes().size() ==
-                   secondSubMap.getReplacementTypes().size());
-
-            for (unsigned i : indices(firstSubMap.getReplacementTypes())) {
-              auto firstSubstType = firstSubMap.getReplacementTypes()[i];
-              auto secondSubstType = secondSubMap.getReplacementTypes()[i];
-
-              if (!this->visit(firstSubstType->getCanonicalType(),
-                               secondSubstType, firstSubstType))
-                return false;
-            }
-
-            return true;
-          }
+        auto secondOpaqueArchetype = secondType->castTo<OpaqueTypeArchetypeType>();
+        if (firstOpaqueArchetype->getDecl() == secondOpaqueArchetype->getDecl()) {
+          return visitSubstitutionMaps(firstArchetype,
+                                       secondType,
+                                       sugaredFirstType,
+                                       firstOpaqueArchetype->getSubstitutions(),
+                                       secondOpaqueArchetype->getSubstitutions());
         }
       }
 
@@ -297,27 +264,19 @@ private:
       if (firstArchetype->isEqual(secondType))
         return true;
 
-
       return mismatch(firstArchetype.getPointer(), secondType, sugaredFirstType);
     }
 
     bool visitDynamicSelfType(CanDynamicSelfType firstDynamicSelf,
                               Type secondType,
                               Type sugaredFirstType) {
-      if (auto secondDynamicSelf = secondType->getAs<DynamicSelfType>()) {
-        auto firstBase = firstDynamicSelf->getSelfType();
-        auto secondBase = secondDynamicSelf->getSelfType();
-        auto firstSugaredBase = sugaredFirstType->getAs<DynamicSelfType>()
-            ->getSelfType();
+      auto secondDynamicSelf = secondType->castTo<DynamicSelfType>();
+      auto firstBase = firstDynamicSelf->getSelfType();
+      auto secondBase = secondDynamicSelf->getSelfType();
+      auto firstSugaredBase = sugaredFirstType->getAs<DynamicSelfType>()
+          ->getSelfType();
 
-        if (!this->visit(CanType(firstBase), secondBase, firstSugaredBase))
-          return false;
-
-        return true;
-      }
-
-      return mismatch(firstDynamicSelf.getPointer(), secondType,
-                      sugaredFirstType);
+      return this->visit(CanType(firstBase), secondBase, firstSugaredBase);
     }
 
     bool visitDependentMemberType(CanDependentMemberType firstType,
@@ -349,157 +308,276 @@ private:
     /// FIXME: Split this out into cases?
     bool visitAnyFunctionType(CanAnyFunctionType firstFunc, Type secondType,
                               Type sugaredFirstType) {
-      if (auto secondFunc = secondType->getAs<AnyFunctionType>()) {
-        // FIXME: Compare throws()? Both existing subclasses would prefer
-        // to mismatch on (!firstFunc->throws() && secondFunc->throws()), but
-        // embedding that non-commutativity in this general matcher is icky.
-        if (firstFunc->isNoEscape() != secondFunc->isNoEscape())
-          return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
+      auto secondFunc = secondType->castTo<AnyFunctionType>();
 
-        if (!Matcher.asDerived().allowSendableFunctionMismatch() &&
-            firstFunc->isSendable() != secondFunc->isSendable())
-          return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
+      // FIXME: Compare the entire ExtInfo here?
+      if (firstFunc->isNoEscape() != secondFunc->isNoEscape())
+        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
 
-        auto sugaredFirstFunc = sugaredFirstType->castTo<AnyFunctionType>();
-        if (firstFunc->getParams().size() != secondFunc->getParams().size())
-          return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstFunc);
+      if (!Matcher.asDerived().allowSendableFunctionMismatch() &&
+          firstFunc->isSendable() != secondFunc->isSendable())
+        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
 
-        for (unsigned i = 0, n = firstFunc->getParams().size(); i != n; ++i) {
-          const auto &firstElt = firstFunc->getParams()[i];
-          const auto &secondElt = secondFunc->getParams()[i];
+      auto sugaredFirstFunc = sugaredFirstType->castTo<AnyFunctionType>();
+      if (firstFunc->getParams().size() != secondFunc->getParams().size())
+        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstFunc);
 
-          if (firstElt.getLabel() != secondElt.getLabel() ||
-              firstElt.isVariadic() != secondElt.isVariadic() ||
-              firstElt.isInOut() != secondElt.isInOut())
-            return mismatch(firstFunc.getPointer(), secondType, sugaredFirstFunc);
+      for (unsigned i = 0, n = firstFunc->getParams().size(); i != n; ++i) {
+        const auto &firstElt = firstFunc->getParams()[i];
+        const auto &secondElt = secondFunc->getParams()[i];
 
-          // Recurse on parameter components.
-          if (!this->visit(firstElt.getOldType()->getCanonicalType(),
-                           secondElt.getOldType(),
-                           sugaredFirstFunc->getParams()[i].getOldType()))
-            return false;
-        }
+        if (firstElt.getLabel() != secondElt.getLabel() ||
+            firstElt.isVariadic() != secondElt.isVariadic() ||
+            firstElt.isInOut() != secondElt.isInOut())
+          return mismatch(firstFunc.getPointer(), secondType, sugaredFirstFunc);
 
-        // Compare the thrown error types.
-        Type thrownError1 = firstFunc->getEffectiveThrownErrorTypeOrNever();
-        Type thrownError2 = secondFunc->getEffectiveThrownErrorTypeOrNever();
-        if (!this->visit(thrownError1->getCanonicalType(),
-                         thrownError2, thrownError1))
+        // Recurse on parameter components.
+        if (!this->visit(firstElt.getOldType()->getCanonicalType(),
+                         secondElt.getOldType(),
+                         sugaredFirstFunc->getParams()[i].getOldType()))
           return false;
-
-        return this->visit(firstFunc.getResult(), secondFunc->getResult(),
-                           sugaredFirstFunc->getResult());
       }
 
-      return mismatch(firstFunc.getPointer(), secondType, sugaredFirstType);
+      // Compare the thrown error types.
+      Type thrownError1 = firstFunc->getEffectiveThrownErrorTypeOrNever();
+      Type thrownError2 = secondFunc->getEffectiveThrownErrorTypeOrNever();
+      if (!this->visit(thrownError1->getCanonicalType(),
+                       thrownError2, thrownError1))
+        return false;
+
+      return this->visit(firstFunc.getResult(), secondFunc->getResult(),
+                         sugaredFirstFunc->getResult());
     }
 
-    TRIVIAL_CASE(SILFunctionType)
-    TRIVIAL_CASE(SILBlockStorageType)
-    TRIVIAL_CASE(SILBoxType)
-    TRIVIAL_CASE(SILMoveOnlyWrappedType)
+    bool visitSILBlockStorageType(CanSILBlockStorageType firstBlockStorage,
+                                  Type secondType,
+                                  Type sugaredFirstType) {
+      auto secondBlockStorage = secondType->castTo<SILBlockStorageType>();
+      return this->visit(firstBlockStorage->getCaptureType()->getCanonicalType(),
+                         secondBlockStorage->getCaptureType(),
+                         sugaredFirstType->castTo<SILBlockStorageType>()
+                             ->getCaptureType());
+    }
+
+    bool visitSILMoveOnlyWrappedType(CanSILMoveOnlyWrappedType firstMoveOnly,
+                                     Type secondType,
+                                     Type sugaredFirstType) {
+      auto secondMoveOnly = secondType->castTo<SILMoveOnlyWrappedType>();
+      return this->visit(firstMoveOnly->getInnerType()->getCanonicalType(),
+                         secondMoveOnly->getInnerType(),
+                         sugaredFirstType->castTo<SILMoveOnlyWrappedType>()
+                             ->getInnerType());
+    }
+
+    bool visitSILFunctionType(CanSILFunctionType firstFunc,
+                              Type secondType,
+                              Type sugaredFirstType) {
+      auto secondFunc = secondType->castTo<SILFunctionType>();
+
+      if (!firstFunc->hasSameExtInfoAs(secondFunc) ||
+          firstFunc->getCoroutineKind() != secondFunc->getCoroutineKind() ||
+          firstFunc->getInvocationGenericSignature() !=
+            secondFunc->getInvocationGenericSignature()) {
+        return mismatch(firstFunc, secondType, sugaredFirstType);
+      }
+
+      if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
+                                 firstFunc->getPatternSubstitutions(),
+                                 secondFunc->getPatternSubstitutions())) {
+        return false;
+      }
+
+      if (!visitSubstitutionMaps(firstFunc, secondType, sugaredFirstType,
+                                 firstFunc->getInvocationSubstitutions(),
+                                 secondFunc->getInvocationSubstitutions())) {
+        return false;
+      }
+
+      for (auto [param1, param2] : llvm::zip(firstFunc->getParameters(),
+                                             secondFunc->getParameters())) {
+        if (param1.getConvention() != param2.getConvention() ||
+            !param1.getOptions().containsOnly(param2.getOptions())) {
+          return mismatch(firstFunc, secondType, sugaredFirstType);
+        }
+
+        if (!this->visit(param1.getInterfaceType(),
+                         param2.getInterfaceType(),
+                         param1.getInterfaceType())) {
+          return false;
+        }
+      }
+
+      for (auto [result1, result2] : llvm::zip(firstFunc->getResults(),
+                                               secondFunc->getResults())) {
+        if (result1.getConvention() != result2.getConvention())
+          return mismatch(firstFunc, secondType, sugaredFirstType);
+
+        if (!this->visit(result1.getInterfaceType(),
+                         result2.getInterfaceType(),
+                         result1.getInterfaceType())) {
+          return false;
+        }
+      }
+
+      for (auto [yield1, yield2] : llvm::zip(firstFunc->getYields(),
+                                             secondFunc->getYields())) {
+        if (yield1.getConvention() != yield2.getConvention())
+          return mismatch(firstFunc, secondType, sugaredFirstType);
+
+        if (!this->visit(yield1.getInterfaceType(),
+                         yield2.getInterfaceType(),
+                         yield1.getInterfaceType())) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    bool visitSubstitutionMaps(CanType firstType,
+                               Type secondType,
+                               Type sugaredFirstType,
+                               SubstitutionMap subs1,
+                               SubstitutionMap subs2) {
+      if (!subs1 || !subs2) {
+        if ((bool)subs1 != (bool)subs2)
+          return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+        return true;
+      }
+
+      if (!subs1.getGenericSignature()->isEqual(subs2.getGenericSignature())) {
+        return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+      }
+
+      auto array1 = subs1.getReplacementTypes();
+      auto array2 = subs2.getReplacementTypes();
+      for (unsigned i = 0, e = array1.size(); i < e; ++i) {
+        if (!this->visit(array1[i]->getCanonicalType(), array2[i], array1[i]))
+          return false;
+      }
+
+      return true;
+    }
+
+    bool visitSILBoxType(CanSILBoxType firstBoxType,
+                         Type secondType,
+                         Type sugaredFirstType) {
+      auto secondBoxType = secondType->castTo<SILBoxType>();
+      auto layout1 = firstBoxType->getLayout();
+      auto layout2 = secondBoxType->getLayout();
+
+      if (layout1->getGenericSignature() != layout2->getGenericSignature() ||
+          layout1->isMutable() != layout2->isMutable()) {
+        return mismatch(firstBoxType.getPointer(), secondType,
+                        sugaredFirstType);
+      }
+
+      if (layout1->getFields().size() != layout2->getFields().size()) {
+        return mismatch(firstBoxType.getPointer(), secondType,
+                        sugaredFirstType);
+      }
+
+      for (auto [field1, field2] : llvm::zip(layout1->getFields(),
+                                             layout2->getFields())) {
+        if (field1.isMutable() != field2.isMutable()) {
+          return mismatch(firstBoxType.getPointer(), secondType,
+                          sugaredFirstType);
+        }
+
+        if (!this->visit(field1.getLoweredType(), field2.getLoweredType(),
+                         field1.getLoweredType())) {
+          return false;
+        }
+      }
+
+      return visitSubstitutionMaps(firstBoxType, secondType, sugaredFirstType,
+                                   firstBoxType->getSubstitutions(),
+                                   secondBoxType->getSubstitutions());
+    }
 
     bool visitProtocolCompositionType(CanProtocolCompositionType firstProtocolComposition,
                                       Type secondType,
                                       Type sugaredFirstType) {
-      if (auto secondProtocolComposition = secondType->getAs<ProtocolCompositionType>()) {
-        if (firstProtocolComposition->hasExplicitAnyObject() !=
-            secondProtocolComposition->hasExplicitAnyObject()) {
-          return mismatch(firstProtocolComposition.getPointer(), secondType,
-                          sugaredFirstType);
-        }
+      auto secondProtocolComposition = secondType->castTo<ProtocolCompositionType>();
+      if (firstProtocolComposition->hasExplicitAnyObject() !=
+          secondProtocolComposition->hasExplicitAnyObject()) {
+        return mismatch(firstProtocolComposition.getPointer(), secondType,
+                        sugaredFirstType);
+      }
 
-        auto firstMembers = firstProtocolComposition->getMembers();
-        auto secondMembers = secondProtocolComposition->getMembers();
+      auto firstMembers = firstProtocolComposition->getMembers();
+      auto secondMembers = secondProtocolComposition->getMembers();
 
-        if (firstMembers.size() == secondMembers.size()) {
-          for (unsigned i : indices(firstMembers)) {
-            auto firstMember = firstMembers[i];
-            auto secondMember = secondMembers[i];
+      if (firstMembers.size() != secondMembers.size())
+        return false;
 
-            // FIXME: We lose sugar here, because the sugared type might have a different
-            // number of members, or the members might appear in a different order.
-            if (!this->visit(CanType(firstMember), secondMember, firstMember)) {
-              return false;
-            }
-          }
-
-          return true;
+      for (auto [firstMember, secondMember] : llvm::zip(firstMembers,
+                                                        secondMembers)) {
+        // FIXME: We lose sugar here, because the sugared type might have a different
+        // number of members, or the members might appear in a different order.
+        if (!this->visit(CanType(firstMember), secondMember, firstMember)) {
+          return false;
         }
       }
 
-      return mismatch(firstProtocolComposition.getPointer(), secondType,
-                      sugaredFirstType);
+      return true;
     }
 
     bool visitParameterizedProtocolType(CanParameterizedProtocolType firstParametrizedProto,
                                         Type secondType,
                                         Type sugaredFirstType) {
-      if (auto secondParametrizedProto = secondType->getAs<ParameterizedProtocolType>()) {
-        if (!this->visit(firstParametrizedProto.getBaseType(),
-                         secondParametrizedProto->getBaseType(),
+      auto secondParametrizedProto = secondType->castTo<ParameterizedProtocolType>();
+      if (!this->visit(firstParametrizedProto.getBaseType(),
+                       secondParametrizedProto->getBaseType(),
+                       sugaredFirstType->castTo<ParameterizedProtocolType>()
+                           ->getBaseType())) {
+        return false;
+      }
+
+      auto firstArgs = firstParametrizedProto->getArgs();
+      auto secondArgs = secondParametrizedProto->getArgs();
+
+      if (firstArgs.size() != secondArgs.size())
+        return false;
+
+      for (unsigned i : indices(firstArgs)) {
+        if (!this->visit(CanType(firstArgs[i]),
+                         secondArgs[i],
                          sugaredFirstType->castTo<ParameterizedProtocolType>()
-                             ->getBaseType())) {
+                             ->getArgs()[i])) {
           return false;
-        }
-
-        auto firstArgs = firstParametrizedProto->getArgs();
-        auto secondArgs = secondParametrizedProto->getArgs();
-
-        if (firstArgs.size() == secondArgs.size()) {
-          for (unsigned i : indices(firstArgs)) {
-            if (!this->visit(CanType(firstArgs[i]),
-                             secondArgs[i],
-                             sugaredFirstType->castTo<ParameterizedProtocolType>()
-                                 ->getArgs()[i])) {
-              return false;
-            }
-          }
-
-          return true;
         }
       }
 
-      return mismatch(firstParametrizedProto.getPointer(), secondType,
-                      sugaredFirstType);
+      return true;
     }
 
     bool visitExistentialType(CanExistentialType firstExistential,
                               Type secondType,
                               Type sugaredFirstType) {
-      if (auto secondExistential = secondType->getAs<ExistentialType>()) {
-        return this->visit(firstExistential.getConstraintType(),
-                           secondExistential->getConstraintType(),
-                           sugaredFirstType->castTo<ExistentialType>()
-                               ->getConstraintType());
-      }
-
-      return mismatch(firstExistential.getPointer(), secondType,
-                      sugaredFirstType);
+      auto secondExistential = secondType->castTo<ExistentialType>();
+      return this->visit(firstExistential.getConstraintType(),
+                         secondExistential->getConstraintType(),
+                         sugaredFirstType->castTo<ExistentialType>()
+                             ->getConstraintType());
     }
 
     bool visitLValueType(CanLValueType firstLValue, Type secondType,
                          Type sugaredFirstType) {
-      if (auto secondLValue = secondType->getAs<LValueType>()) {
-        return this->visit(firstLValue.getObjectType(),
-                           secondLValue->getObjectType(),
-                           sugaredFirstType->castTo<LValueType>()
-                            ->getObjectType());
-      }
-
-      return mismatch(firstLValue.getPointer(), secondType, sugaredFirstType);
+      auto secondLValue = secondType->castTo<LValueType>();
+      return this->visit(firstLValue.getObjectType(),
+                         secondLValue->getObjectType(),
+                         sugaredFirstType->castTo<LValueType>()
+                          ->getObjectType());
     }
 
     bool visitInOutType(CanInOutType firstInOut, Type secondType,
                         Type sugaredFirstType) {
-      if (auto secondInOut = secondType->getAs<InOutType>()) {
-        return this->visit(firstInOut.getObjectType(),
-                           secondInOut->getObjectType(),
-                           sugaredFirstType->castTo<InOutType>()
-                             ->getObjectType());
-      }
-
-      return mismatch(firstInOut.getPointer(), secondType, sugaredFirstType);
+      auto secondInOut = secondType->castTo<InOutType>();
+      return this->visit(firstInOut.getObjectType(),
+                         secondInOut->getObjectType(),
+                         sugaredFirstType->castTo<InOutType>()
+                           ->getObjectType());
     }
 
 #undef TRIVIAL_CASE
