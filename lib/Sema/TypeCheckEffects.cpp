@@ -318,6 +318,43 @@ static bool isNeverThrownError(Type type) {
 
 namespace {
 
+typedef DiagnosticInfo::Suppression Suppression;
+
+/// Creates a suppression for an `unsafe` keyword at the specified location.
+/// Specifying an invalid location for ``Loc`` will return a valid suppression without a source location.
+static Suppression getUnsafeSuppression(SourceLoc Loc, const SourceManager &SourceMgr) {
+  // An invalid loc will produce an invalid range, but this is what we expect.
+  return Suppression(SuppressionKind::UnsafeExpr, Lexer::getCharSourceRangeForToken(SourceMgr, Loc));
+}
+
+class UnsafeSite {
+public:
+  std::optional<Suppression> getSuppression(const SourceManager &SourceMgr) const {
+    if (unsafeLoc) {
+      // An invalid loc will produce an invalid range, but this is what we expect.
+      return getUnsafeSuppression(*unsafeLoc, SourceMgr);
+    } else {
+      return std::nullopt;
+    }
+  }
+  
+  void setUnsafeLoc(std::optional<SourceLoc> loc) {
+    unsafeLoc = loc;
+  }
+  
+  void addUse(UnsafeUse &&use) {
+    uses.push_back(std::move(use));
+  }
+  
+  ArrayRef<UnsafeUse> getUses() const {
+    return uses;
+  }
+  
+private:
+  std::optional<SourceLoc> unsafeLoc;
+  std::vector<UnsafeUse> uses;
+};
+
 /// A function reference.
 class AbstractFunction {
 public:
@@ -3080,7 +3117,11 @@ public:
   SourceLoc awaitLoc = SourceLoc();
 
   /// Stores the location of the innermost 'unsafe'
-  SourceLoc unsafeLoc = SourceLoc();
+  /// A `nullopt` means that there is no `unsafe`. A non-null optional
+  /// holding an invalid `SourceLoc` means that there is an `unsafe` keyword,
+  /// but it does not have a valid source location. The compiler injects such keywords
+  /// in `defer` blocks, for example.
+  std::optional<SourceLoc> unsafeLoc = std::nullopt;
 
   /// Whether this is a function that rethrows or is reasync.
   bool hasPolymorphicEffect(EffectKind kind) const {
@@ -3847,7 +3888,7 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
 
   /// Tracks all of the uncovered uses of unsafe constructs based on their
   /// anchor expression, so we can emit diagnostics at the end.
-  llvm::MapVector<Expr *, std::vector<UnsafeUse>> uncoveredUnsafeUses;
+  llvm::MapVector<Expr *, UnsafeSite> unsafeSites;
 
   static bool isEffectAnchor(Expr *e, bool stopAtAutoClosure) {
     if (e->getLoc().isInvalid())
@@ -3918,7 +3959,7 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
     ContextFlags OldFlags;
     ConditionalEffectKind OldMaxThrowingKind;
     SourceLoc OldAwaitLoc;
-    SourceLoc OldUnsafeLoc;
+    std::optional<SourceLoc> OldUnsafeLoc;
 
   public:
     ContextScope(CheckEffectsCoverage &self, std::optional<Context> newContext)
@@ -4169,9 +4210,9 @@ public:
       diagnoseUncoveredAsyncSite(anchor);
     }
 
-    for (const auto &uncoveredUnsafe : uncoveredUnsafeUses) {
-      diagnoseUncoveredUnsafeSite(uncoveredUnsafe.first,
-                                  uncoveredUnsafe.second);
+    for (const auto &unsafeSite : unsafeSites) {
+      diagnoseUncoveredUnsafeSite(unsafeSite.first,
+                                  unsafeSite.second);
     }
   }
 
@@ -4589,7 +4630,7 @@ private:
       Flags.set(ContextFlags::HasAnyUnsafeSite);
 
       // If the unsafe use isn't covered, record the uses
-      if (!Flags.has(ContextFlags::IsUnsafeCovered)) {
+      if (!Flags.has(ContextFlags::IsUnsafeCovered) || CurContext.unsafeLoc) {
         Expr *expr = E.dyn_cast<Expr*>();
         Expr *anchor = walkToAnchor(expr, parentMap,
                                     CurContext.getInterpolatedString(),
@@ -4603,14 +4644,17 @@ private:
         if (replacementLoc.isInvalid())
           replacementLoc = E.getStartLoc();
 
-        auto &anchorUncovered = uncoveredUnsafeUses[anchor];
+        auto &anchorSite = unsafeSites[anchor];
+        if (Flags.has(ContextFlags::IsUnsafeCovered)) {
+          anchorSite.setUnsafeLoc(CurContext.unsafeLoc);
+        }
         for (UnsafeUse unsafeUse : classification.getUnsafeUses()) {
           // If we don't have a source location for this use, use the
           // anchor instead.
           if (unsafeUse.getLocation().isInvalid())
             unsafeUse.replaceLocation(replacementLoc);
 
-          anchorUncovered.push_back(unsafeUse);
+          anchorSite.addUse(std::move(unsafeUse));
         }
       }
       break;
@@ -4845,29 +4889,34 @@ private:
 
     // Unsafety in the next/nextElement call is covered by an "unsafe" effect.
     if (classification.hasUnsafe()) {
-      // If there is no such effect, complain.
-      if (S->getUnsafeLoc().isInvalid()) {
-        auto unsafeUses = classification.getUnsafeUses();
-        SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeUses.begin(),
-                                                 unsafeUses.end());
-        bool anyAlways = retainUnsafeUsesToDiagnose(usesToDiagnose);
+      // Complain, suppressing the diagnostic if there is a covering "unsafe" effect.
+      auto unsafeLoc = S->getUnsafeLoc();
+      std::optional<Suppression> suppression = std::nullopt;
+      if (unsafeLoc.isValid()) {
+        // We have an `unsafe` keyword, so create the suppression.
+        suppression = getUnsafeSuppression(unsafeLoc, Ctx.SourceMgr);
+      }
+      auto unsafeUses = classification.getUnsafeUses();
+      SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeUses.begin(),
+                                               unsafeUses.end());
+      bool anyAlways = retainUnsafeUsesToDiagnose(usesToDiagnose);
 
-        auto insertionLoc = S->getPattern()->getStartLoc();
-        Ctx.Diags.diagnose(S->getForLoc(),
-                           anyAlways
-                               ? diag::for_always_unsafe_without_unsafe
-                               : diag::for_unsafe_without_unsafe)
-          .fixItInsert(insertionLoc, "unsafe ")
-          // As above: the marker doesn't survive interface printing.
-          .warnInSwiftInterface(CurContext.getDeclContext());
+      auto insertionLoc = S->getPattern()->getStartLoc();
+      Ctx.Diags.diagnose(S->getForLoc(),
+                         anyAlways
+                             ? diag::for_always_unsafe_without_unsafe
+                             : diag::for_unsafe_without_unsafe)
+        .suppress(suppression)
+        .fixItInsert(insertionLoc, "unsafe ")
+        // As above: the marker doesn't survive interface printing.
+        .warnInSwiftInterface(CurContext.getDeclContext());
 
-        for (auto unsafeUse : usesToDiagnose) {
-          // If we don't have a source location for this use, use the
-          // location of the `for` instead.
-          if (unsafeUse.getLocation().isInvalid())
-            unsafeUse.replaceLocation(S->getForLoc());
-          diagnoseUnsafeUse(unsafeUse);
-        }
+      for (auto unsafeUse : usesToDiagnose) {
+        // If we don't have a source location for this use, use the
+        // location of the `for` instead.
+        if (unsafeUse.getLocation().isInvalid())
+          unsafeUse.replaceLocation(S->getForLoc());
+        diagnoseUnsafeUse(unsafeUse);
       }
     }
 
@@ -5227,7 +5276,7 @@ private:
   }
 
   void diagnoseUncoveredUnsafeSite(
-      const Expr *anchor, ArrayRef<UnsafeUse> unsafeUses) {
+      const Expr *anchor, const UnsafeSite &unsafeSite) {
     // Compiler-synthesized code cannot be annotated with 'unsafe' by hand, so
     // an always-unsafe use there isn't actionable. Treat it as merely unsafe,
     // which keeps it out of the way unless strict memory safety checking asked
@@ -5235,8 +5284,8 @@ private:
     bool isSynthesized =
         isSynthesizedAnchor(anchor) || isSynthesizedContext();
 
-    SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeUses.begin(),
-                                             unsafeUses.end());
+    SmallVector<UnsafeUse, 4> usesToDiagnose(unsafeSite.getUses().begin(), unsafeSite.getUses().end());
+    
     bool anyAlways =
         !isSynthesized && retainUnsafeUsesToDiagnose(usesToDiagnose);
 
@@ -5244,6 +5293,7 @@ private:
     Ctx.Diags.diagnose(anchor->getStartLoc(),
                        anyAlways ? diag::always_unsafe_without_unsafe
                                  : diag::unsafe_without_unsafe)
+      .suppress(unsafeSite.getSuppression(Ctx.SourceMgr))
       .fixItInsert(loc, insertText)
       // 'unsafe' markers are stripped from inlinable bodies printed into a
       // .swiftinterface, so this cannot be an error there.
