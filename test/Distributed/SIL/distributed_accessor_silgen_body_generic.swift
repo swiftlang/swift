@@ -1,5 +1,4 @@
 // RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=NEG
 // RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
 // RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
@@ -48,13 +47,26 @@ distributed actor Box<G: Codable & Sendable & Named> {
   distributed func echo<U: Codable & Sendable>(_ u: U) -> U { u }
 }
 
-// Same-type requirements on generic parameters are not supported yet, IRGen
-// emits the accessor.
-// NEG-NOT: sameType{{.*}}TETwF
-// NEG: sameType{{.*}}TE
-// NEG-NOT: sameType{{.*}}TETwF
+// Generic parameters made concrete by a same-type requirement are not key
+// arguments, the body only takes the remaining ones
 extension Box where G == Int {
+  // The thunk is not polymorphic, all of its generic parameters are concrete
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main3BoxCAASiRszrlE8sameTypeyS2iYaKFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 == Int><τ_1_0 where τ_1_0 : DistributedTargetInvocationDecoder> (@inout τ_1_0, Builtin.RawPointer, @guaranteed Box<Int>) -> @error any Error {
+  // CHECK:   try_apply {{%.*}}<Int>(
+  // CHECK:   [[THUNK:%.*]] = function_ref @$s4main3BoxCAASiRszrlE8sameTypeyS2iYaKFTE :
+  // CHECK-NEXT:   try_apply [[THUNK]]({{%.*}}, {{%.*}})
+  // CHECK: } // end sil function '$s4main3BoxCAASiRszrlE8sameTypeyS2iYaKFTETwF'
   distributed func sameType(_ g: G) -> Int { g }
+
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main3BoxCAASiRszrlE15sameTypeGenericyqd__qd___SitYaKSeRd__SERd__lFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 == Int><τ_1_0 where τ_1_0 : Decodable, τ_1_0 : Encodable, τ_1_0 : Sendable><τ_2_0 where τ_2_0 : DistributedTargetInvocationDecoder> (@inout τ_2_0, Builtin.RawPointer, @guaranteed Box<Int>) -> @error any Error {
+  // CHECK:   [[U:%.*]] = alloc_stack $τ_1_0
+  // CHECK:   try_apply {{%.*}}<τ_1_0>([[U]], {{%.*}})
+  // CHECK:   [[G:%.*]] = alloc_stack $Int
+  // CHECK:   try_apply {{%.*}}<Int>([[G]], {{%.*}})
+  // CHECK:   [[THUNK:%.*]] = function_ref @$s4main3BoxCAASiRszrlE15sameTypeGenericyqd__qd___SitYaKSeRd__SERd__lFTE :
+  // CHECK-NEXT:   try_apply [[THUNK]]<Int, τ_1_0>({{%.*}}, [[U]], {{%.*}}, {{%.*}})
+  // CHECK: } // end sil function '$s4main3BoxCAASiRszrlE15sameTypeGenericyqd__qd___SitYaKSeRd__SERd__lFTETwF'
+  distributed func sameTypeGeneric<U: Codable & Sendable>(_ u: U, _ g: G) -> U { u }
 }
 
 // A generic actor system: `decodeNextArgument` is called through the witness
@@ -73,6 +85,10 @@ distributed actor Worker<ActorSystem>
   distributed func generic<T: Codable & Sendable>(_ t: T, _ s: String) -> T { t }
 }
 
+// The generic environment of a target with a concrete `G` does not have the
+// requirement binding `G`, which the runtime could not check
+// IR: @"distributed generic environment SiRszSeRd__SERd__r__l" = linkonce_odr hidden constant
+
 // The witness tables of `G` are fulfilled by the actor, the metadata and the
 // witness tables of `U` are loaded from the runtime's buffers: `U` is the
 // second key generic parameter, its witness tables follow the three of `G`.
@@ -85,5 +101,11 @@ distributed actor Worker<ActorSystem>
 // IR: call {{.*}} @"$s4main3BoxC4pairySSqd___xtYaKSeRd__SERd__AA5NamedRd__lFTETwF"(ptr swiftasync {{%.*}}, ptr noalias %1, ptr %3, ptr %7, ptr %substitution, ptr %8, ptr %witness-table, ptr %witness-table1, ptr %witness-table2, ptr %9)
 // IR: }
 
-// The accessor with a same-type requirement is entirely emitted by IRGen
-// IR-NOT: sameType{{.*}}TETwF
+// `G` is concrete, `U` is the only key generic parameter.
+// IR-LABEL: define {{.*}} @"$s4main3BoxCAASiRszrlE15sameTypeGenericyqd__qd___SitYaKSeRd__SERd__lFTETF"(ptr swiftasync %0, ptr noalias %1, ptr %2, ptr %3, ptr %4, ptr %5, i64 %6, ptr %7, ptr %8, ptr %9)
+// IR: icmp ne i64 %6, 2
+// IR: getelementptr inbounds ptr, ptr %4, i64 0
+// IR: getelementptr inbounds ptr, ptr %5, i64 0
+// IR: getelementptr inbounds ptr, ptr %5, i64 1
+// IR: call {{.*}} @"$s4main3BoxCAASiRszrlE15sameTypeGenericyqd__qd___SitYaKSeRd__SERd__lFTETwF"(ptr swiftasync {{%.*}}, ptr noalias %1, ptr %3, ptr %7, ptr %substitution, ptr %8, ptr %witness-table, ptr %witness-table1, ptr %9)
+// IR: }

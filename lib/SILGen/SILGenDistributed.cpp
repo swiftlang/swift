@@ -651,28 +651,16 @@ isSupportedDistributedAccessorBodyGenericSignature(GenericSignature sig) {
     // Value generics and parameter packs are not supported.
     if (param->isValue() || param->isParameterPack())
       return false;
-
-    // The runtime only passes the metadata of key generic parameters, but
-    // the encoder records the substitutions of all generic parameters, so
-    // they would end up in the wrong slots for parameters that are made
-    // concrete or equal to another one by a same-type requirement.
-    if (sig->isConcreteType(param) ||
-        !sig.getReducedType(param)->isEqual(param))
-      return false;
   }
 
-  // Only conformance requirements are supported.
+  // Only conformance and same-type requirements are supported. Same-type
+  // requirements don't add witness tables, and generic parameters they make
+  // concrete or equal to another one are not key arguments, so neither the
+  // runtime nor the accessor entry point pass them.
   for (auto req : sig.getRequirements()) {
     switch (req.getKind()) {
     case RequirementKind::Conformance:
-      break;
     case RequirementKind::SameType:
-      // Same-type requirements between dependent member types and concrete
-      // types (e.g. `ActorSystem.SerializationRequirement == any Codable`)
-      // don't affect the key generic parameters.
-      if (req.getFirstType()->is<GenericTypeParamType>() ||
-          req.getSecondType()->is<GenericTypeParamType>())
-        return false;
       break;
     case RequirementKind::Superclass:
     case RequirementKind::Layout:
@@ -872,12 +860,14 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
   auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
   // The generic signature of the body is the one of the thunk, plus `D`.
+  // The lowered type of the thunk is not polymorphic if all of its generic
+  // parameters are made concrete by same-type requirements.
   SubstitutionMap thunkSubs;
-  if (auto thunkSig = thunk->getGenericSignature())
-    thunkSubs = SubstitutionMap::get(thunkSig, F.getForwardingSubstitutionMap());
   auto thunkTy = thunkFn->getLoweredFunctionTypeInContext(expansion);
-  if (thunkTy->isPolymorphic())
+  if (auto thunkSig = thunkTy->getInvocationGenericSignature()) {
+    thunkSubs = SubstitutionMap::get(thunkSig, F.getForwardingSubstitutionMap());
     thunkTy = thunkTy->substGenericArgs(SGM.M, thunkSubs, expansion);
+  }
   SILFunctionConventions thunkConv(thunkTy,
                                    SILAddressConventions::forFunction(F));
   auto params = getDecodedParameters(thunkTy);
