@@ -15,8 +15,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" AND MSVC AND CLANG_C_COMPILER_ID MATCHES
   set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-imsvc ")
   set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-imsvc ")
 else()
-  set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-Isystem")
-  set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-Isystem")
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_C "-isystem ")
+  set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX "-isystem ")
 endif()
 
 # Add path for custom CMake modules.

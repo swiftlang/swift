@@ -2341,6 +2341,14 @@ static StringRef getOutputFilename(Compilation &C,
     const llvm::Triple &Triple = C.getToolChain().getTriple();
     SmallString<16> Base =
         baseNameForImage(JA, OI, Triple, Buffer, BaseInput, BaseName);
+    // Windows executables need the `.exe` extension. Linkers do not add it
+    // for us, so name the output explicitly (`link.exe` on Windows would add
+    // it, but `lld-link`, which is used when cross-compiling, does not).
+    if (Triple.isOSWindows()) {
+      auto *Link = dyn_cast<DynamicLinkJobAction>(JA);
+      if (Link && Link->getKind() == LinkKind::Executable)
+        Base.append(".exe");
+    }
     formFilenameFromBaseAndExt(Base, /*newExt=*/"", workingDirectory, Buffer);
     return Buffer.str();
   }

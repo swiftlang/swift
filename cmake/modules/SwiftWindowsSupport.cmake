@@ -50,6 +50,21 @@ function(swift_windows_lib_for_arch arch var)
   set(${var} ${paths} PARENT_SCOPE)
 endfunction()
 
+# Swift compiler flags that tell the frontend where the Windows SDK and the
+# Visual C++ tools are. On Windows, the frontend discovers them on its own. On
+# other hosts, it needs them to set up the C runtime and Windows SDK modules,
+# including the headers that it injects for older SDKs or toolsets.
+function(swift_windows_get_sdk_swift_flags var)
+  set(flags)
+  if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+    list(APPEND flags
+      -windows-sdk-root "${WindowsSdkDir}"
+      -windows-sdk-version "${WindowsSDKVersion}"
+      -visualc-tools-root "${VCToolsInstallDir}")
+  endif()
+  set(${var} ${flags} PARENT_SCOPE)
+endfunction()
+
 function(swift_windows_get_sdk_vfs_overlay overlay)
   get_filename_component(VCToolsInstallDir ${VCToolsInstallDir} ABSOLUTE)
   get_filename_component(UniversalCRTSdkDir ${UniversalCRTSdkDir} ABSOLUTE)
@@ -57,10 +72,30 @@ function(swift_windows_get_sdk_vfs_overlay overlay)
   set(UCRTVersion ${UCRTVersion})
   set(WindowsSDKVersion ${WindowsSDKVersion})
 
+  file(READ "${SWIFT_SOURCE_DIR}/utils/WindowsSDKVFSOverlay.yaml.in" template)
+  string(CONFIGURE "${template}" contents @ONLY)
+
+  # The overlay maps the spellings used in `#include` directives to the
+  # spellings of the files in the Windows SDK as Microsoft distributes it.
+  # Copies of the SDK prepared for case-sensitive file systems (for example by
+  # `xwin`) may use different spellings for the files themselves. An entry
+  # whose target does not exist would hide the real file, so drop it.
+  string(REGEX MATCHALL
+         "      - name: [^\n]*\n        type: file\n        external-contents: \"[^\"\n]*\"\n"
+         entries "${contents}")
+  foreach(entry ${entries})
+    string(REGEX REPLACE ".*external-contents: \"([^\"\n]*)\"\n" "\\1"
+           target "${entry}")
+    if(NOT EXISTS "${target}")
+      string(REPLACE "${entry}" "" contents "${contents}")
+    endif()
+  endforeach()
+
   # TODO(compnerd) use a target to avoid re-creating this file all the time
-  configure_file("${SWIFT_SOURCE_DIR}/utils/WindowsSDKVFSOverlay.yaml.in"
-                 "${CMAKE_CURRENT_BINARY_DIR}/windows-sdk-vfs-overlay.yaml"
-                 @ONLY)
+  file(CONFIGURE
+       OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/windows-sdk-vfs-overlay.yaml"
+       CONTENT "${contents}"
+       @ONLY)
   set(${overlay} ${CMAKE_CURRENT_BINARY_DIR}/windows-sdk-vfs-overlay.yaml
     PARENT_SCOPE)
 endfunction()

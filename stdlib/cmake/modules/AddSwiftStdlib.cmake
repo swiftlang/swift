@@ -1094,9 +1094,12 @@ function(add_swift_target_library_single target name)
         -Xcc;-Xclang;-Xcc;-ivfsoverlay;-Xcc;-Xclang;-Xcc;${SWIFTLIB_SINGLE_VFS_OVERLAY})
     endif()
     list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
-      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";
-      -Xcc;"-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}";
+      -vfsoverlay "${SWIFT_WINDOWS_VFS_OVERLAY}"
+      -Xcc "-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}"
       -Xfrontend;-strict-implicit-module-context)
+    swift_windows_get_sdk_swift_flags(SWIFTLIB_SINGLE_WINDOWS_SDK_FLAGS)
+    list(APPEND SWIFTLIB_SINGLE_SWIFT_COMPILE_FLAGS
+      ${SWIFTLIB_SINGLE_WINDOWS_SDK_FLAGS})
     if(NOT CMAKE_HOST_SYSTEM MATCHES Windows)
       swift_windows_include_for_arch(${SWIFTLIB_SINGLE_ARCHITECTURE} SWIFTLIB_INCLUDE)
       foreach(directory ${SWIFTLIB_INCLUDE})
@@ -3212,10 +3215,12 @@ function(_add_swift_target_executable_single name)
   string(MAKE_C_IDENTIFIER "${name}" module_name)
 
   if(SWIFTEXE_SINGLE_SDK STREQUAL "WINDOWS")
+    swift_windows_get_sdk_swift_flags(SWIFTEXE_SINGLE_WINDOWS_SDK_FLAGS)
     list(APPEND SWIFTEXE_SINGLE_COMPILE_FLAGS
-      -vfsoverlay;"${SWIFT_WINDOWS_VFS_OVERLAY}";
-      -Xcc;"-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}";
-      -Xfrontend;-strict-implicit-module-context)
+      -vfsoverlay "${SWIFT_WINDOWS_VFS_OVERLAY}"
+      -Xcc "-fmodule-map-file=${SWIFT_WINDOWS_MODULE_MAP}"
+      -Xfrontend;-strict-implicit-module-context
+      ${SWIFTEXE_SINGLE_WINDOWS_SDK_FLAGS})
   endif()
 
   if ("${SWIFTEXE_SINGLE_SDK}" STREQUAL "LINUX" OR

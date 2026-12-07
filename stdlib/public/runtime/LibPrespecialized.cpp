@@ -37,8 +37,8 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <ShlWapi.h>
 #include <Windows.h>
+#include <shlwapi.h>
 #endif
 
 using namespace swift;
