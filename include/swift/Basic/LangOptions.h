@@ -338,6 +338,8 @@ namespace swift {
     /// generic SIL function the IRGen accessor entry point calls into,
     /// instead of emitting the whole accessor in IRGen. Accessors that are
     /// not supported by the SILGen emission yet keep using IRGen.
+    /// FIXME: Development-only gate to compare both paths; remove once the
+    /// SILGen emission covers all accessors.
     bool EnableDistributedSILGenAccessors = false;
 
     /// Enable Objective-C Runtime interop code generation and build
