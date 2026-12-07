@@ -334,6 +334,12 @@ namespace swift {
 
     bool UseStaticStandardLibrary = false;
 
+    /// Emit the bodies of distributed target accessors in SILGen, as a
+    /// generic SIL function the IRGen accessor entry point calls into,
+    /// instead of emitting the whole accessor in IRGen. Accessors that are
+    /// not supported by the SILGen emission yet keep using IRGen.
+    bool EnableDistributedSILGenAccessors = false;
+
     /// Enable Objective-C Runtime interop code generation and build
     /// configuration options.
     bool EnableObjCInterop = true;

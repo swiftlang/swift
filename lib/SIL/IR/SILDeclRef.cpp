@@ -268,6 +268,16 @@ SILDeclRef SILDeclRef::getDistributedThunkDeclRef() const {
                     cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
 }
 
+SILDeclRef SILDeclRef::getDistributedAccessorBodyDeclRef() const {
+  auto thunk = getDistributedThunkDeclRef();
+  return SILDeclRef(thunk.loc.getOpaqueValue(), Kind::DistributedAccessorBody,
+                    /*foreign=*/false,
+                    /*knownToBeLocal=*/false, /*runtimeAccessible=*/false,
+                    BackDeploymentKind::None, /*defaultArgIndex=*/0,
+                    /*isAsyncLetClosure=*/false,
+                    (AutoDiffDerivativeFunctionIdentifier *)nullptr);
+}
+
 ValueDecl *SILDeclRef::getDecl() const {
   return loc.dyn_cast<ValueDecl *>();
 }
@@ -318,7 +328,8 @@ std::optional<AvailabilityRange> SILDeclRef::getAvailabilityForLinkage() const {
 
 bool SILDeclRef::isThunk() const {
   return isForeignToNativeThunk() || isNativeToForeignThunk() ||
-         isDistributedThunk() || isBackDeploymentThunk();
+         isDistributedThunk() || isDistributedAccessorBody() ||
+         isBackDeploymentThunk();
 }
 
 bool SILDeclRef::isClangImported() const {
@@ -468,6 +479,7 @@ bool SILDeclRef::hasUserWrittenCode() const {
   case Kind::EntryPoint:
   case Kind::AsyncEntryPoint:
   case Kind::DistributedThunk:
+  case Kind::DistributedAccessorBody:
     // Implicit decls for these don't splice in user-written code.
     return false;
   }
@@ -531,6 +543,11 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
 
   auto *d = constant.getDecl();
   ASSERT(ABIRoleInfo(d).providesAPI() && "getLinkageLimit() for ABI decl?");
+
+  // The body of a distributed accessor is only called by the accessor entry
+  // point which IRGen emits next to it.
+  if (constant.kind == Kind::DistributedAccessorBody)
+    return Limit::Private;
 
   // Back deployment thunks and fallbacks are emitted into the client.
   if (constant.backDeploymentKind != SILDeclRef::BackDeploymentKind::None)
@@ -677,6 +694,7 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
 
   case Kind::EntryPoint:
   case Kind::AsyncEntryPoint:
+  case Kind::DistributedAccessorBody:
     llvm_unreachable("Already handled");
   }
 
@@ -1015,6 +1033,11 @@ SerializedKind_t SILDeclRef::getSerializedKind() const {
   }
 
   if (kind == Kind::EntryPoint || kind == Kind::AsyncEntryPoint)
+    return IsNotSerialized;
+
+  // The body of a distributed accessor is emitted next to its accessor entry
+  // point, and never into clients.
+  if (kind == Kind::DistributedAccessorBody)
     return IsNotSerialized;
 
   if (isIVarInitializerOrDestroyer())
@@ -1538,6 +1561,8 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
         SKind = ASTMangler::SymbolKind::ObjCAsSwiftThunk;
       } else if (isDistributedThunk()) {
         SKind = ASTMangler::SymbolKind::DistributedThunk;
+      } else if (isDistributedAccessorBody()) {
+        SKind = ASTMangler::SymbolKind::DistributedAccessorBody;
       } else if (isBackDeploymentThunk()) {
         SKind = ASTMangler::SymbolKind::BackDeploymentThunk;
       } else if (isBackDeploymentFallback()) {
@@ -1571,6 +1596,10 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
   case SILDeclRef::Kind::DistributedThunk:
     assert(SKind == ASTMangler::SymbolKind::DistributedThunk);
     return mangler.mangleDistributedThunk(cast<FuncDecl>(getDecl()));
+
+  case SILDeclRef::Kind::DistributedAccessorBody:
+    assert(SKind == ASTMangler::SymbolKind::DistributedAccessorBody);
+    return mangler.mangleDistributedAccessorBody(cast<FuncDecl>(getDecl()));
 
   case SILDeclRef::Kind::Deallocator:
     return mangler.mangleDestructorEntity(cast<DestructorDecl>(getDecl()),
@@ -1780,8 +1809,8 @@ SILDeclRef SILDeclRef::getNextOverriddenVTableEntry() const {
     if (overridden.getDecl()->hasClangNode())
       return SILDeclRef();
 
-    // Distributed thunks are not in the vtable.
-    if (isDistributedThunk())
+    // Distributed thunks and accessor bodies are not in the vtable.
+    if (isDistributedThunk() || isDistributedAccessorBody())
       return SILDeclRef();
 
     // An @objc convenience initializer can be "overridden" in the sense that
@@ -2074,7 +2103,7 @@ unsigned SILDeclRef::getParameterListCount() const {
 
   // Always uncurried even if the underlying function is curried.
   if (kind == Kind::DefaultArgGenerator || kind == Kind::EntryPoint ||
-      kind == Kind::AsyncEntryPoint)
+      kind == Kind::AsyncEntryPoint || kind == Kind::DistributedAccessorBody)
     return 1;
 
   auto *vd = getDecl();
@@ -2104,7 +2133,7 @@ bool SILDeclRef::canBeDynamicReplacement() const {
   // generic class can't be a dynamic replacement.
   if (isForeign && hasDecl() && getDecl()->isNativeMethodReplacement())
     return false;
-  if (isDistributedThunk())
+  if (isDistributedThunk() || isDistributedAccessorBody())
     return false;
   if (backDeploymentKind != SILDeclRef::BackDeploymentKind::None)
     return false;
@@ -2124,7 +2153,7 @@ bool SILDeclRef::isDynamicallyReplaceable() const {
   if (!isForeign && hasDecl() && getDecl()->isNativeMethodReplacement())
     return false;
 
-  if (isDistributedThunk())
+  if (isDistributedThunk() || isDistributedAccessorBody())
     return false;
 
   if (backDeploymentKind != SILDeclRef::BackDeploymentKind::None)
@@ -2165,7 +2194,7 @@ bool SILDeclRef::isDynamicallyReplaceable() const {
 }
 
 bool SILDeclRef::hasAsync() const {
-  if (isDistributedThunk())
+  if (isDistributedThunk() || isDistributedAccessorBody())
     return true;
 
   if (hasDecl()) {

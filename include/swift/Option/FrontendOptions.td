@@ -421,6 +421,11 @@ let Flags = [FrontendOption, NoDriverOption, HelpHidden, ModuleInterfaceOption] 
     Flag<["-"], "enable-experimental-distributed">,
     HelpText<"Enable experimental 'distributed' actors and functions">;
 
+  def enable_distributed_silgen_accessors :
+    Flag<["-"], "enable-distributed-silgen-accessors">,
+    HelpText<"Emit the bodies of distributed target accessors in SILGen "
+             "instead of IRGen, where supported">;
+
   def enable_experimental_flow_sensitive_concurrent_captures :
     Flag<["-"], "enable-experimental-flow-sensitive-concurrent-captures">,
     HelpText<"Enable flow-sensitive concurrent captures">;

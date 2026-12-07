@@ -1940,6 +1940,7 @@ ManglingError Remangler::mangleGlobal(Node *node, unsigned depth) {
       case Node::Kind::BackDeploymentThunk:
       case Node::Kind::BackDeploymentFallback:
       case Node::Kind::BackDeploymentCopy:
+      case Node::Kind::DistributedAccessorBody:
       case Node::Kind::HasSymbolQuery:
       case Node::Kind::CoroFunctionPointer:
       case Node::Kind::DefaultOverride:
@@ -2785,6 +2786,12 @@ Remangler::mangleDistributedThunk(Node *node, unsigned depth) {
 ManglingError
 Remangler::mangleDistributedAccessor(Node *node, unsigned depth) {
   Buffer << "TF";
+  return ManglingError::Success;
+}
+
+ManglingError
+Remangler::mangleDistributedAccessorBody(Node *node, unsigned depth) {
+  Buffer << "TwF";
   return ManglingError::Success;
 }
 

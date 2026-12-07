@@ -175,7 +175,15 @@ struct SILDeclRef {
 
     /// A `distributed_thunk` for a distributed func or distributed computed
     /// property.
-    DistributedThunk
+    DistributedThunk,
+
+    /// The SILGen emitted body of the distributed target accessor of a
+    /// `distributed_thunk`. The decl is the distributed thunk. The body is
+    /// generic over the thunk's generic signature and an additional
+    /// `DistributedTargetInvocationDecoder` decoder type; it decodes all
+    /// arguments, calls the thunk and stores its result into the result
+    /// buffer. It is called by the IRGen emitted accessor entry point.
+    DistributedAccessorBody
   };
 
   /// Represents the variants of a back deployable function.
@@ -472,6 +480,10 @@ struct SILDeclRef {
   /// Returns a SILDeclRef pointing to the corresponding 'distributed_thunk' of the current loc.
   SILDeclRef getDistributedThunkDeclRef() const;
 
+  /// Returns a SILDeclRef pointing to the SILGen emitted distributed accessor
+  /// body for the 'distributed_thunk' of the current loc.
+  SILDeclRef getDistributedAccessorBodyDeclRef() const;
+
   /// Returns the distributed known-to-be-local entry point corresponding to
   /// the same decl.
   SILDeclRef asDistributedKnownToBeLocal(bool isLocal = true) const {
@@ -536,6 +548,12 @@ struct SILDeclRef {
 
   /// True if the decl ref references a thunk handling potentially distributed actor functions
   bool isDistributedThunk() const;
+
+  /// True if the decl ref references the SILGen emitted body of a
+  /// distributed target accessor
+  bool isDistributedAccessorBody() const {
+    return kind == Kind::DistributedAccessorBody;
+  }
 
   /// True if the decl ref references a C++ constructor of an already allocated
   /// instance of C++ foreign reference type.
