@@ -1556,8 +1556,8 @@ void ConstraintSystem::buildDisjunctionForOptionalVsUnderlying(
   addDisjunctionConstraint(choices, locator, RememberChoice);
 }
 
-/// Whether \p type contains a member of an unresolved pack expansion type
-/// variable, such as `$T.Value`.
+/// Whether \p type contains a member type whose root references an unresolved
+/// pack expansion type variable, such as `$T.Value`.
 ///
 /// Until it is bound, a pack expansion type variable stands in for a whole
 /// pack in substitutions, so a type witness like `(repeat (each T).Value)`
@@ -1570,11 +1570,9 @@ static bool containsMemberOfUnresolvedPackExpansion(Type type) {
   // Look through sugar such as type aliases, which the type walker does not
   // visit.
   return type->getCanonicalType().findIf([](Type ty) {
-    if (auto *member = ty->getAs<DependentMemberType>()) {
-      if (auto *typeVar =
-              member->getDependentMemberRoot()->getAs<TypeVariableType>())
-        return typeVar->getImpl().isPackExpansion();
-    }
+    if (auto *member = ty->getAs<DependentMemberType>())
+      return containsUnresolvedPackExpansionTypeVariable(
+          member->getDependentMemberRoot());
     return false;
   });
 }

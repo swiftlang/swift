@@ -168,6 +168,17 @@ bool constraints::containsPackExpansionType(TupleType *tuple) {
   });
 }
 
+bool constraints::containsUnresolvedPackExpansionTypeVariable(Type type) {
+  if (!type->hasTypeVariable())
+    return false;
+
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
+  type->getTypeVariables(typeVars);
+  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
+    return typeVar->getImpl().isPackExpansion();
+  });
+}
+
 bool constraints::doesMemberRefApplyCurriedSelf(Type baseTy,
                                                 const ValueDecl *decl) {
   assert(decl->getDeclContext()->isTypeContext() &&
@@ -7386,12 +7397,8 @@ static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
   // this is called from `matchTypes`. We need to completely simplify the type
   // though since pack expansions can be present in fixed types for nested
   // type vars.
-  auto baseTy = cs.simplifyType(type->getDependentMemberRoot());
-  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
-  baseTy->getTypeVariables(typeVars);
-  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
-    return typeVar->getImpl().isPackExpansion();
-  });
+  return containsUnresolvedPackExpansionTypeVariable(
+      cs.simplifyType(type->getDependentMemberRoot()));
 }
 
 ConstraintSystem::ImpliedResultConversionKind
