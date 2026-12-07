@@ -3367,13 +3367,12 @@ getObjCObjectRepresentable(Type type, const DeclContext *dc) {
   return ForeignRepresentableKind::None;
 }
 
-/// Whether a C++ record's only non-triviality is ARC object ownership.
-/// Such records cross an ObjC boundary with member-wise retains: loadable
-/// ones as directly-returned values, address-only ones (e.g. polymorphic
-/// records) indirectly via sret. Anything else non-trivial (user-provided
-/// special members, weak storage, ptrauth, non-trivial fields in unions)
-/// keeps the record out of @objc signatures.
-static bool isARCOnlyRecord(const clang::RecordDecl *decl) {
+/// Whether a record can cross an ObjC boundary on member-wise copies.
+/// True when ObjC copy semantics suffice: no user-provided copy, move, or
+/// destroy, and no field needing other runtime support (weak, ptrauth,
+/// non-trivial union members). Checked recursively through bases, fields,
+/// and array elements.
+static bool usesObjCCopySemantics(const clang::RecordDecl *decl) {
   if (!decl->isCompleteDefinition())
     return false;
   if (const auto *cxxDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
@@ -3383,7 +3382,7 @@ static bool isARCOnlyRecord(const clang::RecordDecl *decl) {
       return false;
     for (const auto &base : cxxDecl->bases()) {
       const auto *baseRecord = base.getType()->getAsCXXRecordDecl();
-      if (!baseRecord || !isARCOnlyRecord(baseRecord))
+      if (!baseRecord || !usesObjCCopySemantics(baseRecord))
         return false;
     }
   }
@@ -3394,8 +3393,8 @@ static bool isARCOnlyRecord(const clang::RecordDecl *decl) {
 
   for (const auto *field : decl->fields()) {
     clang::QualType fieldType = field->getType();
-    // Weak storage needs runtime tracking that a by-value boundary
-    // cannot provide; ptrauth fields need signing on copy.
+    // Weak storage needs zeroing-table registration; ptrauth fields need
+    // resigning on copy.
     if (fieldType.getObjCLifetime() == clang::Qualifiers::OCL_Weak ||
         fieldType.hasAddressDiscriminatedPointerAuth())
       return false;
@@ -3406,12 +3405,12 @@ static bool isARCOnlyRecord(const clang::RecordDecl *decl) {
     const clang::Type *baseElement =
         fieldType->getBaseElementTypeUnsafe();
     if (const auto *inner = baseElement->getAsCXXRecordDecl()) {
-      if (!isARCOnlyRecord(inner))
+      if (!usesObjCCopySemantics(inner))
         return false;
       continue;
     }
     if (const auto *inner = baseElement->getAsRecordDecl()) {
-      if (!isARCOnlyRecord(inner))
+      if (!usesObjCCopySemantics(inner))
         return false;
       continue;
     }
@@ -3627,16 +3626,15 @@ getForeignRepresentable(Type type, ForeignLanguage language,
 
     case ForeignLanguage::ObjectiveC:
       if (isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)) {
-        // Non-trivial C++ classes and structures are not
-        // supported by @objc attribute, even though they can
-        // be represented in Objective-C++. They are supported by C++.
+        // Non-trivial C++ records need ObjC copy semantics outside C++
+        // mode, where Clang lowers them instead.
         if (auto *cxxRec = dyn_cast_or_null<clang::CXXRecordDecl>(
                 nominal->getClangDecl())) {
           if (language != ForeignLanguage::Cxx &&
               (cxxRec->hasNonTrivialCopyConstructor() ||
                cxxRec->hasNonTrivialMoveConstructor() ||
                cxxRec->hasNonTrivialDestructor()) &&
-              !isARCOnlyRecord(cxxRec))
+              !usesObjCCopySemantics(cxxRec))
             return failure();
         }
 
