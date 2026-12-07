@@ -85,6 +85,14 @@ class MemoryLifetimeVerifier {
 
   void requireBitsSetForArgument(const Bits &bits, Operand *argOp);
 
+  /// Returns true if no subLocation bit of the location, associated with
+  /// \p addr, is set in \p bits.
+  /// Also returns true if \p addr is not a tracked location.
+  bool isLocationUninitialized(const Bits &bits, SILValue addr) {
+    auto *loc = locations.getLocation(addr);
+    return !loc || !bits.anyCommon(loc->subLocations);
+  }
+
   void clearBitsForInArgument(Bits &bits, Operand *argOp, SILValue addr);
 
   /// Iterate the callees of the apply that owns \p argOp and OR the results
@@ -1071,7 +1079,23 @@ void MemoryLifetimeVerifier::checkFuncArgument(Bits &bits, Operand &argumentOp,
       // closures (e.g. for the Bool '||' and '&&' operator arguments). Such
       // closures capture the whole "self". When this is done in an initializer
       // it can happen that not all fields of "self" are initialized, yet.
-      if (!isa<PartialApplyInst>(applyInst))
+      if (isa<PartialApplyInst>(applyInst))
+        break;
+
+      // For a full apply, only require initialization if the whole argument
+      // location is uninitialized. An inout_aliasable argument is a captured
+      // variable of a closure. Exclusivity guarantees that the closure doesn't
+      // access parts of the variable which are exclusively accessed by the
+      // caller at the same time. Such parts can be uninitialized, e.g. if the
+      // caller took a field value out of memory for the duration of the
+      // closure call. Typically this is the result of inlining a function
+      // which got the field as `@inout` argument, e.g.
+      //
+      //   self.buffer.withUnsafeMutableBufferPointer { /* reads self.flag */ }
+      //
+      // The closure's memory effects are usually not precise enough to prove
+      // that the closure doesn't read the uninitialized field.
+      if (isLocationUninitialized(bits, argumentOp.get()))
         requireBitsSetForArgument(bits, &argumentOp);
       break;
     case SILArgumentConvention::Direct_Owned:
