@@ -122,6 +122,13 @@ void SILGenModule::emitDistributedThunkForDecl(
   auto thunk = SILDeclRef(thunkDecl).getDistributedThunkDeclRef();
   emitFunctionDefinition(thunk,
                          getFunction(thunk, ForDefinition));
+
+  // If supported, emit the body of the distributed accessor of the thunk
+  // here, IRGen emits only the accessor entry point calling it.
+  if (canEmitDistributedAccessorBody(thunkDecl)) {
+    auto body = thunk.getDistributedAccessorBodyDeclRef();
+    emitFunctionDefinition(body, getFunction(body, ForDefinition));
+  }
 }
 
 void SILGenModule::emitDistributedResolvableProxyAdapterThunkForDecl(

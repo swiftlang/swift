@@ -620,3 +620,425 @@ void SILGenFunction::emitDistributedActorSystemResignIDCall(
     emitCall();
   }
 }
+
+// ==== ------------------------------------------------------------------------
+// MARK: Distributed accessor body
+
+namespace {
+
+/// How the body of a distributed accessor calls `decodeNextArgument`.
+struct DistributedArgumentDecoder {
+  /// The concrete `decodeNextArgument` method of the invocation decoder of
+  /// the actor's actor system. Null if `decodeNextArgument` is called through
+  /// the `DistributedTargetInvocationDecoder` witness table of `D`.
+  FuncDecl *DecodeFn = nullptr;
+};
+
+} // end anonymous namespace
+
+/// Find the parameters of the distributed thunk that the accessor body has
+/// to decode, i.e. all but the trailing actor `self`.
+static ArrayRef<SILParameterInfo>
+getDecodedParameters(CanSILFunctionType thunkTy) {
+  return thunkTy->getParameters().drop_back();
+}
+
+/// The type a parameter of a distributed thunk is decoded at. This is the
+/// formal parameter type of the thunk, `decodeNextArgument<Argument>` is
+/// called with `Argument` bound to it.
+static CanType getDecodedParameterType(FuncDecl *thunk, unsigned index) {
+  return thunk->getParameters()->get(index)->getInterfaceType()
+      ->getCanonicalType();
+}
+
+bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
+  auto &C = getASTContext();
+  if (!C.LangOpts.EnableDistributedSILGenAccessors)
+    return false;
+
+  // Embedded Swift does not use accessors to dispatch distributed calls.
+  if (C.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // Distributed computed properties are not supported yet.
+  if (isa<AccessorDecl>(thunk))
+    return false;
+
+  // Only distributed actors, not protocol requirements or extensions of
+  // protocols.
+  auto *actor = thunk->getDeclContext()->getSelfClassDecl();
+  if (!actor || !actor->isDistributedActor())
+    return false;
+
+  // Generic actors and generic distributed methods are not supported yet,
+  // the accessor entry point would have to bind the generic parameters from
+  // the runtime's substitution and witness table buffers.
+  if (thunk->isGenericContext())
+    return false;
+
+  // Targets with a `@Resolvable` protocol parameter or result are dispatched
+  // through a resolvable proxy adapter thunk, which is not supported yet.
+  auto *original = getDistributedThunkOriginalDecl(thunk);
+  if (!original || original->getDistributedResolvableProxyAdapterThunk())
+    return false;
+
+  auto expansion = TypeExpansionContext::minimal();
+  auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
+  auto thunkTy = Types.getConstantFunctionType(expansion, thunkRef);
+
+  // `nonisolated(nonsending)` targets have to be entered on the isolation
+  // of the actor, which the accessor does not support yet.
+  if (thunkTy->maybeGetIsolatedParameter())
+    return false;
+  if (thunkTy->isCoroutine() || !thunkTy->isAsync() || thunkTy->isPolymorphic())
+    return false;
+
+  auto errorTy = C.getErrorExistentialType();
+  auto hasUntypedErrorResult = [&](CanSILFunctionType fnTy) {
+    return fnTy->hasErrorResult() &&
+           !fnTy->getErrorResult().isFormalIndirect() &&
+           fnTy->getErrorResult().getInterfaceType() == errorTy;
+  };
+  if (!hasUntypedErrorResult(thunkTy))
+    return false;
+
+  // A distributed target cannot return a tuple, so there is at most one
+  // result.
+  SILFunctionConventions thunkConv(thunkTy,
+                                   SILAddressConventions::forRawSIL(M));
+  if (thunkConv.getNumIndirectSILResults() + thunkConv.getNumDirectSILResults() >
+      1)
+    return false;
+
+  auto params = getDecodedParameters(thunkTy);
+  if (params.size() != thunk->getParameters()->size())
+    return false;
+
+  // Check the concrete `decodeNextArgument` method, if there is one. If there
+  // is none, the requirement of `DistributedTargetInvocationDecoder` is
+  // called through the witness table of `D`.
+  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(actor);
+  if (decodeFn) {
+    auto *decoderDecl = decodeFn->getDeclContext()->getSelfNominalTypeDecl();
+    if (!decoderDecl || decoderDecl->isGenericContext() ||
+        decodeFn->getOverriddenDecl() || decodeFn->hasAsync())
+      return false;
+    if (decodeFn->getGenericSignature().getGenericParams().size() != 1)
+      return false;
+
+    auto decodeTy = Types.getConstantFunctionType(expansion,
+                                                  SILDeclRef(decodeFn));
+    if (decodeTy->getNumParameters() != 1 ||
+        decodeTy->getNumIndirectFormalResults() != 1 ||
+        decodeTy->getNumDirectFormalResults() != 0 ||
+        !hasUntypedErrorResult(decodeTy))
+      return false;
+    switch (decodeTy->getSelfParameter().getConvention()) {
+    case ParameterConvention::Indirect_Inout:
+    case ParameterConvention::Indirect_In_Guaranteed:
+    case ParameterConvention::Direct_Guaranteed:
+      break;
+    default:
+      return false;
+    }
+  }
+
+  for (unsigned i : indices(params)) {
+    auto *paramDecl = thunk->getParameters()->get(i);
+    if (paramDecl->isVariadic())
+      return false;
+
+    switch (params[i].getConvention()) {
+    case ParameterConvention::Indirect_In:
+    case ParameterConvention::Indirect_In_Guaranteed:
+    case ParameterConvention::Direct_Owned:
+    case ParameterConvention::Direct_Guaranteed:
+    case ParameterConvention::Direct_Unowned:
+      break;
+    default:
+      return false;
+    }
+
+    auto paramTy = getDecodedParameterType(thunk, i);
+    if (paramTy->hasTypeParameter() || paramTy->hasArchetype() ||
+        paramTy->hasOpaqueArchetype() || paramTy->isNoncopyable() ||
+        !paramTy->isEscapable())
+      return false;
+
+    // `decodeNextArgument` returns the argument indirectly, at the most
+    // general abstraction pattern. It must be the same type as the one the
+    // thunk takes.
+    auto &slotTL =
+        Types.getTypeLowering(AbstractionPattern::getOpaque(), paramTy,
+                              expansion);
+    if (slotTL.getLoweredType().getASTType() != params[i].getInterfaceType())
+      return false;
+
+    // The concrete `decodeNextArgument` statically requires the argument to
+    // conform to the serialization requirement.
+    if (decodeFn) {
+      auto subs = SubstitutionMap::get(decodeFn->getGenericSignature(),
+                                       {paramTy}, LookUpConformanceInModule());
+      for (auto conformance : subs.getConformances())
+        if (conformance.isInvalid())
+          return false;
+    }
+  }
+
+  return true;
+}
+
+void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
+  // Generate code equivalent to:
+  //
+  //   func accessorBody<D: DistributedTargetInvocationDecoder>(
+  //       decoder: inout D, result: Builtin.RawPointer, actor: Actor
+  //   ) async throws {
+  //     let arg0: Arg0 = try decoder.decodeNextArgument()
+  //     ...
+  //     let argN: ArgN = try decoder.decodeNextArgument()
+  //     result.initialize(to: try await actor.target(arg0, ..., argN))
+  //   }
+  //
+  // where `target` is the distributed thunk. Decoded arguments that are
+  // passed at +1 are consumed by the thunk, all others are destroyed after
+  // the call. If decoding an argument fails, all of the already decoded
+  // arguments are destroyed.
+  assert(body.isDistributedAccessorBody());
+  auto &C = getASTContext();
+  auto *thunk = cast<FuncDecl>(body.getDecl());
+  auto expansion = getTypeExpansionContext();
+
+  SILLocation loc = body.getAsRegularLocation();
+  loc.markAutoGenerated();
+
+  // ==== Arguments: (inout D, Builtin.RawPointer, Actor)
+  auto *entry = B.getInsertionBB();
+  SmallVector<SILValue, 3> args;
+  auto fnConv = F.getConventions();
+  for (unsigned i = 0, e = fnConv.getNumSILArguments(); i != e; ++i)
+    args.push_back(entry->createFunctionArgument(
+        F.mapTypeIntoEnvironment(fnConv.getSILArgumentType(i, expansion))));
+  assert(args.size() == 3);
+  SILValue decoderAddr = args[0];
+  SILValue resultBuffer = args[1];
+  SILValue actorSelf = args[2];
+  CanType decoderTy = decoderAddr->getType().getASTType();
+
+  // ==== The distributed thunk to call
+  auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
+  auto thunkTy = SGM.Types.getConstantFunctionType(expansion, thunkRef);
+  assert(!thunkTy->isPolymorphic() &&
+         "generic distributed accessor bodies are not supported yet");
+  SILFunctionConventions thunkConv(thunkTy,
+                                   SILAddressConventions::forFunction(F));
+  auto params = getDecodedParameters(thunkTy);
+
+  // ==== The `decodeNextArgument` method to call
+  auto *actor = thunk->getDeclContext()->getSelfClassDecl();
+  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(actor);
+
+  SILDeclRef decodeRef;
+  SILType decodeMethodTy;
+  // The decoder `self` passed to `decodeNextArgument`, or its address when
+  // the method takes `self` indirectly.
+  SILValue concreteDecoderAddr;
+  bool borrowConcreteDecoder = false;
+  bool useClassMethod = false;
+  ProtocolConformanceRef decoderConformance;
+  FuncDecl *decodeRequirement = nullptr;
+  if (decodeFn) {
+    // The actor system is concrete, so `D` is its invocation decoder type.
+    decodeRef = SILDeclRef(decodeFn);
+    decodeMethodTy = SGM.Types.getConstantInfo(expansion, decodeRef)
+                         .getSILType();
+    auto *decoderDecl = decodeFn->getDeclContext()->getSelfNominalTypeDecl();
+    auto concreteDecoderTy =
+        getLoweredType(decoderDecl->getDeclaredInterfaceType());
+    concreteDecoderAddr = B.createUncheckedAddrCast(
+        loc, decoderAddr, concreteDecoderTy.getAddressType());
+
+    auto selfParam =
+        decodeMethodTy.castTo<SILFunctionType>()->getSelfParameter();
+    borrowConcreteDecoder = !selfParam.isFormalIndirect();
+    useClassMethod = getMethodDispatch(decodeFn) == MethodDispatch::Class;
+  } else {
+    // Call the requirement through the witness table of `D`.
+    auto *decoderProto = C.getDistributedTargetInvocationDecoderDecl();
+    decodeRequirement = cast<FuncDecl>(
+        decoderProto->getSingleRequirement(C.Id_decodeNextArgument));
+    decodeRef = SILDeclRef(decodeRequirement, SILDeclRef::Kind::Func);
+    decodeMethodTy = SGM.Types.getConstantInfo(expansion, decodeRef)
+                         .getSILType();
+    decoderConformance = lookupConformance(decoderTy, decoderProto);
+    assert(!decoderConformance.isInvalid());
+  }
+
+  auto errorTy = SILType::getExceptionType(C);
+  auto createErrorBlock = [&]() {
+    auto *bb = createBasicBlock();
+    bb->createPhiArgument(errorTy, OwnershipKind::Owned);
+    return bb;
+  };
+
+  // All errors are thrown from a single block.
+  SILBasicBlock *throwBB = createErrorBlock();
+
+  // ==== Decode all arguments
+  struct DecodedArgument {
+    AllocStackInst *Slot;
+    SILParameterInfo Param;
+    bool IsTrivial;
+  };
+  SmallVector<DecodedArgument, 4> decoded;
+
+  /// Destroy the decoded arguments that are still owned by the accessor and
+  /// deallocate all of the argument slots.
+  auto emitDestroyAndDeallocDecodedArguments =
+      [&](ArrayRef<DecodedArgument> toDestroy) {
+        for (auto &arg : llvm::reverse(toDestroy))
+          if (!arg.IsTrivial)
+            B.createDestroyAddr(loc, arg.Slot);
+        for (auto &arg : llvm::reverse(decoded))
+          B.createDeallocStack(loc, arg.Slot);
+      };
+
+  for (unsigned i : indices(params)) {
+    auto paramTy = F.mapTypeIntoEnvironment(getDecodedParameterType(thunk, i))
+                       ->getCanonicalType();
+    auto &slotTL = getTypeLowering(AbstractionPattern::getOpaque(), paramTy);
+    auto *slot = B.createAllocStack(loc, slotTL.getLoweredType());
+
+    SILValue callee;
+    SubstitutionMap subs;
+    SILValue decoderSelf;
+    if (decodeFn) {
+      decoderSelf = borrowConcreteDecoder
+                        ? B.createLoadBorrow(loc, concreteDecoderAddr)
+                        : concreteDecoderAddr;
+      callee = useClassMethod
+                   ? SILValue(B.createClassMethod(loc, decoderSelf, decodeRef,
+                                                  decodeMethodTy))
+                   : SILValue(B.createFunctionRefFor(
+                         loc, SGM.getFunction(decodeRef, NotForDefinition)));
+      subs = SubstitutionMap::get(decodeFn->getGenericSignature(), {paramTy},
+                                  LookUpConformanceInModule());
+    } else {
+      decoderSelf = decoderAddr;
+      callee = B.createWitnessMethod(loc, decoderTy, decoderConformance,
+                                     decodeRef, decodeMethodTy);
+      subs = SubstitutionMap::get(decodeRequirement->getGenericSignature(),
+                                  {decoderTy, paramTy},
+                                  LookUpConformanceInModule());
+    }
+
+    auto *normalBB = createBasicBlock();
+    normalBB->createPhiArgument(SILType::getEmptyTupleType(C),
+                                OwnershipKind::None);
+    auto *errorBB = createErrorBlock();
+    B.createTryApply(loc, callee, subs, {slot, decoderSelf}, normalBB,
+                     errorBB);
+
+    // --- Decoding failed: destroy all previously decoded arguments
+    B.emitBlock(errorBB);
+    if (borrowConcreteDecoder)
+      B.createEndBorrow(loc, decoderSelf);
+    decoded.push_back(
+        {slot, params[i], slotTL.getLoweredType().isTrivial(F)});
+    emitDestroyAndDeallocDecodedArguments(ArrayRef(decoded).drop_back());
+    B.createBranch(loc, throwBB, {errorBB->getArgument(0)});
+
+    // --- Decoding succeeded
+    B.emitBlock(normalBB);
+    if (borrowConcreteDecoder)
+      B.createEndBorrow(loc, decoderSelf);
+  }
+
+  // ==== Call the distributed thunk
+  SmallVector<SILValue, 8> thunkArgs;
+
+  auto resultTy = thunkConv.getSILResultType(expansion);
+  SILValue resultAddr;
+  bool hasIndirectResult = thunkConv.getNumIndirectSILResults() == 1;
+  if (hasIndirectResult) {
+    auto indirectResultTy = *thunkConv.getIndirectSILResultTypes(expansion)
+                                 .begin();
+    resultAddr = B.createPointerToAddress(
+        loc, resultBuffer, indirectResultTy.getAddressType(),
+        /*isStrict=*/true);
+    thunkArgs.push_back(resultAddr);
+  } else if (!resultTy.getASTType()->isVoid()) {
+    resultAddr = B.createPointerToAddress(
+        loc, resultBuffer, resultTy.getAddressType(), /*isStrict=*/true);
+  }
+
+  // Values borrowed from the decoded argument slots for the duration of the
+  // call.
+  SmallVector<SILValue, 4> borrowedArgs;
+  // Decoded arguments that the accessor still owns after the call.
+  SmallVector<DecodedArgument, 4> guaranteedArgs;
+  for (auto &arg : decoded) {
+    switch (arg.Param.getConvention()) {
+    case ParameterConvention::Indirect_In:
+      // The thunk takes ownership of the decoded value.
+      thunkArgs.push_back(arg.Slot);
+      break;
+    case ParameterConvention::Indirect_In_Guaranteed:
+      thunkArgs.push_back(arg.Slot);
+      guaranteedArgs.push_back(arg);
+      break;
+    case ParameterConvention::Direct_Owned:
+      // The thunk takes ownership of the decoded value.
+      thunkArgs.push_back(B.emitLoadValueOperation(
+          loc, arg.Slot, LoadOwnershipQualifier::Take));
+      break;
+    case ParameterConvention::Direct_Guaranteed:
+    case ParameterConvention::Direct_Unowned: {
+      auto borrowed = B.emitLoadBorrowOperation(loc, arg.Slot);
+      thunkArgs.push_back(borrowed);
+      borrowedArgs.push_back(borrowed);
+      guaranteedArgs.push_back(arg);
+      break;
+    }
+    default:
+      llvm_unreachable("unsupported distributed parameter convention");
+    }
+  }
+  thunkArgs.push_back(actorSelf);
+
+  auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
+  SILValue thunkFnRef = B.createFunctionRefFor(loc, thunkFn);
+
+  auto *returnBB = createBasicBlock();
+  returnBB->createPhiArgument(
+      resultTy, resultTy.isTrivial(F) ? OwnershipKind::None
+                                      : OwnershipKind::Owned);
+  auto *thunkErrorBB = createErrorBlock();
+  B.createTryApply(loc, thunkFnRef, SubstitutionMap(), thunkArgs, returnBB,
+                   thunkErrorBB);
+
+  /// Destroy the arguments the thunk did not take ownership of and
+  /// deallocate all of the argument slots.
+  auto emitPostCallCleanups = [&]() {
+    for (auto borrowed : llvm::reverse(borrowedArgs))
+      B.emitEndBorrowOperation(loc, borrowed);
+    emitDestroyAndDeallocDecodedArguments(guaranteedArgs);
+  };
+
+  // ==== The thunk threw
+  B.emitBlock(thunkErrorBB);
+  emitPostCallCleanups();
+  B.createBranch(loc, throwBB, {thunkErrorBB->getArgument(0)});
+
+  // ==== The thunk returned: initialize the result buffer
+  B.emitBlock(returnBB);
+  if (!hasIndirectResult && resultAddr)
+    B.emitStoreValueOperation(loc, returnBB->getArgument(0), resultAddr,
+                              StoreOwnershipQualifier::Init);
+  emitPostCallCleanups();
+  B.createReturn(loc, emitEmptyTuple(loc));
+
+  // ==== Rethrow errors
+  B.emitBlock(throwBB);
+  B.createThrow(loc, throwBB->getArgument(0));
+}
