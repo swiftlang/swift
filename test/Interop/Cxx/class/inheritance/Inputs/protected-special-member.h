@@ -1,5 +1,5 @@
 #pragma once
-#include <iostream>
+#include <cstdio>
 #include <vector>
 
 // NOTE: expected notes are suppressed due to -suppress-notes.
@@ -10,7 +10,7 @@
 struct ProtectedDtor {
   int fromBase = 111;
 protected:
-  ~ProtectedDtor() { std::cout << "~ProtectedDtor(fromBase = " << fromBase << ")\n"; }
+  ~ProtectedDtor() { printf("~ProtectedDtor(fromBase = %d)\n", fromBase); }
 };
 
 struct InheritsProtectedDtor : ProtectedDtor {
