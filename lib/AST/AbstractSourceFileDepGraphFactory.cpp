@@ -89,6 +89,52 @@ AbstractSourceFileDepGraphFactory::getFingerprintIncludingHeader(
   return Fingerprint{std::move(hasher)};
 }
 
+void AbstractSourceFileDepGraphFactory::addExtensionFingerprints(
+    ArrayRef<const ExtensionDecl *> extensions) {
+  for (const auto *ext : extensions) {
+    if (const auto *nominal = ext->getExtendedNominal())
+      extensionFingerprints[nominal].push_back(
+          getFingerprintIncludingHeader(ext));
+  }
+}
+
+std::optional<Fingerprint>
+AbstractSourceFileDepGraphFactory::getFingerprintIfAny(NodeKind kind,
+                                                       const Decl *d) {
+  const auto *idc = dyn_cast<IterableDeclContext>(d);
+  if (!idc)
+    return std::nullopt;
+  auto fingerprint = getFingerprintIncludingHeader(idc);
+  if (!fingerprint ||
+      (kind != NodeKind::nominal && kind != NodeKind::potentialMember))
+    return fingerprint;
+
+  // An extension's own node keeps the extension's fingerprint.
+  const auto *nominal = dyn_cast<NominalTypeDecl>(d);
+  if (!nominal)
+    return fingerprint;
+  auto found = extensionFingerprints.find(nominal);
+  if (found == extensionFingerprints.end())
+    return fingerprint;
+
+  // If an extension has no fingerprint, keep the type's own fingerprint, as
+  // before. Sort the others, so that the result doesn't depend on the order of
+  // the files or the declarations.
+  SmallVector<Fingerprint, 2> extensions;
+  for (const auto &extensionFingerprint : found->second) {
+    if (!extensionFingerprint)
+      return fingerprint;
+    extensions.push_back(*extensionFingerprint);
+  }
+  llvm::sort(extensions);
+
+  StableHasher hasher = StableHasher::defaultHasher();
+  hasher.combine(*fingerprint);
+  for (const auto &extension : extensions)
+    hasher.combine(extension);
+  return Fingerprint{std::move(hasher)};
+}
+
 void AbstractSourceFileDepGraphFactory::addAUsedDecl(
     const DependencyKey &defKey, const DependencyKey &useKey) {
   auto *defNode = g.findExistingNodeOrCreateIfNew(defKey, std::nullopt,

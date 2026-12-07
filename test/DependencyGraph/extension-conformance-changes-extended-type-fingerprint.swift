@@ -1,7 +1,6 @@
 // A new conformance in an extension must change the extended type's node, in
-// both graphs. Today that node keeps the type's own fingerprint, so only the
-// arc catches the edit, and removing the arc would miss it.
-// XFAIL: *
+// both graphs. Otherwise only the arc catches the edit, and removing the arc
+// would miss it.
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

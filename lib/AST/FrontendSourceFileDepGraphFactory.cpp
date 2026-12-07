@@ -412,6 +412,7 @@ void FrontendSourceFileDepGraphFactory::addAllDefinedDecls() {
   DeclFinder declFinder(TopLevelDecls, [this](VisibleDeclConsumer &consumer) {
     SF->lookupClassMembers({}, consumer);
   });
+  addExtensionFingerprints(declFinder.extensions);
 
   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(
       declFinder.precedenceGroups);
@@ -599,6 +600,7 @@ void ModuleDepGraphFactory::addAllDefinedDecls() {
                         [this](VisibleDeclConsumer &consumer) {
                           return Mod->lookupClassMembers({}, consumer);
                         });
+  addExtensionFingerprints(declFinder.extensions);
 
   addAllDefinedDeclsOfAGivenType<NodeKind::topLevel>(
       declFinder.precedenceGroups);
