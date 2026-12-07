@@ -10156,7 +10156,14 @@ ConstraintSystem::simplifyForEachElementConstraint(
   /// and expressed in terms of member types instead.
 
   Type seqTy = getFixedTypeRecursive(first, flags, /*wantRValue=*/true);
-  if (seqTy->isTypeVariableOrMember()) {
+  // Simplify seqTy to help catch any unresolved pack expansions nested within
+  // generic arguments.
+  if (!seqTy->isTypeVariableOrMember())
+    seqTy = simplifyType(seqTy);
+  if (seqTy->isTypeVariableOrMember() ||
+      // Delay dependent member lookup until pack expansions are resolved.
+      // Otherwise, they would be substituted as scalars.
+      containsUnresolvedPackExpansionTypeVariable(seqTy)) {
     if (flags.contains(TMF_GenerateConstraints)) {
       addUnsolvedConstraint(
           Constraint::create(*this, ConstraintKind::ForEachElement, first,
