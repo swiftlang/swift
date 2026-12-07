@@ -295,6 +295,12 @@ class DistributedAccessor {
   /// The list of all the arguments that were loaded.
   SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> LoadedArguments;
 
+  /// The list of all the decoded arguments that are passed at +1 to the
+  /// target, which takes ownership of them. They only have to be destroyed if
+  /// the accessor returns before the target is called, i.e. if decoding of
+  /// one of the following arguments failed.
+  SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> ConsumedArguments;
+
 public:
   DistributedAccessor(IRGenFunction &IGF, ThunkOrRequirement target,
                       SILFunction *dispatchTo,
@@ -740,28 +746,19 @@ void DistributedAccessor::decodeArgument(unsigned argumentIdx,
   }
 
   switch (param.getConvention()) {
-  case ParameterConvention::Indirect_In_CXX:
   case ParameterConvention::Indirect_In: {
-    // The only way to load opaque type is to allocate a temporary
-    // variable on the stack for it and initialize from the given address
-    // either at +0 or +1 depending on convention.
-
-    auto stackAddr =
-        IGF.emitDynamicAlloca(IGM.Int8Ty, valueSize, Alignment(16));
-
-    emitInitializeWithCopyCall(IGF, argumentType, stackAddr.getAddress(),
-                               resultValue.getAddress());
-
-    // Remember to deallocate a copy.
-    AllocatedArguments.push_back(stackAddr);
-    // Don't forget to actually store the argument
-    arguments.add(stackAddr.getAddressPointer());
+    // The decoded value is at +1 and the target takes ownership of it,
+    // so we can forward the address of the decoded value directly.
+    arguments.add(resultAddr);
+    ConsumedArguments.push_back(
+        std::make_pair(resultValue.getAddress(), argumentType));
     break;
   }
 
+  case ParameterConvention::Indirect_In_CXX:
   case ParameterConvention::Indirect_In_Guaranteed: {
-    // The argument is +0, so we can use the address of the param in
-    // the context directly.
+    // The target doesn't destroy the argument, so we can use the address of
+    // the param in the context directly and destroy it after the call.
     arguments.add(resultAddr);
     LoadedArguments.push_back(std::make_pair(resultValue.getAddress(), argumentType));
     break;
@@ -788,11 +785,13 @@ void DistributedAccessor::decodeArgument(unsigned argumentIdx,
   }
 
   case ParameterConvention::Direct_Owned: {
-    // Copy the value out at +1.
-    cast<LoadableTypeInfo>(paramInfo).loadAsCopy(IGF, resultValue.getAddress(),
-                                                 arguments);
-    LoadedArguments.push_back(
-        std::make_pair(resultValue.getAddress(), argumentType));
+    // The decoded value is at +1 and the target takes ownership of it.
+    auto paramTy = param.getSILStorageInterfaceType();
+    Address eltPtr = IGF.Builder.CreateElementBitCast(
+        resultValue.getAddress(), IGM.getStorageType(paramTy));
+
+    cast<LoadableTypeInfo>(paramInfo).loadAsTake(IGF, eltPtr, arguments);
+    ConsumedArguments.push_back(std::make_pair(eltPtr, argumentType));
     break;
   }
   }
@@ -1028,6 +1027,12 @@ void DistributedAccessor::emitReturn(llvm::Value *errorValue) {
     emitDestroyCall(IGF, argInfo.second, argInfo.first);
   });
 
+  // Destroy the arguments meant to be consumed by the target, if we return
+  // before calling it.
+  llvm::for_each(ConsumedArguments, [&](const auto &argInfo) {
+    emitDestroyCall(IGF, argInfo.second, argInfo.first);
+  });
+
   // Deallocate all of the copied arguments. Since allocations happened
   // on stack they have to be deallocated in reverse order.
   {
@@ -1143,9 +1148,10 @@ void DistributedAccessor::emit() {
 
   // Add all of the substitutions to the explosion
   if (Target.isGeneric()) {
-    // The runtime provides one metadata slot per generic parameter and one
-    // witness table slot per conformance requirement of the *whole* generic
-    // signature of the thunk, in the order of
+    // The runtime provides one metadata slot per key (canonical) generic
+    // parameter and one witness table slot per witness-table-requiring
+    // conformance requirement of the *whole* generic signature of the thunk, in
+    // the order of
     // `enumerateGenericSignatureRequirements`. However, the thunk itself only
     // takes the requirements that are not already fulfilled by other
     // arguments, e.g. the generic parameters of the actor type are fulfilled by
@@ -1193,19 +1199,21 @@ void DistributedAccessor::emit() {
                 witnessTableSlots.push_back(numWitnessTableSlots);
               ++numWitnessTableSlots;
             } else {
-              assert(requirement.getKind() ==
-                         GenericRequirement::Kind::Metadata &&
-                     "unsupported generic requirement in distributed thunk");
+              if (requirement.getKind() != GenericRequirement::Kind::Metadata)
+                llvm::report_fatal_error(
+                    "unsupported generic requirement in distributed thunk");
               if (isExpected)
                 metadataSlots.push_back(numMetadataSlots);
               ++numMetadataSlots;
             }
           });
-      assert(expectedIt == expected.end() &&
-             "expected requirements are not a subsequence of the signature's");
+      if (expectedIt != expected.end())
+        llvm::report_fatal_error("distributed thunk requirements are not a "
+                                 "subsequence of its signature's");
     }
-    assert(metadataSlots.size() == expandedSignature.numTypeMetadataPtrs);
-    assert(witnessTableSlots.size() == expandedSignature.numWitnessTablePtrs);
+    if (metadataSlots.size() != expandedSignature.numTypeMetadataPtrs ||
+        witnessTableSlots.size() != expandedSignature.numWitnessTablePtrs)
+      llvm::report_fatal_error("distributed accessor generic slot mismatch");
 
     // swift.type **
     llvm::Value *substitutionBuffer =
@@ -1269,6 +1277,9 @@ void DistributedAccessor::emit() {
     }
 
     emission->end();
+
+    // The target took ownership of the arguments passed at +1.
+    ConsumedArguments.clear();
 
     // Emit an async return that does allocation cleanup and propagates error
     // (if any) back to the caller.
