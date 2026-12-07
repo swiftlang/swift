@@ -340,11 +340,15 @@ private:
   /// Load witness table addresses (if any) from the given buffer
   /// into the given argument explosion.
   ///
-  /// Number of witnesses to load is provided by \c numTables but
-  /// it's checked against the number of \c expectedWitnessTables.
+  /// The number of witness tables provided by the runtime is given by
+  /// \c numTables and it's checked against \c expectedWitnessTables, the
+  /// number of witness tables of the whole generic signature. Only the slots
+  /// listed in \c slotsToLoad are loaded, since the target does not take
+  /// witness tables that are fulfilled in other ways (e.g. through `self`).
   void emitLoadOfWitnessTables(llvm::Value *witnessTables,
                                llvm::Value *numTables,
                                unsigned expectedWitnessTables,
+                               ArrayRef<unsigned> slotsToLoad,
                                Explosion &arguments);
 
   /// Emit an async return from accessor which does cleanup of
@@ -597,18 +601,11 @@ void DistributedAccessor::decodeArguments(const ArgumentDecoderInfo &decoder,
 
   for (unsigned i = 0, n = parameters.size(); i != n; ++i) {
     const auto &param = parameters[i];
-    auto paramTy = param.getSILStorageInterfaceType();
 
-    // Check whether the native representation is empty e.g.
-    // this happens for empty enums, and if so - continue to
-    // the next argument.
-    if (paramTy.isObject()) {
-      auto &typeInfo = IGM.getTypeInfo(paramTy);
-      auto &nativeSchema = typeInfo.nativeParameterValueSchema(IGM);
-
-      if (nativeSchema.empty())
-        continue;
-    }
+    // Note that we must decode even arguments whose native representation is
+    // empty (e.g. empty structs or enums). The decoder is a stream, so
+    // skipping them would shift all following arguments. Such arguments simply
+    // do not contribute to the explosion of arguments.
 
     Size offset =
         Size(i * IGM.DataLayout.getTypeAllocSize(IGM.TypeMetadataPtrTy));
@@ -989,10 +986,10 @@ void DistributedAccessor::lookupWitnessTables(
   }
 }
 
-void DistributedAccessor::emitLoadOfWitnessTables(llvm::Value *witnessTables,
-                                                  llvm::Value *numTables,
-                                                  unsigned expectedWitnessTables,
-                                                  Explosion &arguments) {
+void DistributedAccessor::emitLoadOfWitnessTables(
+    llvm::Value *witnessTables, llvm::Value *numTables,
+    unsigned expectedWitnessTables, ArrayRef<unsigned> slotsToLoad,
+    Explosion &arguments) {
   auto contBB = IGF.createBasicBlock("");
   auto unreachableBB = IGF.createBasicBlock("incorrect-witness-tables");
 
@@ -1010,8 +1007,8 @@ void DistributedAccessor::emitLoadOfWitnessTables(llvm::Value *witnessTables,
 
   witnessTables = IGF.Builder.CreateBitCast(witnessTables, IGM.PtrTy);
 
-  for (unsigned i = 0, n = expectedWitnessTables; i != n; ++i) {
-    auto offset = Size(i * IGM.getPointerSize());
+  for (unsigned slot : slotsToLoad) {
+    auto offset = Size(slot * IGM.getPointerSize());
     auto alignment = IGM.getPointerAlignment();
 
     auto witnessTableAddr = IGF.emitAddressAtOffset(
@@ -1146,25 +1143,77 @@ void DistributedAccessor::emit() {
 
   // Add all of the substitutions to the explosion
   if (Target.isGeneric()) {
+    // The runtime provides one metadata slot per generic parameter and one
+    // witness table slot per conformance requirement of the *whole* generic
+    // signature of the thunk, in the order of
+    // `enumerateGenericSignatureRequirements`. However, the thunk itself only
+    // takes the requirements that are not already fulfilled by other
+    // arguments, e.g. the generic parameters of the actor type are fulfilled by
+    // `self`. Pick only those slots which the thunk expects.
+    llvm::SmallVector<llvm::Type *, 4> targetGenericArguments;
+    llvm::SmallVector<PolymorphicSignatureExpandedTypeSource, 4>
+        expectedRequirements;
+    auto expandedSignature = expandPolymorphicSignature(
+        IGM, targetTy, targetGenericArguments, &expectedRequirements);
+    assert(expandedSignature.numShapes == 0 &&
+           "Distributed actors don't support variadic generics");
+
+    llvm::SmallVector<GenericRequirement, 4> expected;
+    for (auto &source : expectedRequirements) {
+      source.visit(
+          [&](const GenericRequirement &requirement) {
+            expected.push_back(requirement);
+          },
+          [&](const MetadataSource &) {
+            llvm_unreachable(
+                "distributed thunk takes unexpected metadata source");
+          });
+    }
+
+    // Find the slot of each expected requirement among all requirements.
+    llvm::SmallVector<unsigned, 4> metadataSlots, witnessTableSlots;
+    unsigned numMetadataSlots = 0, numWitnessTableSlots = 0;
+    {
+      auto expectedIt = expected.begin();
+      enumerateGenericSignatureRequirements(
+          targetTy->getInvocationGenericSignature().getCanonicalSignature(),
+          [&](GenericRequirement requirement) {
+            bool isExpected =
+                expectedIt != expected.end() &&
+                expectedIt->getKind() == requirement.getKind() &&
+                expectedIt->getTypeParameter() ==
+                    requirement.getTypeParameter() &&
+                (!requirement.isWitnessTable() ||
+                 expectedIt->getProtocol() == requirement.getProtocol());
+            if (isExpected)
+              ++expectedIt;
+
+            if (requirement.isWitnessTable()) {
+              if (isExpected)
+                witnessTableSlots.push_back(numWitnessTableSlots);
+              ++numWitnessTableSlots;
+            } else {
+              assert(requirement.getKind() ==
+                         GenericRequirement::Kind::Metadata &&
+                     "unsupported generic requirement in distributed thunk");
+              if (isExpected)
+                metadataSlots.push_back(numMetadataSlots);
+              ++numMetadataSlots;
+            }
+          });
+      assert(expectedIt == expected.end() &&
+             "expected requirements are not a subsequence of the signature's");
+    }
+    assert(metadataSlots.size() == expandedSignature.numTypeMetadataPtrs);
+    assert(witnessTableSlots.size() == expandedSignature.numWitnessTablePtrs);
+
     // swift.type **
     llvm::Value *substitutionBuffer =
         IGF.Builder.CreateBitCast(substitutions, IGM.TypeMetadataPtrPtrTy);
 
-    // Collect the generic arguments expected by the distributed thunk.
-    // We need this to determine the expected number of witness tables
-    // to load from the buffer provided by the caller.
-    llvm::SmallVector<llvm::Type *, 4> targetGenericArguments;
-    auto expandedSignature =
-        expandPolymorphicSignature(IGM, targetTy, targetGenericArguments);
-    assert(expandedSignature.numShapes == 0 &&
-           "Distributed actors don't support variadic generics");
-
-    // Generic arguments associated with the distributed thunk directly
-    // e.g. `distributed func echo<T, U>(...)`
-
-    for (unsigned index = 0; index < expandedSignature.numTypeMetadataPtrs; ++index) {
+    for (unsigned slot : metadataSlots) {
       auto offset =
-          Size(index * IGM.DataLayout.getTypeAllocSize(IGM.TypeMetadataPtrTy));
+          Size(slot * IGM.DataLayout.getTypeAllocSize(IGM.TypeMetadataPtrTy));
       llvm::Align alignment =
           IGM.DataLayout.getABITypeAlign(IGM.TypeMetadataPtrTy);
 
@@ -1175,7 +1224,8 @@ void DistributedAccessor::emit() {
     }
 
     emitLoadOfWitnessTables(witnessTables, numWitnessTables,
-                            expandedSignature.numWitnessTablePtrs, arguments);
+                            numWitnessTableSlots, witnessTableSlots,
+                            arguments);
   }
 
   // A `nonisolated(nonsending)` target must be entered on the expected isolation (it does not hop by itself).
