@@ -716,6 +716,19 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
 
   // Only distributed actors, not protocol requirements or extensions of
   // protocols.
+  //
+  // The accessors of distributed protocol requirements stay entirely emitted
+  // by IRGen, along with the protocol descriptor (see GenMeta). Their target
+  // is the bodyless distributed thunk requirement, which is called through
+  // the witness table of the actor's dynamic type: the accessor binds `Self`
+  // from the metadata of the actor instance and looks up its conformance at
+  // runtime, it does not use the `Self` substitution of the runtime's buffers
+  // (the caller records the type it called the target on, e.g. the `$P`
+  // stub, not the type of the actor resolved on this side). A SILGen body
+  // would need its own emission site for protocol requirements, generic
+  // arguments of the entry point that are not provided by the runtime's
+  // buffers, and a decoder lookup for a protocol whose actor system is not
+  // necessarily concrete.
   auto *actor = thunk->getDeclContext()->getSelfClassDecl();
   if (!actor || !actor->isDistributedActor())
     return false;
