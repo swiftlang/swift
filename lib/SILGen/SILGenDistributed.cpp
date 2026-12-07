@@ -650,6 +650,14 @@ static CanType getDecodedParameterType(FuncDecl *thunk, unsigned index) {
       ->getCanonicalType();
 }
 
+/// The decoded parameter type, see `getDecodedParameterType`, in the generic
+/// environment of \p thunk.
+static CanType getDecodedParameterContextType(FuncDecl *thunk,
+                                              unsigned index) {
+  return thunk->mapTypeIntoEnvironment(getDecodedParameterType(thunk, index))
+      ->getCanonicalType();
+}
+
 /// The function the accessor body of the distributed thunk \p thunk calls.
 ///
 /// This is the distributed thunk itself, unless the target has a
@@ -696,6 +704,69 @@ isSupportedDistributedAccessorBodyGenericSignature(GenericSignature sig) {
   return true;
 }
 
+/// Whether the untyped error result of \p fnTy is `any Error`.
+static bool hasUntypedErrorResult(CanSILFunctionType fnTy) {
+  auto &C = fnTy->getASTContext();
+  return fnTy->hasErrorResult() &&
+         !fnTy->getErrorResult().isFormalIndirect() &&
+         fnTy->getErrorResult().getInterfaceType() ==
+             C.getErrorExistentialType();
+}
+
+/// The concrete `decodeNextArgument` method the accessor body of the
+/// distributed thunk \p thunk calls to decode the arguments of \p target.
+///
+/// Returns null if the actor system is not concrete, or if its decoder's
+/// method cannot be called directly. The requirement of
+/// `DistributedTargetInvocationDecoder` is then called through the witness
+/// table of `D` instead, which the runtime always passes: the decoder of a
+/// concrete actor system conforms to `DistributedTargetInvocationDecoder`, so
+/// this calls the same method, only dynamically dispatched.
+static FuncDecl *getConcreteDecodeMethod(Lowering::TypeConverter &TC,
+                                         FuncDecl *thunk, FuncDecl *target) {
+  auto *nominal = thunk->getDeclContext()->getSelfNominalTypeDecl();
+  if (!isa<ClassDecl>(nominal))
+    return nullptr;
+  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(nominal);
+  if (!decodeFn)
+    return nullptr;
+
+  auto *decoderDecl = decodeFn->getDeclContext()->getSelfNominalTypeDecl();
+  if (!decoderDecl || decoderDecl->isGenericContext() ||
+      decodeFn->getOverriddenDecl() || decodeFn->hasAsync())
+    return nullptr;
+  if (decodeFn->getGenericSignature().getGenericParams().size() != 1)
+    return nullptr;
+
+  auto expansion = TypeExpansionContext::minimal();
+  auto decodeTy = TC.getConstantFunctionType(expansion, SILDeclRef(decodeFn));
+  if (decodeTy->getNumParameters() != 1 ||
+      decodeTy->getNumIndirectFormalResults() != 1 ||
+      decodeTy->getNumDirectFormalResults() != 0 ||
+      !hasUntypedErrorResult(decodeTy))
+    return nullptr;
+  switch (decodeTy->getSelfParameter().getConvention()) {
+  case ParameterConvention::Indirect_Inout:
+  case ParameterConvention::Indirect_In_Guaranteed:
+  case ParameterConvention::Direct_Guaranteed:
+    break;
+  default:
+    return nullptr;
+  }
+
+  // The concrete `decodeNextArgument` statically requires the argument to
+  // conform to the serialization requirement.
+  for (unsigned i : range(target->getParameters()->size())) {
+    auto paramTy = getDecodedParameterContextType(target, i);
+    auto subs = SubstitutionMap::get(decodeFn->getGenericSignature(),
+                                     {paramTy}, LookUpConformanceInModule());
+    for (auto conformance : subs.getConformances())
+      if (conformance.isInvalid())
+        return nullptr;
+  }
+  return decodeFn;
+}
+
 bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   auto &C = getASTContext();
   if (!C.LangOpts.EnableDistributedSILGenAccessors)
@@ -710,8 +781,12 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (!SILAddressConventions::forRawSIL(M).useLoweredAddresses())
     return false;
 
-  // Only distributed actors, not protocol requirements or extensions of
-  // protocols.
+  // Distributed actors and extensions of protocols, but not protocol
+  // requirements.
+  //
+  // In an extension of a protocol, `Self` is a generic parameter of the
+  // thunk like any other, which the accessor entry point binds from the
+  // runtime's substitution and witness table buffers.
   //
   // The accessors of distributed protocol requirements stay entirely emitted
   // by IRGen, along with the protocol descriptor (see GenMeta). Their target
@@ -721,12 +796,13 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   // runtime, it does not use the `Self` substitution of the runtime's buffers
   // (the caller records the type it called the target on, e.g. the `$P`
   // stub, not the type of the actor resolved on this side). A SILGen body
-  // would need its own emission site for protocol requirements, generic
+  // would need its own emission site for protocol requirements and generic
   // arguments of the entry point that are not provided by the runtime's
-  // buffers, and a decoder lookup for a protocol whose actor system is not
-  // necessarily concrete.
-  auto *actor = thunk->getDeclContext()->getSelfClassDecl();
-  if (!actor || !actor->isDistributedActor())
+  // buffers.
+  auto *nominal = thunk->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal || isa<ProtocolDecl>(thunk->getDeclContext()))
+    return false;
+  if (!isa<ProtocolDecl>(nominal) && !nominal->isDistributedActor())
     return false;
 
   // The accessor entry point binds the generic parameters of the body from
@@ -754,13 +830,6 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
     return false;
   if (thunkTy->isCoroutine() || !thunkTy->isAsync())
     return false;
-
-  auto errorTy = C.getErrorExistentialType();
-  auto hasUntypedErrorResult = [&](CanSILFunctionType fnTy) {
-    return fnTy->hasErrorResult() &&
-           !fnTy->getErrorResult().isFormalIndirect() &&
-           fnTy->getErrorResult().getInterfaceType() == errorTy;
-  };
   if (!hasUntypedErrorResult(thunkTy))
     return false;
 
@@ -775,35 +844,6 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   auto params = getDecodedParameters(thunkTy);
   if (params.size() != target->getParameters()->size())
     return false;
-
-  // Check the concrete `decodeNextArgument` method, if there is one. If there
-  // is none, the requirement of `DistributedTargetInvocationDecoder` is
-  // called through the witness table of `D`.
-  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(actor);
-  if (decodeFn) {
-    auto *decoderDecl = decodeFn->getDeclContext()->getSelfNominalTypeDecl();
-    if (!decoderDecl || decoderDecl->isGenericContext() ||
-        decodeFn->getOverriddenDecl() || decodeFn->hasAsync())
-      return false;
-    if (decodeFn->getGenericSignature().getGenericParams().size() != 1)
-      return false;
-
-    auto decodeTy = Types.getConstantFunctionType(expansion,
-                                                  SILDeclRef(decodeFn));
-    if (decodeTy->getNumParameters() != 1 ||
-        decodeTy->getNumIndirectFormalResults() != 1 ||
-        decodeTy->getNumDirectFormalResults() != 0 ||
-        !hasUntypedErrorResult(decodeTy))
-      return false;
-    switch (decodeTy->getSelfParameter().getConvention()) {
-    case ParameterConvention::Indirect_Inout:
-    case ParameterConvention::Indirect_In_Guaranteed:
-    case ParameterConvention::Direct_Guaranteed:
-      break;
-    default:
-      return false;
-    }
-  }
 
   for (unsigned i : indices(params)) {
     auto *paramDecl = target->getParameters()->get(i);
@@ -825,8 +865,7 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
     if (paramTy->hasArchetype() || paramTy->hasOpaqueArchetype() ||
         paramTy->hasParameterPack())
       return false;
-    auto contextParamTy =
-        target->mapTypeIntoEnvironment(paramTy)->getCanonicalType();
+    auto contextParamTy = getDecodedParameterContextType(target, i);
     if (contextParamTy->isNoncopyable() || !contextParamTy->isEscapable())
       return false;
 
@@ -839,17 +878,6 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
     if (slotTL.getLoweredType().mapTypeOutOfEnvironment().getASTType() !=
         params[i].getInterfaceType())
       return false;
-
-    // The concrete `decodeNextArgument` statically requires the argument to
-    // conform to the serialization requirement.
-    if (decodeFn) {
-      auto subs =
-          SubstitutionMap::get(decodeFn->getGenericSignature(),
-                               {contextParamTy}, LookUpConformanceInModule());
-      for (auto conformance : subs.getConformances())
-        if (conformance.isInvalid())
-          return false;
-    }
   }
 
   return true;
@@ -916,8 +944,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
          "isolation is passed iff the thunk is nonisolated(nonsending)");
 
   // ==== The `decodeNextArgument` method to call
-  auto *actor = thunk->getDeclContext()->getSelfClassDecl();
-  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(actor);
+  FuncDecl *decodeFn = getConcreteDecodeMethod(SGM.Types, thunk, target);
 
   SILDeclRef decodeRef;
   SILType decodeMethodTy;
