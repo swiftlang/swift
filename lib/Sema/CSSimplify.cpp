@@ -14417,13 +14417,8 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyShapeOfConstraint(
   // We can't compute a reduced shape if the input type still
   // contains type variables that might bind to pack archetypes
   // or pack expansions.
-  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
-  packTy->getTypeVariables(typeVars);
-  for (auto *typeVar : typeVars) {
-    if (typeVar->getImpl().canBindToPack() ||
-        typeVar->getImpl().isPackExpansion())
-      return formUnsolved();
-  }
+  if (hasUnresolvedPackVars(packTy))
+    return formUnsolved();
 
   if (packTy->hasHole()) {
     if (!shouldAttemptFixes())

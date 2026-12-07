@@ -256,17 +256,8 @@ swift::constraints::getConversionBehavior(Type type) {
   auto &ctx = canType->getASTContext();
 
   auto containsParameterPacks = [&]() -> bool {
-    if (canType->hasParameterPack())
-      return true;
-
-    SmallPtrSetVector<TypeVariableType *, 4> referencedTypeVars;
-    canType->getTypeVariables(referencedTypeVars);
-    for (auto *typeVar : referencedTypeVars) {
-      if (typeVar->getImpl().isPackExpansion())
-        return true;
-    }
-
-    return false;
+    return canType->hasParameterPack() ||
+           containsUnresolvedPackExpansionTypeVariable(canType);
   };
 
   switch (canType->getKind()) {
