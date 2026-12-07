@@ -5151,6 +5151,14 @@ static bool canComputeRegionsForFunction(SILFunction *fn) {
   if (fn->isThunk())
     return false;
 
+  // Nor the compiler synthesized bodies of distributed accessors. They pass
+  // the values they decoded from the task isolated invocation decoder to the
+  // 'sending' parameters of the distributed thunk and never use them again.
+  // They are not marked as thunks since IRGen emits an accessor for every
+  // distributed thunk.
+  if (fn->getDeclRef().isDistributedAccessorBody())
+    return false;
+
   return true;
 }
 
