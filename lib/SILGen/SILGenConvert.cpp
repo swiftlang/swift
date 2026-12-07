@@ -143,7 +143,7 @@ auto SILGenFunction::emitSourceLocationArgs(SourceLoc sourceLoc,
   unsigned line = 0;
   unsigned column = 0;
   if (sourceLoc.isValid()) {
-    sourceLoc = getLocInOutermostSourceFile(sourceLoc);
+    sourceLoc = getLocInOutermostSourceFile(ctx.SourceMgr, sourceLoc);
     filename = getMagicFileIDString(sourceLoc);
     std::tie(line, column) =
         ctx.SourceMgr.getPresumedLineAndColumnForLoc(sourceLoc);
