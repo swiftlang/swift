@@ -1,5 +1,6 @@
 // REQUIRES: executable_test
 // REQUIRES: ubsan_runtime
+// UNSUPPORTED: executable_test_asan
 
 // RUN: %target-swiftc_driver %s -sanitize=undefined -import-objc-header %S/sanitizer-detect.h -o %t_ubsan -cxx-interoperability-mode=default
 // RUN: %target-codesign %t_ubsan

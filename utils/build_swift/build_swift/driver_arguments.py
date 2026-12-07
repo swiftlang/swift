@@ -218,6 +218,9 @@ def _apply_default_arguments(args):
     if args.test_optimize_none_with_opaque_values:
         args.test = True
 
+    if args.test_optimize_none_with_lifetime_resolution:
+        args.test = True
+
     # If none of tests specified skip swift stdlib test on all platforms
     if not args.test and not args.validation_test and not args.long_test:
         args.test_linux = False
@@ -1254,6 +1257,13 @@ def create_argument_parser():
     option('--test-optimize-none-with-opaque-values', toggle_true,
            help='run the executable tests again, compiling them with '
                 '-enable-sil-opaque-values (implies --test)')
+
+    # NOTE: this mode is meant to aid the bring-up of LifetimeResolution
+    # and once it's enabled by default, we can remove this.
+    option('--test-optimize-none-with-lifetime-resolution', toggle_true,
+           help='run the executable tests again, compiling them with '
+                '-enable-lifetime-resolution and -sanitize=address '
+                '(implies --test)')
 
     option('--long-test', toggle_true,
            help='run the long test suite')

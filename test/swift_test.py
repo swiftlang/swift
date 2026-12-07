@@ -79,6 +79,7 @@ class SwiftTest(lit.formats.ShTest, object):
             and not ("swift-dev-utils.test" in test.path_in_suite)
             # TODO: remove once the number of XFAILs under opaque values is close to zero.
             and not ("swift_test_mode_optimize_none_with_opaque_values" in test.config.available_features)
+            and not ("swift_test_mode_optimize_none_with_lifetime_resolution" in test.config.available_features)
         ):
             test.swift_max_attempts = MAX_ATTEMPTS
 
