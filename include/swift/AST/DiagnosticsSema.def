@@ -6572,6 +6572,10 @@ ERROR(distributed_actor_func_unsupported_specifier, none,
 ERROR(distributed_actor_func_variadic, none,
       "cannot declare variadic argument %0 in %kind1",
       (DeclName, const ValueDecl *))
+ERROR(distributed_actor_func_unsupported_generic_param, none,
+      "%select{value generic parameter|parameter pack}0 %1 is not supported "
+      "in %kind2",
+      (bool, Type, const ValueDecl *))
 ERROR(conformance_missing_distributed,none,
       "conformance of %0 to distributed %kind1 uses non-distributed operations",
       (Type, const ValueDecl *))
