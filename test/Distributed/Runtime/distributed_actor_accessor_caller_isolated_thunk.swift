@@ -11,6 +11,14 @@
 // RUN: %target-codesign %t/a-isolated.out
 // RUN: %target-run %t/a-isolated.out | %FileCheck %s
 
+// Same, with the accessor bodies emitted by SILGen
+// RUN: %target-build-swift -Xfrontend -enable-distributed-silgen-accessors -module-name main -target %target-swift-6.0-abi-triple -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-silgen.out
+// RUN: %target-codesign %t/a-silgen.out
+// RUN: %target-run %t/a-silgen.out | %FileCheck %s
+// RUN: %target-build-swift -Xfrontend -enable-distributed-silgen-accessors -module-name main -target %target-future-triple -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-isolated-silgen.out
+// RUN: %target-codesign %t/a-isolated-silgen.out
+// RUN: %target-run %t/a-isolated-silgen.out | %FileCheck %s
+
 // REQUIRES: executable_test
 // REQUIRES: concurrency
 // REQUIRES: distributed

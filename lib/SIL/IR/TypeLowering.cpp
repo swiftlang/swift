@@ -4796,6 +4796,10 @@ getDistributedAccessorBodyGenericSignature(ASTContext &C, FuncDecl *thunk) {
 /// <thunk generic params..., D: DistributedTargetInvocationDecoder>
 ///   (inout D, Builtin.RawPointer /*result buffer*/, Actor) async throws -> ()
 /// ```
+///
+/// If the distributed thunk is `nonisolated(nonsending)`, the body takes an
+/// additional trailing `(any Actor)?` parameter, the isolation to enter the
+/// thunk on.
 static CanAnyFunctionType
 getDistributedAccessorBodyInterfaceType(TypeConverter &TC, SILDeclRef c) {
   auto &C = TC.Context;
@@ -4806,12 +4810,15 @@ getDistributedAccessorBodyInterfaceType(TypeConverter &TC, SILDeclRef c) {
       thunk->getDeclContext()->getSelfInterfaceType()->getCanonicalType();
 
   using Param = FunctionType::Param;
-  Param params[] = {
+  SmallVector<Param, 4> params = {
       Param::bodyAccess(decoderTy, Identifier(),
                         ParameterTypeFlags().withInOut(true)),
       Param::bodyAccess(C.TheRawPointerType),
       Param::bodyAccess(actorTy),
   };
+  if (getActorIsolation(thunk).isNonisolatedNonsending())
+    params.push_back(
+        Param::bodyAccess(SILType::getOpaqueIsolationType(C).getASTType()));
 
   auto extInfo = FunctionType::ExtInfoBuilder()
                      .withRepresentation(FunctionTypeRepresentation::Thin)

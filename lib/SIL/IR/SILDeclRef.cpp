@@ -2227,6 +2227,13 @@ ActorIsolation SILDeclRef::getActorIsolation() const {
     return ActorIsolation::forNonisolated(false);
   }
 
+  // The body of a distributed accessor is nonisolated, even if its
+  // distributed thunk is `nonisolated(nonsending)`: it is passed the
+  // isolation to enter the thunk on explicitly.
+  if (kind == SILDeclRef::Kind::DistributedAccessorBody) {
+    return ActorIsolation::forNonisolated(false);
+  }
+
   // Default argument generators use the isolation of the initializer,
   // not the general isolation of the function.
   if (isDefaultArgGenerator()) {

@@ -331,10 +331,13 @@ private:
                            Explosion &witnessTables);
 
   /// Emit a call to the SILGen emitted accessor body, and return from the
-  /// accessor.
+  /// accessor. \p isolatedActor and \p isolatedActorWTable are null if the
+  /// accessor does not take an isolated parameter.
   void emitCallToBody(llvm::Value *decoder, llvm::Value *resultBuffer,
                       llvm::Value *substitutions, llvm::Value *witnessTables,
                       llvm::Value *numWitnessTables, llvm::Value *actorSelf,
+                      llvm::Value *isolatedActor,
+                      llvm::Value *isolatedActorWTable,
                       llvm::Value *decoderType,
                       llvm::Value *decoderWitnessTable);
 
@@ -717,7 +720,7 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // entry point calling it.
   SILFunction *body = nullptr;
   if (auto *thunk = target.dyn_cast<SILFunction *>()) {
-    if (!dispatchTo && !targetHasIsolatedActorParameter)
+    if (!dispatchTo)
       body = findDistributedAccessorBody(*this, thunk);
   }
 
@@ -1293,8 +1296,8 @@ void DistributedAccessor::emit() {
   // argument types are not needed.
   if (Body) {
     emitCallToBody(argDecoder, resultBuffer, substitutions, witnessTables,
-                   numWitnessTables, actorSelf, decoderType,
-                   decoderProtocolWitness);
+                   numWitnessTables, actorSelf, isolatedActor,
+                   isolatedActorWTable, decoderType, decoderProtocolWitness);
     return;
   }
 
@@ -1478,13 +1481,18 @@ void DistributedAccessor::emitCallToBody(
     llvm::Value *decoder, llvm::Value *resultBuffer,
     llvm::Value *substitutions, llvm::Value *witnessTables,
     llvm::Value *numWitnessTables, llvm::Value *actorSelf,
+    llvm::Value *isolatedActor, llvm::Value *isolatedActorWTable,
     llvm::Value *decoderType, llvm::Value *decoderWitnessTable) {
   // The body is:
   //
   //   sil private @...TETwF : $@convention(thin) @async
   //       <Thunk generic params..., D where D : DistributedTargetInvocationDecoder>
-  //       (@inout D, Builtin.RawPointer, @guaranteed Actor)
+  //       (@inout D, Builtin.RawPointer, @guaranteed Actor
+  //        [, @guaranteed Optional<any Actor>])
   //       -> @error any Error
+  //
+  // where the trailing isolation is only present if the thunk is
+  // `nonisolated(nonsending)`.
   auto bodyTy = Body->getLoweredFunctionType();
   auto genericArgs = getDistributedAccessorBodyGenericArguments(
       IGM, bodyTy, Target.getType());
@@ -1506,6 +1514,19 @@ void DistributedAccessor::emitCallToBody(
   args.add(decoder);
   args.add(resultBuffer);
   args.add(actorSelf);
+
+  // The isolation to enter a `nonisolated(nonsending)` thunk on. If the
+  // runtime does not pass it, it is nil and the body hops to the generic
+  // executor, like the accessor emitted by IRGen does.
+  if (Target.hasIsolatedActorParameter()) {
+    if (isolatedActor) {
+      args.add(isolatedActor);
+      args.add(isolatedActorWTable);
+    } else {
+      args.add(llvm::ConstantPointerNull::get(IGM.PtrTy));
+      args.add(llvm::ConstantPointerNull::get(IGM.PtrTy));
+    }
+  }
 
   // Make sure that the runtime provides the expected number of witness
   // tables for the generic signature of the thunk.
