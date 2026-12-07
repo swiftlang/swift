@@ -1333,6 +1333,21 @@ static bool diagnoseValueGenericArgument(ASTContext &ctx,
   if (argType->hasError())
     return false;
 
+  // For parameter packs, check each element in the pack individually.
+  if (auto *packType = argType->getAs<PackType>()) {
+    bool hadError = false;
+
+    for (auto eltType : packType->getElementTypes()) {
+      // Look through pack expansions to the pattern type.
+      if (auto *expType = eltType->getAs<PackExpansionType>())
+        eltType = expType->getPatternType();
+      if (diagnoseValueGenericArgument(ctx, paramType, eltType, loc))
+        hadError = true;
+    }
+
+    return hadError;
+  }
+
   if (!checkValueGenericArgument(paramType, argType))
     return false;
 
@@ -1825,25 +1840,8 @@ Type TypeResolution::applyUnboundGenericArguments(
 
     auto substTy = genericArgs[i];
 
-    // For parameter packs, check each element in the pack individually.
-    if (innerParams[i]->isParameterPack() &&
-        isa<PackType>(substTy.getPointer())) {
-      auto *packTy = substTy->castTo<PackType>();
-      bool hadError = false;
-      for (auto eltTy : packTy->getElementTypes()) {
-        // Look through pack expansions to the pattern type.
-        if (auto *expTy = eltTy->getAs<PackExpansionType>())
-          eltTy = expTy->getPatternType();
-        if (diagnoseValueGenericArgument(ctx, origTy, eltTy, loc))
-          hadError = true;
-      }
-      if (hadError) {
-        substTy = ErrorType::get(ctx);
-      }
-    } else {
-      if (diagnoseValueGenericArgument(ctx, origTy, substTy, loc))
-        substTy = ErrorType::get(ctx);
-    }
+    if (diagnoseValueGenericArgument(ctx, origTy, substTy, loc))
+      substTy = ErrorType::get(ctx);
 
     // Enter the substitution.
     subs[paramTy] = substTy;
@@ -4546,20 +4544,12 @@ TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
     bool hadError = false;
     for (auto [paramTy, argTy] :
          llvm::zip(genericSig.getGenericParams(), args)) {
-      // For parameter packs, check each element in the pack individually.
-      if (auto *packTy = argTy->getAs<PackType>()) {
-        for (auto eltTy : packTy->getElementTypes()) {
-          // Look through pack expansions to the pattern type.
-          if (auto *expTy = eltTy->getAs<PackExpansionType>())
-            eltTy = expTy->getPatternType();
-          if (diagnoseValueGenericArgument(getASTContext(), paramTy, eltTy, loc))
-            hadError = true;
-        }
-      } else if (diagnoseValueGenericArgument(getASTContext(), paramTy, argTy,
-                                              loc)) {
+      if (diagnoseValueGenericArgument(getASTContext(), paramTy, argTy,
+                                       loc)) {
         hadError = true;
       }
     }
+
     if (hadError)
       return ErrorType::get(getASTContext());
 
