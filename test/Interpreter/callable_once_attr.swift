@@ -1415,5 +1415,26 @@ func testConsumedContextNestingThrowing<T: ExpressibleByIntegerLiteral>(
 // CHECK-NEXT: value 3
 _ = testConsumedContextNestingThrowing(3, Int.self)
 
+// An at-most-once closure that's forwarded to a function that isn't inlined,
+// after a check that traps. ClosureSpecialization transfers the closure's
+// noncopyable capture to the specialized call, so the path that traps
+// destroys the capture instead of the closure.
+
+@inline(__always)
+func checkAndForward(_ fail: Bool, _ fn: @callable(once) () -> Void) {
+  if fail { fatalError("failed") }
+  specializedCalledAtMostOnce(fn)
+}
+
+@inline(never)
+func testCheckAndForward(_ fail: Bool, _ tag: String) {
+  let r = Resource(tag)
+  checkAndForward(fail) { r.use() }
+}
+
+// CHECK-NEXT: Resource(check and forward) used
+// CHECK-NEXT: Resource(check and forward) deinit
+testCheckAndForward(false, "check and forward")
+
 print("done")
 // CHECK-NEXT: done

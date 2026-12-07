@@ -1115,5 +1115,25 @@ _ = testConsumedContextsNesting(2, Int.self)
 // CHECK-NEXT: value 2
 // CHECK-NEXT: value 3
 
+// An exactly-once closure that's forwarded to a function that isn't inlined,
+// after a check that traps. ClosureSpecialization transfers the closure's
+// noncopyable capture to the specialized call, so the path that traps
+// destroys the capture instead of the closure.
+
+@inline(__always)
+func checkAndForward(_ fail: Bool, _ f: @once () -> Void) {
+  if fail { fatalError("failed") }
+  call(f)
+}
+
+@inline(never)
+func testCheckAndForward(_ fail: Bool, _ resource: consuming Resource) {
+  checkAndForward(fail) { _ = consume resource }
+}
+
+testCheckAndForward(false, Resource("check and forward"))
+// CHECK-NEXT: Resource(check and forward) deinit
+// CHECK-NEXT: called
+
 print("done")
 // CHECK-NEXT: done
