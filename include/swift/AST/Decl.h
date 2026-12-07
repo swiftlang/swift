@@ -247,13 +247,32 @@ enum class AssociatedValueCheck {
 };
 
 /// An explicit declaration of the safety of
-enum class ExplicitSafety {
-  /// There was no explicit declaration of the safety of the given entity.
-  Unspecified,
-  /// The entity was explicitly declared safe with @safe.
-  Safe,
-  /// The entity was explicitly declared unsafe with @unsafe.
-  Unsafe
+class ExplicitSafety {
+public:
+  enum Kind {
+    /// There was no explicit declaration of the safety of the given entity.
+    Unspecified,
+    /// The entity was explicitly declared safe with @safe.
+    Safe,
+    /// The entity was explicitly declared unsafe with @unsafe.
+    Unsafe
+  };
+
+private:
+  Kind kind;
+  SourceLoc loc;
+
+public:
+  /*implicit*/ ExplicitSafety(Kind kind, SourceLoc loc = SourceLoc()) : kind(kind), loc(loc) {
+  }
+  
+  /// Allows this object to be treated like the underlying ``Kind`` enum.
+  operator Kind() const { return kind; }
+  
+  Kind getKind() const { return kind; }
+  
+  /// Gets the source location of the attribute that specified the safety, if available.
+  SourceLoc getLocation() const { return loc; }
 };
 
 /// Diagnostic printing of \c StaticSpellingKind.

@@ -1491,12 +1491,12 @@ bool Decl::preconcurrencyIncludingInferred() const {
 static std::optional<ExplicitSafety>
 getExplicitSafetyFromAttrs(const Decl *decl) {
   // If it's marked @unsafe, it's unsafe.
-  if (decl->getAttrs().hasAttribute<UnsafeAttr>())
-    return ExplicitSafety::Unsafe;
+  if (auto *unsafeAttr = decl->getAttrs().getAttribute<UnsafeAttr>())
+    return ExplicitSafety(ExplicitSafety::Unsafe, unsafeAttr->AtLoc);
 
   // If it's marked @safe, it's safe.
-  if (decl->getAttrs().hasAttribute<SafeAttr>())
-    return ExplicitSafety::Safe;
+  if (auto *safeAttr = decl->getAttrs().getAttribute<SafeAttr>())
+    return ExplicitSafety(ExplicitSafety::Safe, safeAttr->AtLoc);
 
   return std::nullopt;
 }
@@ -1540,9 +1540,11 @@ ExplicitSafety Decl::getExplicitSafety() const {
 
   // If an extension extends an unsafe nominal type, it's unsafe.
   if (auto ext = dyn_cast<ExtensionDecl>(this)) {
-    if (auto nominal = ext->getExtendedNominal())
-      if (nominal->getExplicitSafety() == ExplicitSafety::Unsafe)
-        return ExplicitSafety::Unsafe;
+    if (auto nominal = ext->getExtendedNominal()) {
+      auto nominalSafety = nominal->getExplicitSafety();
+      if (nominalSafety == ExplicitSafety::Unsafe)
+        return nominalSafety;
+    }
   }
 
   // If this is a pattern binding declaration, check whether there is a

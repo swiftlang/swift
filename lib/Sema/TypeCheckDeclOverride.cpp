@@ -2319,13 +2319,9 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
   ConcreteDeclRef overrideRef(override);
   ConcreteDeclRef baseRef(base, subs);
   if (isUnsafe(overrideRef) && !isUnsafe(baseRef)) {
-    // Don't diagnose @unsafe overrides if the subclass is @unsafe.
-    auto overridingClass = override->getDeclContext()->getSelfClassDecl();
-    bool shouldDiagnose = !overridingClass || !isUnsafe(overridingClass);
-
-    if (shouldDiagnose) {
-      diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
-    }
+    // `diagnoseUnsafeUse` will suppress the warning if the overriding class
+    // is already unsafe.
+    diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
   }
 
   /// Check attributes associated with the base; some may need to merged with

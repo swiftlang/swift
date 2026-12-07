@@ -26,6 +26,9 @@ class Witness;
 /// Diagnose the given unsafe use right now.
 void diagnoseUnsafeUse(const UnsafeUse &use);
 
+/// Get a ``DiagnosticInfo::Suppression`` for an ``ExplicitSafety`` object.
+std::optional<DiagnosticInfo::Suppression> getExplicitSafetySuppression(const ExplicitSafety &safety, const ASTContext &ctx);
+
 /// Narrow a set of uncovered unsafe uses down to those to describe in a
 /// diagnostic: the always-unsafe uses if there are any, otherwise all of them.
 ///

@@ -2926,9 +2926,9 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
     conformance->resolveValueWitnesses();
   }
 
-  // If this conformance hasn't opted out, look for safe/unsafe witness
-  // mismatches.
-  if (conformance->getExplicitSafety() == ExplicitSafety::Unspecified) {
+  // Look for safe/unsafe witness mismatches.
+  auto suppression = getExplicitSafetySuppression(conformance->getExplicitSafety(), Context);
+  {
     // Collect all of the unsafe uses for this conformance.
     SmallVector<UnsafeUse, 2> unsafeUses;
     for (auto requirement: Proto->getMembers()) {
@@ -2978,6 +2978,8 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
         auto diag = Context.Diags.diagnose(
           conformance->getLoc(), diag::conformance_involves_unsafe,
           conformance->getType(), Proto);
+        
+        diag.suppress(suppression);
         
         // Find the original explicit conformance, where we can add the Fix-It.
         auto explicitConformance = conformance;
