@@ -2209,9 +2209,14 @@ Serializer::writeASTBlockEntity(ProtocolConformance *conformance) {
     auto typeID = addTypeRef(builtin->getType());
     auto protocolID = addDeclRef(builtin->getProtocol());
 
+    SmallVector<uint64_t, 16> rawData;
+    serializeGenericRequirements(builtin->getConditionalRequirements(),
+                                 rawData);
+
     BuiltinProtocolConformanceLayout::emitRecord(
         Out, ScratchRecord, abbrCode, typeID, protocolID,
-        static_cast<unsigned>(builtin->getBuiltinConformanceKind()));
+        static_cast<unsigned>(builtin->getBuiltinConformanceKind()),
+        rawData);
     break;
   }
 }

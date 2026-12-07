@@ -965,7 +965,8 @@ ConformanceLookupTable::getConformance(NominalTypeDecl *nominal,
     Type conformingType = nominal->getSelfInterfaceType();
 
     entry->Conformance = ctx.getBuiltinConformance(
-        conformingType, protocol, BuiltinConformanceKind::Synthesized);
+        conformingType, protocol, BuiltinConformanceKind::Synthesized,
+        ArrayRef<Requirement>());
 
   } else if (entry->getKind() == ConformanceEntryKind::Inherited) {
     // For an inherited conformance, the conforming nominal type will

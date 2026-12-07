@@ -191,7 +191,8 @@ ProtocolConformanceRef ProtocolConformanceRef::forMissingOrInvalid(
   if (canBeMissing(proto)) {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(
-          type, proto, BuiltinConformanceKind::Missing));
+          type, proto, BuiltinConformanceKind::Missing,
+          ArrayRef<Requirement>()));
   }
 
   return ProtocolConformanceRef::forInvalid();
@@ -390,7 +391,8 @@ static ProtocolConformanceRef getBuiltinFunctionTypeConformance(
   auto synthesizeConformance = [&]() -> ProtocolConformanceRef {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
+                                  BuiltinConformanceKind::Synthesized,
+                                  ArrayRef<Requirement>()));
   };
 
   if (auto kp = protocol->getKnownProtocolKind()) {
@@ -447,6 +449,8 @@ static bool metatypeWithInstanceTypeIsSendable(Type instanceType) {
   // If the instance type is a type parameter, it is not necessarily
   // SendableMetatype. There will need to be a SendableMetatype requirement,
   // but we do not have the generic environment to check that.
+  //
+  // FIXME: Form a conditional builtin conformance here.
   if (instanceType->isTypeParameter())
     return false;
 
@@ -492,7 +496,8 @@ static ProtocolConformanceRef getBuiltinMetaTypeTypeConformance(
     case KnownProtocolKind::SendableMetatype:
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
-                                    BuiltinConformanceKind::Synthesized));
+                                    BuiltinConformanceKind::Synthesized,
+                                    ArrayRef<Requirement>()));
     default:
       break;
     }
@@ -522,7 +527,8 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         if (lookupConformance(bfa->getElementType(), protocol)) {
           return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+                                      BuiltinConformanceKind::Synthesized,
+                                      ArrayRef<Requirement>()));
         }
         break;
       }
@@ -532,7 +538,8 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         if (*kp == KnownProtocolKind::Copyable) {
           return ProtocolConformanceRef(
               ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+                                      BuiltinConformanceKind::Synthesized,
+                                      ArrayRef<Requirement>()));
         }
         // Borrow is never Escapable.
         if (*kp == KnownProtocolKind::Escapable) {
@@ -545,7 +552,8 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         if (lookupConformance(bba->getReferentType(), protocol)) {
           return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+                                      BuiltinConformanceKind::Synthesized,
+                                      ArrayRef<Requirement>()));
         }
       }
     
@@ -553,14 +561,16 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
       // Escapable.
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
+                                  BuiltinConformanceKind::Synthesized,
+                                  ArrayRef<Requirement>()));
     }
     // Some builtin types are BitwiseCopyable.
     case KnownProtocolKind::BitwiseCopyable: {
       if (builtinType->isBitwiseCopyable()) {
         ASTContext &ctx = protocol->getASTContext();
         return ProtocolConformanceRef(ctx.getBuiltinConformance(
-            type, protocol, BuiltinConformanceKind::Synthesized));
+            type, protocol, BuiltinConformanceKind::Synthesized,
+            ArrayRef<Requirement>()));
       }
       break;
     }
@@ -726,7 +736,8 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
   if (protocol->isSpecificProtocol(KnownProtocolKind::SendableMetatype)) {
     return ProtocolConformanceRef(
       ctx.getBuiltinConformance(type, protocol,
-                                BuiltinConformanceKind::Synthesized));
+                                BuiltinConformanceKind::Synthesized,
+                                ArrayRef<Requirement>()));
   }
 
   // Expand conformances added by extension macros.
@@ -880,9 +891,11 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
       // conformances. Avoid building a substitution map and just return the
       // correct builtin conformance for the specialized type.
       if (auto *builtinConf = dyn_cast<BuiltinProtocolConformance>(conformance)) {
+        ASSERT(builtinConf->getConditionalRequirements().empty());
         return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      builtinConf->getBuiltinConformanceKind()));
+                                      builtinConf->getBuiltinConformanceKind(),
+                                      ArrayRef<Requirement>()));
       }
 
       // Otherwise, we have a normal conformance, so we're going to build a
