@@ -254,10 +254,12 @@ nonisolated func testWitnessesFromNonisolated(
   differentActor: SDifferentActorWitness, asyncWitness: CAsyncWitness
 ) {
   // Okay, these are nonisolated conformances.
-  let _: any Identifiable = sendableLet
-  let _: any HasValue = sendableStoredVar
   let _: any MainActorRequirement = matchingRequirement
   let _: any SomeGlobalActorRequirement = requirementIsolation
+
+  // FIXME: Thise conformances could be nonisolated once we start checking associated type conformance requirements when determining isolation
+  let _: any Identifiable = sendableLet // expected-error {{main actor-isolated conformance of 'CViaSendableLet' to 'Identifiable' cannot be used in nonisolated context}}
+  let _: any HasValue = sendableStoredVar // expected-error {{main actor-isolated conformance of 'SViaSendableStoredVar' to 'HasValue' cannot be used in nonisolated context}}
 
   let _: any HasStaticValue = staticLet // expected-error{{main actor-isolated conformance of 'CStaticLet' to 'HasStaticValue' cannot be used in nonisolated context}}
   let _: any HasNonSendableValue = nonSendableLet // expected-error{{main actor-isolated conformance of 'CNonSendableLet' to 'HasNonSendableValue' cannot be used in nonisolated context}}
