@@ -52,6 +52,7 @@ dyld_stub_binder
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=macosx
 // REQUIRES: swift_feature_Embedded
+// REQUIRES: swift_embedded_concurrency_platform
 
 import _Concurrency
 

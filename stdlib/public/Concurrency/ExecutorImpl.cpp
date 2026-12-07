@@ -49,6 +49,8 @@ int8_t _swift_task_isIsolatingCurrentContextSwift(
 
 #if SWIFT_CONCURRENCY_EMBEDDED
 
+#if SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
+
 extern "C" __attribute__((weak))
 void _swift_concurrency_enqueueGlobal(SwiftJob *job) {
   swift_task_enqueueGlobalImpl(job);
@@ -77,6 +79,17 @@ extern "C" __attribute__((weak))
 void _swift_concurrency_asyncMain(void) {
   swift_task_asyncMainDrainQueueImpl();
 }
+
+#else
+
+// ExecutorImpl.swift defines the other `swift_task_*Impl` entry points in each
+// client's object file.
+extern "C" SWIFT_CC(swift)
+bool swift_task_isMainExecutorImpl(SwiftExecutorRef executor) {
+  return swift_executor_isGeneric(executor);
+}
+
+#endif
 
 #else
 

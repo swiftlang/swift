@@ -188,9 +188,10 @@ SWIFT_CC(swift) void
   swift_task_donateThreadToGlobalExecutorUntilImpl(bool (* _Nonnull condition)(void * _Nullable),
                                                    void * _Nullable conditionContext);
 
-// -- Main executor functions that Embedded Swift executors must implement ----
-// SwiftPlatform/Concurrency.h declares the other functions such an executor
-// implements.
+// -- Main executor functions that Embedded Swift executors implement ----------
+// SwiftPlatform/Concurrency.h declares the others. Executors for an Embedded
+// runtime built without SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM implement
+// the `swift_task_*Impl` functions above instead.
 
 /// Enqueue a job on the main executor, which may be the global executor.
 void _swift_concurrency_enqueueMainExecutor(SwiftJob * _Nonnull job);
