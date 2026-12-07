@@ -529,9 +529,16 @@ struct DistributedAccessorBodyGenericArgument {
     Substitution,
     /// The runtime's buffer of witness tables, at `Slot`.
     WitnessTable,
+    /// The type metadata of the actor instance, for `Self` of a protocol
+    /// requirement.
+    ActorMetadata,
+    /// The conformance of the actor instance's type to `Protocol`, looked up
+    /// at runtime, for `Self` of a protocol requirement.
+    ActorWitnessTable,
   };
   Source Kind;
-  unsigned Slot;
+  unsigned Slot = 0;
+  ProtocolDecl *Protocol = nullptr;
 };
 
 /// The generic arguments of the SILGen emitted accessor body, in the order
@@ -556,15 +563,21 @@ struct DistributedAccessorBodyGenericArguments {
 /// only takes the requirements that are not fulfilled in other ways, e.g. the
 /// generic parameters of the actor type are fulfilled by the actor.
 ///
+/// If \p bindSelfFromActor is set, the thunk is a protocol requirement,
+/// whose `Self` is bound to the dynamic type of the actor instance instead,
+/// and its conformances are looked up at runtime.
+///
 /// Returns `std::nullopt` if the body's generic arguments cannot be bound.
 static std::optional<DistributedAccessorBodyGenericArguments>
 getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
                                            CanSILFunctionType bodyTy,
-                                           CanSILFunctionType thunkTy) {
+                                           CanSILFunctionType thunkTy,
+                                           bool bindSelfFromActor) {
   auto bodySig = bodyTy->getInvocationGenericSignature();
   if (!bodySig)
     return std::nullopt;
   auto decoderParam = bodySig.getGenericParams().back()->getCanonicalType();
+  auto selfParam = bodySig.getGenericParams().front()->getCanonicalType();
   auto *decoderProto = IGM.Context.getProtocol(
       KnownProtocolKind::DistributedTargetInvocationDecoder);
 
@@ -625,6 +638,22 @@ getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
       return std::nullopt;
     }
 
+    if (bindSelfFromActor && typeParam->getRootGenericParam()->isEqual(selfParam)) {
+      // Only `Self` itself and its conformances, everything else is
+      // reachable from these.
+      if (typeParam != selfParam)
+        return std::nullopt;
+      if (req->isMetadata()) {
+        result.Arguments.push_back(
+            {DistributedAccessorBodyGenericArgument::Source::ActorMetadata});
+      } else {
+        result.Arguments.push_back(
+            {DistributedAccessorBodyGenericArgument::Source::ActorWitnessTable,
+             0, req->getProtocol()});
+      }
+      continue;
+    }
+
     auto found = llvm::find_if(slots, [&](const auto &entry) {
       auto &candidate = entry.first;
       return candidate.getKind() == req->getKind() &&
@@ -651,15 +680,16 @@ getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
 /// Returns null if SILGen did not emit one, or if the accessor entry point
 /// cannot call it yet. The accessor is then entirely emitted by IRGen.
 ///
-/// \p target is the function the body calls, the distributed thunk or its
-/// resolvable proxy adapter thunk.
+/// \p targetTy is the type of the function the body calls, the distributed
+/// thunk or its resolvable proxy adapter thunk. \p isRequirement is set if
+/// the thunk is a protocol requirement.
 static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
-                                                SILFunction *thunk,
-                                                SILFunction *target) {
+                                                SILDeclRef thunkRef,
+                                                CanSILFunctionType targetTy,
+                                                bool isRequirement) {
   if (!IGM.Context.LangOpts.EnableDistributedSILGenAccessors)
     return nullptr;
 
-  auto thunkRef = thunk->getDeclRef();
   if (!thunkRef || !thunkRef.isDistributedThunk())
     return nullptr;
 
@@ -670,7 +700,7 @@ static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
 
   // The entry point must be able to bind all generic arguments of the body.
   if (!getDistributedAccessorBodyGenericArguments(
-          IGM, body->getLoweredFunctionType(), target->getLoweredFunctionType()))
+          IGM, body->getLoweredFunctionType(), targetTy, isRequirement))
     return nullptr;
 
   return body;
@@ -723,9 +753,15 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // If SILGen emitted the body of the accessor, the accessor is only an
   // entry point calling it.
   SILFunction *body = nullptr;
-  if (auto *thunk = target.dyn_cast<SILFunction *>())
-    body = findDistributedAccessorBody(*this, thunk,
-                                       dispatchTo ? dispatchTo : thunk);
+  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+    body = findDistributedAccessorBody(*this, thunk->getDeclRef(), targetTy,
+                                       /*isRequirement=*/false);
+  } else {
+    auto *requirement = cast<AbstractFunctionDecl *>(target);
+    body = findDistributedAccessorBody(
+        *this, SILDeclRef(requirement).getDistributedThunkDeclRef(), targetTy,
+        /*isRequirement=*/true);
+  }
 
   auto *f = getAddrOfDistributedTargetAccessor(
     accessorRef, ForDefinition, hasIsolatedActorParameter);
@@ -1498,7 +1534,8 @@ void DistributedAccessor::emitCallToBody(
   // `nonisolated(nonsending)`.
   auto bodyTy = Body->getLoweredFunctionType();
   auto genericArgs = getDistributedAccessorBodyGenericArguments(
-      IGM, bodyTy, Target.getType());
+      IGM, bodyTy, Target.getType(),
+      /*bindSelfFromActor=*/Target.getThunk() == nullptr);
   assert(genericArgs && "unsupported distributed accessor body");
   auto fpKind = classifyFunctionPointerKind(Body);
   auto signature = IGM.getSignature(bodyTy, fpKind);
@@ -1554,6 +1591,12 @@ void DistributedAccessor::emitCallToBody(
         IGM.getPointerAlignment());
     return IGF.Builder.CreateLoad(addr, name);
   };
+  llvm::Value *actorMetadata = nullptr;
+  auto getActorMetadata = [&]() {
+    if (!actorMetadata)
+      actorMetadata = emitActorMetadataRef(IGF, actorSelf);
+    return actorMetadata;
+  };
   for (auto &arg : genericArgs->Arguments) {
     switch (arg.Kind) {
     case DistributedAccessorBodyGenericArgument::Source::DecoderMetadata:
@@ -1569,6 +1612,12 @@ void DistributedAccessor::emitCallToBody(
     case DistributedAccessorBodyGenericArgument::Source::WitnessTable:
       args.add(loadSlot(witnessTables, arg.Slot, IGM.WitnessTablePtrTy,
                         "witness-table"));
+      break;
+    case DistributedAccessorBodyGenericArgument::Source::ActorMetadata:
+      args.add(getActorMetadata());
+      break;
+    case DistributedAccessorBodyGenericArgument::Source::ActorWitnessTable:
+      args.add(lookupWitnessTable(IGF, getActorMetadata(), arg.Protocol));
       break;
     }
   }

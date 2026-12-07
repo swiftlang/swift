@@ -5074,8 +5074,9 @@ TypeConverter::getDeclRefRepresentation(SILDeclRef c) {
   // FIXME: Assert that there is a native entry point
   // available. There's no great way to do this.
 
-  // Protocol witnesses are called using the witness calling convention.
-  if (c.hasDecl()) {
+  // Protocol witnesses are called using the witness calling convention. The
+  // accessor body of a distributed protocol requirement is not a witness.
+  if (c.hasDecl() && !c.isDistributedAccessorBody()) {
     if (auto proto = dyn_cast<ProtocolDecl>(c.getDecl()->getDeclContext())) {
       // Use the regular method convention for foreign-to-native thunks.
       if (c.isForeignToNativeThunk())

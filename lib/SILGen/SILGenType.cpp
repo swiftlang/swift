@@ -1510,6 +1510,13 @@ public:
           SGM.emitDefaultWitnessTable(protocol);
       }
 
+      // The accessors of distributed requirements are emitted along with the
+      // protocol descriptor.
+      if (auto *distributedActor = SGM.getASTContext().getProtocol(
+              KnownProtocolKind::DistributedActor))
+        if (protocol->inheritsFrom(distributedActor))
+          SGM.emitDistributedAccessorBodiesForRequirements(protocol);
+
       // Self-conformance witness tables are emitted lazily in Embedded Swift.
       if (protocol->requiresSelfConformanceWitnessTable() &&
           !SGM.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {

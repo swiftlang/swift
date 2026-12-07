@@ -658,17 +658,27 @@ static CanType getDecodedParameterContextType(FuncDecl *thunk,
       ->getCanonicalType();
 }
 
+/// Whether \p thunk is the distributed thunk of a protocol requirement, not
+/// of a member of a protocol extension.
+static bool isDistributedProtocolRequirementThunk(FuncDecl *thunk) {
+  return isa<ProtocolDecl>(thunk->getDeclContext());
+}
+
 /// The function the accessor body of the distributed thunk \p thunk calls.
 ///
 /// This is the distributed thunk itself, unless the target has a
 /// `@Resolvable` protocol parameter or result. The target is then called
 /// through its resolvable proxy adapter thunk, which takes and returns the
 /// proxy stub type `$P` instead, like the runtime decodes and expects it.
+///
+/// The target of a protocol requirement is always the bodyless distributed
+/// thunk requirement, which is called through the witness table of `Self`.
 static std::pair<FuncDecl *, SILDeclRef>
 getDistributedAccessorBodyTarget(FuncDecl *thunk) {
-  if (auto *original = getDistributedThunkOriginalDecl(thunk))
-    if (auto *adapter = original->getDistributedResolvableProxyAdapterThunk())
-      return {adapter, SILDeclRef(adapter)};
+  if (!isDistributedProtocolRequirementThunk(thunk))
+    if (auto *original = getDistributedThunkOriginalDecl(thunk))
+      if (auto *adapter = original->getDistributedResolvableProxyAdapterThunk())
+        return {adapter, SILDeclRef(adapter)};
   return {thunk, SILDeclRef(thunk).getDistributedThunkDeclRef()};
 }
 
@@ -781,26 +791,22 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (!SILAddressConventions::forRawSIL(M).useLoweredAddresses())
     return false;
 
-  // Distributed actors and extensions of protocols, but not protocol
-  // requirements.
+  // Distributed actors, extensions of protocols and protocol requirements.
   //
   // In an extension of a protocol, `Self` is a generic parameter of the
   // thunk like any other, which the accessor entry point binds from the
   // runtime's substitution and witness table buffers.
   //
-  // The accessors of distributed protocol requirements stay entirely emitted
-  // by IRGen, along with the protocol descriptor (see GenMeta). Their target
-  // is the bodyless distributed thunk requirement, which is called through
-  // the witness table of the actor's dynamic type: the accessor binds `Self`
-  // from the metadata of the actor instance and looks up its conformance at
-  // runtime, it does not use the `Self` substitution of the runtime's buffers
-  // (the caller records the type it called the target on, e.g. the `$P`
-  // stub, not the type of the actor resolved on this side). A SILGen body
-  // would need its own emission site for protocol requirements and generic
-  // arguments of the entry point that are not provided by the runtime's
-  // buffers.
+  // The body of the accessor of a protocol requirement is emitted along with
+  // the protocol, IRGen emits its entry point along with the protocol
+  // descriptor (see GenMeta). Its target is the bodyless distributed thunk
+  // requirement, which is called through the witness table of `Self`. The
+  // entry point binds `Self` to the dynamic type of the actor instance and
+  // looks up its conformance at runtime, not from the runtime's buffers: the
+  // caller records the type it called the target on, e.g. the `$P` stub,
+  // not the type of the actor resolved on this side.
   auto *nominal = thunk->getDeclContext()->getSelfNominalTypeDecl();
-  if (!nominal || isa<ProtocolDecl>(thunk->getDeclContext()))
+  if (!nominal)
     return false;
   if (!isa<ProtocolDecl>(nominal) && !nominal->isDistributedActor())
     return false;
@@ -818,6 +824,8 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   // The function to call, the thunk or its resolvable proxy adapter thunk.
   auto [target, targetRef] = getDistributedAccessorBodyTarget(thunk);
   if (target != thunk && !target->hasBody())
+    return false;
+  if (!thunk->hasBody() && !isDistributedProtocolRequirementThunk(thunk))
     return false;
 
   auto expansion = TypeExpansionContext::minimal();
@@ -895,7 +903,8 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   //     result.initialize(to: try await actor.target(arg0, ..., argN))
   //   }
   //
-  // where `target` is the distributed thunk. If the thunk is
+  // where `target` is the distributed thunk, called through the witness table
+  // of `Self` if it is a protocol requirement. If the thunk is
   // `nonisolated(nonsending)`, the body takes an additional `isolation:
   // (any Actor)?` parameter, hops to it (or to the generic executor if it is
   // nil) after decoding the arguments and passes it to the thunk, which does
@@ -927,12 +936,19 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
 
   // ==== The distributed thunk, or its resolvable proxy adapter, to call
   auto [target, targetRef] = getDistributedAccessorBodyTarget(thunk);
-  auto *thunkFn = SGM.getFunction(targetRef, NotForDefinition);
+  bool isRequirement = isDistributedProtocolRequirementThunk(thunk);
+  // A protocol requirement is called through the witness table of `Self`.
+  SILFunction *thunkFn =
+      isRequirement ? nullptr : SGM.getFunction(targetRef, NotForDefinition);
   // The generic signature of the body is the one of the thunk, plus `D`.
   // The lowered type of the thunk is not polymorphic if all of its generic
   // parameters are made concrete by same-type requirements.
   SubstitutionMap thunkSubs;
-  auto thunkTy = thunkFn->getLoweredFunctionTypeInContext(expansion);
+  auto origThunkTy =
+      isRequirement
+          ? SGM.Types.getConstantInfo(expansion, targetRef).SILFnType
+          : thunkFn->getLoweredFunctionTypeInContext(expansion);
+  auto thunkTy = origThunkTy;
   if (auto thunkSig = thunkTy->getInvocationGenericSignature()) {
     thunkSubs = SubstitutionMap::get(thunkSig, F.getForwardingSubstitutionMap());
     thunkTy = thunkTy->substGenericArgs(SGM.M, thunkSubs, expansion);
@@ -1121,7 +1137,17 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   }
   thunkArgs.push_back(actorSelf);
 
-  SILValue thunkFnRef = B.createFunctionRefFor(loc, thunkFn);
+  SILValue thunkFnRef;
+  if (isRequirement) {
+    auto *proto = cast<ProtocolDecl>(thunk->getDeclContext());
+    auto selfTy = F.mapTypeIntoEnvironment(proto->getSelfInterfaceType())
+                      ->getCanonicalType();
+    thunkFnRef = B.createWitnessMethod(
+        loc, selfTy, lookupConformance(selfTy, proto), targetRef,
+        SILType::getPrimitiveObjectType(origThunkTy));
+  } else {
+    thunkFnRef = B.createFunctionRefFor(loc, thunkFn);
+  }
 
   auto *returnBB = createBasicBlock();
   returnBB->createPhiArgument(

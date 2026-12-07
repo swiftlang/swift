@@ -125,9 +125,36 @@ void SILGenModule::emitDistributedThunkForDecl(
 
   // If supported, emit the body of the distributed accessor of the thunk
   // here, IRGen emits only the accessor entry point calling it.
-  if (canEmitDistributedAccessorBody(thunkDecl)) {
-    auto body = thunk.getDistributedAccessorBodyDeclRef();
-    emitFunctionDefinition(body, getFunction(body, ForDefinition));
+  emitDistributedAccessorBodyForThunk(thunkDecl);
+}
+
+void SILGenModule::emitDistributedAccessorBodyForThunk(FuncDecl *thunkDecl) {
+  if (!canEmitDistributedAccessorBody(thunkDecl))
+    return;
+  auto body = SILDeclRef(thunkDecl)
+                  .getDistributedThunkDeclRef()
+                  .getDistributedAccessorBodyDeclRef();
+  emitFunctionDefinition(body, getFunction(body, ForDefinition));
+}
+
+void SILGenModule::emitDistributedAccessorBodiesForRequirements(
+    ProtocolDecl *protocol) {
+  // The same requirements that get a distributed thunk witness table entry,
+  // see SILWitnessVisitor.
+  auto visitRequirement = [&](AbstractFunctionDecl *requirement) {
+    if (!requirement->requiresNewWitnessTableEntry())
+      return;
+    if (auto *thunk = requirement->getDistributedThunk())
+      emitDistributedAccessorBodyForThunk(thunk);
+  };
+  for (auto *member : protocol->getABIMembers()) {
+    if (auto *storage = dyn_cast<AbstractStorageDecl>(member)) {
+      storage->visitOpaqueAccessors(
+          [&](AccessorDecl *accessor) { visitRequirement(accessor); });
+    } else if (auto *func = dyn_cast<FuncDecl>(member)) {
+      if (!isa<AccessorDecl>(func))
+        visitRequirement(func);
+    }
   }
 }
 
