@@ -20,6 +20,12 @@
 // RUN: %target-swift-frontend -typecheck -verify \
 // RUN:   -cxx-interoperability-mode=default -I %t/Inputs \
 // RUN:   -enable-library-evolution %t/Public.swift
+// RUN: %target-swift-frontend -typecheck \
+// RUN:   -cxx-interoperability-mode=default -I %t/Inputs \
+// RUN:   -enable-library-evolution -Rmodule-api-import %t/Public.swift 2>&1 \
+// RUN:   | %FileCheck %s --check-prefix=REMARK --implicit-check-not=__ObjC
+
+// REMARK: Public.swift:3:28: remark: struct 'Inner' is imported via 'CxxLib'{{$}}
 
 //--- Inputs/module.modulemap
 module CxxLib {
@@ -63,11 +69,11 @@ public func useBoth(_: (ns.Inner, TopLevel)) {}
 @_implementationOnly import CxxLib // expected-fragile-warning {{safely use '@_implementationOnly' without library evolution}}
 
 public func useInner(_: ns.Inner) {}
-// expected-error@-1 {{cannot use struct 'Inner' here}}
+// expected-error@-1 {{cannot use struct 'Inner' here; 'CxxLib' has been imported as implementation-only}}
 
 @inlinable public func inlinable() {
   _ = ns.Inner()
-  // expected-error@-1 {{struct 'Inner' cannot be used in an '@inlinable' function because}}
+  // expected-error@-1 {{struct 'Inner' cannot be used in an '@inlinable' function because 'CxxLib' was imported implementation-only}}
 }
 
 //--- Public.swift
