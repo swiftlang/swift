@@ -13,12 +13,22 @@
   mutating func next() -> Int? { nil }
 }
 
-struct UnsafeSequence: @unsafe Sequence {
+struct UnsafeSequence: @unsafe Sequence {  // expected-suppressed-warning {{conformance of 'UnsafeSequence' to protocol 'Sequence' involves unsafe code; use '@unsafe' to indicate that the conformance is not memory-safe}}
+  // expected-suppressed-note@-1 {{unsafe type 'RawIterator' cannot satisfy safe associated type 'Iterator'}}
   @unsafe func makeIterator() -> RawIterator { preconditionFailure() }
+  
+  var underestimatedCount: Int { preconditionFailure() }
+  func _customContainsEquatableElement(_ element: Self.Iterator.Element) -> Bool? { preconditionFailure() }
+  __consuming func _copyToContiguousArray() -> ContiguousArray<Self.Element> { preconditionFailure() }
 }
 
-struct AlwaysUnsafeSequence: @unsafe Sequence {
+struct AlwaysUnsafeSequence: @unsafe Sequence { // expected-suppressed-warning {{conformance of 'AlwaysUnsafeSequence' to protocol 'Sequence' involves unsafe code; use '@unsafe' to indicate that the conformance is not memory-safe}}
+  // expected-suppressed-note@-1 {{unsafe type 'RawIterator' cannot satisfy safe associated type 'Iterator'}}
   @unsafe(always) func makeIterator() -> RawIterator { preconditionFailure() }
+
+  var underestimatedCount: Int { preconditionFailure() }
+  func _customContainsEquatableElement(_ element: Self.Iterator.Element) -> Bool? { preconditionFailure() }
+  __consuming func _copyToContiguousArray() -> ContiguousArray<Self.Element> { preconditionFailure() }
 }
 
 func testForAlways() {

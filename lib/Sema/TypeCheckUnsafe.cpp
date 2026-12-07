@@ -27,19 +27,36 @@
 #include "swift/AST/PackConformance.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/UnsafeUse.h"
+#include "swift/Parse/Lexer.h"
 
 using namespace swift;
+using Suppression = DiagnosticInfo::Suppression;
 
 void swift::diagnoseUnsafeUse(const UnsafeUse &use) {
   switch (use.getKind()) {
   case UnsafeUse::Override: {
     auto override = use.getDecl();
-    override->diagnose(diag::override_safe_with_unsafe, override);
-    if (auto overridingClass = override->getDeclContext()->getSelfClassDecl()) {
-      overridingClass->diagnose(
-          diag::make_subclass_unsafe, overridingClass->getName()
-      ).fixItInsert(
-          overridingClass->getAttributeInsertionLoc(false), "@unsafe ");
+    auto overridingClass = override->getDeclContext()->getSelfClassDecl();
+    auto diag = override->diagnose(diag::override_safe_with_unsafe, override);
+    if (overridingClass) {
+      if (isUnsafe(overridingClass)) {
+        // If the overriding class is unsafe, suppress the warning.
+        // In some cases the class will be treated as unsafe without an explicit
+        // `@unsafe` attribute. Therefore, we force the suppression kind to
+        // `UnsafeAttribute`, while using the location from the explicit safety
+        // annotation if available.
+        auto suppression = getExplicitSafetySuppression(overridingClass->getExplicitSafety(), overridingClass->getASTContext());
+        // There are cases where the class is treated as unsafe without an explicit `@unsafe` attribute.
+        // For these cases, we just create a suppression with no source location.
+        if (!suppression)
+          suppression = DiagnosticInfo::Suppression(SuppressionKind::UnsafeAttribute, CharSourceRange());
+        diag.suppress(suppression);
+      } else {
+        overridingClass->diagnose(
+            diag::make_subclass_unsafe, overridingClass->getName()
+        ).fixItInsert(
+            overridingClass->getAttributeInsertionLoc(false), "@unsafe ");
+      }
     }
     use.getOriginalDecl()->diagnose(diag::overridden_here);
     return;
@@ -201,6 +218,7 @@ void swift::diagnoseUnsafeUse(const UnsafeUse &use) {
   case UnsafeUse::PreconcurrencyImport: {
     auto importDecl = cast<ImportDecl>(use.getDecl());
     importDecl->diagnose(diag::preconcurrency_import_unsafe)
+      .suppress(getExplicitSafetySuppression(importDecl->getExplicitSafety(), importDecl->getASTContext()))
       .fixItInsert(importDecl->getAttributeInsertionLoc(false), "@unsafe ");
 
     return;
@@ -477,21 +495,33 @@ void swift::diagnoseUnsafeType(ASTContext &ctx, SourceLoc loc, Type type,
   diagnose(specificType ? specificType : type);
 }
 
-void swift::checkUnsafeStorage(NominalTypeDecl *nominal) {
-  // If the type is marked explicitly with @safe or @unsafe, there's nothing
-  // to check.
-  switch (nominal->getExplicitSafety()) {
+std::optional<DiagnosticInfo::Suppression> swift::getExplicitSafetySuppression(const ExplicitSafety &safety, const ASTContext &ctx) {
+  // If the type is marked explicitly with @safe or @unsafe, treat it as a suppression
+  // of any unsafe storage warnings for that type.
+  SuppressionKind kind;
+  switch (safety) {
   case ExplicitSafety::Safe:
-  case ExplicitSafety::Unsafe:
-    return;
-
-  case ExplicitSafety::Unspecified:
+    kind = SuppressionKind::SafeAttribute;
     break;
+  case ExplicitSafety::Unsafe:
+    kind = SuppressionKind::UnsafeAttribute;
+    break;
+  case ExplicitSafety::Unspecified:
+    return std::nullopt;
   }
+
+  return Suppression(kind, Lexer::getCharSourceRangeForToken(ctx.SourceMgr, safety.getLocation()));
+}
+
+void swift::checkUnsafeStorage(NominalTypeDecl *nominal) {
+  ASTContext &ctx = nominal->getASTContext();
+  
+  // If the type is marked explicitly with @safe or @unsafe, treat it as a suppression
+  // of any unsafe storage warnings for that type.
+  auto suppression = getExplicitSafetySuppression(nominal->getExplicitSafety(), nominal->getASTContext());
 
   // Check whether the superclass is unsafe. If so, the only thing one can
   // do is mark the class unsafe.
-  ASTContext &ctx = nominal->getASTContext();
   if (auto classDecl = dyn_cast<ClassDecl>(nominal)) {
     if (Type superclassType = classDecl->getSuperclass()) {
       superclassType = classDecl->mapTypeIntoEnvironment(superclassType);
@@ -501,6 +531,7 @@ void swift::checkUnsafeStorage(NominalTypeDecl *nominal) {
           return;
 
         classDecl->diagnose(diag::unsafe_superclass, classDecl, type)
+          .suppress(suppression)
           .fixItInsert(classDecl->getAttributeInsertionLoc(false), "@unsafe ");
         diagnosed = true;
       });
@@ -547,10 +578,16 @@ void swift::checkUnsafeStorage(NominalTypeDecl *nominal) {
     return;
 
   // Complain about this type needing @safe or @unsafe.
-  nominal->diagnose(diag::decl_unsafe_storage, nominal);
-  nominal->diagnose(diag::decl_storage_mark_unsafe)
-    .fixItInsert(nominal->getAttributeInsertionLoc(false), "@unsafe ");
-  nominal->diagnose(diag::decl_storage_mark_safe)
-    .fixItInsert(nominal->getAttributeInsertionLoc(false), "@safe ");
+  nominal->diagnose(diag::decl_unsafe_storage, nominal)
+    .suppress(suppression);
+  if (!suppression) {
+    // These notes are only useful for types not already marked with one
+    // of these attributes, so don't bother emitting them when we're
+    // suppressing the warning due to one of these attributes.
+    nominal->diagnose(diag::decl_storage_mark_unsafe)
+      .fixItInsert(nominal->getAttributeInsertionLoc(false), "@unsafe ");
+    nominal->diagnose(diag::decl_storage_mark_safe)
+      .fixItInsert(nominal->getAttributeInsertionLoc(false), "@safe ");
+  }
   std::for_each(unsafeUses.begin(), unsafeUses.end(), diagnoseUnsafeUse);
 }
