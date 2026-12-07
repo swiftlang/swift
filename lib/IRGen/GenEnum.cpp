@@ -103,12 +103,14 @@
 
 #include "GenEnum.h"
 
+#include "swift/ABI/Enum.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/LazyResolver.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/SILModule.h"
 #include "llvm/IR/CFG.h"
@@ -1446,6 +1448,16 @@ namespace {
     return Size(tagBytes).getValueInBits();
   }
   
+  /// The number of extra tag bytes an enum laid out with fixed layout
+  /// optimizations uses for the given number of extra tag bits. The storage
+  /// for the extra tag is an integer type from getIntegerTypeForTag, so 17 to
+  /// 24 bits take 4 bytes rather than 3, as they do in the runtime's layout.
+  static unsigned getExtraTagByteCountForBits(unsigned tagBits) {
+    if (tagBits == 0)
+      return 0;
+    return Size::forBits(getIntegerBitSizeForTag(tagBits)).getValue();
+  }
+
   static std::pair<Size, llvm::IntegerType *>
   getIntegerTypeForTag(IRGenModule &IGM, unsigned tagBits) {
     auto typeBits = getIntegerBitSizeForTag(tagBits);
@@ -1459,6 +1471,7 @@ namespace {
     EnumPayloadSchema PayloadSchema;
     unsigned PayloadElementCount;
     llvm::IntegerType *ExtraTagTy = nullptr;
+    bool AllowFixedLayoutOptimizations;
 
     // The number of payload bits.
     unsigned PayloadBitCount = 0;
@@ -1468,15 +1481,23 @@ namespace {
     // The number of possible values for the extra tag bits that are used.
     // Log2(NumExtraTagValues - 1) + 1 <= ExtraTagBitCount
     unsigned NumExtraTagValues = ~0u;
+    // The number of bytes after the payload that hold the extra tag bits.
+    unsigned ExtraTagByteCount = 0;
     
+    std::optional<unsigned> getFixedExtraTagByteCount() const override {
+      if (TIK < Fixed)
+        return std::nullopt;
+      return ExtraTagByteCount;
+    }
+
     APInt getExtraTagBitConstant(uint64_t value) const {
-      auto bitSize = getIntegerBitSizeForTag(ExtraTagBitCount);
-      return APInt(bitSize, value);
+      ASSERT(ExtraTagTy && "no extra tag type");
+      return APInt(ExtraTagTy->getBitWidth(), value);
     }
 
     void setTaggedEnumBody(IRGenModule &IGM,
                            llvm::StructType *bodyStruct,
-                           unsigned payloadBits, unsigned extraTagBits) {
+                           unsigned payloadBits, unsigned extraTagByteCount) {
       // Represent the payload area as a byte array in the LLVM storage type,
       // so that we have full control of its alignment and load/store size.
       // Integer types in LLVM tend to have unexpected alignments or store
@@ -1493,10 +1514,10 @@ namespace {
         body.push_back(payloadArrayTy);
       }
 
-      if (extraTagBits > 0) {
+      if (extraTagByteCount > 0) {
         Size extraTagSize;
         std::tie(extraTagSize, ExtraTagTy)
-          = getIntegerTypeForTag(IGM, extraTagBits);
+          = getIntegerTypeForTag(IGM, extraTagByteCount * 8U);
         
         auto extraTagArrayTy = llvm::ArrayType::get(IGM.Int8Ty,
                                                     extraTagSize.getValue());
@@ -1511,6 +1532,7 @@ namespace {
     PayloadEnumImplStrategyBase(IRGenModule &IGM,
                                 TypeInfoKind tik,
                                 IsFixedSize_t alwaysFixedSize,
+                                bool allowFixedLayoutOptimizations,
                                 IsTriviallyDestroyable_t triviallyDestroyable,
                                 IsCopyable_t copyable,
                                 IsBitwiseTakable_t bitwiseTakable,
@@ -1524,7 +1546,9 @@ namespace {
                          std::move(WithPayload),
                          std::move(WithNoPayload)),
                          PayloadSchema(schema),
-                         PayloadElementCount(0)
+                         PayloadElementCount(0),
+                         AllowFixedLayoutOptimizations(
+                             allowFixedLayoutOptimizations)
     {
       assert(ElementsWithPayload.size() >= 1);
       if (PayloadSchema) {
@@ -1787,6 +1811,13 @@ namespace {
   class SinglePayloadEnumImplStrategy final
     : public PayloadEnumImplStrategyBase
   {
+    // The number of extra tag bytes, if fixed layout optimizations made it
+    // different from the runtime's count for the same payload and number of
+    // empty cases. See getEnumTagBytesForTagCount in swift/ABI/Enum.h. The
+    // payload's single-payload enum tag witnesses use the runtime's count, so
+    // the enum's tag operations cannot go through them.
+    std::optional<unsigned> NonRuntimeExtraTagByteCount;
+
     // The payload size is readily available from the payload metadata; no
     // need to cache it in the enum metadata.
     bool needsPayloadSizeInMetadata() const override {
@@ -2110,6 +2141,7 @@ namespace {
     SinglePayloadEnumImplStrategy(IRGenModule &IGM,
                                   TypeInfoKind tik,
                                   IsFixedSize_t alwaysFixedSize,
+                                  bool allowFixedLayoutOptimizations,
                                   IsTriviallyDestroyable_t triviallyDestroyable,
                                   IsCopyable_t copyable,
                                   IsBitwiseTakable_t bitwiseTakable,
@@ -2117,6 +2149,7 @@ namespace {
                                   std::vector<Element> &&WithPayload,
                                   std::vector<Element> &&WithNoPayload)
       : PayloadEnumImplStrategyBase(IGM, tik, alwaysFixedSize,
+                                    allowFixedLayoutOptimizations,
                                     triviallyDestroyable, copyable,
                                     bitwiseTakable, NumElements,
                                     std::move(WithPayload),
@@ -2184,6 +2217,9 @@ namespace {
     /// This returns a tag index in the range [0..NumElements-1].
     llvm::Value *emitGetEnumTag(IRGenFunction &IGF, SILType T, Address enumAddr,
                                 bool maskExtraTagBits = false) const override {
+      if (NonRuntimeExtraTagByteCount)
+        return emitFixedGetEnumTag(IGF, T, enumAddr, maskExtraTagBits);
+
       auto numEmptyCases =
           llvm::ConstantInt::get(IGF.IGM.Int32Ty, ElementsWithNoPayload.size());
 
@@ -2208,9 +2244,31 @@ namespace {
 
       auto &fixedTI = getFixedPayloadTypeInfo();
       auto addr = IGF.Builder.CreateBitCast(enumAddr.getAddress(), IGM.PtrTy);
-      return fixedTI.getEnumTagSinglePayload(IGF, numEmptyCases,
-                                             fixedTI.getAddressForPointer(addr),
-                                             PayloadT, /*isOutlined*/ false);
+      return getFixedTypeEnumTagSinglePayload(
+          IGF, fixedTI, numEmptyCases, fixedTI.getAddressForPointer(addr),
+          PayloadT, /*isOutlined*/ false, NonRuntimeExtraTagByteCount);
+    }
+
+    /// Store the tag of a fixed-layout enum without going through the
+    /// payload's single-payload enum tag witnesses, as emitFixedGetEnumTag
+    /// reads it.
+    void emitFixedStoreTag(IRGenFunction &IGF, SILType T, Address enumAddr,
+                           llvm::Value *tag) const {
+      assert(TIK >= Fixed);
+      auto numEmptyCases =
+          llvm::ConstantInt::get(IGF.IGM.Int32Ty, ElementsWithNoPayload.size());
+
+      auto PayloadT = getPayloadType(IGF.IGM, T);
+
+      auto &fixedTI = getFixedPayloadTypeInfo();
+      auto addr = IGF.Builder.CreateBitCast(enumAddr.getAddress(), IGM.PtrTy);
+      storeFixedTypeEnumTagSinglePayload(
+          IGF, fixedTI, tag, numEmptyCases, fixedTI.getAddressForPointer(addr),
+          PayloadT, /*isOutlined*/ false, NonRuntimeExtraTagByteCount);
+    }
+
+    bool hasNonRuntimeExtraTagByteCount() const override {
+      return NonRuntimeExtraTagByteCount.has_value();
     }
 
     /// The payload for a single-payload enum is always placed in front and
@@ -3532,6 +3590,11 @@ namespace {
     /// [0..NumElements-1].
     void emitStoreTag(IRGenFunction &IGF, SILType T, Address enumAddr,
                       llvm::Value *tag) const override {
+      if (NonRuntimeExtraTagByteCount) {
+        emitFixedStoreTag(IGF, T, enumAddr, tag);
+        return;
+      }
+
       auto PayloadT = getPayloadType(IGM, T);
       llvm::Value *opaqueAddr
         = IGF.Builder.CreateBitCast(enumAddr.getAddress(),
@@ -3901,7 +3964,6 @@ namespace {
 
     CopyDestroyStrategy CopyDestroyKind;
     ReferenceCounting Refcounting;
-    bool AllowFixedLayoutOptimizations;
 
     SILType loweredType;
     mutable llvm::Function *copyEnumFunction = nullptr;
@@ -4027,13 +4089,13 @@ namespace {
                                  std::vector<Element> &&WithPayload,
                                  std::vector<Element> &&WithNoPayload)
       : PayloadEnumImplStrategyBase(IGM, tik, alwaysFixedSize,
+                                    allowFixedLayoutOptimizations,
                                     triviallyDestroyable, copyable,
                                     bitwiseTakable, NumElements,
                                     std::move(WithPayload),
                                     std::move(WithNoPayload),
                                     getPayloadSchema(WithPayload)),
-        CopyDestroyKind(Normal),
-        AllowFixedLayoutOptimizations(allowFixedLayoutOptimizations)
+        CopyDestroyKind(Normal)
     {
       assert(ElementsWithPayload.size() > 1);
 
@@ -6719,6 +6781,7 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
   if (elementsWithPayload.size() == 1)
     return std::unique_ptr<EnumImplStrategy>(
            new SinglePayloadEnumImplStrategy(TC.IGM, tik, alwaysFixedSize,
+                                             allowFixedLayoutOptimizations,
                                              triviallyDestroyable, copyable,
                                              bitwiseTakable, numElements,
                                              std::move(elementsWithPayload),
@@ -7264,28 +7327,42 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
   NumExtraInhabitantTagValues = std::min(numTags, fixedExtraInhabitants);
 
   unsigned tagsWithoutInhabitants = numTags - NumExtraInhabitantTagValues;
+  unsigned extraTagByteCount;
+  std::optional<unsigned> nonRuntimeExtraTagByteCount;
   if (tagsWithoutInhabitants == 0) {
     ExtraTagBitCount = 0;
     NumExtraTagValues = 0;
+    extraTagByteCount = 0;
   // If the payload size is greater than 32 bits, the calculation would
   // overflow, but one tag bit should suffice. if you have more than 2^32
   // enum discriminators you have other problems.
   } else if (payloadTI.getFixedSize().getValue() >= 4) {
     ExtraTagBitCount = 1;
     NumExtraTagValues = 2;
+    extraTagByteCount = 1;
   } else {
     unsigned tagsPerTagBitValue =
       1 << payloadTI.getFixedSize().getValueInBits();
     NumExtraTagValues
       = (tagsWithoutInhabitants+(tagsPerTagBitValue-1))/tagsPerTagBitValue+1;
     ExtraTagBitCount = llvm::Log2_32(NumExtraTagValues-1) + 1;
+    // Match the runtime's tag byte count when the enum's metadata is
+    // initialized dynamically. See getEnumTagBytesForTagCount in
+    // swift/ABI/Enum.h.
+    unsigned runtimeExtraTagByteCount =
+      getEnumTagBytesForTagCount(NumExtraTagValues);
+    extraTagByteCount = AllowFixedLayoutOptimizations
+      ? getExtraTagByteCountForBits(ExtraTagBitCount)
+      : runtimeExtraTagByteCount;
+    if (extraTagByteCount != runtimeExtraTagByteCount)
+      nonRuntimeExtraTagByteCount = extraTagByteCount;
   }
 
   // A spare bit mask is an APInt, whose width in bits must fit in 32 bits.
   // Reject an enum whose mask would not fit, and lay it out dynamically so
   // that IRGen can continue far enough to finish diagnosing.
   if (!llvm::isUInt<32>(Size(payloadTI.getFixedSize().getValue() +
-                             (ExtraTagBitCount + 7) / 8)
+                             extraTagByteCount)
                             .getValueInBits())) {
     TC.IGM.Context.Diags.diagnose(theEnum->getLoc(),
                                   diag::spare_bits_type_too_large, true,
@@ -7293,16 +7370,17 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
     TIK = Opaque;
     return completeDynamicLayout(TC, Type, theEnum, enumTy);
   }
+  NonRuntimeExtraTagByteCount = nonRuntimeExtraTagByteCount;
 
   // Create the body type.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     payloadTI.getFixedSize().getValueInBits(),
-                    ExtraTagBitCount);
+                    extraTagByteCount);
 
   // The enum has the alignment of the payload. The size includes the added
   // tag bits.
   auto sizeWithTag = payloadTI.getFixedSize().getValue();
-  unsigned extraTagByteCount = (ExtraTagBitCount+7U)/8U;
   sizeWithTag += extraTagByteCount;
 
   // FIXME: We don't have enough semantic understanding of extra inhabitant
@@ -7463,11 +7541,21 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
   NumExtraTagValues =
       (commonSpareBitCount < 32) ? numTags >> commonSpareBitCount : 0;
 
+  // Match the runtime's tag byte count when the enum's metadata is initialized
+  // dynamically. See getEnumTagBytesForTagCount in swift/ABI/Enum.h.
+  unsigned extraTagByteCount;
+  if (!AllowFixedLayoutOptimizations) {
+    ASSERT(commonSpareBitCount == 0 &&
+           "cannot use spare bits without fixed layout optimizations");
+    extraTagByteCount = getEnumTagBytesForTagCount(numTags);
+  } else {
+    extraTagByteCount = getExtraTagByteCountForBits(ExtraTagBitCount);
+  }
+
   // A spare bit mask is an APInt, whose width in bits must fit in 32 bits.
   // Reject an enum whose mask would not fit, and lay it out dynamically so
   // that IRGen can continue far enough to finish diagnosing.
-  if (!llvm::isUInt<32>(
-          Size(PayloadSize + (ExtraTagBitCount + 7) / 8).getValueInBits())) {
+  if (!llvm::isUInt<32>(Size(PayloadSize + extraTagByteCount).getValueInBits())) {
     TC.IGM.Context.Diags.diagnose(theEnum->getLoc(),
                                   diag::spare_bits_type_too_large, true,
                                   Type.getASTType());
@@ -7479,14 +7567,14 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
 
   // Create the type. We need enough bits to store the largest payload plus
   // extra tag bits we need.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     CommonSpareBits.size(),
-                    ExtraTagBitCount);
+                    extraTagByteCount);
 
   // The enum has the worst alignment of its payloads. The size includes the
   // added tag bits.
   auto sizeWithTag = (CommonSpareBits.size() + 7U)/8U;
-  unsigned extraTagByteCount = (ExtraTagBitCount+7U)/8U;
   sizeWithTag += extraTagByteCount;
 
   SpareBitVector spareBits;

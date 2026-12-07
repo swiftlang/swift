@@ -293,6 +293,9 @@ function Invoke-VsDevShell([Hashtable] $BuildConfig, [Hashtable] $Platform) {
   } elseif ($WinSDKVersion) {
     $DevCmdArguments += " -winsdk=$WinSDKVersion"
   }
+  if ($BuildConfig.VCToolsVersion) {
+    $DevCmdArguments += " -vcvars_ver=$($BuildConfig.VCToolsVersion)"
+  }
 
   # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
   Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
@@ -1099,6 +1102,20 @@ function New-BuildConfig {
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
   $BuildConfig.KnownPlatforms = $KnownPlatforms
   $BuildConfig.VSInstallRoot = & $vswhere -nologo -latest -products "*" -all -prerelease -property installationPath
+
+  # TODO: Remove the 14.52 bound once the bootstrap toolchain has been updated to 6.5.
+  # The MSVC 14.52 headers require Clang 22+, and Swift 6.4 ships with Clang 21.
+  $VCHostArch = if ($BuildConfig.BuildArchName -eq "ARM64") { "ARM64" } else { "X64" }
+  $BuildConfig.VCToolsVersion = & $vswhere -nologo -latest -products "*" -all -prerelease -include packages -format json |
+    ConvertFrom-Json |
+    ForEach-Object { $_.packages } |
+    Where-Object { $_.id -match "^Microsoft\.VC\.[\d.]+\.Tools\.Host$VCHostArch\.Target$VCHostArch\.base$" } |
+    ForEach-Object { [version]([version]$_.version).ToString(2) } |
+    Where-Object { $_ -lt [version]"14.52" } |
+    Sort-Object -Descending | Select-Object -First 1 | ForEach-Object { $_.ToString() }
+  if (-not $BuildConfig.VCToolsVersion) {
+    Write-Warning "No MSVC toolset older than 14.52 is installed; using the default toolset."
+  }
 
   $HostPlatform = switch ($HostArchName) {
     "AMD64" { $KnownPlatforms[$HostOS.ToString() + "X64"] }

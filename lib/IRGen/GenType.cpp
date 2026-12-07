@@ -812,6 +812,8 @@ static llvm::Value *computeExtraTagBytes(IRGenFunction &IGF, IRBuilder &Builder,
   numTags = Builder.CreateLShr(numTags, bits);
   numTags = Builder.CreateAdd(numTags, one);
 
+  // Deliberately `< 256` / `< 65536`; see getEnumTagBytesForTagCount in
+  // swift/ABI/Enum.h.
   auto *notLT256BB = llvm::BasicBlock::Create(Ctx);
   auto *isLT256 =
       Builder.CreateICmpULT(numTags, llvm::ConstantInt::get(int32Ty, 256U));
@@ -996,12 +998,10 @@ llvm::Value *FixedTypeInfo::getEnumTagSinglePayload(IRGenFunction &IGF,
                                           T, isOutlined);
 }
 
-llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                                     const FixedTypeInfo &ti,
-                                                     llvm::Value *numEmptyCases,
-                                                     Address enumAddr,
-                                                     SILType T,
-                                                     bool isOutlined) {
+llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &ti, llvm::Value *numEmptyCases,
+    Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount) {
   auto *size = ti.getSize(IGF, T);
   Size fixedSize = ti.getFixedSize();
   auto fixedExtraInhabitantCount = ti.getFixedExtraInhabitantCount(IGF.IGM);
@@ -1011,14 +1011,24 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
       [&](Address addr) -> llvm::Value * {
         return ti.getExtraInhabitantIndex(IGF, addr, T, false);
       },
-      isOutlined);
+      isOutlined, extraTagByteCount);
+}
+
+/// Check an extra tag byte count passed to getFixedTypeEnumTagSinglePayload or
+/// storeFixedTypeEnumTagSinglePayload. emitGetTag and emitSetTag only handle
+/// the sizes the runtime uses.
+static void checkExtraTagByteCount(std::optional<unsigned> extraTagByteCount) {
+  ASSERT((!extraTagByteCount || *extraTagByteCount == 1 ||
+          *extraTagByteCount == 2 || *extraTagByteCount == 4) &&
+         "extra tag byte count must be 1, 2, or 4");
 }
 
 llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *numEmptyCases, Address enumAddr,
     llvm::Value *size, Size fixedSize, unsigned fixedExtraInhabitantCount,
     llvm::function_ref<llvm::Value *(Address)> getExtraInhabitantIndex,
-    bool isOutlined) {
+    bool isOutlined, std::optional<unsigned> extraTagByteCount) {
+  checkExtraTagByteCount(extraTagByteCount);
 
   auto &IGM = IGF.IGM;
   auto &Ctx = IGF.IGM.getLLVMContext();
@@ -1053,7 +1063,9 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
   // Compute the number of extra tag bytes.
   auto *emptyCases = Builder.CreateSub(numEmptyCases, numExtraInhabitants);
   auto *numExtraTagBytes =
-      computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
+      extraTagByteCount
+          ? IGM.getInt32(*extraTagByteCount)
+          : computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
 
   // Read the value stored in the extra tag bytes.
   auto *valueAddr =
@@ -1147,13 +1159,10 @@ void FixedTypeInfo::storeEnumTagSinglePayload(IRGenFunction &IGF,
                                      enumAddr, T, isOutlined);
 }
 
-void irgen::storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                               const FixedTypeInfo &ti,
-                                               llvm::Value *whichCase,
-                                               llvm::Value *numEmptyCases,
-                                               Address enumAddr,
-                                               SILType T,
-                                               bool isOutlined) {
+void irgen::storeFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &ti, llvm::Value *whichCase,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount) {
   auto fixedSize = ti.getFixedSize();
   auto *size = ti.getSize(IGF, T);
   auto fixedExtraInhabitantCount = ti.getFixedExtraInhabitantCount(IGF.IGM);
@@ -1164,7 +1173,7 @@ void irgen::storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
         ti.storeExtraInhabitant(IGF, nonPayloadElementIndex, enumAddr, T,
                                 /*outlined*/ false);
       },
-      isOutlined);
+      isOutlined, extraTagByteCount);
 }
 
 void irgen::storeFixedTypeEnumTagSinglePayload(
@@ -1172,7 +1181,8 @@ void irgen::storeFixedTypeEnumTagSinglePayload(
     Address enumAddr, llvm::Value *size, Size fixedSize,
     unsigned fixedExtraInhabitantCount,
     llvm::function_ref<void(llvm::Value *, Address)> storeExtraInhabitant,
-    bool isOutlined) {
+    bool isOutlined, std::optional<unsigned> extraTagByteCount) {
+  checkExtraTagByteCount(extraTagByteCount);
 
   auto &IGM = IGF.IGM;
   auto &Ctx = IGF.IGM.getLLVMContext();
@@ -1204,7 +1214,9 @@ void irgen::storeFixedTypeEnumTagSinglePayload(
   // Compute the number of extra tag bytes.
   auto *emptyCases = Builder.CreateSub(numEmptyCases, numExtraInhabitants);
   auto *numExtraTagBytes0 =
-      computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
+      extraTagByteCount
+          ? IGM.getInt32(*extraTagByteCount)
+          : computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
   computeExtraTagBytesBB = Builder.GetInsertBlock();
   Builder.CreateBr(continueBB);
 

@@ -26,6 +26,7 @@
 #include "llvm/Support/ErrorHandling.h"
 
 #include <limits>
+#include <optional>
 
 
 namespace llvm {
@@ -272,23 +273,29 @@ public:
   static bool classof(const TypeInfo *type) { return type->isFixedSize(); }
 };
 
+/// Get the tag of a single-payload enum with the given payload type.
+/// \p extraTagByteCount gives the number of extra tag bytes after the payload
+/// when the enum has some. If it is not given, it is computed the way the
+/// runtime computes it.
 llvm::Value *getFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *numEmptyCases, Address enumAddr,
     llvm::Value *size, Size fixedSize, unsigned fixedExtraInhabitantCount,
     llvm::function_ref<llvm::Value *(Address)> getExtraInhabitantIndex,
-    bool isOutlined);
+    bool isOutlined, std::optional<unsigned> extraTagByteCount = std::nullopt);
 
-llvm::Value *getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                              const FixedTypeInfo &fixedTI,
-                                              llvm::Value *numEmptyCases,
-                                              Address enumAddr,
-                                              SILType T, bool isOutlined);
+llvm::Value *getFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &fixedTI,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount = std::nullopt);
+
+/// Store the tag of a single-payload enum with the given payload type.
+/// \p extraTagByteCount is as for getFixedTypeEnumTagSinglePayload.
 void storeFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *whichCase, llvm::Value *numEmptyCases,
     Address enumAddr, llvm::Value *size, Size fixedSize,
     unsigned fixedExtraInhabitantCount,
     llvm::function_ref<void(llvm::Value *, Address)> storeExtraInhabitant,
-    bool isOutlined);
+    bool isOutlined, std::optional<unsigned> extraTagByteCount = std::nullopt);
 
 llvm::Value *emitLoad1to4Bytes(IRGenFunction &IGF, Address from,
                                llvm::Value *size);
@@ -299,12 +306,10 @@ llvm::Value *emitGetTag(IRGenFunction &IGF, Address from, llvm::Value *size);
 void emitSetTag(IRGenFunction &IGF, Address to, llvm::Value *val,
                 llvm::Value *size);
 
-void storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                        const FixedTypeInfo &fixedTI,
-                                        llvm::Value *index,
-                                        llvm::Value *numEmptyCases,
-                                        Address enumAddr,
-                                        SILType T, bool isOutlined);
+void storeFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &fixedTI, llvm::Value *index,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount = std::nullopt);
 
 }
 }

@@ -568,7 +568,8 @@ public:
   // Support for FoldingSet.
   void Profile(llvm::FoldingSetNodeID &id) const;
   static void Profile(llvm::FoldingSetNodeID &ID, unsigned numEmptyCases,
-                      const std::vector<TypeLayoutEntry *> &cases);
+                      const std::vector<TypeLayoutEntry *> &cases,
+                      const FixedTypeInfo *fixedTypeInfo);
 
   llvm::Value *alignmentMask(IRGenFunction &IGF) const override;
   llvm::Value *size(IRGenFunction &IGF) const override;
@@ -648,6 +649,23 @@ private:
   mutable std::optional<std::optional<uint32_t>> _fixedXICount = std::nullopt;
 
   llvm::Value *maxPayloadSize(IRGenFunction &IGF) const;
+
+  /// The number of extra tag bytes after the payload area of a fixed-layout
+  /// multi-payload enum, or None if the enum's layout is not fixed.
+  std::optional<unsigned>
+  fixedMultiPayloadTagByteCount(IRGenModule &IGM) const;
+
+  /// Whether this fixed-layout single-payload enum has a different number of
+  /// extra tag bytes from what the runtime computes for its payload and number
+  /// of empty cases. See EnumImplStrategy::hasNonRuntimeExtraTagByteCount.
+  bool singlePayloadTagBytesDifferFromRuntime(IRGenModule &IGM) const;
+
+  /// Get or store the tag of a single-payload enum: 0 for the payload case,
+  /// followed by the empty cases.
+  llvm::Value *getSinglePayloadEnumTag(IRGenFunction &IGF, Address addr) const;
+  void storeSinglePayloadEnumTag(IRGenFunction &IGF, llvm::Value *tag,
+                                 Address addr) const;
+
   llvm::BasicBlock *testSinglePayloadEnumContainsPayload(IRGenFunction &IGF,
                                                          Address addr) const;
 
