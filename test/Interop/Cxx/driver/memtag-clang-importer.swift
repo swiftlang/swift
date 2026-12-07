@@ -1,5 +1,6 @@
 // REQUIRES: executable_test
 // REQUIRES: memtag_sanitizer
+// UNSUPPORTED: executable_test_asan
 
 // RUN: %target-swiftc_driver %s -sanitize=memtag-stack -import-objc-header %S/sanitizer-detect.h -o %t_memtag -cxx-interoperability-mode=default -target arm64-apple-macosx10.9
 // RUN: %target-codesign %t_memtag
