@@ -52,11 +52,13 @@ private:
   /// Scan the given interface file to determine dependencies.
   llvm::ErrorOr<ModuleDependencyInfo>
   scanInterfaceFile(Identifier moduleID, Twine moduleInterfacePath,
+                    const SerializedModuleBaseName &baseName,
                     bool isFramework, bool isTestableImport);
 
   /// Scan the given serialized module file to determine dependencies.
   llvm::ErrorOr<ModuleDependencyInfo>
   scanBinaryModuleFile(Identifier moduleID, Twine binaryModulePath,
+                       const SerializedModuleBaseName *baseName,
                        bool isFramework, bool isTestableImport,
                        bool isCandidateForTextualModule);
 

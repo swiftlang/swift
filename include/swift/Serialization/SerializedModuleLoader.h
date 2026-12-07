@@ -60,6 +60,14 @@ struct SerializedModuleBaseName {
   /// Gets the filename with a particular extension appended to it.
   std::string getName(file_types::ID fileTy) const;
 
+  /// If a .swiftdoc file exists for this base name, returns its path.
+  std::optional<std::string> findModuleDocPath(llvm::vfs::FileSystem &fs) const;
+
+  /// If a .swiftsourceinfo file exists for this base name (checking the
+  /// `Project/` subdirectory first, then adjacent), returns its path.
+  std::optional<std::string>
+  findModuleSourceInfoPath(llvm::vfs::FileSystem &fs) const;
+
   /// If the interface with \p baseName exists, returns its path (which may be the
   /// package interface if applicable (in the same package as the main module) or
   /// private interface if there is one, else public). Return an empty optional otherwise.

@@ -2424,14 +2424,18 @@ bool ExplicitSwiftModuleLoader::findModule(
   *ModuleBuffer = std::move(moduleBuf.get());
 
   // Open .swiftdoc file
-  if (moduleInfo.moduleDocPath.has_value()) {
+  if (ModuleDocBuffer && moduleInfo.moduleDocPath.has_value() &&
+      !moduleInfo.moduleDocPath->empty()) {
     auto moduleDocBuf = fs.getBufferForFile(moduleInfo.moduleDocPath.value());
-    if (moduleBuf)
+    if (moduleDocBuf)
       *ModuleDocBuffer = std::move(moduleDocBuf.get());
   }
   // Open .swiftsourceinfo file
-  if (moduleInfo.moduleSourceInfoPath.has_value()) {
-    auto moduleSourceInfoBuf = fs.getBufferForFile(moduleInfo.moduleSourceInfoPath.value());
+  if (!IgnoreSwiftSourceInfoFile && ModuleSourceInfoBuffer &&
+      moduleInfo.moduleSourceInfoPath.has_value() &&
+      !moduleInfo.moduleSourceInfoPath->empty()) {
+    auto moduleSourceInfoBuf =
+        fs.getBufferForFile(moduleInfo.moduleSourceInfoPath.value());
     if (moduleSourceInfoBuf)
       *ModuleSourceInfoBuffer = std::move(moduleSourceInfoBuf.get());
   }

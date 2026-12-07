@@ -887,7 +887,9 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             createMacroDependencySet(swiftTextualDeps->macroDependencies),
             create_clone(swiftTextualDeps->userModuleVersion.c_str()),
             /*chained_bridging_header_path=*/create_clone(""),
-            /*chained_bridging_header_content=*/create_clone("")};
+            /*chained_bridging_header_content=*/create_clone(""),
+            create_clone(swiftTextualDeps->moduleDocPath.c_str()),
+            create_clone(swiftTextualDeps->sourceInfoPath.c_str())};
       } else if (swiftSourceDeps) {
         swiftscan_string_ref_t moduleInterfacePath = create_null();
         swiftscan_string_ref_t bridgingHeaderPath =
@@ -926,7 +928,9 @@ static swiftscan_dependency_graph_t generateFullDependencyGraph(
             /*userModuleVersion*/ create_clone(""),
             create_clone(swiftSourceDeps->chainedBridgingHeaderPath.c_str()),
             create_clone(
-                swiftSourceDeps->chainedBridgingHeaderContent.c_str())};
+                swiftSourceDeps->chainedBridgingHeaderContent.c_str()),
+            /*module_doc_path=*/create_clone(""),
+            /*module_source_info_path=*/create_clone("")};
       } else if (swiftBinaryDeps) {
         details->kind = SWIFTSCAN_DEPENDENCY_INFO_SWIFT_BINARY;
         details->swift_binary_details = {
@@ -1831,17 +1835,32 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
       return false;
   }
 
-  // Check interface file for Swift textual modules
-  if (const auto &textualModuleDetails = moduleInfo.getAsSwiftInterfaceModule())
-    if (!verifyInputOlderThanCacheTimeStamp(
-            moduleID.ModuleName, textualModuleDetails->swiftInterfaceFile))
+  auto verifySwiftModuleInputs = [&](StringRef primaryPath, StringRef docPath,
+                                     StringRef sourceInfoPath) -> bool {
+    if (!verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName, primaryPath))
       return false;
+    if (!docPath.empty() &&
+        !verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName, docPath))
+      return false;
+    if (!sourceInfoPath.empty() &&
+        !verifyInputOlderThanCacheTimeStamp(moduleID.ModuleName,
+                                            sourceInfoPath))
+      return false;
+    return true;
+  };
 
-  // Check binary module file for Swift binary-only modules
-  if (const auto &binaryModuleDetails = moduleInfo.getAsSwiftBinaryModule())
-    if (!verifyInputOlderThanCacheTimeStamp(
-            moduleID.ModuleName, binaryModuleDetails->compiledModulePath))
+  if (const auto &textualModuleDetails = moduleInfo.getAsSwiftInterfaceModule()) {
+    if (!verifySwiftModuleInputs(textualModuleDetails->swiftInterfaceFile,
+                                 textualModuleDetails->moduleDocPath,
+                                 textualModuleDetails->sourceInfoPath))
       return false;
+  } else if (const auto &binaryModuleDetails =
+                 moduleInfo.getAsSwiftBinaryModule()) {
+    if (!verifySwiftModuleInputs(binaryModuleDetails->compiledModulePath,
+                                 binaryModuleDetails->moduleDocPath,
+                                 binaryModuleDetails->sourceInfoPath))
+      return false;
+  }
 
   // Check header input source files (bridging header etc.)
   for (const auto &headerInput : moduleInfo.getHeaderInputSourceFiles())

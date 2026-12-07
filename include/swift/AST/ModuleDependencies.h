@@ -330,6 +330,12 @@ public:
   /// The Swift interface file to be used to generate the module file.
   const std::string swiftInterfaceFile;
 
+  /// The path to the .swiftdoc file, if any.
+  const std::string moduleDocPath;
+
+  /// The path to the .swiftsourceinfo file, if any.
+  const std::string sourceInfoPath;
+
   /// Potentially ready-to-use compiled modules for the interface file.
   const std::vector<std::string> compiledModuleCandidates;
 
@@ -352,8 +358,8 @@ public:
   const std::string userModuleVersion;
 
   SwiftInterfaceModuleDependenciesStorage(
-      StringRef swiftInterfaceFile,
-      ArrayRef<StringRef> compiledModuleCandidates,
+      StringRef swiftInterfaceFile, StringRef moduleDocPath,
+      StringRef sourceInfoPath, ArrayRef<StringRef> compiledModuleCandidates,
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
       ArrayRef<StringRef> buildCommandLine, ArrayRef<LinkLibrary> linkLibraries,
@@ -362,7 +368,8 @@ public:
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::SwiftInterface,
                                         moduleImports, optionalModuleImports,
                                         linkLibraries, moduleCacheKey),
-        swiftInterfaceFile(swiftInterfaceFile),
+        swiftInterfaceFile(swiftInterfaceFile), moduleDocPath(moduleDocPath),
+        sourceInfoPath(sourceInfoPath),
         compiledModuleCandidates(compiledModuleCandidates.begin(),
                                  compiledModuleCandidates.end()),
         isFramework(isFramework), isStatic(isStatic),
@@ -642,7 +649,8 @@ public:
   /// Describe the module dependencies for a Swift module that can be
   /// built from a Swift interface file (\c .swiftinterface).
   static ModuleDependencyInfo forSwiftInterfaceModule(
-      StringRef swiftInterfaceFile, ArrayRef<StringRef> compiledCandidates,
+      StringRef swiftInterfaceFile, StringRef moduleDocPath,
+      StringRef sourceInfoPath, ArrayRef<StringRef> compiledCandidates,
       ArrayRef<StringRef> buildCommands,
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
@@ -651,9 +659,10 @@ public:
       StringRef moduleCacheKey, StringRef userModuleVersion) {
     return ModuleDependencyInfo(
         std::make_unique<SwiftInterfaceModuleDependenciesStorage>(
-            swiftInterfaceFile, compiledCandidates, moduleImports,
-            optionalModuleImports, buildCommands, linkLibraries, isFramework,
-            isStatic, isStrictMemorySafety, CASFileSystemRootID, moduleCacheKey,
+            swiftInterfaceFile, moduleDocPath, sourceInfoPath,
+            compiledCandidates, moduleImports, optionalModuleImports,
+            buildCommands, linkLibraries, isFramework, isStatic,
+            isStrictMemorySafety, CASFileSystemRootID, moduleCacheKey,
             userModuleVersion));
   }
 

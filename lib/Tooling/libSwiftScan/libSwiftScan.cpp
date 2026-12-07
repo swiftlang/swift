@@ -76,6 +76,10 @@ void swiftscan_dependency_info_details_dispose(
         details_impl->swift_textual_details.macro_dependencies);
     swiftscan_string_dispose(
         details_impl->swift_textual_details.user_module_version);
+    swiftscan_string_dispose(
+        details_impl->swift_textual_details.module_doc_path);
+    swiftscan_string_dispose(
+        details_impl->swift_textual_details.module_source_info_path);
     break;
   case SWIFTSCAN_DEPENDENCY_INFO_SWIFT_BINARY:
     swiftscan_string_dispose(
@@ -413,6 +417,17 @@ swiftscan_string_ref_t
 swiftscan_swift_textual_detail_get_chained_bridging_header_content(
     swiftscan_module_details_t details) {
   return details->swift_textual_details.chained_bridging_header_content;
+}
+
+swiftscan_string_ref_t swiftscan_swift_textual_detail_get_module_doc_path(
+    swiftscan_module_details_t details) {
+  return details->swift_textual_details.module_doc_path;
+}
+
+swiftscan_string_ref_t
+swiftscan_swift_textual_detail_get_module_source_info_path(
+    swiftscan_module_details_t details) {
+  return details->swift_textual_details.module_source_info_path;
 }
 
 //=== Swift Binary Module Details query APIs ------------------------------===//

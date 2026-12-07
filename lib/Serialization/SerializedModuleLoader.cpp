@@ -379,6 +379,15 @@ SerializedModuleLoaderBase::getMatchingPackageOnlyImportsOfModule(
 }
 
 
+static llvm::SmallString<256>
+getProjectSourceInfoPath(StringRef pathWithoutProjectDir) {
+  llvm::SmallString<256> pathWithProjectDir(
+      llvm::sys::path::parent_path(pathWithoutProjectDir));
+  llvm::sys::path::append(pathWithProjectDir, "Project",
+                          llvm::sys::path::filename(pathWithoutProjectDir));
+  return pathWithProjectDir;
+}
+
 std::error_code
 SerializedModuleLoaderBase::openModuleSourceInfoFileIfPresent(
     ImportPath::Element ModuleID,
@@ -389,16 +398,10 @@ SerializedModuleLoaderBase::openModuleSourceInfoFileIfPresent(
 
   llvm::vfs::FileSystem &FS = *Ctx.SourceMgr.getFileSystem();
 
-  llvm::SmallString<128>
-  PathWithoutProjectDir{BaseName.getName(file_types::TY_SwiftSourceInfoFile)};
-
-  llvm::SmallString<128> PathWithProjectDir = PathWithoutProjectDir;
-
-  // Insert "Project" before the filename in PathWithProjectDir.
-  StringRef FileName = llvm::sys::path::filename(PathWithoutProjectDir);
-  llvm::sys::path::remove_filename(PathWithProjectDir);
-  llvm::sys::path::append(PathWithProjectDir, "Project");
-  llvm::sys::path::append(PathWithProjectDir, FileName);
+  llvm::SmallString<256> PathWithoutProjectDir{
+      BaseName.getName(file_types::TY_SwiftSourceInfoFile)};
+  llvm::SmallString<256> PathWithProjectDir =
+      getProjectSourceInfoPath(PathWithoutProjectDir);
 
   // Try to open the module source info file from the "Project" directory.
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
@@ -643,6 +646,31 @@ std::string SerializedModuleBaseName::getName(file_types::ID fileTy) const {
   result += file_types::getExtension(fileTy);
 
   return std::string(result.str());
+}
+
+std::optional<std::string>
+SerializedModuleBaseName::findModuleDocPath(llvm::vfs::FileSystem &fs) const {
+  auto docPath = baseName;
+  docPath += '.';
+  docPath += file_types::getExtension(file_types::TY_SwiftModuleDocFile);
+  if (fs.exists(docPath))
+    return std::string(docPath.str());
+  return std::nullopt;
+}
+
+std::optional<std::string>
+SerializedModuleBaseName::findModuleSourceInfoPath(
+    llvm::vfs::FileSystem &fs) const {
+  auto pathWithoutProjectDir = baseName;
+  pathWithoutProjectDir += '.';
+  pathWithoutProjectDir +=
+      file_types::getExtension(file_types::TY_SwiftSourceInfoFile);
+  auto pathWithProjectDir = getProjectSourceInfoPath(pathWithoutProjectDir);
+  if (fs.exists(pathWithProjectDir))
+    return std::string(pathWithProjectDir.str());
+  if (fs.exists(pathWithoutProjectDir))
+    return std::string(pathWithoutProjectDir.str());
+  return std::nullopt;
 }
 
 std::optional<std::string>

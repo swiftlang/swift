@@ -155,6 +155,12 @@ typedef struct {
   /// Chained bridging header content.
   swiftscan_string_ref_t chained_bridging_header_content;
 
+  /// The path to the .swiftdoc file, if any.
+  swiftscan_string_ref_t module_doc_path;
+
+  /// The path to the .swiftsourceinfo file, if any.
+  swiftscan_string_ref_t module_source_info_path;
+
 } swiftscan_swift_textual_details_t;
 
 /// Swift modules with only a binary module file.
