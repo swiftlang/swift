@@ -650,8 +650,12 @@ getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
 ///
 /// Returns null if SILGen did not emit one, or if the accessor entry point
 /// cannot call it yet. The accessor is then entirely emitted by IRGen.
+///
+/// \p target is the function the body calls, the distributed thunk or its
+/// resolvable proxy adapter thunk.
 static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
-                                                SILFunction *thunk) {
+                                                SILFunction *thunk,
+                                                SILFunction *target) {
   if (!IGM.Context.LangOpts.EnableDistributedSILGenAccessors)
     return nullptr;
 
@@ -666,7 +670,7 @@ static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
 
   // The entry point must be able to bind all generic arguments of the body.
   if (!getDistributedAccessorBodyGenericArguments(
-          IGM, body->getLoweredFunctionType(), thunk->getLoweredFunctionType()))
+          IGM, body->getLoweredFunctionType(), target->getLoweredFunctionType()))
     return nullptr;
 
   return body;
@@ -719,10 +723,9 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // If SILGen emitted the body of the accessor, the accessor is only an
   // entry point calling it.
   SILFunction *body = nullptr;
-  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
-    if (!dispatchTo)
-      body = findDistributedAccessorBody(*this, thunk);
-  }
+  if (auto *thunk = target.dyn_cast<SILFunction *>())
+    body = findDistributedAccessorBody(*this, thunk,
+                                       dispatchTo ? dispatchTo : thunk);
 
   auto *f = getAddrOfDistributedTargetAccessor(
     accessorRef, ForDefinition, hasIsolatedActorParameter);

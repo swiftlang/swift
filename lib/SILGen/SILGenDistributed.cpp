@@ -650,6 +650,20 @@ static CanType getDecodedParameterType(FuncDecl *thunk, unsigned index) {
       ->getCanonicalType();
 }
 
+/// The function the accessor body of the distributed thunk \p thunk calls.
+///
+/// This is the distributed thunk itself, unless the target has a
+/// `@Resolvable` protocol parameter or result. The target is then called
+/// through its resolvable proxy adapter thunk, which takes and returns the
+/// proxy stub type `$P` instead, like the runtime decodes and expects it.
+static std::pair<FuncDecl *, SILDeclRef>
+getDistributedAccessorBodyTarget(FuncDecl *thunk) {
+  if (auto *original = getDistributedThunkOriginalDecl(thunk))
+    if (auto *adapter = original->getDistributedResolvableProxyAdapterThunk())
+      return {adapter, SILDeclRef(adapter)};
+  return {thunk, SILDeclRef(thunk).getDistributedThunkDeclRef()};
+}
+
 /// Whether the generic parameters of a distributed thunk can be bound by the
 /// accessor entry point from the runtime's substitution and witness table
 /// buffers.
@@ -713,15 +727,16 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
           thunk->getGenericSignature()))
     return false;
 
-  // Targets with a `@Resolvable` protocol parameter or result are dispatched
-  // through a resolvable proxy adapter thunk, which is not supported yet.
-  auto *original = getDistributedThunkOriginalDecl(thunk);
-  if (!original || original->getDistributedResolvableProxyAdapterThunk())
+  if (!getDistributedThunkOriginalDecl(thunk))
+    return false;
+
+  // The function to call, the thunk or its resolvable proxy adapter thunk.
+  auto [target, targetRef] = getDistributedAccessorBodyTarget(thunk);
+  if (target != thunk && !target->hasBody())
     return false;
 
   auto expansion = TypeExpansionContext::minimal();
-  auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
-  auto thunkTy = Types.getConstantFunctionType(expansion, thunkRef);
+  auto thunkTy = Types.getConstantFunctionType(expansion, targetRef);
 
   // `nonisolated(nonsending)` targets are entered on the isolation passed to
   // the body. Other isolated parameters are not supported.
@@ -749,7 +764,7 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
     return false;
 
   auto params = getDecodedParameters(thunkTy);
-  if (params.size() != thunk->getParameters()->size())
+  if (params.size() != target->getParameters()->size())
     return false;
 
   // Check the concrete `decodeNextArgument` method, if there is one. If there
@@ -782,7 +797,7 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   }
 
   for (unsigned i : indices(params)) {
-    auto *paramDecl = thunk->getParameters()->get(i);
+    auto *paramDecl = target->getParameters()->get(i);
     if (paramDecl->isVariadic())
       return false;
 
@@ -797,12 +812,12 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
       return false;
     }
 
-    auto paramTy = getDecodedParameterType(thunk, i);
+    auto paramTy = getDecodedParameterType(target, i);
     if (paramTy->hasArchetype() || paramTy->hasOpaqueArchetype() ||
         paramTy->hasParameterPack())
       return false;
     auto contextParamTy =
-        thunk->mapTypeIntoEnvironment(paramTy)->getCanonicalType();
+        target->mapTypeIntoEnvironment(paramTy)->getCanonicalType();
     if (contextParamTy->isNoncopyable() || !contextParamTy->isEscapable())
       return false;
 
@@ -873,9 +888,9 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   SILValue isolation = args.size() == 4 ? args[3] : SILValue();
   CanType decoderTy = decoderAddr->getType().getASTType();
 
-  // ==== The distributed thunk to call
-  auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
-  auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
+  // ==== The distributed thunk, or its resolvable proxy adapter, to call
+  auto [target, targetRef] = getDistributedAccessorBodyTarget(thunk);
+  auto *thunkFn = SGM.getFunction(targetRef, NotForDefinition);
   // The generic signature of the body is the one of the thunk, plus `D`.
   // The lowered type of the thunk is not polymorphic if all of its generic
   // parameters are made concrete by same-type requirements.
@@ -961,7 +976,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
       };
 
   for (unsigned i : indices(params)) {
-    auto paramTy = F.mapTypeIntoEnvironment(getDecodedParameterType(thunk, i))
+    auto paramTy = F.mapTypeIntoEnvironment(getDecodedParameterType(target, i))
                        ->getCanonicalType();
     auto &slotTL = getTypeLowering(AbstractionPattern::getOpaque(), paramTy);
     auto *slot = B.createAllocStack(loc, slotTL.getLoweredType());
