@@ -212,9 +212,11 @@ private:
     bool visitNominalType(CanNominalType firstNominal,
                           Type secondType, Type sugaredFirstType) {
       auto secondNominal = secondType->castTo<NominalType>();
-      if (firstNominal->getDecl() != secondNominal->getDecl())
+      if (!Matcher.asDerived().areSameNominalTypeDecl(
+          firstNominal->getDecl(), secondNominal->getDecl())) {
         return mismatch(firstNominal.getPointer(), secondNominal,
                         sugaredFirstType);
+      }
 
       auto sugaredFirstNominal = sugaredFirstType->castTo<NominalType>();
       if (auto firstParent = firstNominal.getParent()) {
@@ -222,6 +224,12 @@ private:
                          secondNominal->getParent(),
                          sugaredFirstNominal->getParent()))
           return false;
+      }
+
+      if (firstNominal->getGenericArgs().size() !=
+          secondNominal->getGenericArgs().size()) {
+        return mismatch(firstNominal.getPointer(), secondNominal,
+                        sugaredFirstType);
       }
 
       for (unsigned i = 0, n = firstNominal->getGenericArgs().size();
@@ -590,6 +598,11 @@ private:
   bool allowSendableFunctionMismatch() const { return false; }
 
   bool considerSILFunctionTypeSubstitutions() const { return true; }
+
+  bool areSameNominalTypeDecl(NominalTypeDecl *decl1,
+                              NominalTypeDecl *decl2) const {
+    return decl1 == decl2;
+  }
 
   void pushPosition(Position pos) {}
   void popPosition(Position pos) {}
