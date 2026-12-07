@@ -5200,13 +5200,51 @@ llvm::Value *irgen::emitProtocolDescriptorRef(IRGenFunction &IGF,
   return val;
 }
 
-llvm::Constant *IRGenModule::getAddrOfGenericEnvironment(
-                                                CanGenericSignature signature) {
+llvm::Constant *
+IRGenModule::getAddrOfGenericEnvironment(CanGenericSignature signature,
+                                         bool forDistributedTarget) {
   if (!signature)
     return nullptr;
 
+  SmallVector<Requirement, 2> reqs;
+  SmallVector<InverseRequirement, 2> inverses;
+  signature->getRequirementsWithInverses(reqs, inverses);
+
+  // The runtime binds the generic parameters of a distributed target only
+  // from the key arguments it decoded, and checks all requirements of the
+  // environment against them (swift_distributed_getWitnessTables). A generic
+  // parameter which is not a key argument (it was made concrete or equated to
+  // another type by a same-type requirement) cannot be resolved there, so
+  // drop the same-type requirements that bind such parameters. They are
+  // already reflected in the mangled function type, which only refers to
+  // reduced types, and they don't add any witness tables.
+  bool droppedRequirements = false;
+  if (forDistributedTarget) {
+    llvm::SmallPtrSet<CanType, 4> nonKeyParams;
+    signature->forEachParam([&](GenericTypeParamType *param, bool canonical) {
+      if (!canonical)
+        nonKeyParams.insert(param->getCanonicalType());
+    });
+    if (!nonKeyParams.empty()) {
+      auto isNonKeyParam = [&](Type type) {
+        return type->is<GenericTypeParamType>() &&
+               nonKeyParams.count(type->getCanonicalType());
+      };
+      auto newEnd = std::remove_if(reqs.begin(), reqs.end(),
+                                   [&](const Requirement &req) {
+        return req.getKind() == RequirementKind::SameType &&
+               (isNonKeyParam(req.getFirstType()) ||
+                isNonKeyParam(req.getSecondType()));
+      });
+      droppedRequirements = newEnd != reqs.end();
+      reqs.erase(newEnd, reqs.end());
+    }
+  }
+
   IRGenMangler mangler(Context);
   auto symbolName = mangler.mangleSymbolNameForGenericEnvironment(signature);
+  if (droppedRequirements)
+    symbolName = "distributed " + symbolName;
   return getAddrOfStringForMetadataRef(symbolName, /*alignment=*/0, false,
       [&] (ConstantInitBuilder &builder) -> ConstantInitFuture {
         /// Collect the cumulative count of parameters at each level.
@@ -5222,10 +5260,6 @@ llvm::Constant *IRGenModule::getAddrOfGenericEnvironment(
           ++genericParamCount;
         }
         genericParamCounts.push_back(genericParamCount);
-
-        SmallVector<Requirement, 2> reqs;
-        SmallVector<InverseRequirement, 2> inverses;
-        signature->getRequirementsWithInverses(reqs, inverses);
 
         auto flags = GenericEnvironmentFlags()
           .withNumGenericParameterLevels(genericParamCounts.size())

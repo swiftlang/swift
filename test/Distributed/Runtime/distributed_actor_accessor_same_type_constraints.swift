@@ -16,10 +16,6 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
-// FIXME: Generic distributed targets with same-type constraints fail with
-// 'invalidGenericSubstitutions'
-// XFAIL: *
-
 // Distributed targets whose generic signature has generic parameters which
 // are not key arguments (made concrete or equated to another type by a
 // same-type requirement). The runtime binds the generic parameters of the

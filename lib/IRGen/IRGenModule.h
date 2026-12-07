@@ -2036,7 +2036,9 @@ public:
   ConstantReference getAddrOfContextDescriptorForParent(DeclContext *parent,
                                                     DeclContext *ofChild,
                                                     bool fromAnonymousContext);
-  llvm::Constant *getAddrOfGenericEnvironment(CanGenericSignature signature);
+  llvm::Constant *
+  getAddrOfGenericEnvironment(CanGenericSignature signature,
+                              bool forDistributedTarget = false);
   llvm::Constant *getAddrOfProtocolRequirementsBaseDescriptor(
                                                   ProtocolDecl *proto);
   llvm::GlobalValue *defineProtocolRequirementsBaseDescriptor(
