@@ -14,11 +14,8 @@
 // RUN:   -module-cache-path %t/module-cache %t/B.swift -module-name B \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import
 
-// Build explicit module map with valid docPath and sourceInfoPath.
-// RUN: sed -e "s|INPUTDIR|%/t/inputs|g" -e "s|STDLIB|%/stdlib_module|g" -e "s|ONONE|%/ononesupport_module|g" -e "s|SHIMSMAP|%swift-lib-dir/swift/shims/module.modulemap|g" %t/map_valid.json.template > %t/inputs/map_valid.json
-
-// Build explicit module map with a non-existent docPath (must not crash!).
-// RUN: sed -e "s|INPUTDIR|%/t/inputs|g" -e "s|STDLIB|%/stdlib_module|g" -e "s|ONONE|%/ononesupport_module|g" -e "s|SHIMSMAP|%swift-lib-dir/swift/shims/module.modulemap|g" %t/map_missing_doc.json.template > %t/inputs/map_missing_doc.json
+// Build explicit module maps (valid docPath/sourceInfoPath and missing docPath).
+// RUN: %{python} %t/make_maps.py %t/inputs %stdlib_module %ononesupport_module %swift-lib-dir/swift/shims/module.modulemap
 
 // 1. With valid map: comments AND source location from .swiftsourceinfo are loaded.
 // RUN: %target-swift-ide-test -print-module-comments -module-to-print=B -enable-swiftsourceinfo \
@@ -78,55 +75,38 @@ public struct AThing {
   public init() {}
 }
 
-//--- map_valid.json.template
-[
-  {
-    "moduleName": "B",
-    "modulePath": "INPUTDIR/B.swiftmodule",
-    "docPath": "INPUTDIR/B.swiftdoc",
-    "sourceInfoPath": "INPUTDIR/B.swiftsourceinfo",
-    "isFramework": false
-  },
-  {
-    "moduleName": "Swift",
-    "modulePath": "STDLIB",
-    "isFramework": false
-  },
-  {
-    "moduleName": "SwiftOnoneSupport",
-    "modulePath": "ONONE",
-    "isFramework": false
-  },
-  {
-    "moduleName": "SwiftShims",
-    "isFramework": false,
-    "clangModuleMapPath": "SHIMSMAP",
-    "clangModulePath": "INPUTDIR/SwiftShims.pcm"
-  }
-]
+//--- make_maps.py
+import json, os, sys
 
-//--- map_missing_doc.json.template
-[
-  {
-    "moduleName": "B",
-    "modulePath": "INPUTDIR/B.swiftmodule",
-    "docPath": "INPUTDIR/DoesNotExist.swiftdoc",
-    "isFramework": false
-  },
-  {
-    "moduleName": "Swift",
-    "modulePath": "STDLIB",
-    "isFramework": false
-  },
-  {
-    "moduleName": "SwiftOnoneSupport",
-    "modulePath": "ONONE",
-    "isFramework": false
-  },
-  {
-    "moduleName": "SwiftShims",
-    "isFramework": false,
-    "clangModuleMapPath": "SHIMSMAP",
-    "clangModulePath": "INPUTDIR/SwiftShims.pcm"
-  }
+input_dir, stdlib, onone, shims_map = sys.argv[1:5]
+common = [
+    {"moduleName": "Swift", "modulePath": stdlib, "isFramework": False},
+    {"moduleName": "SwiftOnoneSupport", "modulePath": onone, "isFramework": False},
+    {
+        "moduleName": "SwiftShims",
+        "isFramework": False,
+        "clangModuleMapPath": shims_map,
+        "clangModulePath": os.path.join(input_dir, "SwiftShims.pcm"),
+    },
 ]
+valid = [
+    {
+        "moduleName": "B",
+        "modulePath": os.path.join(input_dir, "B.swiftmodule"),
+        "docPath": os.path.join(input_dir, "B.swiftdoc"),
+        "sourceInfoPath": os.path.join(input_dir, "B.swiftsourceinfo"),
+        "isFramework": False,
+    },
+] + common
+missing_doc = [
+    {
+        "moduleName": "B",
+        "modulePath": os.path.join(input_dir, "B.swiftmodule"),
+        "docPath": os.path.join(input_dir, "DoesNotExist.swiftdoc"),
+        "isFramework": False,
+    },
+] + common
+with open(os.path.join(input_dir, "map_valid.json"), "w") as f:
+    json.dump(valid, f, indent=2)
+with open(os.path.join(input_dir, "map_missing_doc.json"), "w") as f:
+    json.dump(missing_doc, f, indent=2)

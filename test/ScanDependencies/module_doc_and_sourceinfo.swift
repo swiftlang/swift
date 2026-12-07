@@ -57,10 +57,11 @@
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import
 // RUN: rm %t/mods/PrivateTextual.swiftmodule/%target-swiftmodule-name
 
-// Scan directly with swift-frontend.
+// Scan directly with swift-frontend and serialize the scan cache.
 // RUN: %target-swift-frontend -scan-dependencies %t/Client.swift -module-name Client \
 // RUN:   -I %t/mods -swift-module-file=ExplicitBin=%t/explicit/ExplicitBin.swiftmodule \
 // RUN:   -swift-module-file=NonStdExt=%t/explicit/NonStdExt.v2 \
+// RUN:   -serialize-dependency-scan-cache -dependency-scan-cache-path %t/scan.moddepcache \
 // RUN:   -module-cache-path %t/module-cache -o %t/deps.json \
 // RUN:   -disable-implicit-string-processing-module-import -disable-implicit-concurrency-module-import
 // RUN: %validate-json %t/deps.json > %t/deps.formatted.json
@@ -72,7 +73,9 @@
 // RUN: %FileCheck %s --check-prefix=PRIVATE-TEXTUAL < %t/deps.formatted.json
 
 // Verify round-trip cache serialization preserves all moduleDocPath / moduleSourceInfoPath fields.
-// RUN: %target-swift-frontend -scan-dependencies -test-dependency-scan-cache-serialization \
+// RUN: %target-swift-frontend -scan-dependencies \
+// RUN:   -load-dependency-scan-cache -validate-prior-dependency-scan-cache \
+// RUN:   -dependency-scan-cache-path %t/scan.moddepcache \
 // RUN:   %t/Client.swift -module-name Client \
 // RUN:   -I %t/mods -swift-module-file=ExplicitBin=%t/explicit/ExplicitBin.swiftmodule \
 // RUN:   -swift-module-file=NonStdExt=%t/explicit/NonStdExt.v2 \
@@ -88,7 +91,7 @@
 
 // Verify libSwiftScan C API path emits the same JSON.
 // RUN: %swift-scan-test -action scan_dependency -- %target-swift-frontend -emit-module \
-// RUN:   %t/Client.swift -module-name Client \
+// RUN:   %t/Client.swift -module-name Client -resource-dir %swift-lib-dir/swift \
 // RUN:   -I %t/mods -swift-module-file=ExplicitBin=%t/explicit/ExplicitBin.swiftmodule \
 // RUN:   -swift-module-file=NonStdExt=%t/explicit/NonStdExt.v2 \
 // RUN:   -module-cache-path %t/module-cache \

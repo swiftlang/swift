@@ -530,6 +530,14 @@ void writeJSON(llvm::raw_ostream &out,
         writeJSONSingleField(out, "moduleSourceInfoPath",
                              swiftTextualDeps->module_source_info_path, 5,
                              /*trailingComma=*/true);
+      if (swiftTextualDeps->module_doc_cache_key.length != 0)
+        writeJSONSingleField(out, "moduleDocCacheKey",
+                             swiftTextualDeps->module_doc_cache_key, 5,
+                             /*trailingComma=*/true);
+      if (swiftTextualDeps->module_source_info_cache_key.length != 0)
+        writeJSONSingleField(out, "moduleSourceInfoCacheKey",
+                             swiftTextualDeps->module_source_info_cache_key, 5,
+                             /*trailingComma=*/true);
       writeMacroDependencies(out, swiftTextualDeps->macro_dependencies, 5,
                              /*trailingComma=*/true);
       if (hasSourceImportedDependencies) {
@@ -615,6 +623,16 @@ void writeJSON(llvm::raw_ostream &out,
       if (swiftBinaryDeps->module_cache_key.length != 0) {
         writeJSONSingleField(out, "moduleCacheKey",
                              swiftBinaryDeps->module_cache_key, 5,
+                             /*trailingComma=*/true);
+      }
+      if (swiftBinaryDeps->module_doc_cache_key.length != 0) {
+        writeJSONSingleField(out, "moduleDocCacheKey",
+                             swiftBinaryDeps->module_doc_cache_key, 5,
+                             /*trailingComma=*/true);
+      }
+      if (swiftBinaryDeps->module_source_info_cache_key.length != 0) {
+        writeJSONSingleField(out, "moduleSourceInfoCacheKey",
+                             swiftBinaryDeps->module_source_info_cache_key, 5,
                              /*trailingComma=*/true);
       }
 

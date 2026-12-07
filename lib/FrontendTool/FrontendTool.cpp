@@ -2023,14 +2023,18 @@ static bool generateReproducer(CompilerInstance &Instance,
                 obj.first == "clangModuleCacheKey") {
               if (auto dep = obj.second.getAsString())
                 importKey(*dep);
+            } else if (obj.first == "moduleDocCacheKey" ||
+                       obj.first == "moduleSourceInfoCacheKey") {
+              if (auto dep = obj.second.getAsString())
+                importID(*dep);
             }
           }
         }
       }
     }
 
-    // Import explicit module map.
-    auto newMapRef = db->first->storeFromString({}, mapProxy->getData());
+    // Import explicit module map (preserving any CAS object references).
+    auto newMapRef = db->first->importObject(upstream, mapProxy->getRef());
     if (!newMapRef) {
       diags.diagnose(SourceLoc(), diag::error_cas, "store module map",
                      toString(newMapRef.takeError()));
