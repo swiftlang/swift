@@ -2691,10 +2691,10 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
 static void
 destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
                               AbstractionPattern origType, CanType canValueType,
-                              bool isInOutYield,
+                              YieldTypeFlags yieldFlags,
                               SmallVectorImpl<SILYieldInfo> &yields) {
   // 'modify' yields an inout of the target type.
-  if (isInOutYield) {
+  if (yieldFlags.isInOut()) {
     auto loweredValueTy =
         TC.getLoweredType(origType, canValueType, expansion);
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
@@ -2834,7 +2834,7 @@ static CanSILFunctionType getSILFunctionType(
   AbstractionPattern coroutineOrigYieldType = AbstractionPattern::getInvalid();
   CanType coroutineSubstYieldType;
 
-  bool isInOutYield = false;
+  YieldTypeFlags yieldFlags;
   if (auto fd = getAsCoroutine(constant)) { // Derive yield type for declaration
     auto origFd = cast<FuncDecl>(origConstant->getDecl());
     auto &ctx = origFd->getASTContext();
@@ -2853,17 +2853,14 @@ static CanSILFunctionType getSILFunctionType(
     const auto *origYL = origFd->getYields();
     assert(origYL->size() == 1 && "only support a single yield type");
     
-    auto origYieldType = origYL->front().getInterfaceType(origFd);
-    if (auto inoutTy = origYieldType->getAs<InOutType>()) {
-      isInOutYield = true;
-      origYieldType = inoutTy->getObjectType();
-    }
+    yieldFlags = origYL->front().getFlags();
+    auto origYieldType =
+        origYL->front().getInterfaceType(origFd)->getInOutObjectType();
     auto reducedYieldType = sig.getReducedType(origYieldType);
     coroutineOrigYieldType = AbstractionPattern(sig, reducedYieldType);
 
-    Type valueType = fd->getYields()->front().getInterfaceType(fd);
-    if (isInOutYield)
-      valueType = valueType->castTo<InOutType>()->getObjectType();
+    Type valueType =
+        fd->getYields()->front().getInterfaceType(fd)->getInOutObjectType();
 
     if (reqtSubs) {
       valueType = valueType.subst(*reqtSubs);
@@ -2887,8 +2884,8 @@ static CanSILFunctionType getSILFunctionType(
 
     auto yieldType = substFnInterfaceType->getYields().front();
     auto valueType = yieldType.getType();
-    isInOutYield = yieldType.isInOut();
-    assert(isInOutYield == origType.getFunctionYieldFlags(0).isInOut());
+    yieldFlags = yieldType.getFlags();
+    assert(yieldFlags.isInOut() == origType.getFunctionYieldFlags(0).isInOut());
 
     if (reqtSubs)
       valueType = valueType.subst(*reqtSubs);
@@ -3035,8 +3032,7 @@ static CanSILFunctionType getSILFunctionType(
   SmallVector<SILYieldInfo, 8> yields;
   if (coroutineKind != SILCoroutineKind::None) {
     destructureYieldsForCoroutine(TC, expansionContext, coroutineOrigYieldType,
-                                  coroutineSubstYieldType, isInOutYield,
-                                  yields);
+                                  coroutineSubstYieldType, yieldFlags, yields);
   }
 
   // Destructure the result tuple type.
