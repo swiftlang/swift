@@ -696,17 +696,17 @@ isSupportedDistributedAccessorBodyGenericSignature(GenericSignature sig) {
       return false;
   }
 
-  // Only conformance and same-type requirements are supported. Same-type
-  // requirements don't add witness tables, and generic parameters they make
-  // concrete or equal to another one are not key arguments, so neither the
-  // runtime nor the accessor entry point pass them.
+  // Same-type, superclass and layout requirements don't add witness tables,
+  // and generic parameters made concrete or equal to another one by a
+  // same-type requirement are not key arguments, so neither the runtime nor
+  // the accessor entry point pass them.
   for (auto req : sig.getRequirements()) {
     switch (req.getKind()) {
     case RequirementKind::Conformance:
     case RequirementKind::SameType:
-      break;
     case RequirementKind::Superclass:
     case RequirementKind::Layout:
+      break;
     case RequirementKind::SameShape:
       return false;
     }

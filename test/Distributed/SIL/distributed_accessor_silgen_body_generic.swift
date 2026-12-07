@@ -69,6 +69,19 @@ extension Box where G == Int {
   distributed func sameTypeGeneric<U: Codable & Sendable>(_ u: U, _ g: G) -> U { u }
 }
 
+class Animal: Codable, @unchecked Sendable {}
+
+// Layout and superclass requirements don't add witness tables
+distributed actor Zoo {
+  typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main3ZooC6objectyxxYaKRlzCSeRzSERzlFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 : AnyObject, τ_0_0 : Decodable, τ_0_0 : Encodable, τ_0_0 : Sendable><τ_1_0 where τ_1_0 : DistributedTargetInvocationDecoder> (@inout τ_1_0, Builtin.RawPointer, @guaranteed Zoo) -> @error any Error {
+  distributed func object<T: AnyObject & Codable & Sendable>(_ t: T) -> T { t }
+
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main3ZooC6animalyxxYaKAA6AnimalCRbzlFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 : Animal><τ_1_0 where τ_1_0 : DistributedTargetInvocationDecoder> (@inout τ_1_0, Builtin.RawPointer, @guaranteed Zoo) -> @error any Error {
+  distributed func animal<T: Animal>(_ t: T) -> T { t }
+}
+
 // A generic actor system: `decodeNextArgument` is called through the witness
 // table of `D`.
 distributed actor Worker<ActorSystem>

@@ -65,10 +65,25 @@ distributed actor Box<G: Codable & Sendable & Named> {
   distributed func plain(_ g: G, _ x: Int) -> String { "\(g.name) \(x)" }
 }
 
+class Animal: Codable, @unchecked Sendable {
+  var sound: String { "..." }
+}
+final class Dog: Animal {
+  override var sound: String { "woof" }
+}
+
 // A generic method on a non-generic actor
 distributed actor Greeter {
   distributed func generic<T: Codable & Sendable & Named>(_ a: T, _ b: T, _ c: Tracked) -> String {
     "\(a.name) \(b.name) \(c)"
+  }
+
+  // Layout and superclass requirements don't add witness tables
+  distributed func object<T: AnyObject & Codable & Sendable>(_ t: T, _ c: Tracked) -> String {
+    "\(T.self) \(c)"
+  }
+  distributed func animal<T: Animal>(_ t: T, _ c: Tracked) -> String {
+    "\(T.self) \(t.sound) \(c)"
   }
 }
 
@@ -132,6 +147,18 @@ func attempt(_ name: String, failAt: Int?,
     // CHECK: generic failAt=0 threw live=0
     // CHECK: generic failAt=1 threw live=0
     // CHECK: generic failAt=2 threw live=0
+
+    for f in [nil, 1] as [Int?] {
+      await attempt("object", failAt: f) { try await greeter.object(Tracked(1), Tracked(2)) }
+    }
+    // CHECK: object failAt=- Tracked Tracked(2) live=0
+    // CHECK: object failAt=1 threw live=0
+
+    for f in [nil, 1] as [Int?] {
+      await attempt("animal", failAt: f) { try await greeter.animal(Dog(), Tracked(2)) }
+    }
+    // CHECK: animal failAt=- Dog woof Tracked(2) live=0
+    // CHECK: animal failAt=1 threw live=0
 
     let localWorker = Worker<FakeRoundtripActorSystem>(actorSystem: system)
     let worker = try Worker<FakeRoundtripActorSystem>.resolve(id: localWorker.id, using: system)
