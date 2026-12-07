@@ -59,6 +59,11 @@ public:
     Shape
   };
 
+  bool mismatch(TypeBase *firstType, TypeBase *secondType,
+                Type sugaredFirstType) {
+    return true;
+  }
+
 private:
   class MatchVisitor : public CanTypeVisitor<MatchVisitor, bool, Type, Type> {
     using Base = CanTypeVisitor<MatchVisitor, bool, Type, Type>;
