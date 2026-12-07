@@ -624,18 +624,6 @@ void SILGenFunction::emitDistributedActorSystemResignIDCall(
 // ==== ------------------------------------------------------------------------
 // MARK: Distributed accessor body
 
-namespace {
-
-/// How the body of a distributed accessor calls `decodeNextArgument`.
-struct DistributedArgumentDecoder {
-  /// The concrete `decodeNextArgument` method of the invocation decoder of
-  /// the actor's actor system. Null if `decodeNextArgument` is called through
-  /// the `DistributedTargetInvocationDecoder` witness table of `D`.
-  FuncDecl *DecodeFn = nullptr;
-};
-
-} // end anonymous namespace
-
 /// Find the parameters of the distributed thunk that the accessor body has
 /// to decode, i.e. all but the trailing actor `self`.
 static ArrayRef<SILParameterInfo>
@@ -658,6 +646,11 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
 
   // Embedded Swift does not use accessors to dispatch distributed calls.
   if (C.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // The body is emitted with lowered addresses, opaque values are not
+  // supported
+  if (!SILAddressConventions::forRawSIL(M).useLoweredAddresses())
     return false;
 
   // Distributed computed properties are not supported yet.
@@ -827,7 +820,8 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
 
   // ==== The distributed thunk to call
   auto thunkRef = SILDeclRef(thunk).getDistributedThunkDeclRef();
-  auto thunkTy = SGM.Types.getConstantFunctionType(expansion, thunkRef);
+  auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
+  auto thunkTy = thunkFn->getLoweredFunctionTypeInContext(expansion);
   assert(!thunkTy->isPolymorphic() &&
          "generic distributed accessor bodies are not supported yet");
   SILFunctionConventions thunkConv(thunkTy,
@@ -914,7 +908,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     SILValue decoderSelf;
     if (decodeFn) {
       decoderSelf = borrowConcreteDecoder
-                        ? B.createLoadBorrow(loc, concreteDecoderAddr)
+                        ? B.emitLoadBorrowOperation(loc, concreteDecoderAddr)
                         : concreteDecoderAddr;
       callee = useClassMethod
                    ? SILValue(B.createClassMethod(loc, decoderSelf, decodeRef,
@@ -942,7 +936,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     // --- Decoding failed: destroy all previously decoded arguments
     B.emitBlock(errorBB);
     if (borrowConcreteDecoder)
-      B.createEndBorrow(loc, decoderSelf);
+      B.emitEndBorrowOperation(loc, decoderSelf);
     decoded.push_back(
         {slot, params[i], slotTL.getLoweredType().isTrivial(F)});
     emitDestroyAndDeallocDecodedArguments(ArrayRef(decoded).drop_back());
@@ -951,7 +945,7 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     // --- Decoding succeeded
     B.emitBlock(normalBB);
     if (borrowConcreteDecoder)
-      B.createEndBorrow(loc, decoderSelf);
+      B.emitEndBorrowOperation(loc, decoderSelf);
   }
 
   // ==== Call the distributed thunk
@@ -1006,7 +1000,6 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   }
   thunkArgs.push_back(actorSelf);
 
-  auto *thunkFn = SGM.getFunction(thunkRef, NotForDefinition);
   SILValue thunkFnRef = B.createFunctionRefFor(loc, thunkFn);
 
   auto *returnBB = createBasicBlock();
