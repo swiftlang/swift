@@ -61,39 +61,15 @@ private:
   class MatchVisitor : public CanTypeVisitor<MatchVisitor, bool, Type, Type> {
     TypeMatcher &Matcher;
 
-    /// Dispatch to the derived class when we've destructured the second type.
-    template<typename FirstType, typename SecondType>
-    bool mismatch(FirstType *firstType, SecondType *secondType,
-                  Type sugaredFirstType) {
-      return Matcher.asDerived().mismatch(firstType, secondType,
-                                          sugaredFirstType);
-    }
-
-    /// Dispatch to the most-derived class when we have not yet destructured the
-    /// second type.
-    template<typename FirstType>
-    bool mismatch(FirstType *firstType, Type secondType,
-                  Type sugaredFirstType) {
-      switch (secondType->getKind()) {
-#define TYPE(CLASS, PARENT)                                         \
-      case TypeKind::CLASS:                                         \
-        return mismatch(firstType,                                  \
-                        cast<CLASS##Type>(secondType.getPointer()), \
-                        sugaredFirstType);
-#include "swift/AST/TypeNodes.def"
-      }
-
-      llvm_unreachable("Unhandled TypeKind in switch.");
-    }
-
-    /// Honeypot to catch cases where we should redispatch the second type, but
-    /// we have a stray ".getPointer()" in the dispatch call.
-    template<typename FirstType>
-    bool mismatch(FirstType *firstType, TypeBase *secondType,
-                  Type sugaredFirstType) = delete;
-
   public:
     MatchVisitor(TypeMatcher &matcher) : Matcher(matcher) { }
+
+    /// Dispatch to the derived class.
+    bool mismatch(TypeBase *firstType, Type secondType,
+                  Type sugaredFirstType) {
+      return Matcher.asDerived().mismatch(firstType, secondType.getPointer(),
+                                          sugaredFirstType);
+    }
 
 #define TRIVIAL_CASE(TheType)                                              \
       bool visit##TheType(Can##TheType firstType, Type secondType,         \
