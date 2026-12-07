@@ -28,11 +28,9 @@ final class Tracked: Codable, @unchecked Sendable, CustomStringConvertible {
   var description: String { "Tracked(\(id))" }
 }
 
-struct Empty: Codable, Sendable {}
-
-// `sending` (+1) arguments decoded before a failing decode must be destroyed.
-// Arguments decoded before a failing decode must be destroyed, for every
-// parameter convention the accessor handles (guaranteed, owned, indirect).
+// `sending` (+1) arguments (direct owned and indirect `@in`) must be consumed
+// by the thunk or destroyed by the accessor; this includes the success path and
+// the case where a later argument fails to decode.
 
 distributed actor Greeter {
   distributed func owned(_ a: sending Tracked, _ b: Tracked) -> Int { 1 }

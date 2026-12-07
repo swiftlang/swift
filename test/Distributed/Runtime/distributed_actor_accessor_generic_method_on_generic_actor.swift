@@ -28,8 +28,6 @@ final class Tracked: Codable, @unchecked Sendable, CustomStringConvertible {
   var description: String { "Tracked(\(id))" }
 }
 
-struct Empty: Codable, Sendable {}
-
 // Generic method on a generic actor: the accessor must bind <G, U> from the
 // runtime's substitution buffer in order, not start at index 0 for U only.
 
