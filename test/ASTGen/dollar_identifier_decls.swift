@@ -19,3 +19,17 @@ func $declareWithDollar() { // expected-error{{cannot declare entity named '$dec
 protocol $Protocol {} // expected-error {{cannot declare entity named '$Protocol'; the '$' prefix is reserved}}
 
 func `$declareEscapedWithDollar`() { } // expected-error{{cannot declare entity named '$declareEscapedWithDollar'}}
+
+// A capture without an initializer refers to an existing variable, such as a
+// property wrapper's projected value, rather than declaring one.
+@propertyWrapper struct Projecting {
+  var wrappedValue: Int
+  var projectedValue: Int { 0 }
+}
+
+func captureProjectedValue() {
+  @Projecting var x = 1
+  let capturesProjection = { [$x] in _ = $x }
+  let declaresDollarName = { [$y = x] in _ = $y } // expected-error{{cannot declare entity named '$y'}}
+  _ = (capturesProjection, declaresDollarName)
+}

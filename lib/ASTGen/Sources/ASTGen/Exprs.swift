@@ -309,7 +309,12 @@ extension ASTGenVisitor {
       fatalError("invalid ownership")
     }
     let nameAndLoc = self.generateIdentifierAndSourceLoc(node.name)
-    self.diagnoseDollarDeclName(node.name)
+    // Only `[$x = expr]` declares a new name. `[$x]` captures an existing
+    // variable -- typically a property wrapper's projected value -- as the C++
+    // parser's `parseClosureSignature` treats it.
+    if node.initializer != nil {
+      self.diagnoseDollarDeclName(node.name)
+    }
     let equalLoc: SourceLoc
     let initExpr: BridgedExpr
     if let initializer = node.initializer {
