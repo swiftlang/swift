@@ -333,7 +333,9 @@ private:
   /// Emit a call to the SILGen emitted accessor body, and return from the
   /// accessor.
   void emitCallToBody(llvm::Value *decoder, llvm::Value *resultBuffer,
-                      llvm::Value *actorSelf, llvm::Value *decoderType,
+                      llvm::Value *substitutions, llvm::Value *witnessTables,
+                      llvm::Value *numWitnessTables, llvm::Value *actorSelf,
+                      llvm::Value *decoderType,
                       llvm::Value *decoderWitnessTable);
 
   /// True when the accessor itself takes a leading `isolated (any Actor)?` parameter.
@@ -511,6 +513,135 @@ IRGenModule::getAddrOfDistributedTargetAccessor(
   return createFunction(*this, link, signature);
 }
 
+namespace {
+/// Where the accessor entry point gets one of the generic arguments of the
+/// SILGen emitted accessor body from.
+struct DistributedAccessorBodyGenericArgument {
+  enum class Source {
+    /// The type metadata of the invocation decoder `D`.
+    DecoderMetadata,
+    /// The conformance of `D` to `DistributedTargetInvocationDecoder`.
+    DecoderWitnessTable,
+    /// The runtime's buffer of generic substitutions, at `Slot`.
+    Substitution,
+    /// The runtime's buffer of witness tables, at `Slot`.
+    WitnessTable,
+  };
+  Source Kind;
+  unsigned Slot;
+};
+
+/// The generic arguments of the SILGen emitted accessor body, in the order
+/// the body takes them.
+struct DistributedAccessorBodyGenericArguments {
+  llvm::SmallVector<DistributedAccessorBodyGenericArgument, 4> Arguments;
+  /// The number of witness tables the runtime passes for the generic
+  /// signature of the distributed thunk.
+  unsigned NumWitnessTables = 0;
+};
+} // end anonymous namespace
+
+/// Determine how the accessor entry point binds the generic arguments of the
+/// SILGen emitted accessor body \p bodyTy.
+///
+/// The body's generic signature is the one of the distributed thunk
+/// \p thunkTy, plus the innermost generic parameter `D` for the invocation
+/// decoder. The runtime provides one metadata slot per key generic parameter
+/// and one witness table slot per witness-table-requiring conformance
+/// requirement of the generic signature of the thunk, in the order of
+/// `enumerateGenericSignatureRequirements`, in two separate buffers. The body
+/// only takes the requirements that are not fulfilled in other ways, e.g. the
+/// generic parameters of the actor type are fulfilled by the actor.
+///
+/// Returns `std::nullopt` if the body's generic arguments cannot be bound.
+static std::optional<DistributedAccessorBodyGenericArguments>
+getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
+                                           CanSILFunctionType bodyTy,
+                                           CanSILFunctionType thunkTy) {
+  auto bodySig = bodyTy->getInvocationGenericSignature();
+  if (!bodySig)
+    return std::nullopt;
+  auto decoderParam = bodySig.getGenericParams().back()->getCanonicalType();
+  auto *decoderProto = IGM.Context.getProtocol(
+      KnownProtocolKind::DistributedTargetInvocationDecoder);
+
+  // All the requirements of the thunk's signature, and their runtime slots.
+  DistributedAccessorBodyGenericArguments result;
+  llvm::SmallVector<std::pair<GenericRequirement, unsigned>, 4> slots;
+  bool unsupported = false;
+  if (auto thunkSig = thunkTy->getInvocationGenericSignature()) {
+    unsigned numMetadata = 0;
+    enumerateGenericSignatureRequirements(
+        thunkSig.getCanonicalSignature(), [&](GenericRequirement req) {
+          if (req.isWitnessTable()) {
+            slots.push_back({req, result.NumWitnessTables++});
+          } else if (req.isMetadata()) {
+            slots.push_back({req, numMetadata++});
+          } else {
+            unsupported = true;
+          }
+        });
+  }
+  if (unsupported)
+    return std::nullopt;
+
+  llvm::SmallVector<llvm::Type *, 4> genericArgTypes;
+  llvm::SmallVector<PolymorphicSignatureExpandedTypeSource, 4> sources;
+  auto expanded =
+      expandPolymorphicSignature(IGM, bodyTy, genericArgTypes, &sources);
+  if (expanded.numShapes != 0 || expanded.numValues != 0)
+    return std::nullopt;
+
+  bool hasDecoderMetadata = false, hasDecoderWitnessTable = false;
+  for (auto &source : sources) {
+    std::optional<GenericRequirement> req;
+    source.visit([&](const GenericRequirement &r) { req = r; },
+                 [&](const MetadataSource &) {});
+    if (!req || !(req->isMetadata() || req->isWitnessTable()))
+      return std::nullopt;
+
+    auto typeParam = req->getTypeParameter();
+    if (typeParam->getRootGenericParam()->isEqual(decoderParam)) {
+      // `D` only has its conformance to `DistributedTargetInvocationDecoder`
+      if (req->isMetadata() && typeParam == decoderParam) {
+        hasDecoderMetadata = true;
+        result.Arguments.push_back(
+            {DistributedAccessorBodyGenericArgument::Source::DecoderMetadata,
+             0});
+        continue;
+      }
+      if (req->isWitnessTable() && typeParam == decoderParam &&
+          req->getProtocol() == decoderProto) {
+        hasDecoderWitnessTable = true;
+        result.Arguments.push_back(
+            {DistributedAccessorBodyGenericArgument::Source::
+                 DecoderWitnessTable,
+             0});
+        continue;
+      }
+      return std::nullopt;
+    }
+
+    auto found = llvm::find_if(slots, [&](const auto &entry) {
+      auto &candidate = entry.first;
+      return candidate.getKind() == req->getKind() &&
+             candidate.getTypeParameter() == typeParam &&
+             candidate.getProtocol() == req->getProtocol();
+    });
+    if (found == slots.end())
+      return std::nullopt;
+    result.Arguments.push_back(
+        {req->isWitnessTable()
+             ? DistributedAccessorBodyGenericArgument::Source::WitnessTable
+             : DistributedAccessorBodyGenericArgument::Source::Substitution,
+         found->second});
+  }
+  if (!hasDecoderMetadata || !hasDecoderWitnessTable)
+    return std::nullopt;
+
+  return result;
+}
+
 /// Find the SILGen emitted body of the distributed accessor for the given
 /// distributed thunk, see `SILDeclRef::Kind::DistributedAccessorBody`.
 ///
@@ -530,20 +661,9 @@ static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
   if (!body || body->isExternalDeclaration())
     return nullptr;
 
-  // The entry point only binds the decoder type `D` yet, which the body
-  // takes as its type metadata and its conformance to
-  // `DistributedTargetInvocationDecoder`.
-  auto bodyTy = body->getLoweredFunctionType();
-  auto sig = bodyTy->getInvocationGenericSignature();
-  if (!sig || sig.getGenericParams().size() != 1)
-    return nullptr;
-
-  llvm::SmallVector<llvm::Type *, 4> genericArgTypes;
-  llvm::SmallVector<PolymorphicSignatureExpandedTypeSource, 4> sources;
-  auto expanded =
-      expandPolymorphicSignature(IGM, bodyTy, genericArgTypes, &sources);
-  if (expanded.numTypeMetadataPtrs != 1 || expanded.numWitnessTablePtrs != 1 ||
-      expanded.numShapes != 0 || sources.size() != 2)
+  // The entry point must be able to bind all generic arguments of the body.
+  if (!getDistributedAccessorBodyGenericArguments(
+          IGM, body->getLoweredFunctionType(), thunk->getLoweredFunctionType()))
     return nullptr;
 
   return body;
@@ -1170,9 +1290,10 @@ void DistributedAccessor::emit() {
   }
 
   // The SILGen emitted body does all of the work, the runtime provided
-  // argument types, substitutions and witness tables are not needed.
+  // argument types are not needed.
   if (Body) {
-    emitCallToBody(argDecoder, resultBuffer, actorSelf, decoderType,
+    emitCallToBody(argDecoder, resultBuffer, substitutions, witnessTables,
+                   numWitnessTables, actorSelf, decoderType,
                    decoderProtocolWitness);
     return;
   }
@@ -1353,18 +1474,21 @@ void DistributedAccessor::emit() {
   }
 }
 
-void DistributedAccessor::emitCallToBody(llvm::Value *decoder,
-                                         llvm::Value *resultBuffer,
-                                         llvm::Value *actorSelf,
-                                         llvm::Value *decoderType,
-                                         llvm::Value *decoderWitnessTable) {
+void DistributedAccessor::emitCallToBody(
+    llvm::Value *decoder, llvm::Value *resultBuffer,
+    llvm::Value *substitutions, llvm::Value *witnessTables,
+    llvm::Value *numWitnessTables, llvm::Value *actorSelf,
+    llvm::Value *decoderType, llvm::Value *decoderWitnessTable) {
   // The body is:
   //
   //   sil private @...TETwF : $@convention(thin) @async
-  //       <D where D : DistributedTargetInvocationDecoder>
+  //       <Thunk generic params..., D where D : DistributedTargetInvocationDecoder>
   //       (@inout D, Builtin.RawPointer, @guaranteed Actor)
   //       -> @error any Error
   auto bodyTy = Body->getLoweredFunctionType();
+  auto genericArgs = getDistributedAccessorBodyGenericArguments(
+      IGM, bodyTy, Target.getType());
+  assert(genericArgs && "unsupported distributed accessor body");
   auto fpKind = classifyFunctionPointerKind(Body);
   auto signature = IGM.getSignature(bodyTy, fpKind);
   auto *asyncFnPtr = llvm::ConstantExpr::getBitCast(
@@ -1382,9 +1506,48 @@ void DistributedAccessor::emitCallToBody(llvm::Value *decoder,
   args.add(decoder);
   args.add(resultBuffer);
   args.add(actorSelf);
-  // The generic arguments of the body: `D` and `D: DistributedTargetInvocationDecoder`
-  args.add(decoderType);
-  args.add(decoderWitnessTable);
+
+  // Make sure that the runtime provides the expected number of witness
+  // tables for the generic signature of the thunk.
+  if (Target.isGeneric()) {
+    auto contBB = IGF.createBasicBlock("");
+    auto unreachableBB = IGF.createBasicBlock("incorrect-witness-tables");
+    auto incorrectNum = IGF.Builder.CreateICmpNE(
+        numWitnessTables,
+        llvm::ConstantInt::get(IGM.SizeTy, genericArgs->NumWitnessTables));
+    IGF.Builder.CreateCondBr(incorrectNum, unreachableBB, contBB);
+    IGF.Builder.emitBlock(unreachableBB);
+    IGF.Builder.CreateUnreachable();
+    IGF.Builder.emitBlock(contBB);
+  }
+
+  // The generic arguments of the body, bound from the runtime's buffers and
+  // the decoder's metadata and conformance.
+  auto loadSlot = [&](llvm::Value *buffer, unsigned slot, llvm::Type *ty,
+                      const llvm::Twine &name) -> llvm::Value * {
+    auto addr = IGF.emitAddressAtOffset(
+        buffer, Offset(Size(slot * IGM.getPointerSize())), ty,
+        IGM.getPointerAlignment());
+    return IGF.Builder.CreateLoad(addr, name);
+  };
+  for (auto &arg : genericArgs->Arguments) {
+    switch (arg.Kind) {
+    case DistributedAccessorBodyGenericArgument::Source::DecoderMetadata:
+      args.add(decoderType);
+      break;
+    case DistributedAccessorBodyGenericArgument::Source::DecoderWitnessTable:
+      args.add(decoderWitnessTable);
+      break;
+    case DistributedAccessorBodyGenericArgument::Source::Substitution:
+      args.add(loadSlot(substitutions, arg.Slot, IGM.TypeMetadataPtrTy,
+                        "substitution"));
+      break;
+    case DistributedAccessorBodyGenericArgument::Source::WitnessTable:
+      args.add(loadSlot(witnessTables, arg.Slot, IGM.WitnessTablePtrTy,
+                        "witness-table"));
+      break;
+    }
+  }
 
   emission->begin();
   emission->setArgs(args, /*isOutlined=*/false, /*witnessMetadata=*/nullptr);
