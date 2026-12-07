@@ -389,8 +389,8 @@ public:
 
   /// Whether SILGen can emit the body of the distributed target accessor
   /// for the given distributed thunk, see
-  /// `SILDeclRef::Kind::DistributedAccessorBody`. If not, IRGen emits the
-  /// whole accessor.
+  /// `SILDeclRef::Kind::DistributedAccessorBody`. If not, the thunk has no
+  /// accessor.
   bool canEmitDistributedAccessorBody(FuncDecl *thunk);
 
   /// Emits the body of the distributed target accessor for the given

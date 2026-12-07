@@ -108,61 +108,6 @@ getAccessorLinking(ThunkOrRequirement accessorFor) {
   return LinkEntity::forDistributedTargetAccessor(requirement);
 }
 
-struct ArgumentDecoderInfo {
-  /// The instance of the decoder this information belongs to.
-  llvm::Value *Decoder;
-
-  /// The pointer to `decodeNextArgument` method which
-  /// could be used to form a call to it.
-  FunctionPointer MethodPtr;
-
-  /// The type of `decodeNextArgument` method.
-  CanSILFunctionType MethodType;
-
-  /// Witness metadata for conformance to DistributedTargetInvocationDecoder
-  /// protocol.
-  WitnessMetadata Witness;
-
-  /// Indicates whether `decodeNextArgument` is referenced through
-  /// a protocol witness thunk.
-  bool UsesWitnessDispatch;
-
-  ArgumentDecoderInfo(llvm::Value *decoder, llvm::Value *decoderType,
-                      llvm::Value *decoderWitnessTable,
-                      FunctionPointer decodeNextArgumentPtr,
-                      CanSILFunctionType decodeNextArgumentTy,
-                      bool usesWitnessDispatch)
-      : Decoder(decoder), MethodPtr(decodeNextArgumentPtr),
-        MethodType(decodeNextArgumentTy),
-        UsesWitnessDispatch(usesWitnessDispatch) {
-    Witness.SelfMetadata = decoderType;
-    Witness.SelfWitnessTable = decoderWitnessTable;
-  }
-
-  CanSILFunctionType getMethodType() const { return MethodType; }
-
-  WitnessMetadata *getWitnessMetadata() const {
-    return const_cast<WitnessMetadata *>(&Witness);
-  }
-
-  /// Protocol requirements associated with the generic
-  /// parameter `Argument` of this decode method.
-  GenericSignature::RequiredProtocols getProtocolRequirements() const {
-    if (UsesWitnessDispatch)
-      return {};
-
-    auto signature = MethodType->getInvocationGenericSignature();
-    auto genericParams = signature.getGenericParams();
-
-    // func decodeNextArgument<Arg : #SerializationRequirement#>() throws -> Arg
-    assert(genericParams.size() == 1);
-    return signature->getRequiredProtocols(genericParams.front());
-  }
-
-  /// Form a callee to a decode method - `decodeNextArgument`.
-  Callee getCallee() const;
-};
-
 /// Get the user-declared `distributed func` (or computed-property accessor)
 /// given an arbitrary `AbstractFunctionDecl`. The caller may already hold
 /// the original decl, a synthesized 'distributed thunk', or an
@@ -207,86 +152,21 @@ findResolvableProxyAdapterThunkDecl(AbstractFunctionDecl *thunkOrFunc) {
                   : nullptr;
 }
 
-struct AccessorTarget {
-private:
-  IRGenFunction &IGF;
-  ThunkOrRequirement Target;
-
-  CanSILFunctionType Type;
-
-  /// When non-null, the accessor body dispatches through this SIL function
-  /// instead of \c Target's SIL function. The accessor's record/linking
-  /// name still comes from \c Target. Whoever constructs us decides why
-  /// the dispatch differs (today: `@Resolvable` resolvable-proxy-adapter
-  /// thunk).
-  SILFunction *DispatchTo = nullptr;
-
-  mutable std::optional<WitnessMetadata> Witness;
-
-public:
-  AccessorTarget(IRGenFunction &IGF, ThunkOrRequirement target,
-                 SILFunction *dispatchTo)
-      : IGF(IGF), Target(target), DispatchTo(dispatchTo) {
-    if (auto *thunk = target.dyn_cast<SILFunction *>()) {
-      // Use the dispatch target's lowered type so argument decoding,
-      // result handling, etc. all speak its signature.
-      Type = (DispatchTo ? DispatchTo : thunk)->getLoweredFunctionType();
-    } else {
-      assert(!DispatchTo && "no dispatch redirect on protocol requirements");
-      auto *requirement = cast<AbstractFunctionDecl *>(target);
-      Type = IGF.IGM.getSILTypes().getConstantFunctionType(
-          IGF.IGM.getMaximalTypeExpansionContext(),
-          SILDeclRef(requirement).getDistributedThunkDeclRef());
-    }
-  }
-
-  DeclContext *getDeclContext() const {
-    if (auto *thunk = Target.dyn_cast<SILFunction *>())
-      return thunk->getDeclContext();
-    return cast<AbstractFunctionDecl *>(Target);
-  }
-
-  /// The SIL function the accessor was generated for, when one exists.
-  /// Null when the accessor is being emitted for a protocol requirement.
-  SILFunction *getThunk() const {
-    return Target.dyn_cast<SILFunction *>();
-  }
-
-  CanSILFunctionType getType() const { return Type; }
-
-  /// True when the target function has a leading `Builtin.ImplicitActor` argument.
-  bool hasIsolatedActorParameter() const {
-    auto isolated = Type->maybeGetIsolatedParameter();
-    return isolated && isolated->hasOption(SILParameterInfo::ImplicitLeading);
-  }
-
-  bool isGeneric() const {
-    return Type->getInvocationGenericSignature().isEffectivelyGeneric();
-  }
-
-  Callee getCallee(llvm::Value *actorSelf);
-
-  LinkEntity getLinking() const { return getAccessorLinking(Target); }
-
-  /// Witness metadata is computed lazily upon the first request.
-  WitnessMetadata *getWitnessMetadata(llvm::Value *actorSelf);
-
-private:
-  FunctionPointer getPointerToTarget(llvm::Value *actorSelf);
-
-  llvm::Value *emitMetadataRef(llvm::Value *actorSelf) const;
-};
-
 class DistributedAccessor {
   IRGenModule &IGM;
   IRGenFunction &IGF;
 
-  /// Underlying distributed method for this accessor.
-  AccessorTarget Target;
+  /// The distributed thunk, or protocol requirement, of this accessor.
+  ThunkOrRequirement Target;
 
-  /// The SILGen emitted body of this accessor, if any. If set, the accessor
-  /// is only an entry point that calls the body, which decodes the arguments,
-  /// calls the target and initializes the result buffer.
+  /// The type of the function the body calls, the distributed thunk or its
+  /// resolvable proxy adapter thunk.
+  CanSILFunctionType TargetType;
+
+  /// The SILGen emitted body of this accessor, see
+  /// `SILDeclRef::Kind::DistributedAccessorBody`. It decodes the arguments,
+  /// calls the target and initializes the result buffer. The accessor itself
+  /// is only an entry point binding the generic arguments of the body.
   SILFunction *Body;
 
   /// The interface type of this accessor function.
@@ -294,94 +174,28 @@ class DistributedAccessor {
   /// The asynchronous context associated with this accessor.
   AsyncContextLayout AsyncLayout;
 
-  /// The list of all arguments that were allocated on the stack.
-  SmallVector<StackAddress, 4> AllocatedArguments;
-
-  /// The list of all the arguments that were loaded.
-  SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> LoadedArguments;
-
-  /// The list of all the decoded arguments that are passed at +1 to the
-  /// target, which takes ownership of them. They only have to be destroyed if
-  /// the accessor returns before the target is called, i.e. if decoding of
-  /// one of the following arguments failed.
-  SmallVector<std::pair<Address, /*type=*/llvm::Value *>, 4> ConsumedArguments;
-
 public:
   DistributedAccessor(IRGenFunction &IGF, ThunkOrRequirement target,
-                      SILFunction *dispatchTo, SILFunction *body,
+                      CanSILFunctionType targetTy, SILFunction *body,
                       CanSILFunctionType accessorTy);
-
-  CanSILFunctionType getTargetType() const { return Target.getType(); }
 
   void emit();
 
 private:
-  void decodeArguments(const ArgumentDecoderInfo &decoder,
-                       llvm::Value *argumentTypes, Explosion &arguments);
-
-  /// Load an argument value from the given decoder \c decoder
-  /// to the given explosion \c arguments. Information describing
-  /// the type of argument comes from runtime metadata.
-  void decodeArgument(unsigned argumentIdx, const ArgumentDecoderInfo &decoder,
-                      llvm::Value *argumentType, const SILParameterInfo &param,
-                      Explosion &arguments);
-
-  void lookupWitnessTables(llvm::Value *value,
-                           ArrayRef<ProtocolDecl *> protocols,
-                           Explosion &witnessTables);
-
-  /// Emit a call to the SILGen emitted accessor body, and return from the
-  /// accessor. \p isolatedActor and \p isolatedActorWTable are null if the
-  /// accessor does not take an isolated parameter.
-  void emitCallToBody(llvm::Value *decoder, llvm::Value *resultBuffer,
-                      llvm::Value *substitutions, llvm::Value *witnessTables,
-                      llvm::Value *numWitnessTables, llvm::Value *actorSelf,
-                      llvm::Value *isolatedActor,
-                      llvm::Value *isolatedActorWTable,
-                      llvm::Value *decoderType,
-                      llvm::Value *decoderWitnessTable);
-
   /// True when the accessor itself takes a leading `isolated (any Actor)?` parameter.
   bool hasIsolatedActorParameter() const {
     return AccessorType->maybeGetIsolatedParameter().has_value();
   }
 
-  /// Emit the accessor's hop to the isolation it passes to a
-  /// `nonisolated(nonsending)` target. When \p isolatedActor is a null value
-  /// at runtime, or there is no isolated parameter at all (\p isolatedActor
-  /// is nullptr), this hops to the generic executor, otherwise it hops to
-  /// that actor's executor.
-  void emitIsolationHop(llvm::Value *isolatedActor,
-                        llvm::Value *isolatedActorWTable);
+  /// True when the target has a leading `Builtin.ImplicitActor` parameter,
+  /// i.e. it is `nonisolated(nonsending)`.
+  bool targetHasIsolatedActorParameter() const {
+    auto isolated = TargetType->maybeGetIsolatedParameter();
+    return isolated && isolated->hasOption(SILParameterInfo::ImplicitLeading);
+  }
 
-  /// Dynamically call `Actor.unownedExecutor` through the given witness
-  /// table, returning the resulting `Builtin.Executor`.
-  std::pair<llvm::Value *, llvm::Value *>
-  emitLoadOfUnownedExecutor(llvm::Value *actor, llvm::Value *actorWTable);
-
-  /// Load witness table addresses (if any) from the given buffer
-  /// into the given argument explosion.
-  ///
-  /// The number of witness tables provided by the runtime is given by
-  /// \c numTables and it's checked against \c expectedWitnessTables, the
-  /// number of witness tables of the whole generic signature. Only the slots
-  /// listed in \c slotsToLoad are loaded, since the target does not take
-  /// witness tables that are fulfilled in other ways (e.g. through `self`).
-  void emitLoadOfWitnessTables(llvm::Value *witnessTables,
-                               llvm::Value *numTables,
-                               unsigned expectedWitnessTables,
-                               ArrayRef<unsigned> slotsToLoad,
-                               Explosion &arguments);
-
-  /// Emit an async return from accessor which does cleanup of
-  /// all the argument allocations.
+  /// Emit an async return from the accessor.
   void emitReturn(llvm::Value *errorValue);
-
-  /// Given an instance of invocation decoder, its type metadata,
-  /// and protocol witness table, find `decodeNextArgument`.
-  ArgumentDecoderInfo findArgumentDecoder(llvm::Value *decoder,
-                                          llvm::Value *decoderTy,
-                                          llvm::Value *witnessTable);
 
   /// The result type of the accessor.
   SILType getResultType() const;
@@ -677,8 +491,9 @@ getDistributedAccessorBodyGenericArguments(IRGenModule &IGM,
 /// Find the SILGen emitted body of the distributed accessor for the given
 /// distributed thunk, see `SILDeclRef::Kind::DistributedAccessorBody`.
 ///
-/// Returns null if SILGen did not emit one, or if the accessor entry point
-/// cannot call it yet. The accessor is then entirely emitted by IRGen.
+/// Returns null if SILGen did not emit one, e.g. because the thunk is not
+/// defined in this module, or if the accessor entry point cannot bind its
+/// generic arguments. No accessor is emitted then.
 ///
 /// \p targetTy is the type of the function the body calls, the distributed
 /// thunk or its resolvable proxy adapter thunk. \p isRequirement is set if
@@ -687,9 +502,6 @@ static SILFunction *findDistributedAccessorBody(IRGenModule &IGM,
                                                 SILDeclRef thunkRef,
                                                 CanSILFunctionType targetTy,
                                                 bool isRequirement) {
-  if (!IGM.Context.LangOpts.EnableDistributedSILGenAccessors)
-    return nullptr;
-
   if (!thunkRef || !thunkRef.isDistributedThunk())
     return nullptr;
 
@@ -750,8 +562,8 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
       targetHasIsolatedActorParameter &&
       isDistributedAccessorIsolationFeatureAvailable(Context);
 
-  // If SILGen emitted the body of the accessor, the accessor is only an
-  // entry point calling it.
+  // SILGen emitted the body of the accessor, the accessor is only an entry
+  // point calling it.
   SILFunction *body = nullptr;
   if (auto *thunk = target.dyn_cast<SILFunction *>()) {
     body = findDistributedAccessorBody(*this, thunk->getDeclRef(), targetTy,
@@ -762,6 +574,8 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
         *this, SILDeclRef(requirement).getDistributedThunkDeclRef(), targetTy,
         /*isRequirement=*/true);
   }
+  if (!body)
+    return;
 
   auto *f = getAddrOfDistributedTargetAccessor(
     accessorRef, ForDefinition, hasIsolatedActorParameter);
@@ -771,7 +585,7 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
 
   IRGenFunction IGF(*this, f);
   auto accessor = DistributedAccessor(
-      IGF, target, dispatchTo, body,
+      IGF, target, targetTy, body,
       getAccessorType(*this, hasIsolatedActorParameter));
   accessor.emit();
 
@@ -788,233 +602,21 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   addAccessibleFunction(AccessibleFunction::forDistributed(
       /*recordName=*/mangler.mangleDistributedThunkRecord(targetDecl),
       /*accessorName=*/mangler.mangleDistributedThunk(targetDecl),
-      hasIsolatedActorParameter, accessor.getTargetType(),
+      hasIsolatedActorParameter, targetTy,
       getAddrOfAsyncFunctionPointer(accessorRef)));
 }
 
 DistributedAccessor::DistributedAccessor(IRGenFunction &IGF,
                                          ThunkOrRequirement target,
-                                         SILFunction *dispatchTo,
+                                         CanSILFunctionType targetTy,
                                          SILFunction *body,
                                          CanSILFunctionType accessorTy)
-    : IGM(IGF.IGM), IGF(IGF), Target(IGF, target, dispatchTo), Body(body),
+    : IGM(IGF.IGM), IGF(IGF), Target(target), TargetType(targetTy), Body(body),
       AccessorType(accessorTy),
       AsyncLayout(getAsyncContextLayout(IGM, AccessorType, AccessorType,
                                         SubstitutionMap())) {
   if (IGM.DebugInfo)
     IGM.DebugInfo->emitArtificialFunction(IGF, IGF.CurFn);
-}
-
-void DistributedAccessor::decodeArguments(const ArgumentDecoderInfo &decoder,
-                                          llvm::Value *argumentTypes,
-                                          Explosion &arguments) {
-  auto fnType = Target.getType();
-
-  // Cover all of the arguments except:
-  auto parameters = fnType->getParameters()
-    // - the `self` of the actor:
-    .drop_back()
-    // -  the implicit leading isolation parameter, when the func is `nonisolated(nonsending)`:
-    .drop_front(Target.hasIsolatedActorParameter() ? 1 : 0);
-
-  // If there are no parameters to extract, we are done.
-  if (parameters.empty())
-    return;
-
-  // Cast type buffer to `swift.type**`
-  argumentTypes =
-      IGF.Builder.CreateBitCast(argumentTypes, IGM.TypeMetadataPtrPtrTy);
-
-  for (unsigned i = 0, n = parameters.size(); i != n; ++i) {
-    const auto &param = parameters[i];
-
-    // Note that we must decode even arguments whose native representation is
-    // empty (e.g. empty structs or enums). The decoder is a stream, so
-    // skipping them would shift all following arguments. Such arguments simply
-    // do not contribute to the explosion of arguments.
-
-    Size offset =
-        Size(i * IGM.DataLayout.getTypeAllocSize(IGM.TypeMetadataPtrTy));
-    llvm::Align alignment = IGM.DataLayout.getABITypeAlign(IGM.TypeMetadataPtrTy);
-
-    // Load metadata describing argument value from argument types buffer.
-    auto typeLoc = IGF.emitAddressAtOffset(
-        argumentTypes, Offset(offset), IGM.TypeMetadataPtrTy,
-        Alignment(alignment.value()), "arg_type_loc");
-
-    llvm::Value *argumentTy = IGF.Builder.CreateLoad(typeLoc, "arg_type");
-
-    // === @Resolvable protocol param: override runtime-loaded metadata
-    // The wire decoder is invoked with `argumentTy` taken from the runtime's
-    // argument-types buffer, which `__getParameterTypeInfo` populates by
-    // demangling the regular distributed thunk's mangled name.
-    //
-    // That mangling still names `any P` / `some P`, neither of which can conform
-    // to the SerializationRequirement protocol (e.g. Codable).
-    //
-    // We know the caller erased the encoded value to an `$P` for wire transmission.
-    // Therefore, we need to substitute the type with the proxy type `$P`,
-    // so that the user implemented `decodeNextArgument<$P>` receives
-    // a SerializationRequirement-conforming type (and e.g. can `Decodable::init(from:)` decode it).
-    if (auto *thunk = Target.getThunk()) {
-      if (auto *funcDecl = findOriginalDistributedFuncDecl(
-              thunk->getDeclRef().getAbstractFunctionDecl())) {
-        auto *params = funcDecl->getParameters();
-        if (i < params->size()) {
-          Type origParamTy = params->get(i)->getInterfaceType();
-          if (auto *env = funcDecl->getGenericEnvironment())
-            origParamTy = env->mapTypeIntoEnvironment(origParamTy);
-
-          if (auto match = findDistributedResolvableExistentialOrOpaqueProtocol(
-                  origParamTy)) {
-            if (auto *stub = getDistributedResolvableProtocolStubDecl(match.proto)) {
-              auto stubTy =
-                  stub->getDeclaredInterfaceType()->getCanonicalType();
-              argumentTy = IGF.emitTypeMetadataRef(stubTy);
-            }
-          }
-        }
-      }
-    }
-
-    // Decode and load argument value using loaded type metadata.
-    decodeArgument(i, decoder, argumentTy, param, arguments);
-  }
-}
-
-void DistributedAccessor::decodeArgument(unsigned argumentIdx,
-                                         const ArgumentDecoderInfo &decoder,
-                                         llvm::Value *argumentType,
-                                         const SILParameterInfo &param,
-                                         Explosion &arguments) {
-  auto &paramInfo = IGM.getTypeInfo(param.getSILStorageInterfaceType());
-  // TODO: `emitLoad*` would actually load value witness table every
-  // time it's called, which is sub-optimal but all of the APIs that
-  // deal with value witness tables are currently hidden in GenOpaque.cpp
-  llvm::Value *valueSize = emitLoadOfSize(IGF, argumentType);
-
-  Callee callee = decoder.getCallee();
-
-  std::unique_ptr<CallEmission> emission =
-      getCallEmission(IGF, callee.getSwiftContext(), std::move(callee));
-
-  StackAddress resultValue = IGF.emitDynamicAlloca(
-      IGM.Int8Ty, valueSize, paramInfo.getBestKnownAlignment());
-
-  llvm::Value *resultAddr = resultValue.getAddress().getAddress();
-
-  resultAddr = IGF.Builder.CreateBitCast(resultAddr, IGM.OpaquePtrTy);
-
-  Explosion decodeArgs;
-  // indirect result buffer as `swift.opaque*`
-  decodeArgs.add(resultAddr);
-  // substitution Argument -> <argument metadata>
-  decodeArgs.add(argumentType);
-
-  // Lookup witness tables for the requirement on the argument type.
-  lookupWitnessTables(argumentType, decoder.getProtocolRequirements(),
-                      decodeArgs);
-
-  Address calleeErrorSlot;
-  llvm::Value *decodeError = nullptr;
-
-  emission->begin();
-  {
-    emission->setArgs(decodeArgs, /*isOutlined=*/false,
-                      decoder.UsesWitnessDispatch ? decoder.getWitnessMetadata()
-                                                  : nullptr);
-
-    Explosion result;
-    emission->emitToExplosion(result, /*isOutlined=*/false);
-    assert(result.empty());
-
-    // Load error from the slot to emit an early return if necessary.
-    {
-      SILFunctionConventions conv(decoder.getMethodType(), IGM.silConv);
-      SILType errorType =
-          conv.getSILErrorType(IGM.getMaximalTypeExpansionContext());
-
-      calleeErrorSlot =
-          emission->getCalleeErrorSlot(errorType, /*isCalleeAsync=*/true);
-      decodeError = IGF.Builder.CreateLoad(calleeErrorSlot);
-    }
-  }
-  emission->end();
-
-  // Remember to deallocate later.
-  AllocatedArguments.push_back(resultValue);
-
-  // Check whether the error slot has been set and if so
-  // emit an early return from accessor.
-  {
-    auto contBB = IGF.createBasicBlock("");
-    auto errorBB = IGF.createBasicBlock("on-error");
-
-    auto nullError = llvm::Constant::getNullValue(decodeError->getType());
-    auto hasError = IGF.Builder.CreateICmpNE(decodeError, nullError);
-
-    IGF.Builder.CreateCondBr(hasError, errorBB, contBB);
-    {
-      IGF.Builder.emitBlock(errorBB);
-      // Emit an early return if argument decoding failed.
-      emitReturn(decodeError);
-    }
-
-    IGF.Builder.emitBlock(contBB);
-    // Reset value of the slot back to `null`
-    IGF.Builder.CreateStore(nullError, calleeErrorSlot);
-  }
-
-  switch (param.getConvention()) {
-  case ParameterConvention::Indirect_In: {
-    // The decoded value is at +1 and the target takes ownership of it,
-    // so we can forward the address of the decoded value directly.
-    arguments.add(resultAddr);
-    ConsumedArguments.push_back(
-        std::make_pair(resultValue.getAddress(), argumentType));
-    break;
-  }
-
-  case ParameterConvention::Indirect_In_CXX:
-  case ParameterConvention::Indirect_In_Guaranteed: {
-    // The target doesn't destroy the argument, so we can use the address of
-    // the param in the context directly and destroy it after the call.
-    arguments.add(resultAddr);
-    LoadedArguments.push_back(std::make_pair(resultValue.getAddress(), argumentType));
-    break;
-  }
-
-  case ParameterConvention::Indirect_Inout:
-  case ParameterConvention::Indirect_InoutAliasable:
-    llvm_unreachable("indirect 'inout' parameters are not supported");
-
-  case ParameterConvention::Pack_Guaranteed:
-  case ParameterConvention::Pack_Owned:
-  case ParameterConvention::Pack_Inout:
-    llvm_unreachable("pack parameters are not supported");
-
-  case ParameterConvention::Direct_Guaranteed:
-  case ParameterConvention::Direct_Unowned: {
-    auto paramTy = param.getSILStorageInterfaceType();
-    Address eltPtr = IGF.Builder.CreateElementBitCast(
-        resultValue.getAddress(), IGM.getStorageType(paramTy));
-
-    cast<LoadableTypeInfo>(paramInfo).loadAsTake(IGF, eltPtr, arguments);
-    LoadedArguments.push_back(std::make_pair(eltPtr, argumentType));
-    break;
-  }
-
-  case ParameterConvention::Direct_Owned: {
-    // The decoded value is at +1 and the target takes ownership of it.
-    auto paramTy = param.getSILStorageInterfaceType();
-    Address eltPtr = IGF.Builder.CreateElementBitCast(
-        resultValue.getAddress(), IGM.getStorageType(paramTy));
-
-    cast<LoadableTypeInfo>(paramInfo).loadAsTake(IGF, eltPtr, arguments);
-    ConsumedArguments.push_back(std::make_pair(eltPtr, argumentType));
-    break;
-  }
-  }
 }
 
 static llvm::Value *lookupWitnessTable(IRGenFunction &IGF, llvm::Value *witness,
@@ -1079,189 +681,7 @@ static llvm::Value *emitActorMetadataRef(IRGenFunction &IGF,
   return emitHeapMetadataRefForUnknownHeapObject(IGF, actor);
 }
 
-std::pair<llvm::Value *, llvm::Value *>
-DistributedAccessor::emitLoadOfUnownedExecutor(llvm::Value *actor,
-                                               llvm::Value *actorWTable) {
-  auto &ctx = IGM.Context;
-  auto *actorProtocol = ctx.getProtocol(KnownProtocolKind::Actor);
-
-  VarDecl *unownedExecutorVar = nullptr;
-  for (auto *member : actorProtocol->getAllMembers()) {
-    if (auto *var = dyn_cast<VarDecl>(member)) {
-      if (var->getName() == ctx.Id_unownedExecutor) {
-        unownedExecutorVar = var;
-        break;
-      }
-    }
-  }
-  assert(unownedExecutorVar && "Can't find unownedExecutor of Actor");
-
-  SILDeclRef getterRef(unownedExecutorVar->getAccessor(AccessorKind::Get));
-  auto fnType = IGM.getSILTypes().getConstantFunctionType(
-      IGM.getMaximalTypeExpansionContext(), getterRef);
-
-  FunctionPointer witness;
-  if (IGM.isResilient(actorProtocol, ResilienceExpansion::Maximal)) {
-    auto *fnPtr = IGM.getAddrOfDispatchThunk(getterRef, NotForDefinition);
-    auto signature = IGM.getSignature(fnType);
-    witness = FunctionPointer::forDirect(fnType, fnPtr,
-                                         /*secondaryValue=*/nullptr, signature,
-                                         true);
-  } else {
-    witness = emitWitnessMethodValue(IGF, actorWTable, getterRef);
-  }
-
-  WitnessMetadata witnessMetadata;
-  witnessMetadata.SelfMetadata = emitActorMetadataRef(IGF, actor);
-  witnessMetadata.SelfWitnessTable = actorWTable;
-
-  CalleeInfo info(fnType, fnType, SubstitutionMap());
-  Callee callee(std::move(info), witness, actor);
-
-  auto emission =
-      getCallEmission(IGF, callee.getSwiftContext(), std::move(callee));
-
-  emission->begin();
-  Explosion noArgs;
-  emission->setArgs(noArgs, /*isOutlined=*/false, &witnessMetadata);
-
-  Explosion result;
-  emission->emitToExplosion(result, /*isOutlined=*/false);
-  emission->end();
-
-  llvm::Value *identity = result.claimNext();
-  llvm::Value *impl = result.claimNext();
-  return {identity, impl};
-}
-
-void DistributedAccessor::emitIsolationHop(llvm::Value *isolatedActor,
-                                           llvm::Value *isolatedActorWTable) {
-  // A nil identity represents the generic executor, matching how a plain
-  // `nonisolated` function's unconditional hop is lowered.
-  auto *genericExecutorIdentity =
-      llvm::ConstantInt::get(IGM.ExecutorFirstTy, 0);
-  auto *genericExecutorImpl = llvm::ConstantInt::get(IGM.ExecutorSecondTy, 0);
-
-  // Legacy-shaped accessor: there is no isolation to hop to, the target is
-  // entered as if called from a `nonisolated` context.
-  if (!isolatedActor) {
-    llvm::Value *resumeFn =
-        IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_async_resume, {});
-    Explosion executor;
-    executor.add(genericExecutorIdentity);
-    executor.add(genericExecutorImpl);
-    IGF.emitSuspensionPoint(executor, resumeFn);
-    return;
-  }
-
-  auto *hasActorBB = IGF.createBasicBlock("distributed-accessor-has-isolation");
-  auto *noActorBB = IGF.createBasicBlock("distributed-accessor-no-isolation");
-  auto *contBB = IGF.createBasicBlock("distributed-accessor-executor");
-
-  llvm::Value *isNoActor = IGF.Builder.CreateIsNull(isolatedActor);
-  IGF.Builder.CreateCondBr(isNoActor, noActorBB, hasActorBB);
-
-  IGF.Builder.emitBlock(hasActorBB);
-  llvm::Value *actorExecutorIdentity, *actorExecutorImpl;
-  std::tie(actorExecutorIdentity, actorExecutorImpl) =
-      emitLoadOfUnownedExecutor(isolatedActor, isolatedActorWTable);
-  IGF.Builder.CreateBr(contBB);
-  auto *hasActorBBEnd = IGF.Builder.GetInsertBlock();
-
-  IGF.Builder.emitBlock(noActorBB);
-  IGF.Builder.CreateBr(contBB);
-
-  IGF.Builder.emitBlock(contBB);
-  auto *identityPHI = IGF.Builder.CreatePHI(IGM.ExecutorFirstTy, 2);
-  identityPHI->addIncoming(actorExecutorIdentity, hasActorBBEnd);
-  identityPHI->addIncoming(genericExecutorIdentity, noActorBB);
-
-  auto *implPHI = IGF.Builder.CreatePHI(IGM.ExecutorSecondTy, 2);
-  implPHI->addIncoming(actorExecutorImpl, hasActorBBEnd);
-  implPHI->addIncoming(genericExecutorImpl, noActorBB);
-
-  llvm::Value *resumeFn =
-      IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_async_resume, {});
-
-  Explosion executor;
-  executor.add(identityPHI);
-  executor.add(implPHI);
-  IGF.emitSuspensionPoint(executor, resumeFn);
-}
-
-void DistributedAccessor::lookupWitnessTables(
-    llvm::Value *value, ArrayRef<ProtocolDecl *> protocols,
-    Explosion &witnessTables) {
-  if (protocols.empty())
-    return;
-
-  auto conformsToProtocol = IGM.getConformsToProtocolFunctionPointer();
-
-  for (auto *protocol : protocols) {
-    if (!Lowering::TypeConverter::protocolRequiresWitnessTable(protocol))
-      continue;
-
-    witnessTables.add(lookupWitnessTable(IGF, value, protocol));
-  }
-}
-
-void DistributedAccessor::emitLoadOfWitnessTables(
-    llvm::Value *witnessTables, llvm::Value *numTables,
-    unsigned expectedWitnessTables, ArrayRef<unsigned> slotsToLoad,
-    Explosion &arguments) {
-  auto contBB = IGF.createBasicBlock("");
-  auto unreachableBB = IGF.createBasicBlock("incorrect-witness-tables");
-
-  auto incorrectNum = IGF.Builder.CreateICmpNE(
-      numTables, llvm::ConstantInt::get(IGM.SizeTy, expectedWitnessTables));
-
-  // Make sure that we have a correct number of witness tables provided to us.
-  IGF.Builder.CreateCondBr(incorrectNum, unreachableBB, contBB);
-  {
-    IGF.Builder.emitBlock(unreachableBB);
-    IGF.Builder.CreateUnreachable();
-  }
-
-  IGF.Builder.emitBlock(contBB);
-
-  witnessTables = IGF.Builder.CreateBitCast(witnessTables, IGM.PtrTy);
-
-  for (unsigned slot : slotsToLoad) {
-    auto offset = Size(slot * IGM.getPointerSize());
-    auto alignment = IGM.getPointerAlignment();
-
-    auto witnessTableAddr = IGF.emitAddressAtOffset(
-        witnessTables, Offset(offset), IGM.Int8PtrPtrTy, Alignment(alignment));
-
-    arguments.add(IGF.Builder.CreateLoad(witnessTableAddr));
-  }
-}
-
 void DistributedAccessor::emitReturn(llvm::Value *errorValue) {
-  // Destroy loaded arguments.
-  // This MUST be done before deallocating, as otherwise we'd try to
-  // swift_release freed memory, which will be a no-op, however that also would
-  // mean we never drop retain counts to 0 and miss to run deinitializers of
-  // classes!
-  llvm::for_each(LoadedArguments, [&](const auto &argInfo) {
-    emitDestroyCall(IGF, argInfo.second, argInfo.first);
-  });
-
-  // Destroy the arguments meant to be consumed by the target, if we return
-  // before calling it.
-  llvm::for_each(ConsumedArguments, [&](const auto &argInfo) {
-    emitDestroyCall(IGF, argInfo.second, argInfo.first);
-  });
-
-  // Deallocate all of the copied arguments. Since allocations happened
-  // on stack they have to be deallocated in reverse order.
-  {
-    for (auto alloca = AllocatedArguments.rbegin();
-         alloca != AllocatedArguments.rend(); ++alloca) {
-      IGF.emitDeallocateDynamicAlloca(*alloca);
-    }
-  }
-
   Explosion voidResult;
 
   Explosion error;
@@ -1272,30 +692,18 @@ void DistributedAccessor::emitReturn(llvm::Value *errorValue) {
 }
 
 void DistributedAccessor::emit() {
-  auto targetTy = Target.getType();
-  SILFunctionConventions targetConv(
-      targetTy,
-      IGF.IGM.silConv);
-  TypeExpansionContext expansionContext = IGM.getMaximalTypeExpansionContext();
-
   auto params = IGF.collectParameters();
-
-  GenericContextScope scope(IGM, targetTy->getInvocationGenericSignature());
-
-  auto directResultTy = targetConv.getSILResultType(expansionContext);
-  const auto &directResultTI = IGM.getTypeInfo(directResultTy);
-
-  Explosion arguments;
 
   unsigned numAsyncContextParams =
       (unsigned)AsyncFunctionArgumentIndex::Context + 1;
   (void)params.claim(numAsyncContextParams);
 
-  // A container that produces argument values based on the given set of
-  // argument types (supplied as a next argument).
-  auto *argDecoder = params.claimNext();
-  // `swift.type**` that holds the argument types that correspond to values.
-  auto *argTypes = params.claimNext();
+  // A container that produces argument values.
+  auto *decoder = params.claimNext();
+  // `swift.type**` that holds the argument types. The body decodes the
+  // arguments at the types of the parameters of the target, so they are not
+  // needed.
+  (void)params.claimNext();
   // UnsafeRawPointer that is used to store the result.
   auto *resultBuffer = params.claimNext();
   // UnsafeRawPointer that represents a list of substitutions
@@ -1306,7 +714,8 @@ void DistributedAccessor::emit() {
   auto *numWitnessTables = params.claimNext();
   // Reference to a `self` of the actor to be called.
   auto *actorSelf = params.claimNext();
-  // The same actor as above, erased to `(any Actor)?`; or nil when the actor is remote.
+  // The same actor as above, erased to `(any Actor)?`; or nil when the actor
+  // is remote.
   llvm::Value *isolatedActor = nullptr;
   llvm::Value *isolatedActorWTable = nullptr;
   if (hasIsolatedActorParameter()) {
@@ -1315,9 +724,8 @@ void DistributedAccessor::emit() {
   }
   // Metadata that represents passed in the invocation decoder.
   auto *decoderType = params.claimNext();
-
   // Witness table for decoder conformance to DistributedTargetInvocationDecoder
-  auto *decoderProtocolWitness = params.claimNext();
+  auto *decoderWitnessTable = params.claimNext();
 
   // Preliminary: Setup async context for this accessor.
   {
@@ -1326,202 +734,11 @@ void DistributedAccessor::emit() {
         Signature::forAsyncEntry(IGM, AccessorType, fpKind)
             .getAsyncContextIndex();
 
-    auto entity = Target.getLinking();
+    auto entity = getAccessorLinking(Target);
     emitAsyncFunctionEntry(IGF, AsyncLayout, entity, asyncContextIdx);
     emitAsyncFunctionPointer(IGM, IGF.CurFn, entity, AsyncLayout.getSize());
   }
 
-  // The SILGen emitted body does all of the work, the runtime provided
-  // argument types are not needed.
-  if (Body) {
-    emitCallToBody(argDecoder, resultBuffer, substitutions, witnessTables,
-                   numWitnessTables, actorSelf, isolatedActor,
-                   isolatedActorWTable, decoderType, decoderProtocolWitness);
-    return;
-  }
-
-  auto *typedResultBuffer = IGF.Builder.CreateBitCast(resultBuffer, IGM.PtrTy);
-
-  if (targetConv.getNumIndirectSILResults()) {
-    // Since tuples are not allowed as valid result types (because they cannot
-    // conform to protocols), there could be only a single indirect result type
-    // associated with distributed method.
-    assert(targetConv.getNumIndirectSILResults() == 1);
-    arguments.add(typedResultBuffer);
-  }
-
-  if (Target.hasIsolatedActorParameter()) {
-    if (hasIsolatedActorParameter()) {
-      arguments.add(isolatedActor);
-      arguments.add(isolatedActorWTable);
-    } else {
-      arguments.add(llvm::ConstantInt::get(IGM.IntPtrTy, 0));
-      arguments.add(llvm::ConstantInt::get(IGM.IntPtrTy, 0));
-    }
-  }
-
-  // Parameters to skip in decoding:
-  unsigned numLeadingParamsToSkip =
-      1 + // self
-      (Target.hasIsolatedActorParameter() ? 1 : 0); // implicit leading isolation
-  if (targetTy->getNumParameters() > numLeadingParamsToSkip) {
-    /// The argument decoder associated with the distributed actor
-    /// this accessor belong to.
-    ArgumentDecoderInfo decoder =
-        findArgumentDecoder(argDecoder, decoderType, decoderProtocolWitness);
-
-    // Step one is to load all of the data from argument buffer,
-    // so it could be forwarded to the distributed method.
-    decodeArguments(decoder, argTypes, arguments);
-  }
-
-  // Add all of the substitutions to the explosion
-  if (Target.isGeneric()) {
-    // The runtime provides one metadata slot per key (canonical) generic
-    // parameter and one witness table slot per witness-table-requiring
-    // conformance requirement of the *whole* generic signature of the thunk, in
-    // the order of
-    // `enumerateGenericSignatureRequirements`. However, the thunk itself only
-    // takes the requirements that are not already fulfilled by other
-    // arguments, e.g. the generic parameters of the actor type are fulfilled by
-    // `self`. Pick only those slots which the thunk expects.
-    llvm::SmallVector<llvm::Type *, 4> targetGenericArguments;
-    llvm::SmallVector<PolymorphicSignatureExpandedTypeSource, 4>
-        expectedRequirements;
-    auto expandedSignature = expandPolymorphicSignature(
-        IGM, targetTy, targetGenericArguments, &expectedRequirements);
-    assert(expandedSignature.numShapes == 0 &&
-           "Distributed actors don't support variadic generics");
-
-    llvm::SmallVector<GenericRequirement, 4> expected;
-    for (auto &source : expectedRequirements) {
-      source.visit(
-          [&](const GenericRequirement &requirement) {
-            expected.push_back(requirement);
-          },
-          [&](const MetadataSource &) {
-            llvm_unreachable(
-                "distributed thunk takes unexpected metadata source");
-          });
-    }
-
-    // Find the slot of each expected requirement among all requirements.
-    llvm::SmallVector<unsigned, 4> metadataSlots, witnessTableSlots;
-    unsigned numMetadataSlots = 0, numWitnessTableSlots = 0;
-    {
-      auto expectedIt = expected.begin();
-      enumerateGenericSignatureRequirements(
-          targetTy->getInvocationGenericSignature().getCanonicalSignature(),
-          [&](GenericRequirement requirement) {
-            bool isExpected =
-                expectedIt != expected.end() &&
-                expectedIt->getKind() == requirement.getKind() &&
-                expectedIt->getTypeParameter() ==
-                    requirement.getTypeParameter() &&
-                (!requirement.isWitnessTable() ||
-                 expectedIt->getProtocol() == requirement.getProtocol());
-            if (isExpected)
-              ++expectedIt;
-
-            if (requirement.isWitnessTable()) {
-              if (isExpected)
-                witnessTableSlots.push_back(numWitnessTableSlots);
-              ++numWitnessTableSlots;
-            } else {
-              if (requirement.getKind() != GenericRequirement::Kind::Metadata)
-                llvm::report_fatal_error(
-                    "unsupported generic requirement in distributed thunk");
-              if (isExpected)
-                metadataSlots.push_back(numMetadataSlots);
-              ++numMetadataSlots;
-            }
-          });
-      if (expectedIt != expected.end())
-        llvm::report_fatal_error("distributed thunk requirements are not a "
-                                 "subsequence of its signature's");
-    }
-    if (metadataSlots.size() != expandedSignature.numTypeMetadataPtrs ||
-        witnessTableSlots.size() != expandedSignature.numWitnessTablePtrs)
-      llvm::report_fatal_error("distributed accessor generic slot mismatch");
-
-    // swift.type **
-    llvm::Value *substitutionBuffer =
-        IGF.Builder.CreateBitCast(substitutions, IGM.TypeMetadataPtrPtrTy);
-
-    for (unsigned slot : metadataSlots) {
-      auto offset =
-          Size(slot * IGM.DataLayout.getTypeAllocSize(IGM.TypeMetadataPtrTy));
-      llvm::Align alignment =
-          IGM.DataLayout.getABITypeAlign(IGM.TypeMetadataPtrTy);
-
-      auto substitution = IGF.emitAddressAtOffset(
-          substitutionBuffer, Offset(offset), IGM.TypeMetadataPtrTy,
-          Alignment(alignment.value()));
-      arguments.add(IGF.Builder.CreateLoad(substitution, "substitution"));
-    }
-
-    emitLoadOfWitnessTables(witnessTables, numWitnessTables,
-                            numWitnessTableSlots, witnessTableSlots,
-                            arguments);
-  }
-
-  // A `nonisolated(nonsending)` target must be entered on the expected isolation (it does not hop by itself).
-  // We make the hop after decoding was done.
-  if (Target.hasIsolatedActorParameter())
-    emitIsolationHop(isolatedActor, isolatedActorWTable);
-
-  // Step two, let's form and emit a call to the distributed method
-  // using computed argument explosion.
-  {
-    Explosion result;
-    llvm::Value *targetError = nullptr;
-
-    auto callee = Target.getCallee(actorSelf);
-    auto emission =
-        getCallEmission(IGF, callee.getSwiftContext(), std::move(callee));
-
-    emission->begin();
-    emission->setArgs(arguments, /*isOutlined=*/false,
-                      Target.getWitnessMetadata(actorSelf));
-
-    // Load result of the thunk into the location provided by the caller.
-    // This would only generate code for direct results, if thunk has an
-    // indirect result (e.g. large struct) it result buffer would be passed
-    // as an argument.
-    {
-      Address resultAddr(typedResultBuffer, directResultTI.getStorageType(),
-                         directResultTI.getBestKnownAlignment());
-      emission->emitToMemory(resultAddr, cast<LoadableTypeInfo>(directResultTI),
-                             /*isOutlined=*/false);
-    }
-
-    // Both accessor and distributed method are always `async throws`
-    // so we need to load error value (if any) from the slot.
-    {
-      assert(targetTy->hasErrorResult());
-
-      Address calleeErrorSlot =
-          emission->getCalleeErrorSlot(getErrorType(), /*isCalleeAsync=*/true);
-      targetError = IGF.Builder.CreateLoad(calleeErrorSlot);
-    }
-
-    emission->end();
-
-    // The target took ownership of the arguments passed at +1.
-    ConsumedArguments.clear();
-
-    // Emit an async return that does allocation cleanup and propagates error
-    // (if any) back to the caller.
-    emitReturn(targetError);
-  }
-}
-
-void DistributedAccessor::emitCallToBody(
-    llvm::Value *decoder, llvm::Value *resultBuffer,
-    llvm::Value *substitutions, llvm::Value *witnessTables,
-    llvm::Value *numWitnessTables, llvm::Value *actorSelf,
-    llvm::Value *isolatedActor, llvm::Value *isolatedActorWTable,
-    llvm::Value *decoderType, llvm::Value *decoderWitnessTable) {
   // The body is:
   //
   //   sil private @...TETwF : $@convention(thin) @async
@@ -1533,9 +750,10 @@ void DistributedAccessor::emitCallToBody(
   // where the trailing isolation is only present if the thunk is
   // `nonisolated(nonsending)`.
   auto bodyTy = Body->getLoweredFunctionType();
+  GenericContextScope scope(IGM, bodyTy->getInvocationGenericSignature());
   auto genericArgs = getDistributedAccessorBodyGenericArguments(
-      IGM, bodyTy, Target.getType(),
-      /*bindSelfFromActor=*/Target.getThunk() == nullptr);
+      IGM, bodyTy, TargetType,
+      /*bindSelfFromActor=*/isa<AbstractFunctionDecl *>(Target));
   assert(genericArgs && "unsupported distributed accessor body");
   auto fpKind = classifyFunctionPointerKind(Body);
   auto signature = IGM.getSignature(bodyTy, fpKind);
@@ -1557,8 +775,8 @@ void DistributedAccessor::emitCallToBody(
 
   // The isolation to enter a `nonisolated(nonsending)` thunk on. If the
   // runtime does not pass it, it is nil and the body hops to the generic
-  // executor, like the accessor emitted by IRGen does.
-  if (Target.hasIsolatedActorParameter()) {
+  // executor.
+  if (targetHasIsolatedActorParameter()) {
     if (isolatedActor) {
       args.add(isolatedActor);
       args.add(isolatedActorWTable);
@@ -1570,7 +788,7 @@ void DistributedAccessor::emitCallToBody(
 
   // Make sure that the runtime provides the expected number of witness
   // tables for the generic signature of the thunk.
-  if (Target.isGeneric()) {
+  if (TargetType->getInvocationGenericSignature().isEffectivelyGeneric()) {
     auto contBB = IGF.createBasicBlock("");
     auto unreachableBB = IGF.createBasicBlock("incorrect-witness-tables");
     auto incorrectNum = IGF.Builder.CreateICmpNE(
@@ -1637,169 +855,6 @@ void DistributedAccessor::emitCallToBody(
   emitReturn(error);
 }
 
-FunctionPointer AccessorTarget::getPointerToTarget(llvm::Value *actorSelf) {
-  auto &IGM = IGF.IGM;
-
-  if (auto *thunk = Target.dyn_cast<SILFunction *>()) {
-    // Dispatch through the explicit redirect when present (decided by the
-    // caller in `IRGenModule::emitDistributedTargetAccessor`), otherwise
-    // through `Target`'s SIL function directly.
-    SILFunction *callee = DispatchTo ? DispatchTo : thunk;
-    auto fpKind = classifyFunctionPointerKind(callee);
-    auto signature = IGM.getSignature(Type, fpKind);
-
-    auto *fnPtr = llvm::ConstantExpr::getBitCast(
-        IGM.getAddrOfAsyncFunctionPointer(callee), IGM.PtrTy);
-
-    return FunctionPointer::forDirect(
-        FunctionPointer::Kind(Type), fnPtr,
-        IGM.getAddrOfSILFunction(callee, NotForDefinition), signature);
-  }
-
-  auto *requirementDecl = cast<AbstractFunctionDecl *>(Target);
-  auto *protocol = requirementDecl->getDeclContext()->getSelfProtocolDecl();
-  SILDeclRef requirementRef = SILDeclRef(requirementDecl).getDistributedThunkDeclRef();
-
-  if (!IGM.isResilient(protocol, ResilienceExpansion::Maximal)) {
-    auto *witness = getWitnessMetadata(actorSelf);
-    return emitWitnessMethodValue(IGF, witness->SelfWitnessTable,
-                                  requirementRef);
-  }
-
-  auto fnPtr = IGM.getAddrOfDispatchThunk(requirementRef, NotForDefinition);
-  auto sig = IGM.getSignature(Type);
-  return FunctionPointer::forDirect(Type, fnPtr,
-                                    /*secondaryValue=*/nullptr, sig, true);
-}
-
-llvm::Value *AccessorTarget::emitMetadataRef(llvm::Value *actorSelf) const {
-  return emitActorMetadataRef(IGF, actorSelf);
-}
-
-Callee AccessorTarget::getCallee(llvm::Value *actorSelf) {
-  CalleeInfo info{Type, Type, SubstitutionMap()};
-  return {std::move(info), getPointerToTarget(actorSelf), actorSelf};
-}
-
-WitnessMetadata *AccessorTarget::getWitnessMetadata(llvm::Value *actorSelf) {
-  if (isa<SILFunction *>(Target))
-    return nullptr;
-
-  if (!Witness) {
-    WitnessMetadata witness;
-
-    auto *requirement = cast<AbstractFunctionDecl *>(Target);
-    auto *protocol = requirement->getDeclContext()->getSelfProtocolDecl();
-    assert(protocol);
-
-    auto *selfMetadata = emitMetadataRef(actorSelf);
-    witness.SelfMetadata = selfMetadata;
-    witness.SelfWitnessTable = lookupWitnessTable(IGF, selfMetadata, protocol);
-
-    Witness = witness;
-  }
-
-  return &(*Witness);
-}
-
-ArgumentDecoderInfo DistributedAccessor::findArgumentDecoder(
-    llvm::Value *decoder, llvm::Value *decoderTy, llvm::Value *witnessTable) {
-  auto &C = IGM.Context;
-  auto *thunk = cast<AbstractFunctionDecl>(Target.getDeclContext());
-  auto expansionContext = IGM.getMaximalTypeExpansionContext();
-
-  /// If the context was a function, unwrap it and look for the decode method
-  /// based off a concrete class; If we're not in a concrete class, we'll be
-  /// using a witness for the decoder so returning null is okey.
-  FuncDecl *decodeFn = getDistributedActorArgumentDecodingMethod(
-      thunk->getDeclContext()->getSelfNominalTypeDecl());
-
-  // If distributed actor is generic over actor system, we have to
-  // use witness to reference `decodeNextArgument`.
-  if (!decodeFn) {
-    auto decoderProtocol = C.getDistributedTargetInvocationDecoderDecl();
-    auto decodeNextArgRequirement =
-        decoderProtocol->getSingleRequirement(C.Id_decodeNextArgument);
-    assert(decodeNextArgRequirement);
-    SILDeclRef decodeNextArgumentRef(decodeNextArgRequirement);
-
-    auto fnType = IGM.getSILTypes().getConstantFunctionType(
-        IGM.getMaximalTypeExpansionContext(), decodeNextArgumentRef);
-
-    // Only protocols of resilient modules have dispatch thunks.
-    FunctionPointer fn;
-    if (IGM.isResilient(decoderProtocol, ResilienceExpansion::Maximal)) {
-      llvm::Constant *fnPtr =
-          IGM.getAddrOfDispatchThunk(decodeNextArgumentRef, NotForDefinition);
-      auto sig = IGM.getSignature(fnType);
-      fn = FunctionPointer::forDirect(fnType, fnPtr,
-                                      /*secondaryValue=*/nullptr, sig, true);
-    } else {
-      fn = emitWitnessMethodValue(IGF, witnessTable, decodeNextArgumentRef);
-    }
-    return {decoder, decoderTy, witnessTable,
-            fn,      fnType,    /*usesWitnessDispatch=*/true};
-  }
-
-  auto methodTy = IGM.getSILTypes().getConstantFunctionType(
-      expansionContext, SILDeclRef(decodeFn));
-
-  auto fpKind = FunctionPointerKind::defaultAsync();
-  auto signature = IGM.getSignature(methodTy, fpKind);
-
-  // If the decoder class is `final`, let's emit a direct reference.
-  auto *decoderDecl = decodeFn->getDeclContext()->getSelfNominalTypeDecl();
-
-  // If decoder is a class, need to load it first because generic parameter
-  // is passed indirectly. This is good for structs and enums because
-  // `decodeNextArgument` is a mutating method, but not for classes because
-  // in that case heap object is mutated directly.
-  bool usesDispatchThunk = false;
-
-  if (auto classDecl = dyn_cast<ClassDecl>(decoderDecl)) {
-    auto selfTy = methodTy->getSelfParameter().getSILStorageType(
-        IGM.getSILModule(), methodTy, expansionContext);
-
-    auto &classTI = IGM.getTypeInfo(selfTy).as<ClassTypeInfo>();
-
-    llvm::Value *typedDecoderPtr =
-        IGF.Builder.CreateBitCast(decoder, IGM.PtrTy);
-
-    Explosion instance;
-
-    classTI.loadAsTake(IGF,
-                       {typedDecoderPtr, classTI.getStorageType(),
-                        classTI.getBestKnownAlignment()},
-                       instance);
-
-    decoder = instance.claimNext();
-
-    /// When using library evolution functions have another "dispatch thunk"
-    /// so we must use this instead of the decodeFn directly.
-    usesDispatchThunk =
-        getMethodDispatch(decodeFn) == swift::MethodDispatch::Class &&
-        classDecl->hasResilientMetadata();
-  }
-
-  FunctionPointer methodPtr;
-
-  if (usesDispatchThunk) {
-    auto fnPtr = IGM.getAddrOfDispatchThunk(SILDeclRef(decodeFn), NotForDefinition);
-    methodPtr = FunctionPointer::createUnsigned(
-        methodTy, fnPtr, signature, /*useSignature=*/true);
-  } else {
-    SILFunction *decodeSILFn = IGM.getSILModule().lookUpFunction(SILDeclRef(decodeFn));
-    auto fnPtr = IGM.getAddrOfSILFunction(decodeSILFn, NotForDefinition,
-        /*isDynamicallyReplaceable=*/false);
-    methodPtr = FunctionPointer::forDirect(
-        classifyFunctionPointerKind(decodeSILFn), fnPtr,
-        /*secondaryValue=*/nullptr, signature);
-  }
-
-  return {decoder,   decoderTy, witnessTable,
-          methodPtr, methodTy,  /*usesWitnessDispatch=*/false};
-}
-
 SILType DistributedAccessor::getResultType() const {
   SILFunctionConventions conv(
       AccessorType,
@@ -1812,9 +867,4 @@ SILType DistributedAccessor::getErrorType() const {
       AccessorType,
       IGF.IGM.silConv);
   return conv.getSILErrorType(IGM.getMaximalTypeExpansionContext());
-}
-
-Callee ArgumentDecoderInfo::getCallee() const {
-  CalleeInfo info(MethodType, MethodType, SubstitutionMap());
-  return {std::move(info), MethodPtr, Decoder};
 }

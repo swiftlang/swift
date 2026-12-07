@@ -1,13 +1,13 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-6.0-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-distributed-silgen-accessors -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-distributed-silgen-accessors -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s --check-prefix=IR
+// RUN: %target-swift-emit-silgen %s -module-name main -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t | %FileCheck %s --check-prefix=IR
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
 // REQUIRES: swift_swift_parser
 
-// With -enable-distributed-silgen-accessors, the body of the accessor of a
+// The body of the accessor of a
 // distributed target with a `@Resolvable` protocol parameter or result calls
 // the resolvable proxy adapter thunk of the target, which takes and returns
 // the proxy stub type `$P`, like the runtime decodes and expects it.

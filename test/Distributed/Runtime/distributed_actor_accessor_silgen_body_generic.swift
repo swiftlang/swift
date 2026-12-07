@@ -1,19 +1,14 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeCodableForDistributedTests.swiftmodule -module-name FakeCodableForDistributedTests -target %target-swift-5.7-abi-triple %S/../Inputs/FakeCodableForDistributedTests.swift
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-build-swift -module-name main -Xfrontend -enable-experimental-distributed -Xfrontend -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a.out
+// RUN: %target-build-swift -module-name main -Xfrontend -enable-experimental-distributed -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a.out
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out | %FileCheck %s
 
 // Same, but optimized
-// RUN: %target-build-swift -O -module-name main -Xfrontend -enable-experimental-distributed -Xfrontend -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-opt.out
+// RUN: %target-build-swift -O -module-name main -Xfrontend -enable-experimental-distributed -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-opt.out
 // RUN: %target-codesign %t/a-opt.out
 // RUN: %target-run %t/a-opt.out | %FileCheck %s
-
-// Same, with the accessors emitted by IRGen
-// RUN: %target-build-swift -module-name main -Xfrontend -enable-experimental-distributed -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-irgen.out
-// RUN: %target-codesign %t/a-irgen.out
-// RUN: %target-run %t/a-irgen.out | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -22,11 +17,10 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
-// Generic distributed accessors whose body is emitted by SILGen
-// (-enable-distributed-silgen-accessors): the accessor entry point binds the
-// generic parameters of the body from the runtime's substitution and witness
-// table buffers, the decoder of a generic actor system is called through its
-// witness table.
+// Generic distributed accessors whose body is emitted by SILGen: the accessor
+// entry point binds the generic parameters of the body from the runtime's
+// substitution and witness table buffers, the decoder of a generic actor
+// system is called through its witness table.
 
 import Distributed
 import FakeDistributedActorSystems

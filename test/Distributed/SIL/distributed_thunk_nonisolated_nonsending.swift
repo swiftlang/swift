@@ -107,11 +107,10 @@ distributed actor LessHopWorkerImpl: LessHopWorker {
 // ==== ------------------------------------------------------------------------
 // MARK: 'resolvable proxy adapter' thunk
 //
-// That adapter is deliberately NOT `@caller_isolated`: it is invoked by the
-// hand-built distributed target accessor in IRGen (GenDistributed.cpp), which
-// does not pass the implicit `Builtin.ImplicitActor` leading parameter. Until
-// that accessor learns the caller-isolated ABI the adapter must stay
-// `@concurrent`, matching the TODO in CodeSynthesisDistributedActor.cpp.
+// That adapter is deliberately NOT `@caller_isolated`, matching the TODO in
+// CodeSynthesisDistributedActor.cpp: the distributed accessor body calls it as
+// a plain `@concurrent` function, without the implicit `Builtin.ImplicitActor`
+// leading parameter.
 
 // The ordinary caller-side thunk still follows the witness
 //

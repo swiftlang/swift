@@ -4,15 +4,10 @@
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out | %FileCheck %s
 
-// Same, with the accessor bodies emitted by SILGen
-// RUN: %target-build-swift -module-name main -Xfrontend -enable-experimental-distributed -Xfrontend -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-silgen.out
-// RUN: %target-codesign %t/a-silgen.out
-// RUN: %target-run %t/a-silgen.out | %FileCheck %s
-
 // Same, optimized
-// RUN: %target-build-swift -O -module-name main -Xfrontend -enable-experimental-distributed -Xfrontend -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-silgen-opt.out
-// RUN: %target-codesign %t/a-silgen-opt.out
-// RUN: %target-run %t/a-silgen-opt.out | %FileCheck %s
+// RUN: %target-build-swift -O -module-name main -Xfrontend -enable-experimental-distributed -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-opt.out
+// RUN: %target-codesign %t/a-opt.out
+// RUN: %target-run %t/a-opt.out | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency

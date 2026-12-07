@@ -1,23 +1,19 @@
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=OFF
-// RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
-// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IRGEN
-// RUN: %target-swift-emit-silgen -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=OPAQUE
-// RUN: %target-swift-frontend -emit-ir -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
-// RUN: %target-swift-frontend -emit-ir -O -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IRGEN
+// RUN: %target-swift-emit-silgen -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=OPAQUE
+// RUN: %target-swift-frontend -emit-ir -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-ir -O -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
 
-// With -enable-distributed-silgen-accessors, SILGen emits the body of the
-// distributed accessor of each supported distributed thunk. The IRGen emitted
-// accessor only calls into it.
+// SILGen emits the body of the distributed accessor of each distributed thunk.
+// The IRGen emitted accessor only calls into it.
 
 import Distributed
-
-// OFF-NOT: TETwF
 
 final class Box: Codable, Sendable {}
 

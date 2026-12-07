@@ -1,15 +1,15 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-6.0-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeNonsendingActorSystems.swiftmodule -module-name FakeNonsendingActorSystems -target %target-swift-6.0-abi-triple -I %t %S/../Inputs/FakeNonsendingActorSystems.swift
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-distributed-silgen-accessors -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s
-// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-distributed-silgen-accessors -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s --check-prefix=OPT
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-distributed-silgen-accessors -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s --check-prefix=IR-LEGACY
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-distributed-silgen-accessors -target %target-future-triple -I %t | %FileCheck %s --check-prefix=IR-ISOLATED
+// RUN: %target-swift-emit-silgen %s -module-name main -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s --check-prefix=OPT
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -target %target-swift-6.0-abi-triple -I %t | %FileCheck %s --check-prefix=IR-LEGACY
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -target %target-future-triple -I %t | %FileCheck %s --check-prefix=IR-ISOLATED
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
 
-// With -enable-distributed-silgen-accessors, the body of the accessor of a
+// The body of the accessor of a
 // `nonisolated(nonsending)` distributed thunk takes the isolation to enter the
 // thunk on. It hops to it after decoding the arguments, the thunk does not
 // hop by itself.

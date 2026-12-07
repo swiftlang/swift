@@ -1,12 +1,12 @@
-// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s
-// RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
-// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
-// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
+// RUN: %target-swift-emit-silgen %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s
+// RUN: %target-swift-frontend -emit-sil %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
 
-// With -enable-distributed-silgen-accessors, the body of the accessor of a
+// The body of the accessor of a
 // generic distributed thunk has the generic signature of the thunk plus the
 // invocation decoder `D`. The IRGen emitted accessor binds the generic
 // parameters from the runtime's substitution and witness table buffers.

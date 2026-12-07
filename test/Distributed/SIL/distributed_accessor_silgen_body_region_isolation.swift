@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-swift-frontend -emit-sil %s -module-name main -I %t -swift-version 6 -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -verify -o /dev/null
-// RUN: %target-swift-frontend -emit-sil %s -module-name main -I %t -swift-version 5 -strict-concurrency=complete -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -verify -o /dev/null
+// RUN: %target-swift-frontend -emit-sil %s -module-name main -I %t -swift-version 6 -enable-experimental-distributed -target %target-swift-5.7-abi-triple -verify -o /dev/null
+// RUN: %target-swift-frontend -emit-sil %s -module-name main -I %t -swift-version 5 -strict-concurrency=complete -enable-experimental-distributed -target %target-swift-5.7-abi-triple -verify -o /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -module-name main -I %t -swift-version 6 -enable-experimental-distributed -target %target-swift-5.7-abi-triple -verify -o /dev/null
 
 // REQUIRES: concurrency

@@ -779,9 +779,6 @@ static FuncDecl *getConcreteDecodeMethod(Lowering::TypeConverter &TC,
 
 bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   auto &C = getASTContext();
-  if (!C.LangOpts.EnableDistributedSILGenAccessors)
-    return false;
-
   // Embedded Swift does not use accessors to dispatch distributed calls.
   if (C.LangOpts.hasFeature(Feature::Embedded))
     return false;

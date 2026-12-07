@@ -58,7 +58,9 @@
 //   - the implementing distributed actor lives in another
 // Both ends must survive DFE: the protocol's `_DistributedActorStub`
 // extension thunks (referenced by the `$Greeter` proxy stub witnesses) and
-// the impl actor's own adapter thunks (called by the IRGen-emitted accessor).
+// the impl actor's own adapter thunks (called by the distributed accessor
+// bodies). Function signature optimization may turn an adapter into a
+// `[signature_optimized_thunk]` that forwards to a specialized adapter.
 
 //--- GreeterAPILib.swift
 
@@ -80,16 +82,16 @@ where ActorSystem == FakeRoundtripActorSystem {
 // dispatch through them.
 
 // CHECK-API-LABEL: Greeter<>.$distributedProxyAdapter$sendAnyGreeter
-// CHECK-API: [distributed_proxy_adapter_thunk]
+// CHECK-API: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-API-LABEL: Greeter<>.$distributedProxyAdapter$sendSomeGreeter
-// CHECK-API: [distributed_proxy_adapter_thunk]
+// CHECK-API: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-API-LABEL: Greeter<>.$distributedProxyAdapter$echoActor
-// CHECK-API: [distributed_proxy_adapter_thunk]
+// CHECK-API: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-API-LABEL: Greeter<>.$distributedProxyAdapter$currentSelf
-// CHECK-API: [distributed_proxy_adapter_thunk]
+// CHECK-API: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 //--- GreeterImplLib.swift
 
@@ -115,16 +117,16 @@ public distributed actor GreeterImpl: Greeter {
 }
 
 // Impl module: adapter thunks on the implementing actor must survive DFE;
-// the IR-only distributed accessor dispatches through them at IRGen time.
+// the distributed accessor bodies dispatch through them.
 
 // CHECK-IMPL-LABEL: GreeterImpl.$distributedProxyAdapter$sendAnyGreeter
-// CHECK-IMPL: [distributed_proxy_adapter_thunk]
+// CHECK-IMPL: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-IMPL-LABEL: GreeterImpl.$distributedProxyAdapter$sendSomeGreeter
-// CHECK-IMPL: [distributed_proxy_adapter_thunk]
+// CHECK-IMPL: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-IMPL-LABEL: GreeterImpl.$distributedProxyAdapter$echoActor
-// CHECK-IMPL: [distributed_proxy_adapter_thunk]
+// CHECK-IMPL: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}
 
 // CHECK-IMPL-LABEL: GreeterImpl.$distributedProxyAdapter$currentSelf
-// CHECK-IMPL: [distributed_proxy_adapter_thunk]
+// CHECK-IMPL: sil {{\[distributed_proxy_adapter_thunk\]|\[signature_optimized_thunk\]}}

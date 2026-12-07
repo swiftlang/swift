@@ -1512,11 +1512,6 @@ def enable_sil_opaque_values : Flag<["-"], "enable-sil-opaque-values">,
 def disable_sil_opaque_values : Flag<["-"], "disable-sil-opaque-values">,
   HelpText<"Disable SIL Opaque Values">;
 
-def enable_distributed_silgen_accessors :
-  Flag<["-"], "enable-distributed-silgen-accessors">,
-  HelpText<"Emit the bodies of distributed target accessors in SILGen "
-           "instead of IRGen, where supported (development only)">;
-
 def new_driver_path
   : Separate<["-"], "new-driver-path">, MetaVarName<"<path>">,
   HelpText<"Path of the new driver to be used">;

@@ -7,8 +7,8 @@
 
 // Verify that dead function elimination does NOT remove distributed thunks,
 // distributed method bodies, or their witness table entries. These are invoked
-// at runtime via function pointer from the IRGen-generated distributed accessor,
-// so they have no direct SIL callers. DFE must treat them as alive.
+// at runtime via function pointer from the distributed accessor, so they may
+// have no direct SIL callers. DFE must treat them as alive.
 //
 // rdar://168881945
 

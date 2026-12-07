@@ -19,13 +19,6 @@
 // RUN: %target-codesign %t/a-O-opaque-values.out
 // RUN: %target-run %t/a-O-opaque-values.out | %FileCheck %s
 
-// Same, with the accessor bodies emitted by SILGen
-// RUN: %target-build-swift -Xfrontend -enable-distributed-silgen-accessors -module-name main -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-silgen.out
-// RUN: %target-codesign %t/a-silgen.out
-// RUN: %target-run %t/a-silgen.out | %FileCheck %s
-// RUN: %target-build-swift -Xfrontend -enable-distributed-silgen-accessors -O -module-name main -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-O-silgen.out
-// RUN: %target-codesign %t/a-O-silgen.out
-// RUN: %target-run %t/a-O-silgen.out | %FileCheck %s
 //
 // REQUIRES: executable_test
 // REQUIRES: concurrency
