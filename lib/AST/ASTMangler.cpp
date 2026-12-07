@@ -2682,63 +2682,6 @@ void ASTMangler::appendContextOf(const ValueDecl *decl,
   appendContext(decl->getDeclContext(), base, decl->getAlternateModuleName());
 }
 
-namespace {
-  class FindFirstVariable :
-    public PatternVisitor<FindFirstVariable, VarDecl *> {
-  public:
-    VarDecl *visitNamedPattern(NamedPattern *P) {
-      return P->getDecl();
-    }
-
-    VarDecl *visitTuplePattern(TuplePattern *P) {
-      for (auto &elt : P->getElements()) {
-        VarDecl *var = visit(elt.getPattern());
-        if (var) return var;
-      }
-      return nullptr;
-    }
-
-    VarDecl *visitParenPattern(ParenPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitBindingPattern(BindingPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitTypedPattern(TypedPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitAnyPattern(AnyPattern *P) {
-      return nullptr;
-    }
-    VarDecl *visitOpaquePattern(OpaquePattern *P) {
-      return visit(P->getSubPattern());
-    }
-
-    // Refutable patterns shouldn't ever come up.
-#define REFUTABLE_PATTERN(ID, BASE)                                        \
-    VarDecl *visit##ID##Pattern(ID##Pattern *P) {                          \
-      llvm_unreachable("shouldn't be visiting a refutable pattern here!"); \
-    }
-#define PATTERN(ID, BASE)
-#include "swift/AST/PatternNodes.def"
-  };
-} // end anonymous namespace
-
-/// Find the first identifier bound by the given binding.  This
-/// assumes that field and global-variable bindings always bind at
-/// least one name, which is probably a reasonable assumption but may
-/// not be adequately enforced.
-static std::optional<VarDecl *> findFirstVariable(PatternBindingDecl *binding) {
-  for (auto idx : range(binding->getNumPatternEntries())) {
-    auto var = FindFirstVariable().visit(binding->getPattern(idx));
-    if (var)
-      return var;
-  }
-  // Pattern-binding bound without variables exists in erroneous code, e.g.
-  // during code completion.
-  return std::nullopt;
-}
-
 void ASTMangler::appendContext(const DeclContext *ctx,
                                BaseEntitySignature &base,
                                StringRef useModuleName) {
@@ -2805,8 +2748,9 @@ void ASTMangler::appendContext(const DeclContext *ctx,
 
     case InitializerKind::PatternBinding: {
       auto patternInit = cast<PatternBindingInitializer>(ctx);
-      if (auto var = findFirstVariable(patternInit->getBinding())) {
-        appendInitializerEntity(var.value());
+      auto idx = patternInit->getBindingIndex();
+      if (auto *var = patternInit->getBinding()->getAnchoringVarDecl(idx)) {
+        appendInitializerEntity(var);
       } else {
         BaseEntitySignature nullBase(nullptr);
         // This is incorrect in that it does not produce a /unique/ mangling,
