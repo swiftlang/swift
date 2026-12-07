@@ -1,4 +1,4 @@
-// {"kind":"complete","original":"3d8ae2c1","signature":"checkCompletionResult","useSourceOrderCompletion":true}
+// {"kind":"complete","original":"3d8ae2c1","signature":"reportFatal","useSourceOrderCompletion":true}
 // RUN: not --crash %target-swift-ide-test -code-completion -batch-code-completion -skip-filecheck -code-completion-diagnostics -source-order-completion -source-filename %s
 protocol a { associatedtype b
 #^^#

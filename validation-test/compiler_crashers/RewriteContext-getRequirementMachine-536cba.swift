@@ -1,4 +1,4 @@
-// {"kind":"typecheck","original":"43a31a6a","signature":"swift::rewriting::RequirementMachine::checkCompletionResult(swift::rewriting::CompletionResult) const","signatureNext":"RewriteContext::getRequirementMachine"}
+// {"kind":"typecheck","original":"43a31a6a","signature":"swift::rewriting::RewriteContext::getRequirementMachine(swift::CanGenericSignature)","signatureNext":"GenericSignatureImpl::getReducedType"}
 // RUN: not --crash %target-swift-frontend -typecheck %s
 protocol a {
   associatedtype b

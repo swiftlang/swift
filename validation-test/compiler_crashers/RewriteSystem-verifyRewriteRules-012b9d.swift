@@ -1,4 +1,4 @@
-// {"kind":"typecheck","signature":"swift::rewriting::RewriteSystem::verifyRewriteRules(swift::rewriting::RewriteSystem::ValidityPolicy) const","signatureNext":"RequirementMachine::computeCompletion"}
+// {"kind":"typecheck","signature":"swift::rewriting::RewriteSystem::verifyRewriteRules(swift::rewriting::RewriteSystem::ValidityPolicy) const","signatureNext":"RequirementMachine::performCompletion"}
 // RUN: not --crash %target-swift-frontend -typecheck %s
 protocol a { associatedtype b : Collection }
 struct c < d : Collection where d.Element : a,

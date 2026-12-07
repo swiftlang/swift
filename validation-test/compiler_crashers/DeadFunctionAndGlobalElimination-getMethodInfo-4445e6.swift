@@ -1,4 +1,4 @@
-// {"frontendArgs":["-emit-sil","-O","-enable-experimental-com-interop","-module-name","COM"],"kind":"custom","signature":"(anonymous namespace)::DeadFunctionAndGlobalElimination::eliminateFunctionsAndGlobals(swift::SILModuleTransform*)","signatureAssert":"Assertion failed: (entry->isWitnessMethod == isWitnessMethod), function getMethodInfo","signatureNext":"DeadFunctionAndGlobalEliminationPass::run"}
+// {"frontendArgs":["-emit-sil","-O","-enable-experimental-com-interop","-module-name","COM"],"kind":"custom","signature":"(anonymous namespace)::DeadFunctionAndGlobalElimination::getMethodInfo(swift::AbstractFunctionDecl*, bool)","signatureAssert":"Assertion failed: (entry->isWitnessMethod == isWitnessMethod), function getMethodInfo","signatureNext":"DeadFunctionAndGlobalElimination::eliminateFunctionsAndGlobals"}
 // RUN: not --crash %target-swift-frontend -emit-sil -O -enable-experimental-com-interop -module-name COM %s
 public struct IID {
   public init(
