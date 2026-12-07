@@ -72,6 +72,36 @@ internal func _isScalarNFCQC(
 }
 
 extension _StringGutsSlice {
+  /// Calls `f` with each byte of a fast-UTF8 string.
+  ///
+  /// This is kept out of line on purpose: for a small string, `withFastUTF8`
+  /// copies the string to the stack and hands out a pointer to that copy, which
+  /// makes the compiler add stack protection to whatever function it is inlined
+  /// into. In `_withNFCCodeUnits` that would put a stack-protector canary on
+  /// every call, including the early returns.
+  @inline(never)
+  internal func _withFastUTF8Bytes<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
+    try unsafe withFastUTF8 { buffer throws(E) in
+      for unsafe byte in unsafe buffer {
+        try f(byte)
+      }
+    }
+  }
+
+  internal func _withNFCCodeUnitsByScalar<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
+    for scalar in String(_guts)[range].unicodeScalars._internalNFC {
+      try scalar.withUTF8CodeUnits { buffer throws(E) in
+        for unsafe byte in unsafe buffer {
+          try f(byte)
+        }
+      }
+    }
+  }
+
   internal func _withNFCCodeUnits<E: Error>(
     _ f: (UInt8) throws(E) -> Void
   ) throws(E) {
@@ -79,8 +109,12 @@ extension _StringGutsSlice {
     // Fast path: If we're already NFC (or ASCII), then we don't need to do
     // anything at all.
     if _fastPath(_guts.isNFC) {
-      for byte in substring.utf8 {
-        try f(byte)
+      if _guts.isFastUTF8 {
+        try _withFastUTF8Bytes(f)
+      } else {
+        for byte in substring.utf8 {
+          try f(byte)
+        }
       }
       return
     }
@@ -119,15 +153,13 @@ extension _StringGutsSlice {
       }
     }
 
-    for scalar in substring.unicodeScalars._internalNFC {
-      try scalar.withUTF8CodeUnits { buffer throws(E) in
-        for unsafe byte in unsafe buffer {
-          try f(byte)
-        }
-      }
-    }
+    try _withNFCCodeUnitsByScalar(f)
   }
 
+  // Kept out of line for the same reason as `_withFastUTF8Bytes`: inlined into
+  // `_withNFCCodeUnits`, its small-string stack copy would add a stack protector
+  // to every call of that function.
+  @inline(never)
   internal func _fastNFCCheck(_ isNFCQC: inout Bool, _ prevCCC: inout UInt8) {
     unsafe withFastUTF8 { utf8 in
       isNFCQC = unsafe _nfcQuickCheck(utf8, prevCCC: &prevCCC)

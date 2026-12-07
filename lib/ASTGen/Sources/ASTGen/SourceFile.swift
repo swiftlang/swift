@@ -45,6 +45,19 @@ public struct ExportedSourceFile {
   /// This is a cached value; access via configuredRegions(astContext:).
   var _configuredRegions: ConfiguredRegions? = nil
 
+  /// Whether placeholder errors are downgraded to warnings, as recorded when
+  /// the parser diagnostics were emitted, for parsing the replacement for an
+  /// edited function body later.
+  var downgradePlaceholderErrorsToWarnings: Bool = false
+
+  /// The parser and `#if` diagnostics inside each function body or member list
+  /// that is built on demand, keyed by the body or member list, which are
+  /// emitted when it is built.
+  var heldBackDiagnostics: [SyntaxIdentifier: [HeldBackDiagnostic]] = [:]
+
+  /// The function bodies and member lists that ASTGen builds on demand.
+  let delayedRegions = DelayedRegions()
+
   /// Warning group control regions for this source file
   ///
   /// This is a cached value; access via warningGroupControlRegionTree(astContext:)
@@ -97,6 +110,7 @@ extension Parser.LanguageFeatures {
     mapFeature(.OnceFunctions, to: .onceFunctions)
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
+    mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
   }
 }
 
@@ -222,7 +236,8 @@ public func emitParserDiagnostics(
   diagEnginePtr: UnsafeMutableRawPointer,
   sourceFilePtr: UnsafeMutablePointer<UInt8>,
   emitOnlyErrors: CInt,
-  downgradePlaceholderErrorsToWarnings: CInt
+  downgradePlaceholderErrorsToWarnings: CInt,
+  delayFunctionBodies: CInt
 ) -> CInt {
   return sourceFilePtr.withMemoryRebound(
     to: ExportedSourceFile.self,
@@ -230,26 +245,23 @@ public func emitParserDiagnostics(
   ) { sourceFile in
     var anyDiags = false
 
-    let sourceFileSyntax = sourceFile.pointee.syntax
-    let diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFileSyntax)
+    let downgrade = downgradePlaceholderErrorsToWarnings != 0
+    sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgrade
+    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
+    // If the diagnostic is in an unparsed #if region, don't emit it.
+    var diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFile.pointee.syntax).filter {
+      configuredRegions.isActive($0.node) != .unparsed
+    }
+    if delayFunctionBodies != 0 {
+      // Diagnostics inside bodies built on demand wait for the body.
+      sourceFile.pointee.holdBackDelayedDiagnostics(&diags) {
+        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade)
+      }
+    }
 
     let diagnosticEngine = BridgedDiagnosticEngine(raw: diagEnginePtr)
-    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
     for diag in diags {
-      // If the diagnostic is in an unparsed #if region, don't emit it.
-      if configuredRegions.isActive(diag.node) == .unparsed {
-        continue
-      }
-
-      let diagnosticSeverity: DiagnosticSeverity
-      if downgradePlaceholderErrorsToWarnings == 1
-        && diag.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
-      {
-        diagnosticSeverity = .warning
-      } else {
-        diagnosticSeverity = diag.diagMessage.severity
-      }
-
+      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade)
       if emitOnlyErrors != 0, diagnosticSeverity != .error {
         continue
       }
@@ -265,6 +277,20 @@ public func emitParserDiagnostics(
 
     return anyDiags ? 1 : 0
   }
+}
+
+/// The severity to emit a parser diagnostic with: an editor placeholder is only
+/// a warning in a playground or with `-warn-on-editor-placeholder`.
+func parserDiagnosticSeverity(
+  _ diagnostic: Diagnostic,
+  downgradePlaceholderErrorsToWarnings: Bool
+) -> DiagnosticSeverity {
+  if downgradePlaceholderErrorsToWarnings,
+    diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
+  {
+    return .warning
+  }
+  return diagnostic.diagMessage.severity
 }
 
 /// Find a token in the given source file at the given location.
@@ -402,4 +428,26 @@ func freeVirtualFiles(
   }
   buffer.deinitialize()
   buffer.deallocate()
+}
+
+/// Rename the virtual files of a source file, as `swift_ASTGen_virtualFiles`
+/// lists them, to `names`.
+@_cdecl("swift_ASTGen_renameVirtualFiles")
+func renameVirtualFiles(
+  sourceFilePtr: UnsafeMutableRawPointer,
+  namesPtr: UnsafePointer<BridgedStringRef>,
+  numNames: Int
+) {
+  let sourceFilePtr = sourceFilePtr.assumingMemoryBound(to: ExportedSourceFile.self)
+  let converter = sourceFilePtr.pointee.sourceLocationConverter
+  let names = UnsafeBufferPointer(start: namesPtr, count: numNames)
+  precondition(names.count == converter.lineTable.virtualFiles.count)
+
+  var namesByStart: [AbsolutePosition: String] = [:]
+  for (virtualFile, name) in zip(converter.lineTable.virtualFiles, names) {
+    namesByStart[virtualFile.startPosition] = String(bridged: name)
+  }
+  sourceFilePtr.pointee.sourceLocationConverter = converter.renamingVirtualFiles {
+    namesByStart[$0.startPosition] ?? $0.fileName
+  }
 }

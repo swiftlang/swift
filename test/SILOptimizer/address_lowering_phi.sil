@@ -605,15 +605,15 @@ bb3(%phi : @owned $T):
   return %phi : $T
 }
 
-// Check that the debug_value instruction that is created when deleting a load
-// gets rewritten and doesn't obstruct the deletion of the phi.
+// Check that the phi is deleted, and that deleting the store does not create a
+// debug_value for the variable: its alloc_stack already describes it.
 // CHECK-LABEL: sil [ossa] @f100_store_phi : {{.*}} {
 // CHECK:       {{bb[0-9]+}}({{%[^,]+}} : $*Value):
 // CHECK:         [[TEMP:%[^,]+]] = alloc_stack $Value
 // CHECK:         [[VAR:%[^,]+]] = alloc_stack [lexical] $Value, var, name "value"
 // CHECK:         cond_br undef, bb2, bb1
 // CHECK:       bb3:
-// CHECK:         debug_value [[TEMP]] : $*Value, var, name "value"
+// CHECK-NOT:     debug_value {{.*}}name "value"
 // CHECK:         copy_addr [take] [[TEMP]] to [init] [[VAR]]
 // CHECK-LABEL: } // end sil function 'f100_store_phi'
 sil [ossa] @f100_store_phi : $@convention(thin) <Value> (@in Value) -> () {

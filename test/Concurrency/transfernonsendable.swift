@@ -10,7 +10,7 @@
 ////////////////////////
 
 /// Classes are always non-Sendable, so this is non-Sendable
-class NonSendableKlass { // expected-note {{}}
+class NonSendableKlass { // expected-note {{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
   var field: NonSendableKlass? = nil
   var boolean: Bool = false
   var value: Int = 0

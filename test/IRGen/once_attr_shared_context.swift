@@ -48,4 +48,4 @@ public func makeOnStack() {
 
 // CHECK-LABEL: define{{.*}} swiftcc void @"$s4test11makeOnStackyyF"()
 // CHECK-NOT: swift_initStackObject
-// CHECK: call swiftcc void @"$s4test4takeyyyyXEnF"(ptr {{.*}}@"{{.*}}", ptr @__swift_exactly_once_closure_context)
+// CHECK: call swiftcc void @"$s4test4takeyyyyXEOnF"(ptr {{.*}}@"{{.*}}", ptr @__swift_exactly_once_closure_context)

@@ -14,25 +14,25 @@
 
 import Foundation
 
-// CHECK-DAG: SWIFT_EXTERN void basic(void) SWIFT_NOEXCEPT;
+// CHECK-DAG: SWIFT_EXTERN void basic(void) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@basic");
 @objc func basic() {}
 
 // The C symbol name comes from the @objc(name) argument.
-// CHECK-DAG: SWIFT_EXTERN NSInteger customName(void) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK-DAG: SWIFT_EXTERN NSInteger customName(void) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@customName") SWIFT_WARN_UNUSED_RESULT;
 @objc(customName) func named() -> Int { 0 }
 
 // Objective-C class types are printed with their Objective-C spelling.
-// CHECK-DAG: SWIFT_EXTERN NSObject * _Nonnull takesObject(NSObject * _Nonnull x) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK-DAG: SWIFT_EXTERN NSObject * _Nonnull takesObject(NSObject * _Nonnull x) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@takesObject") SWIFT_WARN_UNUSED_RESULT;
 @objc(takesObject) func takesObject(_ x: NSObject) -> NSObject { x }
 
 // Bridged types: String prints as NSString.
-// CHECK-DAG: SWIFT_EXTERN NSString * _Nonnull greet(NSString * _Nonnull name) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK-DAG: SWIFT_EXTERN NSString * _Nonnull greet(NSString * _Nonnull name) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@greet") SWIFT_WARN_UNUSED_RESULT;
 @objc(greet) func greet(name: String) -> String { "" }
 
 // Bridged collection: [NSObject] prints as NSArray<NSObject *>.
-// CHECK-DAG: SWIFT_EXTERN NSInteger countItems(NSArray<NSObject *> * _Nonnull items) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK-DAG: SWIFT_EXTERN NSInteger countItems(NSArray<NSObject *> * _Nonnull items) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@countItems") SWIFT_WARN_UNUSED_RESULT;
 @objc(countItems) func countItems(items: [NSObject]) -> Int { 0 }
 
 // Bridged dictionary: [String: NSObject] prints as NSDictionary<NSString *, NSObject *>.
-// CHECK-DAG: SWIFT_EXTERN NSObject * _Nullable lookup(NSDictionary<NSString *, NSObject *> * _Nonnull dict) SWIFT_NOEXCEPT SWIFT_WARN_UNUSED_RESULT;
+// CHECK-DAG: SWIFT_EXTERN NSObject * _Nullable lookup(NSDictionary<NSString *, NSObject *> * _Nonnull dict) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("objc_global_func", "c:@F@lookup") SWIFT_WARN_UNUSED_RESULT;
 @objc(lookup) func lookup(dict: [String: NSObject]) -> NSObject? { nil }

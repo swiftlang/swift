@@ -6,9 +6,9 @@
 
 \lettrine{S}{wift's generics implementation} is best understood by first considering various design constraints faced by the compiler:
 \begin{enumerate}
-\item Generic functions should be independently type checked, without knowledge of all possible generic arguments that they are invoked with.
+\item Generic functions should be independently type checked, without knowledge of all possible generic arguments that they can be invoked with.
 \item Shared libraries that export generic types or functions should be able to evolve \index{resilience}resiliently without requiring recompilation of clients.
-\item Generic struct and enum types should store their fields inline without boxing, so their layout needs to be defined abstractly in terms of their generic argument types.
+\item Generic struct and enum types should store their fields inline without \index{heap allocation}boxing, so their layout needs to be defined abstractly in terms of their generic argument types.
 \item This flexibility should only impose runtime overhead when absolutely necessary, such as when calling across module boundaries, or when complete type information is not available at compile time.
 \end{enumerate}
 
@@ -20,16 +20,16 @@
 \item If a generic function's definition is visible from its call site, the optimizer can generate a \textbf{specialization} of the generic function for the given generic argument types. When this is possible, specialization eliminates the overhead of abstract value manipulation and runtime type metadata.
 \end{enumerate}
 
-We're going to think of the compiler as \textsl{a library for modeling the concepts of the target language}. The Swift generics implementation defines four fundamental kinds of semantic objects: \emph{generic signatures}, \emph{substitution maps}, \emph{requirement signatures}, and \emph{conformances}. As we will see, they are understood as much by their inherent structure, as their relationships with each other. Subsequent chapters will dive into all the details, but first, we're going to present a series of worked examples.
+We're going to think of a compiler as \textsl{a library for modeling the semantics of the target language}. The Swift generics implementation defines four fundamental kinds of semantic objects: \emph{generic signatures}, \emph{substitution maps}, \emph{requirement signatures}, and \emph{conformances}. As we will see, they are understood as much by their inherent structure, as their relationships with each other. Subsequent chapters will dive into all the details, but first, we're going to study a series of worked examples.
 
 \section{Functions}
 
-Consider these two rather contrived function declarations:
+Consider these two function declarations:
 \begin{Verbatim}
 func identity(_ x: Int) -> Int { return x }
 func identity(_ x: String) -> String { return x }
 \end{Verbatim}
-Both have the same exact definition apart from the parameter and return type, and indeed we could write the same function for any concrete type. Our aesthetic sense might lead us to replace both with a single generic function:
+Both have the same exact definition apart from their parameter and return type, and indeed we could write the same function for any concrete type. Our aesthetic sense might lead us to replace both with a single generic function:
 \begin{Verbatim}
 func identity<T>(_ x: T) -> T { return x }
 \end{Verbatim}
@@ -97,7 +97,7 @@ The name ``\tT'' is of no semantic consequence beyond name lookup. We will learn
 The \index{interface type}interface type completely describes the type checking behavior of a reference to a declaration. Having computed the interface type of the function, the type checker moves on to the function's body. The type of the return statement's expression must match the return type of the function declaration. When we type check the return expression \texttt{x}, we use name lookup to find the parameter declaration ``\verb|_ x: T|''. The interface type of this parameter declaration is the generic parameter type \tT, which is understood relative to the function's generic signature. The type assigned to the expression, however, is the \index{archetype type}\emph{archetype} corresponding to \tT, denoted $\archetype{T}$. We will learn later that an archetype is a self-describing form of a type parameter which behaves like a concrete type.
 
 \paragraph{Code generation.}
-We've now successfully type checked our function declaration. The next step in to actually lower the function to executable code. Recall the two concrete implementations that we folded together to get our generic function:
+We've successfully type checked our generic function. The next step is to generate executable code. What does the generated code look like? Recall the two original concrete functions that we folded together to get our generic function:
 \begin{Verbatim}
 func identity(_ x: Int) -> Int { return x }
 func identity(_ x: String) -> String { return x }
@@ -105,14 +105,14 @@ func identity(_ x: String) -> String { return x }
 The \index{calling convention}calling conventions of these functions differ significantly:
 \begin{enumerate}
 \item The first function receives and returns the \texttt{Int} value in a machine register. The \texttt{Int} type is \index{trivial type}\emph{trivial}, meaning that its values can be copied and moved without doing anything special. (\index{C++}C++ also calls this a ``POD'' type.)
-\item The second function is trickier. A \texttt{String} is stored as a 16-byte value in memory, and contains a pointer to a \index{reference count}reference-counted buffer. When manipulating values of a non-trivial type like \texttt{String}, memory \index{ownership}ownership comes into play.
+\item The second function is trickier. A \texttt{String} is stored as a 16-byte value in memory, and contains a pointer to a \index{reference counting}reference-counted \index{heap allocation}heap allocation. When manipulating values of a non-trivial type like \texttt{String}, memory \index{ownership}ownership comes into play.
 \end{enumerate}
 
 The default ownership rules for a Swift function are that the caller retains ownership over the parameter values passed into the callee, while the callee transfers ownership of the return value to the caller. Thus the generic implementation of \verb|identity()| must create a logical copy of \texttt{x} and then move this copy back to the caller, and do this in a manner that abstracts over all possible concrete types.
 
 The calling convention for a generic function passes \IndexDefinition{runtime type metadata}\emph{runtime type metadata} for each generic parameter in the function's generic signature. Runtime type metadata describes the \index{size of value}size and \index{alignment of value}alignment of a concrete type, and provides implementations of the \emph{move}, \emph{copy} and \emph{destroy} operations.
 
-For a trivial type, the move and copy operations simply copy the bytes of the value, while destroy does nothing. For a reference type, the value is a \index{reference count}reference-counted pointer, so copy and destroy operations update the \index{reference counting}reference count, while a move leaves the reference count unchanged. The value operations for structs and enums are defined recursively from their members. Finally, \index{weak reference type}weak references and existential types also have special value operations.
+For a trivial type, the move and copy operations simply copy the bytes of the value, while destroy does nothing. For a reference type, the value is a reference-counted pointer, so copy and destroy operations update the reference count, while a move leaves the reference count unchanged. The value operations for structs and enums are defined recursively from their members. Finally, \index{weak reference type}weak references and existential types also have special value operations.
 
 Traditionally, all types in the language were copyable. For a copyable type, a move is semantically equivalent to a copy followed by a destroy, only more efficient. \IndexSwift{5.9}Swift 5.9 introduced \index{non-copyable type}\emph{non-copyable types} \cite{se0390}, and \IndexSwift{6.0}Swift 6 extended generics to work with non-copyable types \cite{se0427}. We will not discuss non-copyable types in this book.
 
@@ -192,14 +192,14 @@ Now, we complete our local variable declaration by writing down an \index{expres
 \begin{Verbatim}
 let twoIntegers: Pair<Int> = Pair(first: 1, second: 2)
 \end{Verbatim}
-While the value has the type \texttt{Pair<Int>} at the call site, inside the constructor the value being initialized is of type \texttt{Pair<T>}. We construct the runtime type metadata for \texttt{Pair<Int>} by calling the \index{metadata access function}\emph{metadata access function} for \texttt{Pair} with the runtime type metadata for \texttt{Int} as an argument. The metadata for \texttt{Pair<Int>} has two parts:
+While the value has the type \texttt{Pair<Int>} at the call site, inside the constructor the value being initialized is of type \texttt{Pair<T>}, whose layout is not fully known at compile time. We need to construct the runtime type metadata for \texttt{Pair<Int>} by calling the \index{metadata access function}\emph{metadata access function} for \texttt{Pair} with the runtime type metadata for \texttt{Int} as an argument. The metadata for \texttt{Pair<Int>} has two parts:
 
 \begin{enumerate}
-\item A common prefix present in all runtime type metadata, which includes the total size and alignment of a value, and implementations of the move, copy, and destroy operations.
+\item A prefix common to all runtime type metadata, which includes the size and alignment of a value, and implementations of the move, copy, and destroy operations.
 \item A private area specific to the declaration of \texttt{Pair} itself, containing the runtime type metadata for \tT, followed by the \emph{field offset vector}, which records the offset of each stored property of this specialization of \texttt{Pair<T>}.
 \end{enumerate}
 
-The metadata access function for a generic type takes the metadata for each generic argument, and calculates the offset of each stored property, also obtaining the size and alignment of the entire value. The move, copy, and destroy operations of the aggregate type delegate to the corresponding operations in the generic argument metadata. The constructor of \texttt{Pair} then uses the runtime type metadata for both \texttt{Pair<T>} and \tT\ to correctly initialize the aggregate value from its two constituent parts.
+The metadata access function for a generic type takes the metadata for each generic argument, and calculates the offset of each stored property, also obtaining the size and alignment of the entire value. The move, copy, and destroy operations of an aggregate type delegate to the corresponding operations in the generic argument metadata. The constructor of \texttt{Pair} then uses the runtime type metadata for both \texttt{Pair<T>} and \tT\ to correctly initialize the aggregate value from its two constituent parts.
 
 \index{structural type}
 Structural types, such as \index{function type}function types, \index{tuple type}tuple types, and \index{metatype}metatypes, are similar to generic nominal types in that we call a metadata access function to obtain runtime type metadata for them, but this time, the metadata access function is part of the Swift runtime. For example, to construct metadata for the tuple type \texttt{(Int, Pair<String>)}, we first call the metadata access function for \texttt{Pair} to get \texttt{Pair<String>}, then call an entry point in the runtime to obtain \texttt{(Int, Pair<String>)}.
@@ -246,8 +246,8 @@ func drawShapes(_ shapes: Array<some Shape>)
 \end{Verbatim}
 All three forms of \verb|drawShapes()| are ultimately equivalent, because they define the same generic signature, up to the choice of generic parameter name. In general, when there is more than one way to spell the same underlying language construct due to syntax sugar, the semantic objects tend to ``desugar'' these differences into the same uniform representation.
 \begin{MoreDetails}
-\item Protocols: \SecRef{protocols}
 \item Requirements: \SecRef{sec:requirements}
+\item Protocols: \SecRef{protocols}
 \item Generic signatures: \ChapRef{chap:generic signatures}
 \end{MoreDetails}
 
@@ -300,7 +300,7 @@ func drawShapes(_ shapes: Array<any Shape>) {
   }
 }
 \end{Verbatim}
-This function uses the \texttt{Shape} protocol in a new way. The existential type \texttt{any Shape} is a container for a value of some concrete type, together with its \index{runtime type metadata}runtime type metadata and a witness table describing the conformance. This container stores small values inline, otherwise it points to a heap-allocated \index{boxing}box. Observe the difference between the type \texttt{Array<S>} from the previous variant of \verb|drawShapes()|, and \texttt{Array<any Shape>} here. Every element of the latter has its own runtime type metadata and \index{witness table}witness table, so we can mix multiple types of shapes in one array. In the implementation, existential types are built on top of the core primitives of the generics system.
+This function uses the \texttt{Shape} protocol in a new way. The existential type \texttt{any Shape} is a container for a value of some concrete type, together with its \index{runtime type metadata}runtime type metadata and a witness table describing the conformance. This container stores small values inline, otherwise it points to a \index{heap allocation}heap-allocated box. Observe the difference between the type \texttt{Array<S>} from the previous variant of \verb|drawShapes()|, and \texttt{Array<any Shape>} here. Every element of the latter has its own runtime type metadata and \index{witness table}witness table, so we can mix multiple types of shapes in one array. In the implementation, existential types are built on top of the core primitives of the generics system.
 
 \begin{MoreDetails}
 \item Existential types: \ChapRef{chap:existential types}
@@ -329,13 +329,13 @@ struct Nat: IteratorProtocol {
   }
 }
 \end{Verbatim}
-We say that \texttt{Int} is the \emph{type witness} for \texttt{[IteratorProtocol]Element} in the conformance $\ConfReq{Nat}{IteratorProtocol}$. We can express this in our type substitution algebra, using the type witness \emph{projection} operation on normal conformances:
+We say that \texttt{Int} is the \emph{type witness} for the \texttt{Element} associated type in the conformance $\ConfReq{Nat}{IteratorProtocol}$. We will express this in our \emph{type substitution algebra}, using the type witness \emph{projection} operation on normal conformances:
 \[\AssocType{IteratorProtocol}{Element}\otimes \ConfReq{Nat}{IteratorProtocol} = \texttt{Int}\]
-(More accurately, the type witness here is the \texttt{Element} \index{type alias type}\emph{type alias type}, whose canonical type is \texttt{Int}.) Finally, we can actually omit the declaration of the \texttt{Element} type alias above, in which case \index{associated type inference}\emph{associated type inference} will be able to deduce it for us.
+(More accurately, the type witness here is the \texttt{Element} \index{type alias type}\emph{type alias type}, whose canonical type is \texttt{Int}.) Finally, we can actually omit the declaration of the \texttt{Element} type alias in this instance, because \index{associated type inference}\emph{associated type inference} is able to deduce it for us.
 
 \begin{MoreDetails}
 \item Type witnesses: \SecRef{type witnesses}
-\item Associated type inference: \SecRef{associated conformances}
+\item Associated type inference: \SecRef{associated type inference}
 \end{MoreDetails}
 
 \paragraph{Dependent member types.} This function reads a pair of elements from an iterator:
@@ -344,7 +344,7 @@ func readTwo<I: IteratorProtocol>(_ iter: inout I) -> Pair<I.Element> {
   return Pair(first: iter.next()!, second: iter.next()!)
 }
 \end{Verbatim}
-The return type is the generic nominal type \texttt{Pair<I.Element>}, constructed from the declaration of \texttt{Pair} and the generic argument type \texttt{I.Element}. This generic argument type is a \index{dependent member type}\emph{dependent member type}, made from the base type \texttt{I} and a reference to the associated type declaration \texttt{[IteratorProtocol]Element}. This dependent member type represents the type witness in the conformance $\ConfReq{I}{IteratorProtocol}$.
+The return type is the generic nominal type \texttt{Pair<I.Element>}, constructed from the declaration of \texttt{Pair} and the generic argument type \texttt{I.Element}. This generic argument type is a \index{dependent member type}\emph{dependent member type}, formed from the base type \texttt{I} and a reference to the \texttt{Element} associated type of \tIterator. This dependent member type represents the type witness for \nElement\ in the conformance $\ConfReq{I}{IteratorProtocol}$.
 
 Suppose we call \verb|readTwo()| with a value of type \texttt{Nat}:
 \begin{Verbatim}
@@ -375,11 +375,11 @@ As with generic parameter types, dependent member types map to \index{archetype 
 
 \begin{MoreDetails}
 \item Type parameters: \SecRef{fundamental types}
-\item Primary archetypes: \SecRef{archetypesubst}
+\item Archetypes: \ChapRef{chap:archetypes}
 \end{MoreDetails}
 
 \paragraph{Bound and unbound.}
-There are actually two kinds of dependent member types. A \index{bound dependent member type}\emph{bound} dependent member type references an associated type declaration. We will denote this by \verb|I.[IteratorProtocol]Element|, despite this not being valid language syntax. An \index{unbound dependent member type}\emph{unbound} dependent member type references an identifier, which we denote by the source language style \texttt{I.Element}. The two forms have distinct representations, but we will see they are equivalent in a strong sense. We will often prefer the unbound form as a notational convenience, but bound dependent member types will later become important in our study of type substitution.
+There are actually two kinds of dependent member types. A \index{bound dependent member type}\emph{bound} dependent member type references an associated type declaration. We will denote this by \verb|I.[IteratorProtocol]Element|, despite this not being valid language syntax. An \index{unbound dependent member type}\emph{unbound} dependent member type references an identifier, which we denote by the source language style \texttt{I.Element}. The two forms have distinct representations, but we will see they are equivalent in a strong sense. We will often prefer the unbound form as a notational convenience, but bound dependent member types will become important later in our study of type substitution.
 
 \begin{MoreDetails}
 \item Member type representations: \SecRef{identtyperepr}
@@ -429,7 +429,7 @@ We're making the call with this substitution map:
 \begin{align*}
 \Sigma := \SubstMapC{&\SubstType{I}{BabyNames},\\
 &\SubstType{J}{CatNames}}{\\
-&\SubstConf{I}{BabyNames}{IteratorProtocol}\\
+&\SubstConf{I}{BabyNames}{IteratorProtocol},\\
 &\SubstConf{J}{CatNames}{IteratorProtocol}}
 \end{align*}
 The type checker applies $\Sigma$ to both sides of the same-type requirement, which gives us $\texttt{I.Element}\otimes\Sigma=\texttt{String}$ and $\texttt{J.Element}\otimes\Sigma=\texttt{String}$. The result is \texttt{String} in both cases, so we get the following \index{substituted requirement}\emph{substituted requirement}:
@@ -509,10 +509,10 @@ This also means that at run time, we can recover a witness table for a conforman
 
 \begin{MoreDetails}
 \item Requirement signatures: \SecRef{requirement sig}
-\item Derived requirements: \SecRef{derived req}
+\item Derived requirements: \SecRef{sec:derived requirements}
 \item Valid type parameters: \SecRef{valid type params}
 \item Associated conformances: \SecRef{associated conformances}
-\item Recursive conformances: \SecRef{recursive conformances}
+\item Recursive conformances: \SecRef{sec:recursive conformances}
 \end{MoreDetails}
 
 \section{Related Work}
@@ -541,7 +541,7 @@ Other relevant papers from the Haskell world include \cite{schrijvers2008type} a
 
 This unusual flexibility enables some advanced metaprogramming techniques \cite{gregor}. On the other hand, because a template declaration's body must be visible at each expansion point, heavy template use is fundamentally at odds with separate compilation. Library authors can find themselves implementing a large amount of logic in header files, and error messages on template expansion failure can be difficult to understand.
 
-Swift's ``value semantics'' are an evolution of a certain philosophy that originated in the C++ community~\cite{stepanov}. Swift generics also draw inspiration from ``C++0x concepts,'' a proposal to add checked requirements to C++ templates, based around type classes and associated types (\cite{concepts,essential}). Concepts could even state associated requirements, but the full ramifications of this were perhaps not yet apparent to the authors:
+Swift's ``value semantics'' are an evolution of a certain philosophy that originated in the C++ community~\cite{stepanov}. Swift generics also draw inspiration from ``C++0x concepts,'' a proposal to add checked requirements to C++ templates, based around type classes and associated types \cite{concepts,essential}. Concepts could even state associated requirements, but the full ramifications of this were perhaps not yet apparent to the authors:
 \begin{quote}
 \textsl{``Concepts often include requirements on associated types. For example, a container's associated iterator \texttt{A} would be required to model the \texttt{Iterator} concept. This form of concept composition is slightly different from refinement but close enough that we do not wish to clutter our presentation [\ldots]''}
 \end{quote}
@@ -554,8 +554,8 @@ Rust's \emph{traits} are similar to Swift's protocols; traits can declare associ
 Rust's ``\texttt{where} clause elaboration'' is more limited than Swift's derived requirements formalism, and associated requirements sometimes need to be restated in the \texttt{where} clause of a generic declaration \cite{rust_bug}. An early attempt at formalizing Rust traits appears in a PhD dissertation from 2015 \cite{Milewski_2015}. A more recent effort is ``Chalk,'' an implementation of a \index{Prolog}Prolog-like solver based on Horn clauses~\cite{rust_chalk}.
 
 \paragraph{Java.}
-Traditional \index{Java}Java generics are implemented by erasing generic argument types at compile time, so that values of generic parameter type are always represented by object pointers, and primitive value types must be \index{boxing}boxed first. This avoids the complexity of dependent layout, at the cost of more runtime checks and heap allocations. Java generics also support \index{variance}\emph{variance}, a form of subtyping between different instantiations of the same generic type, defined in terms of the \index{subtype relation}subtype relation on their corresponding generic arguments~\cite{java_faq}. An effort to extend the Java virtual machine with support for user-defined value types and reified generics is currently underway~\cite{valhalla}.
+Traditional \index{Java}Java generics are implemented by erasing generic argument types at compile time, so that values of generic parameter type are always represented by object pointers, and primitive value types must be \index{heap allocation}boxed first. This avoids the complexity of dependent layout, at the cost of more runtime checks and heap allocations. Java generics also support \index{variance}\emph{variance}, a form of subtyping between different instantiations of the same generic type, defined in terms of the \index{subtype relation}subtype relation on their corresponding generic arguments~\cite{java_faq}. An effort to extend the Java virtual machine with support for user-defined value types and reified generics is currently underway~\cite{valhalla}.
 
 \paragraph{Hylo.}
-\index{Hylo} Hylo is a research language with a focus on mutable value semantics \cite{hylo}. Hylo's generic programming capabilities are similar to Swift and Rust. The Hylo compiler implementation incorporates some ideas from this book, using the theory of string rewriting to reason about generic requirements \cite{hylorqm}.
+\index{Hylo} Hylo is a research language with a focus on mutable value semantics \cite{hylo}. Hylo's generic programming capabilities are similar to Swift and Rust. A previous iteration of the Hylo compiler used an implementation of generics based on string rewriting, like the Requirement Machine~\cite{hylorqm}. More recently, they switched to a different approach~\cite{hylogenerics}.
 \end{document}

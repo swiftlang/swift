@@ -55,6 +55,7 @@
 #include "swift/Parse/ParseVersion.h"
 #include "swift/Strings.h"
 #include "swift/Subsystems.h"
+#include "clang/AST/ASTConcept.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
@@ -591,6 +592,26 @@ static bool sdkIsOlderThan(const clang::DarwinSDKInfo *sdkInfo,
   }
 }
 
+static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
+                                  const LangOptions &LangOpts,
+                                  const llvm::Triple &triple) {
+  // Swift generates position-independent code by default, so establish `-fPIC`
+  // as the baseline for any code Clang emits (e.g. inline functions). `-fPIC`
+  //
+  // Embedded Swift targeting a bare-metal ("-none-" OS) triple is an
+  // exception: we let Clang use the target's default relocation model
+  // (typically static) rather than forcing firmware into PIC. Users can still
+  // opt in explicitly with -Xcc -fPIC.
+  //
+  // This is only a default: because the last PIC-related flag wins, a
+  // subsequent `-Xcc -fno-pic` (etc.) overrides it, and the resulting
+  // relocation model is read back from Clang for Swift's own code generation.
+  bool bareMetalEmbedded =
+      LangOpts.hasFeature(Feature::Embedded) && triple.getOSName() == "none";
+  if (!triple.isOSWindows() && !bareMetalEmbedded)
+    llvm::append_values(invocationArgStrs, "-fPIC");
+}
+
 void importer::getNormalInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool ignoreClangTarget) {
@@ -647,21 +668,7 @@ void importer::getNormalInvocationArguments(
     llvm::append_values(invocationArgStrs, "-D__swift_embedded__");
   }
 
-  // Swift generates position-independent code by default, so establish `-fPIC`
-  // as the baseline for any code Clang emits (e.g. inline functions). `-fPIC`
-  //
-  // Embedded Swift targeting a bare-metal ("-none-" OS) triple is an
-  // exception: we let Clang use the target's default relocation model
-  // (typically static) rather than forcing firmware into PIC. Users can still
-  // opt in explicitly with -Xcc -fPIC.
-  //
-  // This is only a default: because the last PIC-related flag wins, a
-  // subsequent `-Xcc -fno-pic` (etc.) overrides it, and the resulting
-  // relocation model is read back from Clang for Swift's own code generation.
-  bool bareMetalEmbedded =
-      LangOpts.hasFeature(Feature::Embedded) && triple.getOSName() == "none";
-  if (!triple.isOSWindows() && !bareMetalEmbedded)
-    llvm::append_values(invocationArgStrs, "-fPIC");
+  addDefaultPICArgument(invocationArgStrs, LangOpts, triple);
 
   // Enable modules.
   llvm::append_values(invocationArgStrs, "-fmodules", "-Xclang",
@@ -985,6 +992,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
 
     "-x", "ir"
   );
+
+  addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
 void importer::addCommonInvocationArguments(
@@ -3186,7 +3195,8 @@ bool ClangImporter::Implementation::DiagnosticWalker::TraverseParmVarDecl(
   // types, we avoid diagnosing these types as a type diagnosis without a
   // "parameter not imported" note on the referencing param decl is inconsistent
   // behaviour and could be confusing.
-  if (Impl.ImportDiagnostics[D].size()) {
+  if (auto it = Impl.ImportDiagnostics.find(D);
+      it != Impl.ImportDiagnostics.end() && !it->second.empty()) {
     // Since the parameter decl in question has been diagnosed (we didn't bail
     // before importing this param) continue the traversal as normal.
     return clang::RecursiveASTVisitor<DiagnosticWalker>::TraverseParmVarDecl(D);
@@ -3216,6 +3226,20 @@ bool ClangImporter::Implementation::DiagnosticWalker::TraverseParmVarDecl(
 bool ClangImporter::Implementation::DiagnosticWalker::VisitDecl(
     clang::Decl *D) {
   Impl.emitDiagnosticsForTarget(D);
+  return true;
+}
+
+bool ClangImporter::Implementation::DiagnosticWalker::traverseFunctionSignature(
+    clang::FunctionDecl *D) {
+  // Mirrors RecursiveASTVisitor::TraverseFunctionHelper, without the body and
+  // constructor initializers. The type covers the return type and parameters.
+  if (!WalkUpFromFunctionDecl(D))
+    return false;
+  if (!TraverseNestedNameSpecifierLoc(D->getQualifierLoc()) ||
+      !TraverseDeclarationNameInfo(D->getNameInfo()))
+    return false;
+  if (auto *typeInfo = D->getTypeSourceInfo())
+    return TraverseTypeLoc(typeInfo->getTypeLoc());
   return true;
 }
 
@@ -3380,13 +3404,13 @@ ClangModuleUnit *ClangImporter::Implementation::getClangModuleForDecl(
 void ClangImporter::Implementation::addImportDiagnostic(
     ImportDiagnosticTarget target, Diagnostic &&diag,
     clang::SourceLocation loc) {
-  ImportDiagnostic importDiag = ImportDiagnostic(target, diag, loc);
   if (SwiftContext.LangOpts.DisableExperimentalClangImporterDiagnostics)
     return;
-  auto [_, inserted] = CollectedDiagnostics.insert(importDiag);
+  auto [it, inserted] = CollectedDiagnostics.insert(
+      ImportDiagnostic(target, std::move(diag), loc));
   if (!inserted)
     return;
-  ImportDiagnostics[target].push_back(importDiag);
+  ImportDiagnostics[target].push_back(*it);
 }
 
 #pragma mark Source locations
@@ -4641,7 +4665,6 @@ void ClangModuleUnit::lookupObjCMethods(
 void ClangModuleUnit::lookupAvailabilityDomains(
     Identifier identifier, SmallVectorImpl<AvailabilityDomain> &results) const {
   auto domainName = identifier.str();
-  auto &ctx = getASTContext();
   auto &clangASTContext = getClangASTContext();
 
   auto domainInfo = clangASTContext.getFeatureAvailInfo(domainName);
@@ -4657,7 +4680,7 @@ void ClangModuleUnit::lookupAvailabilityDomains(
     return;
 
   auto *imported = dyn_cast_or_null<ValueDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(varDecl));
+      owner.importDecl(varDecl, owner.CurrentVersion));
   if (!imported)
     return;
 
@@ -6236,17 +6259,21 @@ ClangImporter::Implementation::importDiagnosticTargetFromLookupTableEntry(
                    "MacroInfo or ModuleMacro pointer");
 }
 
-static void diagnoseForeignReferenceTypeFixit(ClangImporter::Implementation &Impl,
-                                              HeaderLoc loc, Diagnostic diag) {
-  auto importedLoc =
-    Impl.SwiftContext.getClangModuleLoader()->importSourceLocation(loc.clangLoc);
+static void
+diagnoseForeignReferenceTypeFixit(ClangImporter::Implementation &Impl,
+                                  HeaderLoc loc, const Diagnostic &diag) {
+  auto importedLoc = Impl.importSourceLoc(loc.clangLoc);
   Impl.diagnose(loc, diag).fixItInsert(
       importedLoc, "SWIFT_SHARED_REFERENCE(<#retain#>, <#release#>) ");
 }
 
 bool ClangImporter::Implementation::emitDiagnosticsForTarget(
     ImportDiagnosticTarget target, clang::SourceLocation fallbackLoc) {
-  for (const auto &entry : llvm::reverse(ImportDiagnostics[target])) {
+  auto diagsIt = ImportDiagnostics.find(target);
+  if (diagsIt == ImportDiagnostics.end())
+    return false;
+  const auto &diags = diagsIt->second;
+  for (const auto &entry : llvm::reverse(diags)) {
     clang::SourceLocation loc = entry.loc.isValid() ? entry.loc : fallbackLoc;
     HeaderLoc hdrLoc(loc);
     if (const auto *declTarget = target.dyn_cast<const clang::Decl *>()) {
@@ -6269,7 +6296,7 @@ bool ClangImporter::Implementation::emitDiagnosticsForTarget(
       diagnose(hdrLoc, entry.diag);
     }
   }
-  return ImportDiagnostics[target].size();
+  return !diags.empty();
 }
 
 /// The indices of the template parameters that a std type's escapability and
@@ -6778,7 +6805,7 @@ static MemberRefExpr *getSelfInteropStaticCast(FuncDecl *funcDecl,
 // to the imported base member, or it's the synthesized C++ method thunk
 // used in another synthesized derived thunk that acts as a base member here.
 static const clang::CXXMethodDecl *
-getCalledBaseCxxMethod(const FuncDecl *baseMember) {
+getCalledBaseCxxMethod(ClangImporter &importer, const FuncDecl *baseMember) {
   if (baseMember->getClangDecl())
     return dyn_cast<clang::CXXMethodDecl>(baseMember->getClangDecl());
   // Another synthesized derived thunk is used as a base member here,
@@ -6812,9 +6839,7 @@ getCalledBaseCxxMethod(const FuncDecl *baseMember) {
   if (!callExpr)
     return nullptr;
   auto *cv = callExpr->getCalledValue();
-  if (auto orig = baseMember->getASTContext()
-                      .getClangModuleLoader()
-                      ->getOriginalForClonedMember(cv))
+  if (auto orig = importer.getOriginalForClonedMember(cv))
     cv = orig;
   if (!cv)
     return nullptr;
@@ -6825,23 +6850,22 @@ getCalledBaseCxxMethod(const FuncDecl *baseMember) {
 
 // Construct a Swift method that represents the synthesized C++ method
 // that invokes the base C++ method.
-static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &impl,
-                                                ASTContext &ctx,
+static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &importer,
                                                 NominalTypeDecl *derivedStruct,
                                                 NominalTypeDecl *baseStruct,
                                                 FuncDecl *baseMember) {
-  auto *cxxMethod = getCalledBaseCxxMethod(baseMember);
+  auto *cxxMethod = getCalledBaseCxxMethod(importer, baseMember);
   if (!cxxMethod)
     return nullptr;
   auto *newClangMethod =
-      SwiftDeclSynthesizer(&impl).synthesizeCXXForwardingMethod(
+      SwiftDeclSynthesizer(&importer).synthesizeCXXForwardingMethod(
           cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
           cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), cxxMethod,
           ForwardingMethodKind::Base);
   if (!newClangMethod)
     return nullptr;
-  auto *forwardingMethod = cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(newClangMethod));
+  auto *forwardingMethod =
+      cast_or_null<FuncDecl>(importer.importDeclDirectly(newClangMethod));
 
   // Switch C array projections if we got the wrong one.
   return importer::getDeclForCArrayProjectionMatching(forwardingMethod,
@@ -6865,8 +6889,8 @@ synthesizeBaseClassMethodBody(AbstractFunctionDecl *afd, void *context) {
       cast<NominalTypeDecl>(baseMember->getDeclContext()->getAsDecl());
 
   auto forwardedFunc = synthesizeBaseFunctionDeclCall(
-      *static_cast<ClangImporter *>(ctx.getClangModuleLoader()), ctx,
-      derivedStruct, baseStruct, baseMember);
+      *static_cast<ClangImporter *>(ctx.getClangModuleLoader()), derivedStruct,
+      baseStruct, baseMember);
   if (!forwardedFunc) {
     ctx.Diags.diagnose(SourceLoc(), diag::failed_base_method_call_synthesis,
                          funcDecl, baseStruct);
@@ -7120,6 +7144,7 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
   assert(kind == AccessorKind::Get || kind == AccessorKind::Address ||
          kind == AccessorKind::MutableAddress);
   ASTContext &ctx = afd->getASTContext();
+  auto &importer = *static_cast<ClangImporter *>(ctx.getClangModuleLoader());
 
   AccessorDecl *getterDecl = cast<AccessorDecl>(afd);
   AbstractStorageDecl *baseClassVar = static_cast<AbstractStorageDecl *>(context);
@@ -7132,28 +7157,27 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
   if (baseClassVar->getClangDecl())
     baseClangDecl = baseClassVar->getClangDecl();
   else
-    baseClangDecl = getCalledBaseCxxMethod(baseClassVar->getAccessor(kind));
+    baseClangDecl =
+        getCalledBaseCxxMethod(importer, baseClassVar->getAccessor(kind));
 
   clang::CXXMethodDecl *baseGetterCxxMethod = nullptr;
   if (auto *md = dyn_cast_or_null<clang::CXXMethodDecl>(baseClangDecl)) {
     // Subscript operator, or `.pointee` wrapper is represented through a
     // generated C++ method call that calls the base operator.
     baseGetterCxxMethod =
-        SwiftDeclSynthesizer(
-            static_cast<ClangImporter *>(ctx.getClangModuleLoader()))
-            .synthesizeCXXForwardingMethod(
-                cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
-                cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), md,
-                ForwardingMethodKind::Base,
-                getterDecl->getResultInterfaceType()->isForeignReferenceType()
-                    ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                          RemoveReferenceIfPointer
-                    : (kind != AccessorKind::Get
-                           ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                                 KeepReference
-                           : ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
-                                 RemoveReference),
-                /*forceConstQualifier=*/kind != AccessorKind::MutableAddress);
+        SwiftDeclSynthesizer(&importer).synthesizeCXXForwardingMethod(
+            cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
+            cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), md,
+            ForwardingMethodKind::Base,
+            getterDecl->getResultInterfaceType()->isForeignReferenceType()
+                ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                      RemoveReferenceIfPointer
+                : (kind != AccessorKind::Get
+                       ? ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                             KeepReference
+                       : ReferenceReturnTypeBehaviorForBaseMethodSynthesis::
+                             RemoveReference),
+            /*forceConstQualifier=*/kind != AccessorKind::MutableAddress);
   } else if (auto *fd = dyn_cast_or_null<clang::FieldDecl>(baseClangDecl)) {
     const clang::FunctionDecl *retainFn = nullptr;
     // Check if this field getter is returning a retainable FRT.
@@ -7163,18 +7187,15 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
                            ->getClassDecl();
       if (auto *frtClangDecl = dyn_cast_or_null<clang::RecordDecl>(
               frtClass ? frtClass->getClangDecl() : nullptr)) {
-        retainFn = ctx.getClangModuleLoader()
-                       ->getForeignReferenceTypeOperations(frtClangDecl)
-                       .first;
+        retainFn =
+            importer.getForeignReferenceTypeOperations(frtClangDecl).first;
       }
     }
     // Field getter is represented through a generated
     // C++ method call that returns the value of the base field.
     baseGetterCxxMethod = synthesizeCxxBaseGetterAccessorMethod(
-        *static_cast<ClangImporter *>(ctx.getClangModuleLoader()),
-        cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
-        cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), fd,
-        retainFn,
+        importer, cast<clang::CXXRecordDecl>(derivedStruct->getClangDecl()),
+        cast<clang::CXXRecordDecl>(baseStruct->getClangDecl()), fd, retainFn,
         kind == AccessorKind::Get
             ? ReferenceReturnTypeBehaviorForBaseAccessorSynthesis::ReturnByValue
             : (kind == AccessorKind::Address
@@ -7191,8 +7212,8 @@ synthesizeBaseClassFieldGetterOrAddressGetterBody(AbstractFunctionDecl *afd,
                                   /*implicit=*/true);
     return {body, true};
   }
-  auto *baseGetterMethod = cast<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(baseGetterCxxMethod));
+  auto *baseGetterMethod =
+      cast<FuncDecl>(importer.importDeclDirectly(baseGetterCxxMethod));
 
   Argument selfArg = [&]() {
     auto selfDecl = getterDecl->getImplicitSelfDecl();
@@ -7959,7 +7980,8 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     return dyn_cast<AbstractFunctionDecl>(result);
   };
 
-  auto *clangLoader = func->getASTContext().getClangModuleLoader();
+  auto *importer = static_cast<ClangImporter *>(
+      func->getASTContext().getClangModuleLoader());
   for (ValueDecl *result : results) {
     AbstractFunctionDecl *resultFunc = asFunc(result);
     if (!resultFunc)
@@ -7970,7 +7992,7 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     // known by the name of the virtual method it forwards to.
     const ValueDecl *named = resultFunc;
     if (auto *thunk = dyn_cast<FuncDecl>(resultFunc))
-      if (auto *original = clangLoader->getOriginalForVirtualThunk(thunk))
+      if (auto *original = importer->getOriginalForVirtualThunk(thunk))
         named = original;
     if (named->getCDeclName() != clangName)
       continue;
@@ -8114,9 +8136,12 @@ ClangCategoryLookupRequest::evaluate(Evaluator &evaluator,
   if (!clangClass)
     return {};
 
+  auto *importer =
+      static_cast<ClangImporter *>(CD->getASTContext().getClangModuleLoader());
+  ClangImporter::Implementation &impl = importer->Impl;
+
   auto importCategory = [&](const clang::ObjCCategoryDecl *clangCat) -> Decl * {
-    return CD->getASTContext().getClangModuleLoader()
-                  ->importDeclDirectly(clangCat);
+    return impl.importDecl(clangCat, impl.CurrentVersion);
   };
 
   if (categoryName.empty()) {
@@ -8124,10 +8149,6 @@ ClangCategoryLookupRequest::evaluate(Evaluator &evaluator,
     // `clangClass`, as well as any class extensions.
     llvm::TinyPtrVector<Decl *> results;
     results.push_back(const_cast<ClassDecl *>(CD));
-
-    auto importer =
-       static_cast<ClangImporter *>(CD->getASTContext().getClangModuleLoader());
-    ClangImporter::Implementation &impl = importer->Impl;
 
     for (auto clangExt : clangClass->known_extensions()) {
       if (impl.getClangSema().isVisible(clangExt))
@@ -8540,7 +8561,7 @@ swift::getModuleCachePathFromClang(const clang::CompilerInstance &Clang) {
 static bool diagnoseOptionalReplacementOfNullableTemplateParam(
     ClangImporter::Implementation &impl,
     const clang::FunctionTemplateDecl *func, const SubstitutionMap subst,
-    llvm::function_ref<std::string()> getFuncName) {
+    HeaderLoc diagLoc, llvm::function_ref<std::string()> getFuncName) {
   for (const auto *param : *func->getTemplateParameters()) {
     const auto *typeParam = dyn_cast<clang::TemplateTypeParmDecl>(param);
     if (!typeParam ||
@@ -8576,9 +8597,7 @@ static bool diagnoseOptionalReplacementOfNullableTemplateParam(
                  << "' cannot replace template parameter '"
                  << typeParam->getDeclName()
                  << "', which is declared with a nullability specifier";
-    // TODO: Use the location of the apply here.
-    impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_substitute_cxx_function_template,
+    impl.diagnose(diagLoc, diag::unable_to_substitute_cxx_function_template,
                   getFuncName(), reason);
     return true;
   }
@@ -8587,12 +8606,24 @@ static bool diagnoseOptionalReplacementOfNullableTemplateParam(
 }
 
 clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
-    ASTContext &ctx, clang::FunctionTemplateDecl *func, SubstitutionMap subst) {
+    ASTContext &ctx, clang::FunctionTemplateDecl *func, SubstitutionMap subst,
+    SourceLoc loc) {
   auto getFuncName = [&]() -> std::string {
     std::string funcName;
     llvm::raw_string_ostream funcNameStream(funcName);
     func->printQualifiedName(funcNameStream);
     return funcName;
+  };
+
+  // Diagnose at the reference to the template, or at the template itself if
+  // there is no reference location.
+  auto diagLoc = loc.isValid() ? HeaderLoc(clang::SourceLocation(), loc)
+                               : HeaderLoc(func->getBeginLoc());
+  // When diagnosing at the reference, also point to the template.
+  auto noteTemplate = [&]() {
+    if (loc.isValid())
+      Impl.diagnose(HeaderLoc(func->getLocation()),
+                    diag::cxx_function_template_declared_here, func);
   };
 
   for (auto type : subst.getReplacementTypes()) {
@@ -8606,19 +8637,21 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
         llvm::any_of(funcType->getParams(),
                      [](const auto &param) { return param.isInOut(); });
     if (hasInOutParam) {
-      // TODO: Use the location of the apply here.
       Impl.diagnose(
-          HeaderLoc(func->getBeginLoc()),
+          diagLoc,
           diag::
               unable_to_substitute_cxx_template_argument_with_swift_closure_inout_param,
           getFuncName(), type);
+      noteTemplate();
       return nullptr;
     }
   }
 
-  if (diagnoseOptionalReplacementOfNullableTemplateParam(Impl, func, subst,
-                                                         getFuncName))
+  if (diagnoseOptionalReplacementOfNullableTemplateParam(
+          Impl, func, subst, diagLoc, getFuncName)) {
+    noteTemplate();
     return nullptr;
+  }
 
   SmallVector<clang::TemplateArgument, 4> templateSubst;
   std::unique_ptr<TemplateInstantiationError> error =
@@ -8630,12 +8663,11 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
     llvm::raw_string_ostream failedTypesStrStream(failedTypesStr);
     llvm::interleaveComma(error->failedTypes, failedTypesStrStream);
 
-    // TODO: Use the location of the apply here.
     // TODO: This error message should not reference implementation details.
     // See: https://github.com/apple/swift/pull/33053#discussion_r477003350
-    Impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_convert_generic_swift_types, getFuncName(),
-                  failedTypesStr);
+    Impl.diagnose(diagLoc, diag::unable_to_convert_generic_swift_types,
+                  getFuncName(), failedTypesStr);
+    noteTemplate();
     return nullptr;
   }
 
@@ -8652,12 +8684,45 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
                                       templateParamsStream,
                                       /*IncludeType*/ true);
                           });
-    Impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_substitute_cxx_function_template,
+    Impl.diagnose(diagLoc, diag::unable_to_substitute_cxx_function_template,
                   getFuncName(), templateParams);
+    noteTemplate();
   };
 
   auto &sema = getClangInstance().getSema();
+
+  // Clang checks associated constraints during deduction
+  // ([temp.deduct.general]p5), which Swift bypasses, so check them here.
+  SmallVector<clang::TemplateArgument, 4> canonicalArgs;
+  for (const auto &arg : templateSubst) {
+    auto canonicalArg = func->getASTContext().getCanonicalTemplateArgument(arg);
+    canonicalArgs.push_back(canonicalArg);
+  }
+
+  clang::ConstraintSatisfaction satisfaction;
+  bool checkFailed = sema.CheckFunctionTemplateConstraints(
+      clang::SourceLocation(), func->getCanonicalDecl()->getTemplatedDecl(),
+      canonicalArgs, satisfaction);
+  if (checkFailed) {
+    diagnoseSubstFail();
+    return nullptr;
+  }
+  if (!satisfaction.IsSatisfied) {
+    auto bindingsText = sema.getTemplateArgumentBindingsText(
+        func->getTemplateParameters(), canonicalArgs.data(),
+        canonicalArgs.size());
+    Impl.diagnose(diagLoc,
+                  diag::cxx_function_template_constraints_not_satisfied,
+                  getFuncName(), bindingsText);
+    noteTemplate();
+    // Clang drops notes that follow an ignored diagnostic, and it does not see
+    // the Swift error above. Reset that state so the notes explaining which
+    // constraint failed are emitted.
+    sema.getDiagnostics().setLastDiagnosticIgnored(false);
+    sema.DiagnoseUnsatisfiedConstraint(satisfaction);
+    return nullptr;
+  }
+
   auto *spec = sema.InstantiateFunctionDeclaration(func, templateArgList,
                                                    clang::SourceLocation());
   if (!spec || spec->isInvalidDecl()) {
@@ -8665,7 +8730,11 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
     return nullptr;
   }
 
-  sema.InstantiateFunctionDefinition(clang::SourceLocation(), spec);
+  // Importing the specialization only needs its declaration, unless the
+  // return type has to be deduced from the body. IRGen instantiates the
+  // definition when it emits the function.
+  if (spec->getReturnType()->isUndeducedType())
+    sema.DeduceReturnType(spec, spec->getLocation());
   // Even if the declaration can be instantiated, the definition may contain
   // a substitution failure that renders spec invalid as a side-effect.
   if (spec->isInvalidDecl()) {
@@ -9046,9 +9115,8 @@ static ValueDecl *generateThunkForExtraMetatypes(SubstitutionMap subst,
   return thunk;
 }
 
-ConcreteDeclRef
-ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
-                                                    ValueDecl *decl) {
+ConcreteDeclRef ClangImporter::getCXXFunctionTemplateSpecialization(
+    SubstitutionMap subst, ValueDecl *decl, SourceLoc loc) {
   PrettyStackTraceDeclAndSubst trace("specializing", subst, decl);
 
   assert(isa<clang::FunctionTemplateDecl>(decl->getClangDecl()) &&
@@ -9060,14 +9128,11 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
   // non-empty ConcreteDeclRef.
   auto failurePlaceholder = [&]() { return ConcreteDeclRef(decl); };
 
-  auto *newFn =
-      decl->getASTContext()
-          .getClangModuleLoader()
-          ->instantiateCXXFunctionTemplate(
-              decl->getASTContext(),
-              const_cast<clang::FunctionTemplateDecl *>(
-                  cast<clang::FunctionTemplateDecl>(decl->getClangDecl())),
-              subst);
+  auto *newFn = instantiateCXXFunctionTemplate(
+      decl->getASTContext(),
+      const_cast<clang::FunctionTemplateDecl *>(
+          cast<clang::FunctionTemplateDecl>(decl->getClangDecl())),
+      subst, loc);
   if (!newFn)
     return failurePlaceholder();
 
@@ -9094,8 +9159,7 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
                                                         mangledNewFn));
   }
 
-  auto *newDecl = cast_or_null<ValueDecl>(
-      decl->getASTContext().getClangModuleLoader()->importDeclDirectly(newFn));
+  auto *newDecl = cast_or_null<ValueDecl>(importDeclDirectly(newFn));
   if (!newDecl)
     return failurePlaceholder();
 
@@ -9118,18 +9182,28 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
     newDecl = matching;
   auto *specialization = newDecl;
 
+  // Each step below may replace the declaration, or wrap it in a thunk that
+  // forwards to it, and so depends on what it depends on.
+  auto forwardTo = [&](ValueDecl *callee, ValueDecl *thunk) {
+    if (thunk != callee)
+      Impl.recordForwardingSource(thunk, callee);
+    return thunk;
+  };
+
   if (auto *fn = dyn_cast<AbstractFunctionDecl>(newDecl)) {
     if (!subst.empty()) {
-      newDecl = rewriteIntegerTypes(subst, decl, fn);
+      newDecl = forwardTo(fn, rewriteIntegerTypes(subst, decl, fn));
     }
   }
 
   if (auto *fn = dyn_cast<FuncDecl>(decl)) {
-    newDecl = addThunkForDependentTypes(fn, cast<FuncDecl>(newDecl));
+    auto *callee = cast<FuncDecl>(newDecl);
+    newDecl = forwardTo(callee, addThunkForDependentTypes(fn, callee));
 
     if (needsThunkForMetatypes) {
-      newDecl = generateThunkForExtraMetatypes(subst, fn,
-                                               cast<FuncDecl>(newDecl));
+      callee = cast<FuncDecl>(newDecl);
+      newDecl = forwardTo(callee,
+                          generateThunkForExtraMetatypes(subst, fn, callee));
     }
   }
 
@@ -9185,13 +9259,13 @@ bool ClangImporter::isSynthesizedAndVisibleFromAllModules(
   return Impl.synthesizedAndAlwaysVisibleDecls.contains(decl);
 }
 
-bool ClangImporter::isCXXMethodMutating(const clang::CXXMethodDecl *method) {
+bool importer::isCXXMethodMutating(const clang::CXXMethodDecl *method) {
   if (isa<clang::CXXConstructorDecl>(method) || !method->isConst())
     return true;
-  if (isAnnotatedWith(method, "mutating"))
+  if (ClangImporter::isAnnotatedWith(method, "mutating"))
     return true;
   if (method->getParent()->hasMutableFields()) {
-    if (isAnnotatedWith(method, "nonmutating"))
+    if (ClangImporter::isAnnotatedWith(method, "nonmutating"))
       return false;
     // FIXME(rdar://91961524): figure out a way to handle mutable fields
     // without breaking classes from the C++ standard library (e.g.
@@ -9200,6 +9274,10 @@ bool ClangImporter::isCXXMethodMutating(const clang::CXXMethodDecl *method) {
     return false;
   }
   return false;
+}
+
+bool ClangImporter::isCXXMethodMutating(const clang::CXXMethodDecl *method) {
+  return importer::isCXXMethodMutating(method);
 }
 
 bool ClangImporter::isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) {
@@ -9505,8 +9583,8 @@ ValueDecl *ClangImporter::getOverriddenSuperclassMember(const ValueDecl *decl) {
 }
 
 ValueDecl *ClangImporter::getCalledBaseCxxMethod(const ValueDecl *decl) {
-  return cast<ValueDecl>(
-      importDeclDirectly(::getCalledBaseCxxMethod(cast<FuncDecl>(decl))));
+  return cast<ValueDecl>(importDeclDirectly(
+      ::getCalledBaseCxxMethod(*this, cast<FuncDecl>(decl))));
 }
 
 bool ClangImporter::isMemberSynthesizedPerType(const ValueDecl *decl) {
@@ -10073,6 +10151,93 @@ struct SafetyResult {
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
 
+/// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
+/// points to a function or to a foreign reference type, whose lifetime is
+/// managed by reference counting.
+static bool isUnsafePointee(clang::QualType pointeeType,
+                            Evaluator &evaluator) {
+  if (pointeeType->isFunctionType())
+    return false;
+  auto *recordDecl = pointeeType->getAsRecordDecl();
+  return !(recordDecl &&
+           importer::isForeignReferenceRecord(recordDecl, evaluator));
+}
+
+/// The first non-empty result of \p fn over the type template arguments of
+/// \p spec, including those in parameter packs.
+template <typename Fn>
+static auto
+findInTypeTemplateArguments(const clang::ClassTemplateSpecializationDecl *spec,
+                            Fn fn) -> decltype(fn(clang::QualType())) {
+  for (auto &arg : spec->getTemplateArgs().asArray()) {
+    auto args = arg.getKind() == clang::TemplateArgument::Pack
+                    ? arg.getPackAsArray()
+                    : ArrayRef<clang::TemplateArgument>(arg);
+    for (auto &typeArg : args)
+      if (typeArg.getKind() == clang::TemplateArgument::Type)
+        if (auto result = fn(typeArg.getAsType()))
+          return result;
+  }
+  return {};
+}
+
+/// Why the class template specialization \p spec, imported as a class, is
+/// unsafe because of its template arguments, if it is.
+///
+/// A templated foreign reference type behaves as if it was annotated with
+/// SWIFT_SELF_CONTAINED_IF over all of its template parameters, so each type
+/// argument is judged as that annotation would judge it on a value type: an
+/// Escapable argument is fine, a non-Escapable one would make the type a view,
+/// which a Swift class cannot be, and one of unknown escapability is fine unless
+/// it is itself unsafe.
+static std::optional<importer::CxxUnsafetyExplanation>
+getClassTemplateArgumentUnsafety(
+    Evaluator &evaluator, const clang::ClassTemplateSpecializationDecl *spec) {
+  using importer::CxxUnsafetyReason;
+  return findInTypeTemplateArguments(
+      spec,
+      [&](clang::QualType type)
+          -> std::optional<importer::CxxUnsafetyExplanation> {
+        auto because = [&](CxxUnsafetyReason reason,
+                           const clang::NamedDecl *culprit) {
+          return importer::CxxUnsafetyExplanation{reason, culprit,
+                                                  type.getTypePtr()};
+        };
+        switch (evaluateOrDefault(
+            evaluator,
+            ClangTypeEscapability(
+                {type->getUnqualifiedDesugaredType(), nullptr}),
+            CxxEscapability::Unknown)) {
+        case CxxEscapability::Escapable:
+          return std::nullopt;
+        case CxxEscapability::NonEscapable:
+          return because(CxxUnsafetyReason::NonEscapableTemplateArgument,
+                         type->getAsRecordDecl());
+        case CxxEscapability::Unknown:
+          break;
+        }
+
+        // The same rules as for the template arguments of a value type. A
+        // foreign reference type is always escapable, so this is a pointer, a
+        // reference or a value type.
+        auto pointeeType = type->getPointeeType();
+        if (!pointeeType.isNull()) {
+          if (isUnsafePointee(pointeeType, evaluator))
+            return because(CxxUnsafetyReason::UnsafeTemplateArgument, nullptr);
+          return std::nullopt;
+        }
+        auto *recordDecl = type->getAsRecordDecl();
+        if (recordDecl &&
+            evaluateOrDefault(evaluator,
+                              ClangDeclExplicitSafety({recordDecl, false}),
+                              ExplicitSafety::Unspecified) ==
+                ExplicitSafety::Unsafe)
+          return because(CxxUnsafetyReason::UnsafeTemplateArgument,
+                         recordDecl);
+        return std::nullopt;
+      });
+}
+
 /// The shared implementation of ClangDeclExplicitSafety.
 ///
 /// Deriving the reason here, rather than in a parallel walk, is what keeps an
@@ -10094,7 +10259,8 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
   // base classes, and template type parameters are unsafe. Types imported as
   // classes are treated differently: the lifetime of their storage is managed
   // automatically and safely by reference counting, so their fields do not make
-  // them unsafe; only annotations on themselves and on their base classes do.
+  // them unsafe; only annotations on themselves and on their base classes, and
+  // their template arguments, do.
   // We use a stack for this recursive traversal.
   //
   // Invariant: if any Decl in the stack is unsafe, then desc.decl is unsafe.
@@ -10106,15 +10272,8 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
   // Check whether a type is unsafe. This function may also push to the stack.
   auto isUnsafe = [&](clang::QualType type) -> bool {
     auto pointeeType = type->getPointeeType();
-    if (!pointeeType.isNull()) {
-      if (pointeeType->isFunctionType())
-        return false; // Function pointers are not unsafe
-      auto *recordDecl = pointeeType->getAsRecordDecl();
-      // Pointers are ok if imported as foreign reference types,
-      // all other pointers are considered unsafe.
-      return !(recordDecl &&
-               importer::isForeignReferenceRecord(recordDecl, evaluator));
-    }
+    if (!pointeeType.isNull())
+      return isUnsafePointee(pointeeType, evaluator);
     if (auto *decl = type->getAsTagDecl()) {
       // We need to check the safety of the TagDecl corresponding to this type
       if (seen.insert(decl).second)
@@ -10153,9 +10312,20 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
 
     if (desc.isClass) {
       // Safety for class types is handled a bit differently than other types:
-      // unsafety is inherited from the base classes, but nothing else makes a
+      // unsafety is inherited from the base classes and, for a class template
+      // specialization, from the template arguments, but nothing else makes a
       // class unsafe. Note that the bases of a type imported as a class are
       // imported as classes as well.
+      if (auto *spec = dyn_cast<clang::ClassTemplateSpecializationDecl>(decl)) {
+        if (auto unsafe =
+                getClassTemplateArgumentUnsafety(evaluator, spec)) {
+          // Name the specialization only when it is a base, not the class
+          // itself.
+          if (decl != desc.decl)
+            unsafe->base = spec;
+          return SafetyResult{ExplicitSafety::Unsafe, unsafe};
+        }
+      }
       auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(decl);
       if (!cxxRecordDecl || !cxxRecordDecl->hasDefinition())
         continue;
@@ -10213,27 +10383,15 @@ computeClangDeclExplicitSafety(Evaluator &evaluator,
     // Note that this does not rely on the record being defined.
     if (auto *specDecl =
             dyn_cast<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
-      for (auto arg : specDecl->getTemplateArgs().asArray()) {
-        switch (arg.getKind()) {
-        case clang::TemplateArgument::Type:
-          if (isUnsafe(arg.getAsType()))
-            return unsafeBecause(
+      if (auto *argument = findInTypeTemplateArguments(
+              specDecl, [&](clang::QualType type) -> const clang::Type * {
+                return isUnsafe(type) ? type.getTypePtr() : nullptr;
+              }))
+        return SafetyResult{
+            ExplicitSafety::Unsafe,
+            importer::CxxUnsafetyExplanation{
                 importer::CxxUnsafetyReason::UnsafeTemplateArgument,
-                arg.getAsType()->getAsRecordDecl());
-          break;
-        case clang::TemplateArgument::Pack:
-          for (auto pkArg : arg.getPackAsArray()) {
-            if (pkArg.getKind() == clang::TemplateArgument::Type &&
-                isUnsafe(pkArg.getAsType()))
-              return unsafeBecause(
-                  importer::CxxUnsafetyReason::UnsafeTemplateArgument,
-                  pkArg.getAsType()->getAsRecordDecl());
-          }
-          break;
-        default:
-          continue;
-        }
-      }
+                argument->getAsRecordDecl(), argument}};
     }
 
     recordDecl = recordDecl->getDefinition();
@@ -10578,6 +10736,22 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
         return annotationName;
 
   return attr->getAttribute();
+}
+
+/// Whether \p attr is one of the attributes in \c ConflictingSwiftAttrs[group].
+static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
+                               unsigned group) {
+  return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
+    return attr->getAttribute().starts_with(attrAndName.first);
+  });
+}
+
+bool importer::isEscapabilityAnnotation(const clang::SwiftAttrAttr *attr) {
+  return isInSwiftAttrGroup(attr, 0);
+}
+
+bool importer::isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr) {
+  return isInSwiftAttrGroup(attr, 1);
 }
 
 void ClangImporter::Implementation::validateSwiftAttributes(

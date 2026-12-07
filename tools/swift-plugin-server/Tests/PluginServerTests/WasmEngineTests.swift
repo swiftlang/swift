@@ -68,6 +68,11 @@ private let echo = #"""
     )
     (drop) (; ignore the result ;)
 
+    (i32.store
+      (i32.const 4) (; write back only the bytes read ;)
+      (i32.load (i32.const 1028))
+    )
+
     (call $fd_write
       (i32.const 1) (; stdout FD    ;)
       (i32.const 0) (; ioVecOffset ;)
@@ -136,19 +141,99 @@ private let framedEcho = #"""
 )
 """#
 
-private func guestWriting(_ reply: [UInt8]) -> String {
-  let data = reply.map { String(format: #"\%02x"#, $0) }.joined()
+private let trapsAfterFirstReply = #"""
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory 1)
+  (export "memory" (memory 0))
+  (global $answered (mut i32) (i32.const 0))
+  (data (i32.const 16) "\02\00\00\00\00\00\00\00{}")
+  (data (i32.const 32) "\02\00\00\00\00\00\00\00[]")
+  (func $start)
+  (export "_start" (func $start))
+  (func $pump
+    (i32.store (i32.const 0) (select (i32.const 32) (i32.const 16) (global.get $answered)))
+    (i32.store (i32.const 4) (i32.const 10))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (if (i32.eqz (global.get $answered))
+      (then
+        (global.set $answered (i32.const 1))
+        (unreachable)))
+  )
+  (export "swift_wasm_macro_v1_pump" (func $pump))
+)
+"""#
+
+private let ignoresFirstRequest = #"""
+(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory 4)
+  (export "memory" (memory 0))
+  (global $answered (mut i32) (i32.const 0))
+  (data (i32.const 16) "\02\00\00\00\00\00\00\00{}")
+  (func $start)
+  (export "_start" (func $start))
+  (func $pump
+    (if (global.get $answered)
+      (then
+        (i32.store (i32.const 0) (i32.const 32))
+        (i32.store (i32.const 4) (i32.const 0x3ffe0))
+        (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+        (i32.store (i32.const 4) (i32.load (i32.const 8))))
+      (else
+        (i32.store (i32.const 0) (i32.const 16))
+        (i32.store (i32.const 4) (i32.const 10))))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (global.set $answered (i32.const 1))
+  )
+  (export "swift_wasm_macro_v1_pump" (func $pump))
+)
+"""#
+
+private func guestWriting(_ writes: [UInt8]...) -> String {
+  var offset = 16
+  var segments: [String] = []
+  var calls: [String] = []
+  for bytes in writes {
+    let data = bytes.map { String(format: #"\%02x"#, $0) }.joined()
+    segments.append(#"(data (i32.const \#(offset)) "\#(data)")"#)
+    calls.append(#"""
+      (i32.store (i32.const 0) (i32.const \#(offset)))
+      (i32.store (i32.const 4) (i32.const \#(bytes.count)))
+      (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+      """#)
+    offset += bytes.count
+  }
   return #"""
   (module
     (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
     (memory 1)
     (export "memory" (memory 0))
-    (data (i32.const 16) "\#(data)")
+    \#(segments.joined(separator: "\n"))
+    (func $start)
+    (export "_start" (func $start))
+    (func $pump \#(calls.joined(separator: "\n")))
+    (export "swift_wasm_macro_v1_pump" (func $pump))
+  )
+  """#
+}
+
+private func header(count: Int) -> [UInt8] {
+  withUnsafeBytes(of: UInt64(count).littleEndian) { Array($0) }
+}
+
+private func guestWritingZeros(byteCount: Int) -> String {
+  #"""
+  (module
+    (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+    (memory \#((16 + byteCount + 0xffff) / 0x10000))
+    (export "memory" (memory 0))
     (func $start)
     (export "_start" (func $start))
     (func $pump
       (i32.store (i32.const 0) (i32.const 16))
-      (i32.store (i32.const 4) (i32.const \#(reply.count)))
+      (i32.store (i32.const 4) (i32.const \#(byteCount)))
       (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
     )
     (export "swift_wasm_macro_v1_pump" (func $pump))
@@ -177,6 +262,10 @@ private struct BlockingReadEngine: WasmEngine {
     return count
   }
 
+  func discardUnreadData() -> Int {
+    output.discardUnread()
+  }
+
   func shutDown() throws {}
 }
 
@@ -199,11 +288,21 @@ private func runWithTimeout<R: Sendable>(
   return box.result.withLock { $0 }
 }
 
+private func withShutDown<R>(
+  _ plugin: WasmEnginePlugin<WasmKitEngine>,
+  _ body: (WasmEnginePlugin<WasmKitEngine>) throws -> R
+) throws -> R {
+  switch Result(catching: { try body(plugin) }) {
+  case .success(let value):
+    try plugin.shutDown()
+    return value
+  case .failure(let error):
+    try Cleanup.throwAfterRunning(plugin.shutDown, error: error)
+  }
+}
+
 private func exchange(_ request: [UInt8], withPluginAt path: FilePath) throws -> [UInt8] {
-  let plugin = try WasmEnginePlugin<WasmKitEngine>(path: path)
-  let response = Result { try plugin.handleMessage(request) }
-  try plugin.shutDown()
-  return try response.get()
+  try withShutDown(WasmEnginePlugin(path: path)) { try $0.handleMessage(request) }
 }
 
 private func withPluginFile<R>(_ bytes: [UInt8], _ body: (FilePath) throws -> R) throws -> R {
@@ -231,10 +330,9 @@ struct WasmEngineTests {
   @Test
   func basic() throws {
     try withPluginFile(wat2wasm(echo)) { path in
-      let wasmKit = try WasmEnginePlugin<WasmKitEngine>(path: path)
       let input: [UInt8] = [1,2,3,4,5]
-      #expect(try wasmKit.handleMessage(input) == input)
-      try wasmKit.shutDown()
+      let response = try exchange(input, withPluginAt: path)
+      #expect(response == input)
     }
   }
 
@@ -340,6 +438,70 @@ struct WasmEngineTests {
       let error = #expect(throws: WasmEngineError.self) { try plugin.handleMessage([1, 2, 3]) }
 
       #expect(error?.description == "Wasm plugin sent truncated response")
+    }
+  }
+
+  @Test
+  func outputBeyondDefaultLimitFails() throws {
+    try withPluginFile(wat2wasm(guestWritingZeros(byteCount: (1 << 30) + 1))) { path in
+      let error = #expect(throws: WasmEngineError.self) { try exchange([1, 2, 3], withPluginAt: path) }
+      #expect(error?.description == "Wasm plugin output exceeds 1073741824 bytes")
+    }
+  }
+
+  @Test
+  func outputUpToLimitIsAccepted() throws {
+    try withPluginFile(wat2wasm(guestWriting(header(count: 2), Array("{}".utf8)))) { path in
+      let plugin = try WasmEnginePlugin(engine: WasmKitEngine(pluginPath: path, outputLimit: 10))
+      let response = try withShutDown(plugin) { try $0.handleMessage([1, 2, 3]) }
+      #expect(response == Array("{}".utf8))
+    }
+  }
+
+  @Test
+  func outputBeyondLimitFails() throws {
+    try withPluginFile(wat2wasm(guestWriting(header(count: 2), Array("{}".utf8)))) { path in
+      let plugin = try WasmEnginePlugin(engine: WasmKitEngine(pluginPath: path, outputLimit: 9))
+      let error = #expect(throws: WasmEngineError.self) {
+        try withShutDown(plugin) { try $0.handleMessage([1, 2, 3]) }
+      }
+      #expect(error?.description == "Wasm plugin output exceeds 9 bytes")
+    }
+  }
+
+  @Test
+  func bytesAfterResponseFailEveryMessage() throws {
+    let reply = header(count: 2) + Array("{}".utf8) + [UInt8](repeating: 0x41, count: 16)
+    try withPluginFile(wat2wasm(guestWriting(reply))) { path in
+      try withShutDown(WasmEnginePlugin(path: path)) { plugin in
+        for _ in 0..<2 {
+          let error = #expect(throws: WasmEngineError.self) { try plugin.handleMessage([1, 2, 3]) }
+          #expect(error?.description == "Wasm plugin sent 16 bytes after its response")
+        }
+      }
+    }
+  }
+
+  @Test
+  func messageAfterFailedMessageReadsOnlyItsOwnReply() throws {
+    try withPluginFile(wat2wasm(trapsAfterFirstReply)) { path in
+      try withShutDown(WasmEnginePlugin(path: path)) { plugin in
+        #expect(throws: Trap.self) { try plugin.handleMessage([1, 2, 3]) }
+        let response = try plugin.handleMessage([1, 2, 3])
+        #expect(response == Array("[]".utf8))
+      }
+    }
+  }
+
+  @Test
+  func messageReadsOnlyItsOwnRequest() throws {
+    try withPluginFile(wat2wasm(ignoresFirstRequest)) { path in
+      try withShutDown(WasmEnginePlugin(path: path)) { plugin in
+        let first = try plugin.handleMessage([1, 2, 3])
+        let second = try plugin.handleMessage([4, 5, 6, 7])
+        #expect(first == Array("{}".utf8))
+        #expect(second == [4, 5, 6, 7])
+      }
     }
   }
 }

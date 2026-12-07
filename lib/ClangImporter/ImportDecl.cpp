@@ -1052,8 +1052,7 @@ static bool shouldEagerlyImportClangRecordMember(const clang::NamedDecl *decl,
     switch (fn->getDeclName().getNameKind()) {
     case clang::DeclarationName::CXXOperatorName:
     case clang::DeclarationName::CXXConversionFunctionName:
-    case clang::DeclarationName::CXXConstructorName:
-      // Eagerly import operators, conversions, and constructors for now.
+      // Eagerly import operators and conversions for now.
       // Some of these are handled in special ways that require them to
       // be eagerly available, e.g., in VisitCXXRecordDecl() and
       // conformToCxxConvertibleToBoolIfNeeded().
@@ -1245,6 +1244,33 @@ Decl *ClangImporter::Implementation::forEachCArrayProjectionImpl(
   return modernDecl;
 }
 
+/// Returns true if every field of \p decl that is non-trivial to copy is an
+/// address-discriminated __ptrauth field, looking through nested structs.
+static bool
+isNonTrivialDueToAddressDiversifiedPtrAuth(const clang::RecordDecl *decl) {
+  if (!decl->isCompleteDefinition())
+    return true;
+
+  for (auto *field : decl->fields()) {
+    if (!field->getType().isNonTrivialToPrimitiveCopy()) {
+      continue;
+    }
+    // Look through nested structs.
+    if (field->getType().isNonTrivialToPrimitiveCopy() ==
+        clang::QualType::PCK_Struct) {
+      auto *nested = field->getType()->getAsRecordDecl();
+      if (nested && isNonTrivialDueToAddressDiversifiedPtrAuth(nested))
+        continue;
+      return false;
+    }
+    if (field->getType().isNonTrivialToPrimitiveCopy() !=
+        clang::QualType::PCK_PtrAuth) {
+      return false;
+    }
+  }
+  return true;
+}
+
 namespace {
   /// Search the member tables for this class and its superclasses and try to
   /// identify the nearest VarDecl that serves as a base for an override.  We
@@ -1386,6 +1412,65 @@ namespace {
     return (!isDirect && classDecl && !classDecl->isFinal())
                ? AccessLevel::Open
                : AccessLevel::Public;
+  }
+
+  /// Bind type parameters that come from an Objective-C generic context
+  /// outside of \p dc to their existential types.
+  ///
+  /// A method imported into a non-generic subclass of a generic
+  /// Objective-C class can otherwise mention the base class's parameters
+  /// with no generic environment available to map them into. This mirrors
+  /// the binding ImportType applies to a raw class reference.
+  ///
+  /// Returns the original type when there is nothing to bind or when a
+  /// parameter cannot be bound.
+  static Type bindObjCGenericParamsFromOutsideContext(Type type,
+                                                      const DeclContext *dc) {
+    if (!type || !type->hasTypeParameter() ||
+        dc->getGenericEnvironmentOfContext())
+      return type;
+
+    // Look through sugar such as the block typedef: the walker below does
+    // not descend into it, so parameters hiding behind it would never be
+    // found. Sugar is not preserved on the bound result.
+    type = type->getDesugaredType();
+
+    // Seed from the first parameter. Every parameter should resolve to the
+    // same nominal context: single inheritance admits no other source of
+    // foreign parameters in an Objective-C method signature.
+    GenericTypeParamType *seed = nullptr;
+    type.findIf([&](Type t) -> bool {
+      seed = t->getAs<GenericTypeParamType>();
+      return seed != nullptr;
+    });
+    if (!seed)
+      return type;
+
+    auto *paramDecl = seed->getDecl();
+    auto *nominal =
+        paramDecl ? dyn_cast<NominalTypeDecl>(paramDecl->getDeclContext())
+                  : nullptr;
+    auto *env = nominal && nominal->hasClangNode()
+                    ? nominal->getGenericEnvironment()
+                    : nullptr;
+    auto sig = env ? nominal->getGenericSignature() : nullptr;
+    if (!sig)
+      return type;
+
+    // Bind every signature parameter in order to its existential type.
+    SmallVector<Type, 2> replacements;
+    for (auto *gp : sig.getGenericParams()) {
+      Type bound = importer::getExistentialBoundForParam(env, gp);
+      if (!bound)
+        return type;
+      replacements.push_back(bound);
+    }
+
+    auto bound = type.subst(SubstitutionMap::get(
+        sig, replacements, LookUpConformanceInModule()));
+    if (!bound || bound->hasTypeParameter())
+      return type;
+    return bound;
   }
 
   /// Convert Clang declarations into the corresponding Swift
@@ -1691,8 +1776,37 @@ namespace {
           dc, clangDecl, params, isVariadic, isFromSystemModule, bodyParams,
           importedName, asyncConv, errorConv, kind);
 
-      return didImportType(result, bodyParams,
-                           asyncConv ? &asyncConv.value() : nullptr);
+      result = didImportType(result, bodyParams,
+                             asyncConv ? &asyncConv.value() : nullptr);
+
+      // A method imported into a non-generic subclass of a generic
+      // Objective-C class can mention the base class's parameters with no
+      // generic environment available. The parameters live in the body
+      // parameters (the imported type above is only the result type), so
+      // bind them there as well as in the result type.
+      if (result && !dc->getGenericEnvironmentOfContext()) {
+        auto boundType =
+            bindObjCGenericParamsFromOutsideContext(result.getType(), dc);
+        if (!boundType->isEqual(result.getType()))
+          result = ImportedType(boundType, result.isImplicitlyUnwrapped());
+        if (bodyParams && *bodyParams) {
+          for (auto *param : **bodyParams) {
+            auto boundParamType = bindObjCGenericParamsFromOutsideContext(
+                param->getInterfaceType(), dc);
+            if (boundParamType &&
+                !boundParamType->isEqual(param->getInterfaceType()))
+              param->setInterfaceType(boundParamType);
+          }
+        }
+        if (asyncConv) {
+          if (auto boundHandler = bindObjCGenericParamsFromOutsideContext(
+                  asyncConv->CompletionHandlerType, dc))
+            asyncConv->CompletionHandlerType =
+                boundHandler->getCanonicalType();
+        }
+      }
+
+      return result;
     }
 
     /// Import the given function type.
@@ -1894,10 +2008,13 @@ namespace {
             Impl.SwiftContext.Stats,
             "add-namespace-redecl-to-bridging-header-lookup-table", redecl);
         // Because a namespaces's decl context is the bridging header, make sure
-        // we add them to the bridging header lookup table.
+        // we add them to the bridging header lookup table. The members are
+        // not added here; CXXNamespaceMemberLookup finds them in the lookup
+        // table of each module that owns a redeclaration.
         addEntryToLookupTable(*Impl.BridgingHeaderLookupTable,
                               const_cast<clang::NamespaceDecl *>(redecl),
-                              Impl.getNameImporter());
+                              Impl.getNameImporter(),
+                              /*includeNamespaceMembers=*/false);
       }
 
       return enumDecl;
@@ -2926,23 +3043,6 @@ namespace {
         return nullptr;
       }
 
-      auto isNonTrivialDueToAddressDiversifiedPtrAuth =
-          [](const clang::RecordDecl *decl) {
-            if (!decl->isCompleteDefinition())
-              return true;
-
-            for (auto *field : decl->fields()) {
-              if (!field->getType().isNonTrivialToPrimitiveCopy()) {
-                continue;
-              }
-              if (field->getType().isNonTrivialToPrimitiveCopy() !=
-                  clang::QualType::PCK_PtrAuth) {
-                return false;
-              }
-            }
-            return true;
-          };
-
       bool isNonTrivialPtrAuth = false;
       // FIXME: We should actually support strong ARC references and similar in
       // C structs. That'll require some SIL and IRGen work, though.
@@ -3029,12 +3129,19 @@ namespace {
           return nullptr;
         }
 
-        // Escapability annotations have no effect on a foreign reference type.
+        // Escapability annotations have no effect on a foreign reference type
+        // (SWIFT_VIEW was rejected above), and neither do copyability
+        // annotations: the class is imported as usual, and references to it
+        // are copied freely.
         for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-          if (swiftAttr->getAttribute() == "Escapable" ||
-              swiftAttr->getAttribute().starts_with("escapable_if:"))
+          if (importer::isEscapabilityAnnotation(swiftAttr))
             Impl.diagnose(HeaderLoc(decl->getLocation()),
                           diag::escapable_foreign_reference_type,
+                          importer::getPrettySwiftAttributeName(swiftAttr),
+                          decl);
+          else if (importer::isCopyabilityAnnotation(swiftAttr))
+            Impl.diagnose(HeaderLoc(decl->getLocation()),
+                          diag::noncopyable_foreign_reference_type,
                           importer::getPrettySwiftAttributeName(swiftAttr),
                           decl);
         }
@@ -3124,7 +3231,6 @@ namespace {
 
       // Import each of the members.
       SmallVector<VarDecl *, 4> members;
-      SmallVector<ConstructorDecl *, 4> ctors;
 
       // The name of every member.
       llvm::DenseSet<StringRef> allMemberNames;
@@ -3225,15 +3331,9 @@ namespace {
           continue;
         }
 
-        if (auto CD = dyn_cast<ConstructorDecl>(member)) {
-          ctors.push_back(CD);
-          if (auto *legacyCD =
-                  importer::getDeclForCounterpartCArrayProjection(CD))
-            ctors.push_back(legacyCD);
-          continue;
-        }
-
-        if (isa<FuncDecl>(member))
+        // Constructors (and their C array counterparts, which are recorded as
+        // alternate decls) are looked up lazily; see lookupClangConstructors().
+        if (isa<FuncDecl, ConstructorDecl>(member))
           continue;
 
         if (isa<VarDecl>(member) && isa<clang::CXXMethodDecl>(nd)) {
@@ -3331,7 +3431,10 @@ namespace {
 
             if (isNonEscapable)
               markReturnsUnsafeNonescapable(valueCtor);
-            ctors.push_back(valueCtor);
+
+            // Synthesized initializers only apply to imported structs, not FRTs
+            if (isa<StructDecl>(result))
+              result->addMember(valueCtor);
 
             return valueCtor;
           });
@@ -3402,7 +3505,9 @@ namespace {
           defaultCtor->addAttribute(new (Impl.SwiftContext)
                                         UnsafeAttr(/*implicit=*/true));
         }
-        ctors.push_back(defaultCtor);
+        // Only structs get Swift-synthesized initializers; see above.
+        if (isa<StructDecl>(result))
+          result->addMember(defaultCtor);
       }
 
       bool forceMemberwiseInitializer = false;
@@ -3466,20 +3571,17 @@ namespace {
           if (isNonEscapable)
             markReturnsUnsafeNonescapable(valueCtor);
 
-          ctors.push_back(valueCtor);
+          // Only structs get Swift-synthesized initializers; see above.
+          if (isa<StructDecl>(result))
+            result->addMember(valueCtor);
+
           return valueCtor;
         });
 
         Impl.applyAvailabilityFloor(valueCtor);
       }
 
-      if (isa<StructDecl>(result)) {
-        for (auto ctor : ctors) {
-          // Add ctors directly as they cannot always be looked up from the
-          // clang decl (some are synthesized by Swift).
-          result->addMember(ctor);
-        }
-      } else {
+      if (!isa<StructDecl>(result)) {
         assert(
             isa<ClassDecl>(result) &&
             "Expected result to be a ClassDecl as it cannot be a StructDecl");
@@ -3501,8 +3603,7 @@ namespace {
                     cxxRecordDecl);
             for (auto *methodDecl : generatedCxxMethodDecls) {
               if (Decl *importedInitDecl =
-                      Impl.SwiftContext.getClangModuleLoader()
-                          ->importDeclDirectly(methodDecl))
+                      Impl.importDecl(methodDecl, Impl.CurrentVersion))
                 result->addMember(importedInitDecl);
             }
           }
@@ -3551,10 +3652,12 @@ namespace {
           structResult->setIsCxxNonTrivial(isAddressOnly);
         }
 
-        auto gettersAndSetters = Impl.GetterSetterMap[result];
-        for (const auto &getterAndSetter : gettersAndSetters) {
-          auto getter = getterAndSetter.second.first;
-          auto setter = getterAndSetter.second.second;
+        SmallVector<std::pair<FuncDecl *, FuncDecl *>, 4> gettersAndSetters;
+        if (auto it = Impl.GetterSetterMap.find(result);
+            it != Impl.GetterSetterMap.end())
+          llvm::append_range(gettersAndSetters,
+                             llvm::make_second_range(it->second));
+        for (auto [getter, setter] : gettersAndSetters) {
           // We cannot make a computed property without a getter.
           if (!getter || getter->getDeclContext() != result)
             continue;
@@ -3733,7 +3836,7 @@ namespace {
         return nullptr;
 
       auto &clangSema = Impl.getClangSema();
-      // Make Clang define any implicit constructors it may need (copy,
+      // Make Clang declare any implicit constructors it may need (copy,
       // default). Make sure we only do this if the class has been fully defined
       // with complete fields, and we're not in a dependent context(this is
       // equivalent to the logic in CanDeclareSpecialMemberFunction in Clang's
@@ -3765,19 +3868,17 @@ namespace {
             }
           }
         }
+        // Declare the implicit default constructor so that it can be looked up
+        // in lookupClangConstructors() (which defines it)
         if (decl->needsImplicitDefaultConstructor()) {
-          clang::CXXConstructorDecl *ctor =
-              clangSema.DeclareImplicitDefaultConstructor(
-                  const_cast<clang::CXXRecordDecl *>(decl));
-          if (!ctor->isDeleted())
-            clangSema.DefineImplicitDefaultConstructor(clang::SourceLocation(),
-                                                       ctor);
+          clangSema.DeclareImplicitDefaultConstructor(
+              const_cast<clang::CXXRecordDecl *>(decl));
         }
+
         // If the C++ struct is annotated as non-copyable, we should not try to
         // instantiate its copy constructor.
         bool isExplicitlyNonCopyable = hasNonCopyableAttr(decl);
 
-        clang::CXXConstructorDecl *defaultCtor = nullptr;
         if (decl->needsImplicitCopyConstructor() && !isExplicitlyNonCopyable) {
           clangSema.DeclareImplicitCopyConstructor(
               const_cast<clang::CXXRecordDecl *>(decl));
@@ -3785,31 +3886,6 @@ namespace {
         if (decl->needsImplicitMoveConstructor()) {
           clangSema.DeclareImplicitMoveConstructor(
               const_cast<clang::CXXRecordDecl *>(decl));
-        }
-        if (decl->needsImplicitDefaultConstructor()) {
-          defaultCtor = clangSema.DeclareImplicitDefaultConstructor(
-              const_cast<clang::CXXRecordDecl *>(decl));
-        }
-        // We may have a defaulted copy/move/default constructor that needs to
-        // be defined. Try to find it.
-        for (auto methods : decl->methods()) {
-          if (auto declCtor = dyn_cast<clang::CXXConstructorDecl>(methods)) {
-            if (declCtor->isDefaulted() &&
-                declCtor->getAccess() == clang::AS_public &&
-                !declCtor->isDeleted() &&
-                // Note: we use "doesThisDeclarationHaveABody" here because
-                // that's what "DefineImplicitCopyConstructor" checks.
-                !declCtor->doesThisDeclarationHaveABody()) {
-              if (declCtor->isDefaultConstructor()) {
-                if (!defaultCtor)
-                  defaultCtor = declCtor;
-              }
-            }
-          }
-        }
-        if (defaultCtor) {
-          clangSema.DefineImplicitDefaultConstructor(clang::SourceLocation(),
-                                                     defaultCtor);
         }
 
         if (decl->needsImplicitDestructor()) {
@@ -4315,9 +4391,32 @@ namespace {
 
       checkBridgingAttrs(decl);
       Impl.validateSwiftAttributes(decl);
+      diagnoseRedundantReturnsIndependentValue(decl);
 
       return importFunctionDecl(decl, importedName, correctSwiftName,
                                 std::nullopt);
+    }
+
+    /// Warn if SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on \p decl.
+    void diagnoseRedundantReturnsIndependentValue(
+        const clang::FunctionDecl *decl) {
+      auto redundant = importer::getRedundantReturnsIndependentValue(
+          decl, Impl.SwiftContext);
+      if (!redundant)
+        return;
+      // Diagnose a template once, rather than once per instantiation.
+      const clang::FunctionDecl *diagnosed =
+          decl->getTemplateInstantiationPattern();
+      if (!diagnosed)
+        diagnosed = decl;
+      if (!Impl.DiagnosedRedundantReturnsIndependentValue
+               .insert(diagnosed->getCanonicalDecl())
+               .second)
+        return;
+      Impl.diagnose(HeaderLoc(decl->getLocation()),
+                    diag::returns_independent_value_has_no_effect, diagnosed,
+                    static_cast<unsigned>(redundant->kind),
+                    redundant->type.getTypePtr());
     }
 
     /// Emit diagnostics for incorrect usage of SWIFT_RETURNS_RETAINED and
@@ -4771,9 +4870,7 @@ namespace {
             // If the method is imported as mutating, this implicitly makes the
             // parameter indirect.
             selfIsInOut =
-                !isa<ClassDecl>(dc) &&
-                Impl.SwiftContext.getClangModuleLoader()->isCXXMethodMutating(
-                    mdecl);
+                !isa<ClassDecl>(dc) && importer::isCXXMethodMutating(mdecl);
             selfIsConsuming =
                 mdecl->getRefQualifier() == clang::RefQualifierKind::RQ_RValue;
           }
@@ -4956,18 +5053,19 @@ namespace {
 
     void addLifetimeDependencies(const clang::FunctionDecl *decl,
                                  AbstractFunctionDecl *result) {
-      if (decl->getTemplatedKind() == clang::FunctionDecl::TK_FunctionTemplate)
-        return;
-
       // FIXME: support C functions imported as members.
       if (!isClangNamespace(result->getDeclContext()) &&
           result->getImportAsMemberStatus().isImportAsMember() &&
           !isa<clang::CXXMethodDecl, clang::ObjCMethodDecl>(decl))
         return;
       // Parameter indices below are shared between Clang and Swift. A variadic
-      // function gets a trailing 'CVarArg...' parameter.
-      assert(result->getParameters()->size() ==
-             decl->getNumParams() + decl->isVariadic());
+      // function gets an extra variadic parameter, and a function template a
+      // metatype parameter, after the C++ ones, for each template parameter
+      // its signature does not mention.
+      unsigned numParams = decl->getNumParams() + decl->isVariadic();
+      ASSERT(result->getParameters()->size() == numParams ||
+             (decl->getDescribedFunctionTemplate() &&
+              result->getParameters()->size() > numParams));
 
       // The note for a lifetime annotation Swift could not represent. The first
       // one found is the one reported.
@@ -5062,8 +5160,16 @@ namespace {
             : inheritIndices(size), scopeIndices(size) {}
       };
       std::map<unsigned, TargetDependenceIndices> capturedArgDependences;
+      // 'lifetimebound' on an unretained foreign reference result lets C++
+      // static analysis check that it is retained before use. Swift inserts
+      // that retain, so the call stays safe. Constructors are not covered.
+      bool resultIsForeignReference = importedAsClass(retType, false);
       auto processLifetimeBound = [&](unsigned idx, clang::QualType ty,
                                       bool forSelf = false) {
+        if (resultIsForeignReference) {
+          paramHasAnnotation[idx] = true;
+          return;
+        }
         warnForEscapableReturnType();
         // 'self' has no ParmVarDecl to point at, so it goes unnamed.
         const clang::NamedDecl *annotated =
@@ -5374,6 +5480,8 @@ namespace {
       auto importedName = Impl.importFullName(clangDecl, Impl.CurrentVersion);
       if (!importedName || importedName.hasCustomName())
         return;
+      // The rename depends only on the heuristic, so that the names a method
+      // is imported under do not change; whether it is unsafe is decided below.
       if (!shouldRenameCXXMethodAsUnsafe(clangDecl, Impl.SwiftContext))
         return;
 
@@ -5387,8 +5495,13 @@ namespace {
       if (currentName == unsafeName)
         return;
 
-      // Keeping the original name means every use has to be acknowledged.
-      Impl.markUnsafe(swiftDecl, /*always=*/true);
+      // Keeping the original name means every use has to be acknowledged. A
+      // non-escapable result's lifetime is checked by Swift, so then this is
+      // only needed if addLifetimeDependencies(), which has already run, found
+      // the method unsafe.
+      if (Impl.isUncheckedCxxProjection(clangDecl) ||
+          swiftDecl->getAttrs().hasAttribute<UnsafeAttr>())
+        Impl.markUnsafe(swiftDecl, /*always=*/true);
 
       // Keeping the original name collides with the same-named safe wrapper
       // that callers are encouraged to hand-write around the '__<name>Unsafe'
@@ -5417,7 +5530,8 @@ namespace {
       // acknowledged with 'unsafe' unless strict memory safety is on; that
       // also keeps existing code that already calls the renamed spelling
       // compiling. It is imported from the same declaration, so it gets the
-      // heuristic's plain '@unsafe', and only the original name is promoted.
+      // same plain '@unsafe' (if any) as the original before its promotion,
+      // and only the original name is promoted.
       if (!stub || stub == swiftDecl)
         return;
 
@@ -5455,6 +5569,8 @@ namespace {
       if (decl->getOverloadedOperator() ==
               clang::OverloadedOperatorKind::OO_Call &&
           decl->isStatic()) {
+        // The synthesized member is implicit, so diagnose the operator itself.
+        diagnoseRedundantReturnsIndependentValue(decl);
         auto result = synthesizer.makeInstanceToStaticOperatorCallMethod(
             decl, getCArrayProjection());
         if (result)
@@ -9939,10 +10055,12 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
 
   // Write up sync and async versions.
   for (const auto &asyncImport : asyncImports) {
-    addCompletionHandlerAttribute(
-        asyncImport.second,
-        syncImports[asyncImport.first],
-        Impl.SwiftContext);
+    auto syncIt = syncImports.find(asyncImport.first);
+    addCompletionHandlerAttribute(asyncImport.second,
+                                  syncIt != syncImports.end()
+                                      ? ArrayRef<Decl *>(syncIt->second)
+                                      : ArrayRef<Decl *>(),
+                                  Impl.SwiftContext);
   }
 }
 
@@ -10505,7 +10623,7 @@ ClangImporter::Implementation::importSwiftAttrAttributes(Decl *MappedDecl) {
     // is the only place that knows whether the rename applies.
     const auto *CXXMethod = dyn_cast<clang::CXXMethodDecl>(ClangDecl);
     bool importUnsafeHeuristic =
-        CXXMethod && shouldRenameCXXMethodAsUnsafe(CXXMethod, SwiftContext);
+        CXXMethod && isUncheckedCxxProjection(CXXMethod);
 
     if (seenUnsafe || importUnsafeHeuristic) {
       auto attr = new (SwiftContext)
@@ -10654,7 +10772,8 @@ void ClangImporter::Implementation::addExplicitProtocolConformance(
     }
 
     decl->addAttribute(new (SwiftContext) SynthesizedProtocolAttr(
-        protocol, this, /*isUnchecked=*/false, /*isSuppressed=*/false));
+        protocol, this, /*isUnchecked=*/false, /*isSuppressed=*/false,
+        /*isFromConformsTo=*/true));
   } else {
     HeaderLoc attrLoc((conformsToAttr)->getLocation());
     diagnose(attrLoc, diag::conforms_to_not_protocol, result,
@@ -10730,7 +10849,7 @@ static void filterUsableVersionedAttrs(
   // We have a better attribute option if there exists another versioned attr
   // wrapper for this attribute kind with a valid version that is lower than the
   // one of the attribute we are considering
-  auto haveBetterAttr = [swiftVersionedAttributes, applicableVersion](
+  auto haveBetterAttr = [&swiftVersionedAttributes, applicableVersion](
                             clang::VersionTuple attrVersion,
                             clang::attr::Kind attrKind) -> bool {
     for (auto otherVersionedAttr : swiftVersionedAttributes) {
@@ -10792,6 +10911,27 @@ void ClangImporter::Implementation::importAttributes(
   if (auto maybeDefinition = getDefinitionForClangTypeDecl(ClangDecl))
     if (maybeDefinition.value())
       ClangDecl = cast<clang::NamedDecl>(maybeDefinition.value());
+
+  // An implicit instantiation of a function template gets its attributes from
+  // the template's definition, which only inherits the attributes of the
+  // redeclarations that preceded it. Use the template's declaration instead;
+  // the most recent redeclaration of it is selected below.
+  if (auto *fn = dyn_cast<clang::FunctionDecl>(ClangDecl))
+    if (fn->getTemplateSpecializationKind() == clang::TSK_ImplicitInstantiation)
+      if (auto *primary = fn->getPrimaryTemplate())
+        ClangDecl = primary->getMostRecentDecl()->getTemplatedDecl();
+
+  // The most recent redeclaration inherits the inheritable attributes of every
+  // earlier one, and later redeclarations can add attributes of their own,
+  // e.g. a deprecation added in another module. Read attributes from it rather
+  // than from the redeclaration that was imported. Declarations that cannot be
+  // redeclared are their own most recent redeclaration.
+  //
+  // Namespaces are the exception: Clang does not merge attributes between the
+  // redeclarations of a namespace, so the most recent one does not carry the
+  // attributes of the others.
+  if (!isa<clang::NamespaceDecl>(ClangDecl))
+    ClangDecl = cast<clang::NamedDecl>(ClangDecl->getMostRecentDecl());
 
   // Determine whether this is an async import.
   bool isAsync = false;
@@ -11407,13 +11547,8 @@ static void finishTypeWitnesses(NormalProtocolConformance *conformance,
       auto *genericDecl = cast<GenericTypeDecl>(member);
 
       // Skip generic declarations.
-      if (genericDecl->hasGenericParamList())
+      if (genericDecl->isGenericOrUnboundTypeAlias())
         continue;
-
-      // Skip typealiases with an unbound generic type as their underlying type.
-      if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-        if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-          continue;
 
       auto memberType = genericDecl->getDeclaredInterfaceType();
       auto subMap = selfType->getContextSubstitutionMap(
@@ -11947,6 +12082,18 @@ markUnavailable(ValueDecl *decl, StringRef unavailabilityMsgRef) {
   decl->addAttribute(ua);
 }
 
+std::optional<importer::CxxUnsafetyReason>
+ClangImporter::Implementation::isUncheckedCxxProjection(
+    const clang::CXXMethodDecl *method) {
+  auto reason = shouldRenameCXXMethodAsUnsafe(method, SwiftContext);
+  // Swift checks the lifetime of a non-escapable result, so whether such a
+  // method is unsafe is up to addLifetimeDependencies().
+  if (reason && isNonEscapable(SwiftContext.evaluator,
+                               method->getReturnType().getTypePtr(), this))
+    return std::nullopt;
+  return reason;
+}
+
 void ClangImporter::Implementation::markUnsafe(ValueDecl *decl, bool always) {
   auto *existingUnsafeAttr = decl->getAttrs().getAttribute<UnsafeAttr>();
   if (existingUnsafeAttr && (existingUnsafeAttr->isAlways() || !always))
@@ -12118,6 +12265,12 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     }
   }
 
+  // Index the members of swiftDecl by name so that checking whether a base
+  // member is already present doesn't need a scan over all members. Built on
+  // first use, since getMembers() loads all members of swiftDecl.
+  llvm::DenseMap<DeclName, TinyPtrVector<const ValueDecl *>> membersByName;
+  bool indexedMembers = false;
+
   // Add the members here.
   for (auto member : members) {
     if (inheritance) {
@@ -12130,27 +12283,31 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
       if (Impl.isMemberSynthesizedPerType(baseMember))
         continue;
 
+      if (!indexedMembers) {
+        for (auto *currentMember : swiftDecl->getMembers())
+          if (auto *vd = dyn_cast<ValueDecl>(currentMember))
+            membersByName[vd->getName()].push_back(vd);
+        indexedMembers = true;
+      }
+
       // Do not clone the base member into the derived class
       // when the derived class already has a member of such
       // name and arity for the same C array projection.
       auto memberArity = getImportedBaseMemberDeclArity(baseMember);
-      bool shouldAddBaseMember = true;
-      for (const auto *currentMember : swiftDecl->getMembers()) {
-        auto vd = dyn_cast<ValueDecl>(currentMember);
-        if (vd->getName() == baseMember->getName() &&
-            memberArity == getImportedBaseMemberDeclArity(vd) &&
-            !isCloneOfCArrayCounterpart(Impl, baseMember, vd)) {
-          shouldAddBaseMember = false;
-          break;
-        }
-      }
-      if (!shouldAddBaseMember)
+      auto it = membersByName.find(baseMember->getName());
+      if (it != membersByName.end() &&
+          llvm::any_of(it->second, [&](const ValueDecl *vd) {
+            return memberArity == getImportedBaseMemberDeclArity(vd) &&
+                   !isCloneOfCArrayCounterpart(Impl, baseMember, vd);
+          }))
         continue;
 
       // So we need to clone the member into the derived class.
       if (auto cloned =
-              Impl.importBaseMemberDecl(baseMember, swiftDecl, inheritance))
+              Impl.importBaseMemberDecl(baseMember, swiftDecl, inheritance)) {
         swiftDecl->addMember(cloned);
+        membersByName[cloned->getName()].push_back(cloned);
+      }
 
       continue;
     }
@@ -12165,13 +12322,26 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     if (isa<AccessorDecl>(member))
       continue;
 
-    // FIXME: subscripts and constructors are imported and added eagerly
-    //        (though they shouldn't be and won't be in the near future).
-    // Skip adding these here to avoid double-adding the same member.
-    if (isa<SubscriptDecl, ConstructorDecl>(member)) {
+    // FIXME: subscripts are imported and added eagerly (though they shouldn't
+    //        be and won't be in the near future). Skip adding those here to
+    //        avoid double-adding the same member.
+    if (isa<SubscriptDecl>(member)) {
       const auto &LangOpts = Impl.SwiftContext.LangOpts;
       if (auto *nd = dyn_cast_or_null<clang::NamedDecl>(member->getClangDecl());
           nd && shouldEagerlyImportClangRecordMember(nd, LangOpts))
+        continue;
+    }
+
+    // An FRT's C++ constructors are not directly imported as initializers.
+    // (Instead we synthesize static factories that call these constructors and
+    // import those factories as initializers.)
+    if (isa<ConstructorDecl>(member) && isa<ClassDecl>(swiftDecl)) {
+      // getAsFunction() looks through the FunctionTemplateDecl of a constructor
+      // template, which is what the imported decl carries as its Clang node.
+      const clang::FunctionDecl *fn = nullptr;
+      if (auto *clangDecl = member->getClangDecl())
+        fn = clangDecl->getAsFunction();
+      if (isa_and_nonnull<clang::CXXConstructorDecl>(fn))
         continue;
     }
 
@@ -12234,19 +12404,6 @@ void ClangImporter::Implementation::loadStorageMembers(Decl *D,
   FrontendStatsTracer tracer(D->getASTContext().Stats,
                              "load-storage-members", D);
   ASSERT(D);
-
-  // If a Clang decl has no owning module, then it needs to be added to the
-  // bridging header lookup table. This has most likely already been done, but
-  // in some cases, such as when processing DWARF imported AST nodes from LLDB,
-  // it has not. Do it here just to be safe.
-  if (auto namedDecl = dyn_cast_or_null<clang::NamedDecl>(D->getClangDecl())) {
-    if (!namedDecl->hasOwningModule()) {
-      auto mutableNamedDecl = const_cast<clang::NamedDecl *>(namedDecl);
-      addBridgeHeaderTopLevelDecls(mutableNamedDecl);
-      addEntryToLookupTable(*BridgingHeaderLookupTable,
-                            mutableNamedDecl, *nameImporter);
-    }
-  }
 
   if (isa_and_nonnull<clang::NamespaceDecl>(D->getClangDecl())) {
     // Namespace members will only be loaded lazily.

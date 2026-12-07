@@ -688,6 +688,15 @@ public:
   /// enclosed in.
   SourceFile *getEnclosingSourceFile() const;
 
+  /// Returns the name of the virtual file that a \c #sourceLocation directive
+  /// in this file opens when it names \p fileName.
+  ///
+  /// Macros that reattribute code copied from their expansion site may name its
+  /// file by the \c #fileID that the macro expansion context reports, which is
+  /// not a path. If \p fileName is the \c #fileID of a file this one is
+  /// enclosed in, return that file's path, otherwise \p fileName.
+  StringRef resolveVirtualFileName(StringRef fileName) const;
+
   /// If this file has an enclosing source file (because it is the result of
   /// expanding a macro or default argument), returns the node in the enclosing
   /// file that this file's contents were expanded from.

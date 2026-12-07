@@ -284,14 +284,19 @@ private struct UseCollector : AddressDefUseWalker {
   // there are also loads, because a trivial store has no ownership consequences.
   private var hasTrivialStoresToUnknownStorage = false
 
+  // The uniqueness results of those instructions must be replaced when eliminating the object.
+  private var beginCOWMutations: Stack<BeginCOWMutationInst>
+
   init(of startInstruction: SingleValueInstruction, _ context: FunctionPassContext) {
     self.context = context
     self.allocation = startInstruction
     self.objectLiverange = BasicBlockRange(begin: startInstruction.parentBlock, context)
+    self.beginCOWMutations = Stack(context)
   }
 
   mutating func deinitialize() {
     objectLiverange.deinitialize()
+    beginCOWMutations.deinitialize()
   }
 
   var hasAccesses: Bool { !accessTree.isEmpty }
@@ -328,8 +333,9 @@ private struct UseCollector : AddressDefUseWalker {
            is Allocation:
         worklist.pushIfNotVisited(contentsOf: (inst as! SingleValueInstruction).users)
 
-      case let ecm as BeginCOWMutationInst:
-        worklist.pushIfNotVisited(contentsOf: ecm.instanceResult.users)
+      case let bcm as BeginCOWMutationInst:
+        beginCOWMutations.append(bcm)
+        worklist.pushIfNotVisited(contentsOf: bcm.instanceResult.users)
 
       case let destroy as DestroyValueInst:
         if destroy.isDeadEnd {
@@ -462,7 +468,19 @@ private struct UseCollector : AddressDefUseWalker {
 
     case let builtin as BuiltinInst:
       switch builtin.id {
-      case .ZeroInitializer, .PrepareInitialization:
+      case .ZeroInitializer:
+        // The address form of `zeroInitializer` is a store of a zero value.
+        let f = builtin.parentFunction
+        guard let projectionPath = address.value.storageProjectionPath,
+              builtin.valueType.isTrivial(in: f)
+        else {
+          // A store which we cannot rewrite. That's fine as long as there are no loads.
+          hasTrivialStoresToUnknownStorage = true
+          return .continueWalk
+        }
+        accessTree.append((projectionPath, .store(builtin)))
+        return .continueWalk
+      case .PrepareInitialization:
         return .continueWalk
       case .AddressOfRawLayout:
         for user in builtin.users {
@@ -534,11 +552,34 @@ private struct UseCollector : AddressDefUseWalker {
     return true
   }
 
+  /// Validates the group starting at `accessTree[index]`, which is handled independently from its
+  /// sibling groups.
   private func validateChildrenRecursively(at index: inout Int) -> Bool {
     let firstPath = accessTree[index].path
+
+    // Independent groups are only valid for sibling struct/tuple fields, which are all alive at the same
+    // time. They are not valid for different cases of the same enum, because only one of the payloads
+    // is alive. E.g. the destroy of the enclosing enum must not destroy the payloads of all cases:
+    // ```
+    //   %a = init_enum_data_addr %e, #E.a     // path: e0
+    //   ...
+    //   %b = init_enum_data_addr %e, #E.b     // path: e1
+    //   ...
+    //   destroy_addr %e                       // must only destroy either payload a or payload b
+    // ```
+    // Because `accessTree` is sorted, it's sufficient to compare with the previous entry. It's either
+    // part of the previous sibling group or it's an entry of the parent group (with a prefix path of
+    // `firstPath`, which doesn't select a different enum case).
+    if index > 0 && accessTree[index - 1].path.selectsDifferentEnumCase(than: firstPath) {
+      return false
+    }
+
     let valueType = accessTree[index].access.valueType
     var hasStore = false
     var hasLoad = false
+    // True if the rewrite needs to materialize the value of type `valueType`, i.e. if the accesses
+    // cannot be just dropped (see `SelectedAccesses.canDropWithoutRewriting`).
+    var needsValue = false
     var projectedLoadBorrows = Stack<LoadBorrowInst>(context)
     defer { projectedLoadBorrows.deinitialize() }
     var projectedMutations = Stack<Instruction>(context)
@@ -562,25 +603,32 @@ private struct UseCollector : AddressDefUseWalker {
         case .destroy(let destroy):
           if !subPath.isEmpty {
             projectedMutations.append(destroy)
+            needsValue = true
           }
         case .store(let store):
           hasStore = true
           if !subPath.isEmpty {
             projectedMutations.append(store)
           }
+          if store.needDestroy {
+            needsValue = true
+          }
         case .load(let load):
           hasLoad = true
+          needsValue = true
           if let loadBorrow = load as? LoadBorrowInst {
             projectedLoadBorrows.append(loadBorrow)
           }
         case .loadTake(let load):
           hasLoad = true
+          needsValue = true
           if !subPath.isEmpty {
             projectedMutations.append(load)
           }
         case .markDependenceAddr(let markDep):
           hasLoad = true
           hasStore = true
+          needsValue = true
           projectedMutations.append(markDep)
         }
         index += 1
@@ -595,6 +643,12 @@ private struct UseCollector : AddressDefUseWalker {
     }
 
     if hasLoad && hasTrivialStoresToUnknownStorage {
+      return false
+    }
+
+    // We cannot create SSA values of an address-only type, e.g. an aggregate containing a resilient
+    // type, or a payload-less case (`inject_enum_addr`) of an address-only enum.
+    if needsValue && !valueType.isLoadable(in: allocation.parentFunction) {
       return false
     }
 
@@ -633,6 +687,13 @@ private struct UseCollector : AddressDefUseWalker {
     var index = 0
     while index < accessTree.count {
       rewriteUsesRecursively(at: &index, parentDestroys: [])
+    }
+
+    // The object is never copied, i.e. it's uniquely referenced.
+    for bcm in beginCOWMutations {
+      let builder = Builder(before: bcm, context)
+      let isUnique = builder.createIntegerLiteral(-1, type: bcm.uniquenessResult.type)  // "true"
+      bcm.uniquenessResult.uses.replaceAll(with: isUnique, context)
     }
   }
 
@@ -933,7 +994,8 @@ private struct UseCollector : AddressDefUseWalker {
     var users = Stack<Instruction>(context)
     defer { users.deinitialize() }
 
-    for user in value.users {
+    // Debug uses don't extend the lifetime.
+    for user in value.uses.ignoreDebugUses.users {
       users.append(user)
       if let beginBorrow = user as? BeginBorrowInst {
         users.append(contentsOf: beginBorrow.scopeEndingOperands.users)
@@ -974,6 +1036,19 @@ private struct UseCollector : AddressDefUseWalker {
 }
 
 private extension SmallProjectionPath {
+  /// True if `self` and `other` project different cases of the same enum.
+  func selectsDifferentEnumCase(than other: SmallProjectionPath) -> Bool {
+    let (kind, index, subPath) = pop()
+    let (otherKind, otherIndex, otherSubPath) = other.pop()
+    if kind != otherKind || kind == .root {
+      return false
+    }
+    if index != otherIndex {
+      return kind == .enumCase
+    }
+    return subPath.selectsDifferentEnumCase(than: otherSubPath)
+  }
+
   var isValidForDeadObjectElimination: Bool {
     let (kind, _, subPath) = pop()
     switch kind {
@@ -1169,6 +1244,21 @@ extension InjectEnumAddrInst: StoreLikeInstruction {
   func materializeValue(_ context: FunctionPassContext) -> Value {
     let builder = Builder(before: self, context)
     return builder.createEnum(caseIndex: caseIndex, payload: nil, enumType: valueType)
+  }
+}
+
+// The address form of `builtin "zeroInitializer"`, which is only recorded for trivial types.
+extension BuiltinInst: StoreLikeInstruction {
+  var valueType: Type {
+    assert(id == .ZeroInitializer && arguments.count == 1)
+    return arguments[0].type.objectType
+  }
+  var needDestroy: Bool { false }
+  var storeOwnership: StoreInst.StoreOwnership { .trivial }
+
+  func materializeValue(_ context: FunctionPassContext) -> Value {
+    let builder = Builder(before: self, context)
+    return builder.createBuiltin(name: "zeroInitializer", type: valueType, arguments: [])
   }
 }
 

@@ -1,5 +1,5 @@
-// FIXME: crashes under opaque values
-// RUN: not --crash %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-swift-6.2-abi-triple
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -target %target-swift-6.2-abi-triple
+// RUN: %target-swift-emit-sil -o /dev/null -enable-sil-opaque-values %s -target %target-swift-6.2-abi-triple
 
 // RUN: %target-swift-emit-silgen %s -target %target-swift-6.2-abi-triple | %FileCheck %s
 
@@ -135,3 +135,5 @@ func noncopyable() -> InlineArray<2, Atomic<Int>> {
 func closure() -> InlineArray<1, (Int) -> Int> {
   [{$0 * 2}]
 }
+
+func generic<T>(_ t: T) -> InlineArray<2, T> { [t, t] }

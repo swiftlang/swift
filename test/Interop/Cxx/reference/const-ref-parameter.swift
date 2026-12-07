@@ -14,6 +14,9 @@ func testFunction() {
     _ = cxx.doOtherThing(a)
     _ = OptionsConsumerCxx.build(a)
     _ = OptionsConsumerCxx.doThing(a)
+
+    objc.consumeOptions(a)
+    cxx.consumeOptions(consuming: a)
 }
 
 // RUN: %target-swift-ide-test -print-module -module-to-print=ConstRefParameter -I %S/Inputs -source-filename=x -enable-experimental-cxx-interop -enable-objc-interop | %FileCheck -check-prefix=CHECK-IDE-TEST %s
@@ -67,3 +70,8 @@ func testFunction() {
 // CHECK: [[FN7:%[0-9]+]] = function_ref @$sSo18OptionsConsumerCxxV7doThingys5Int32VSo0A6StructVFZTo : $@convention(c) (@in_guaranteed OptionsStruct) -> Int32
 // CHECK-NEXT: apply [[FN7]]
 // CHECK-SAME: : $@convention(c) (@in_guaranteed OptionsStruct) -> Int32
+
+// An rvalue reference is destroyed by the caller, whether the callee is an
+// Objective-C or a C++ method.
+// CHECK: objc_method {{%[0-9]+}} : $OptionsConsumerObjC, #OptionsConsumerObjC.consumeOptions!foreign : {{.*}}, $@convention(objc_method) (@in_cxx OptionsStruct, OptionsConsumerObjC) -> ()
+// CHECK: function_ref @$sSo18OptionsConsumerCxxV07consumeA09consumingySo0A6StructVn_tFTo : $@convention(cxx_method) (@in_cxx OptionsStruct, @inout OptionsConsumerCxx) -> ()

@@ -1646,6 +1646,22 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
+  // A compiler without CoroutineAccessors can't spell a protocol requirement
+  // declared with `yielding borrow` instead of `get`.  The binary module's
+  // requirement has an old-ABI `read` accessor, so print `@_borrowed`, which
+  // makes such a compiler compute the same `read` requirement.
+  if (Options.SuppressCoroutineAccessors) {
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D)) {
+      if (isa<ProtocolDecl>(ASD->getDeclContext()) &&
+          ASD->getParsedAccessor(AccessorKind::YieldingBorrow) &&
+          !ASD->getParsedAccessor(AccessorKind::Get) &&
+          !attrs.hasAttribute<BorrowedAttr>()) {
+        Printer.printAttrName("@_borrowed");
+        Printer << " ";
+      }
+    }
+  }
+
   // If we are suppressing @implementation, also suppress @objc on extensions.
   if (auto ED = dyn_cast<ExtensionDecl>(D)) {
     if (ED->isObjCImplementation() &&
@@ -2652,13 +2668,9 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
   }
 
   if (Options.SkipHiddenCArrayProjections) {
-    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-      auto clangLoader = D->getASTContext().getClangModuleLoader();
-      auto visibleProjection = clangLoader->getVisibleCArrayProjection();
-      
-      if (visibleProjection != cArrayAttr->getProjection())
+    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>())
+      if (!cArrayAttr->isVisible(D->getASTContext()))
         return false;
-    }
   }
 
   if (Options.SkipPrivateSystemDecls &&
@@ -2945,8 +2957,26 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
       }
     }
 
+    // A requirement declared with `yielding borrow` instead of `get` (or
+    // `yielding mutate` instead of `set`) has a different witness table
+    // layout, so it must be printed as declared.  Older compilers get
+    // `get`/`set`; printAttributes() adds `@_borrowed` for a requirement
+    // declared with `yielding borrow`.  (Requirements can't
+    // use the legacy `_read`/`_modify` spelling, but abstractly printed
+    // concrete storage can.)
+    auto *yieldingBorrow = ASD->getParsedAccessor(AccessorKind::YieldingBorrow);
+    auto *yieldingMutate = ASD->getParsedAccessor(AccessorKind::YieldingMutate);
+    if (Options.SuppressCoroutineAccessors) {
+      yieldingBorrow = nullptr;
+      yieldingMutate = nullptr;
+    }
+
     if (ASD->getParsedAccessor(AccessorKind::Borrow)) {
       printWithSpace("borrow");
+    } else if (yieldingBorrow && !ASD->getParsedAccessor(AccessorKind::Get)) {
+      printWithSpace(yieldingBorrow->isSpelledWithLegacyCoroutineSyntax()
+                         ? getAccessorLabel(AccessorKind::Read)
+                         : StringRef("yielding borrow"));
     } else {
       printWithSpace("get");
     }
@@ -2964,6 +2994,10 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
 
       if (ASD->getParsedAccessor(AccessorKind::Mutate)) {
         printWithSpace("mutate");
+      } else if (yieldingMutate && !ASD->getParsedAccessor(AccessorKind::Set)) {
+        printWithSpace(yieldingMutate->isSpelledWithLegacyCoroutineSyntax()
+                           ? getAccessorLabel(AccessorKind::Modify)
+                           : StringRef("yielding mutate"));
       } else {
         printWithSpace("set");
       }
@@ -4818,11 +4852,14 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
   IndentRAII IndentMore(*this, NeedIndent);
   bool PrintedSomething = false;
 
-  std::function<void(Decl *)> printDecl;
-  printDecl = [&](Decl *d) {
+  auto printDecl = [&](Decl *d) {
     if (d->shouldPrintInContext(Options))
       visit(d);
-    d->visitAuxiliaryDecls(printDecl);
+  };
+  auto printDeclWithAuxiliaryDecls = [&](Decl *d) {
+    printDecl(d);
+    d->visitAuxiliaryDecls(printDecl, /*visitFreestandingExpanded=*/true,
+                           /*visitExtensions=*/false, /*recursive=*/true);
   };
 
   for (auto element : Elements) {
@@ -4830,7 +4867,7 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
     Printer.printNewline();
     indent();
     if (auto decl = element.dyn_cast<Decl*>()) {
-      printDecl(decl);
+      printDeclWithAuxiliaryDecls(decl);
     } else if (auto stmt = element.dyn_cast<Stmt*>()) {
       visit(stmt);
     } else {
@@ -4939,7 +4976,34 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
         printFunctionParameters(decl);
       });
 
-    if (decl->isCoroutine()) {
+    if (decl->isSingleYieldFunction()) {
+      auto yield = decl->getSingleYieldType();
+      Printer.printStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+      SWIFT_DEFER {
+        Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+      };
+      Printer << " -> ";
+      Printer.printKeyword("yield", Options);
+      switch (yield.getFlags().getOwnershipSpecifier()) {
+      case ParamSpecifier::Borrowing:
+        Printer << " ";
+        Printer.printKeyword("borrow", Options);
+        break;
+      case ParamSpecifier::InOut:
+        Printer << " ";
+        Printer.printKeyword("inout", Options);
+        break;
+      default:
+        break;
+      }
+      Printer << " ";
+      TypeRepr *yieldRepr = decl->getYields()->get(0).getTypeRepr();
+      if (auto *repr = dyn_cast_or_null<YieldTypeRepr>(yieldRepr)) {
+        yieldRepr = repr->getBase();
+      }
+      TypeLoc TheTypeLoc(yieldRepr, yield.getType());
+      printTypeLoc(TheTypeLoc, getNonRecursiveOptions(decl));
+    } else if (decl->isCoroutine()) {
       SmallVector<AnyFunctionType::Yield, 1> yields;
       decl->getYieldInterfaceTypes(yields);
       auto *bodyYields = decl->getYields();
@@ -4948,7 +5012,9 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
       SWIFT_DEFER {
         Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
       };
-      Printer << " yields (";
+      Printer << " ";
+      Printer.printKeyword("yields", Options);
+      Printer << " (";
 
       for (auto [idx, yield] : llvm::enumerate(yields)) {
         if (idx > 0)
@@ -6766,6 +6832,22 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
           Mod = VisibleModule;
           ExportedModuleName = ClangModule->ExportAsModule;
           break;
+        }
+      }
+
+      // Cxx namespaces and their members reside in the Clang header module,
+      // which clients can't name. Like any other Clang declaration, name the
+      // module that declares it instead.
+      if (Mod->isClangBridgingHeaderImportModule()) {
+        if (auto *owningModule = ClangDecl->getOwningModule()) {
+          auto *ClangModule = owningModule->getTopLevelModule();
+          if (ModuleDecl *DeclaringModule =
+                  Mod->getASTContext()
+                      .getClangModuleLoader()
+                      ->getWrapperForModule(ClangModule)) {
+            Mod = DeclaringModule;
+            ExportedModuleName = ClangModule->ExportAsModule;
+          }
         }
       }
     }

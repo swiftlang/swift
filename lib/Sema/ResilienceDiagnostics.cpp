@@ -222,7 +222,7 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
       D, DC, AccessLevel::Public,
       [&](AttributedImport<ImportedModule> attributedImport) {
         ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = D->getModuleContext();
+                   *sourceModule = D->getModuleContextForImportAccess();
         ctx.Diags.diagnose(loc, diag::module_api_import_aliases, D, importedVia,
                            sourceModule, importedVia == sourceModule);
       });
@@ -242,7 +242,7 @@ static bool diagnoseTypeAliasDeclRefExportability(SourceLoc loc,
       !exportingModule->isResilient())
     return false;
 
-  auto definingModule = D->getModuleContext();
+  auto definingModule = D->getModuleContextForImportAccess();
   auto fragileKind = where.getFragileFunctionKind();
   bool warnPreSwift6 = originKind != DisallowedOriginKind::SPIOnly &&
                        originKind != DisallowedOriginKind::NonPublicImport;
@@ -349,7 +349,7 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
                                               const ExportContext &where) {
   assert(where.mustOnlyReferenceExportedDecls());
 
-  auto definingModule = D->getModuleContext();
+  auto definingModule = D->getModuleContextForImportAccess();
   auto downgradeToWarning = DowngradeToWarning::No;
 
   auto reason = where.getExportabilityReason();
@@ -367,7 +367,7 @@ static bool diagnoseValueDeclRefExportability(SourceLoc loc, const ValueDecl *D,
             originKind != DisallowedOriginKind::InternalBridgingHeaderImport) {
           // These may be reported twice, for the Type and for the TypeRepr.
           ModuleDecl *importedVia = attributedImport.module.importedModule,
-                     *sourceModule = D->getModuleContext();
+                     *sourceModule = D->getModuleContextForImportAccess();
           ctx.Diags.diagnose(loc, diag::module_api_import, D, importedVia,
                              sourceModule, importedVia == sourceModule,
                              /*isImplicit*/ false);

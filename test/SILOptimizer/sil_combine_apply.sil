@@ -1137,6 +1137,77 @@ bb3:
   return %12 : $()
 }
 
+// The same, except that the second apply is behind a conversion that
+// SILCombine only removes later. Both applies need the noncopyable capture, so
+// neither is combined until both can be.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_called_on_two_paths_one_converted :
+// CHECK:         [[F:%.*]] = function_ref @callNoncopyableCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%2, %1)
+// CHECK-NOT:     undef
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_called_on_two_paths_one_converted'
+sil @combine_at_most_once_closure_called_on_two_paths_one_converted : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct, Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct, %2 : $Int):
+  %3 = function_ref @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %3(%1) : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = convert_function %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> () to $@noescape @callable(once) @callee_guaranteed @substituted <τ_0_0> (τ_0_0) -> () for <Int>
+  %9 = apply %8(%2) : $@noescape @callable(once) @callee_guaranteed @substituted <τ_0_0> (τ_0_0) -> () for <Int>
+  br bb3
+
+bb3:
+  strong_release %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %12 = tuple ()
+  return %12 : $()
+}
+
+// A callee-guaranteed closure that another function takes isn't deleted, so
+// its call isn't combined, because the combined call would take the
+// noncopyable capture from it.
+//
+// CHECK-LABEL: sil @dont_combine_at_most_once_guaranteed_closure_called_or_forwarded :
+// CHECK:         [[CLOSURE:%.*]] = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once]
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[CLOSURE]](%2)
+// CHECK:       bb2:
+// CHECK:         apply {{%.*}}([[CLOSURE]])
+// CHECK-NOT:     undef
+// CHECK-LABEL: } // end sil function 'dont_combine_at_most_once_guaranteed_closure_called_or_forwarded'
+sil @dont_combine_at_most_once_guaranteed_closure_called_or_forwarded : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct, Int) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct, %2 : $Int):
+  %3 = function_ref @callNoncopyableCapture : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] [called_at_most_once] %3(%1) : $@convention(thin) (Int, @owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %6 = apply %4(%2) : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  br bb3
+
+bb2:
+  %8 = function_ref @takeGuaranteedAtMostOnceClosure : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+  %9 = apply %8(%4) : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+  br bb3
+
+bb3:
+  strong_release %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  dealloc_stack %4 : $@noescape @callable(once) @callee_guaranteed (Int) -> ()
+  %13 = tuple ()
+  return %13 : $()
+}
+
+sil @takeGuaranteedAtMostOnceClosure : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_guaranteed (Int) -> ()) -> ()
+
 sil @callAtMostOnceKlassCapture : $@convention(thin) (Int, @owned Klass) -> ()
 
 // The context of an on-stack at-most-once closure owns a copyable capture that
@@ -1205,4 +1276,94 @@ bb0(%0 : $Klass, %1 : $Int):
   dealloc_stack %3 : $@noescape @once @callee_guaranteed (Int) -> ()
   %8 = tuple ()
   return %8 : $()
+}
+
+sil @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+sil @borrowKlassCapture : $@convention(thin) (@guaranteed Klass) -> ()
+sil @takeAtMostOnceClosure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+
+// The call of an at-most-once closure consumes it, so after its call is
+// combined, the closure is deleted, and the path that dropped the closure
+// releases the capture instead.
+//
+// CHECK-LABEL: sil @combine_at_most_once_closure_called_or_dropped :
+// CHECK:         [[F:%.*]] = function_ref @consumeNoncopyableCapture
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]](%1)
+// CHECK:       bb2:
+// CHECK-NEXT:    release_value %1
+// CHECK-NOT:     {{strong_release|dealloc_stack}}
+// CHECK-LABEL: } // end sil function 'combine_at_most_once_closure_called_or_dropped'
+sil @combine_at_most_once_closure_called_or_dropped : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct):
+  %2 = function_ref @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%1) : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %5 = apply %3() : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb2:
+  strong_release %3 : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %3 : $@noescape @callable(once) @callee_owned () -> ()
+  %10 = tuple ()
+  return %10 : $()
+}
+
+// The closure outlives a combined call if another function takes it, so its
+// call isn't combined, because the call would need a copy of the noncopyable
+// capture.
+//
+// CHECK-LABEL: sil @dont_combine_at_most_once_closure_called_or_forwarded :
+// CHECK:         [[CLOSURE:%.*]] = partial_apply [on_stack] [called_at_most_once]
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[CLOSURE]]()
+// CHECK:       bb2:
+// CHECK:         apply {{%.*}}([[CLOSURE]])
+// CHECK-LABEL: } // end sil function 'dont_combine_at_most_once_closure_called_or_forwarded'
+sil @dont_combine_at_most_once_closure_called_or_forwarded : $@convention(thin) (Builtin.Int1, @owned NonCopyableStruct) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $NonCopyableStruct):
+  %2 = function_ref @consumeNoncopyableCapture : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  %3 = partial_apply [on_stack] [called_at_most_once] %2(%1) : $@convention(thin) (@owned NonCopyableStruct) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %5 = apply %3() : $@noescape @callable(once) @callee_owned () -> ()
+  br bb3
+
+bb2:
+  %7 = function_ref @takeAtMostOnceClosure : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+  %8 = apply %7(%3) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %3 : $@noescape @callable(once) @callee_owned () -> ()
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// An escaping closure's context owns each capture. The combined call only
+// borrows the capture, so it's released after the call, where the call would
+// release it with the closure, and it needs no copy.
+//
+// CHECK-LABEL: sil @combine_escaping_at_most_once_closure :
+// CHECK:         [[F:%.*]] = function_ref @borrowKlassCapture
+// CHECK-NOT:     partial_apply
+// CHECK-NOT:     strong_retain
+// CHECK:         apply [[F]](%0)
+// CHECK-NEXT:    strong_release %0
+// CHECK-NEXT:    tuple ()
+// CHECK-LABEL: } // end sil function 'combine_escaping_at_most_once_closure'
+sil @combine_escaping_at_most_once_closure : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : $Klass):
+  %1 = function_ref @borrowKlassCapture : $@convention(thin) (@guaranteed Klass) -> ()
+  %2 = partial_apply [called_at_most_once] %1(%0) : $@convention(thin) (@guaranteed Klass) -> ()
+  %3 = apply %2() : $@callable(once) @callee_owned () -> ()
+  %4 = tuple ()
+  return %4 : $()
 }

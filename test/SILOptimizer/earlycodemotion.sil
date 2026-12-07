@@ -1750,3 +1750,49 @@ bb3(%r : $Builtin.Int1):
   dealloc_stack %1 : $*SinkTestEnum
   return %r : $Builtin.Int1
 }
+
+struct Pair<let x: Int, let y: Int> {}
+
+// rdar://193164092
+// CHECK-LABEL: sil @dont_sink_different_type_values :
+// CHECK:       bb1:
+// CHECK-NEXT:    type_value $Int for x
+// CHECK:       bb2:
+// CHECK-NEXT:    type_value $Int for y
+// CHECK:       } // end sil function 'dont_sink_different_type_values'
+sil @dont_sink_different_type_values : $@convention(thin) <let x : Int, let y : Int> (Builtin.Int1, Pair<x, y>) -> Int {
+bb0(%0 : $Builtin.Int1, %1 : $Pair<x, y>):
+  cond_br %0, bb1, bb2
+
+bb1:
+  %2 = type_value $Int for x
+  br bb3(%2 : $Int)
+
+bb2:
+  %3 = type_value $Int for y
+  br bb3(%3 : $Int)
+
+bb3(%4 : $Int):
+  return %4 : $Int
+}
+
+// CHECK-LABEL: sil @sink_same_type_values :
+// CHECK:       bb3({{.*}}):
+// CHECK-NEXT:    [[V:%.*]] = type_value $Int for x
+// CHECK-NEXT:    return [[V]]
+// CHECK:       } // end sil function 'sink_same_type_values'
+sil @sink_same_type_values : $@convention(thin) <let x : Int, let y : Int> (Builtin.Int1, Pair<x, y>) -> Int {
+bb0(%0 : $Builtin.Int1, %1 : $Pair<x, y>):
+  cond_br %0, bb1, bb2
+
+bb1:
+  %2 = type_value $Int for x
+  br bb3(%2 : $Int)
+
+bb2:
+  %3 = type_value $Int for x
+  br bb3(%3 : $Int)
+
+bb3(%4 : $Int):
+  return %4 : $Int
+}

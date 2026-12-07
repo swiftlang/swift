@@ -44,6 +44,7 @@
 #include "clang/Basic/Specifiers.h"
 #include "clang/Sema/DelayedDiagnostic.h"
 #include "clang/Sema/DynamicAllocationArgumentsCXX.h"
+#include "clang/Sema/EnterExpressionEvaluationContext.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
@@ -2332,6 +2333,10 @@ SubscriptDecl *SwiftDeclSynthesizer::makeSubscript(FuncDecl *getter,
     getterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
     subscript->setIsGetterMutating(true);
   }
+  // Propagate @_addressableSelf to the new getter. We need to maintain the
+  // ability to safely return inner pointers to 'this'.
+  if (getterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
+    getterDecl->addAttribute(new (ctx) AddressableSelfAttr(/*Implicit=*/true));
 
   AccessorDecl *setterDecl = nullptr;
   if (setterImpl) {
@@ -2453,6 +2458,10 @@ SwiftDeclSynthesizer::makeDereferencedPointeeProperty(FuncDecl *getter,
     getterDecl->setSelfAccessKind(SelfAccessKind::NonMutating);
     result->setIsGetterMutating(false);
   }
+  // Propagate @_addressableSelf to the new getter. We need to maintain the
+  // ability to safely return inner pointers to 'this'.
+  if (getterImpl->getAttrs().hasAttribute<AddressableSelfAttr>())
+    getterDecl->addAttribute(new (ctx) AddressableSelfAttr(/*Implicit=*/true));
 
   AccessorDecl *setterDecl = nullptr;
   if (setterImpl) {
@@ -3014,7 +3023,6 @@ SwiftDeclSynthesizer::makeOperator(FuncDecl *operatorMethod,
 FuncDecl *SwiftDeclSynthesizer::makeVirtualMethod(
     const clang::CXXMethodDecl *clangMethodDecl, StringRef swiftName) {
   auto clangDC = clangMethodDecl->getParent();
-  auto &ctx = ImporterImpl.SwiftContext;
 
   assert(!clangMethodDecl->isStatic() &&
          "C++ virtual functions cannot be static");
@@ -3052,7 +3060,7 @@ FuncDecl *SwiftDeclSynthesizer::makeVirtualMethod(
   }
 
   auto result = dyn_cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(newMethod));
+      ImporterImpl.importDecl(newMethod, ImporterImpl.CurrentVersion));
   return result;
 }
 
@@ -3061,7 +3069,6 @@ FuncDecl *SwiftDeclSynthesizer::makeVirtualMethod(
 FuncDecl *SwiftDeclSynthesizer::makeInstanceToStaticOperatorCallMethod(
     const clang::CXXMethodDecl *clangMethodDecl, CArrayProjection projection) {
   auto clangDC = clangMethodDecl->getParent();
-  auto &ctx = ImporterImpl.SwiftContext;
 
   assert(clangMethodDecl->isStatic() && "Expected a static operator");
 
@@ -3077,7 +3084,7 @@ FuncDecl *SwiftDeclSynthesizer::makeInstanceToStaticOperatorCallMethod(
         clangMethodDecl->getASTContext(), "callAsFunction"));
 
   auto result = dyn_cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(newMethod));
+      ImporterImpl.importDecl(newMethod, ImporterImpl.CurrentVersion));
   return getDeclForCArrayProjection(result, projection);
 }
 
@@ -3193,7 +3200,8 @@ synthesizeDefaultArgumentBody(AbstractFunctionDecl *afd, void *context) {
 
   ASTContext &ctx = funcDecl->getASTContext();
   clang::ASTContext &clangCtx = clangParam->getASTContext();
-  clang::Sema &clangSema = ctx.getClangModuleLoader()->getClangSema();
+  auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
+  clang::Sema &clangSema = importer->getClangSema();
 
   auto clangDeclName = clang::DeclarationName(
       &clangCtx.Idents.get(("__cxx" + funcDecl->getNameStr()).str()));
@@ -3221,12 +3229,12 @@ synthesizeDefaultArgumentBody(AbstractFunctionDecl *afd, void *context) {
   defaultArgFuncDecl->setAccess(clang::AccessSpecifier::AS_public);
   defaultArgFuncDecl->setBody(defaultArgReturnStmt);
 
-  ctx.getClangModuleLoader()->registerSynthesizedClangDecl(defaultArgFuncDecl,
-                                                           defaultArgFuncDecl);
+  importer->registerSynthesizedClangDecl(defaultArgFuncDecl,
+                                         defaultArgFuncDecl);
 
   // Import `func __cxx__defaultArg_XYZ() -> ParamTY` into Swift.
   auto defaultArgGenerator = dyn_cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(defaultArgFuncDecl));
+      importer->importDeclDirectly(defaultArgFuncDecl));
   if (!defaultArgGenerator)
     return {nullptr, /*isTypeChecked=*/true};
 
@@ -3319,7 +3327,8 @@ synthesizeFunctionConstructorBody(AbstractFunctionDecl *afd, void *context) {
 
   ASTContext &ctx = constructor->getASTContext();
   clang::ASTContext &clangCtx = functionTypeClangDecl->getASTContext();
-  auto clangImporter = ctx.getClangModuleLoader();
+  auto *clangImporter =
+      static_cast<ClangImporter *>(ctx.getClangModuleLoader());
   auto &clangSema = clangImporter->getClangSema();
 
   // operator() might be declared on a base type of the functional type.
@@ -3405,7 +3414,10 @@ synthesizeFunctionConstructorBody(AbstractFunctionDecl *afd, void *context) {
   SmallVector<clang::Expr *, 1> constructExprArgs = {fakeWrapperExpr};
 
   // Instantiate the templated constructor that would accept the fake
-  // __SwiftFunctionWrapper<...> value.
+  // __SwiftFunctionWrapper<...> value. The expression is discarded, so don't
+  // instantiate any function bodies.
+  clang::EnterExpressionEvaluationContext unevaluated(
+      clangSema, clang::Sema::ExpressionEvaluationContext::Unevaluated);
   auto constructExprResult = clangSema.BuildCXXTypeConstructExpr(
       functionTypeClangInfo, functionTypeClangDecl->getLocation(),
       constructExprArgs, functionTypeClangDecl->getLocation(),
@@ -3769,7 +3781,6 @@ FuncDecl *SwiftDeclSynthesizer::makeBaseClassPointerCastFunction(
 
   auto &clangCtx = ImporterImpl.getClangASTContext();
   auto &clangSema = ImporterImpl.getClangSema();
-  ASTContext &ctx = ImporterImpl.SwiftContext;
 
   clang::SourceLocation loc = derivedClass->getLocation();
   clang::DeclContext *TUDC = clangCtx.getTranslationUnitDecl();
@@ -3845,7 +3856,7 @@ FuncDecl *SwiftDeclSynthesizer::makeBaseClassPointerCastFunction(
   ImporterImpl.registerSynthesizedClangDecl(castDecl, derivedClass);
 
   auto *importedFn = dyn_cast_or_null<FuncDecl>(
-      ctx.getClangModuleLoader()->importDeclDirectly(castDecl));
+      ImporterImpl.importDecl(castDecl, ImporterImpl.CurrentVersion));
 
   // N.B. we need to do another lookup here because the import above may have
   // invalidated the iterator from the beginning of this function.

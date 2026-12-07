@@ -234,6 +234,37 @@ void *DiagnosticBridge::getSourceFileSyntax(SourceManager &sourceMgr,
   return sourceFile;
 }
 
+/// Name the \c #sourceLocation regions of \p sourceFile, the syntax of
+/// \p bufferID, as \p sourceMgr does. The parser may have opened a region
+/// under a different name than its directive spells (see
+/// \c SourceFile::resolveVirtualFileName), and diagnostics should agree with
+/// the rest of the compiler about which file a location is in.
+static void renameVirtualFilesAsSourceManager(SourceManager &sourceMgr,
+                                              unsigned bufferID,
+                                              void *sourceFile) {
+  BridgedVirtualFile *virtualFiles = nullptr;
+  size_t numVirtualFiles = swift_ASTGen_virtualFiles(sourceFile, &virtualFiles);
+  llvm::scope_exit freeVirtualFiles([&] {
+    swift_ASTGen_freeBridgedVirtualFiles(virtualFiles, numVirtualFiles);
+  });
+
+  SourceLoc bufferStart = sourceMgr.getLocForBufferStart(bufferID);
+  SmallVector<BridgedStringRef, 1> names;
+  bool renamed = false;
+  for (size_t i = 0; i != numVirtualFiles; ++i) {
+    StringRef name = virtualFiles[i].Name.unbridged();
+    if (auto *virtualFile = sourceMgr.getVirtualFile(
+            bufferStart.getAdvancedLoc(virtualFiles[i].StartPosition))) {
+      renamed |= virtualFile->Name != name;
+      name = virtualFile->Name;
+    }
+    names.push_back(name);
+  }
+
+  if (renamed)
+    swift_ASTGen_renameVirtualFiles(sourceFile, names.data(), names.size());
+}
+
 void DiagnosticBridge::queueBuffer(SourceManager &sourceMgr,
                                    unsigned bufferID) {
   QueuedBuffer knownSourceFile = queuedBuffers[bufferID];
@@ -270,6 +301,9 @@ void DiagnosticBridge::queueBuffer(SourceManager &sourceMgr,
   }
 
   auto sourceFile = getSourceFileSyntax(sourceMgr, bufferID, displayName);
+  // The source manager may only learn of a region once the parser reaches it,
+  // which can be after this buffer's syntax was cached, so check every time.
+  renameVirtualFilesAsSourceManager(sourceMgr, bufferID, sourceFile);
   swift_ASTGen_addQueuedSourceFile(queuedDiagnostics, bufferID, sourceFile,
                                    (const uint8_t *)displayName.data(),
                                    displayName.size(), parentID,

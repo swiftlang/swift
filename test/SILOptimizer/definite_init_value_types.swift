@@ -120,7 +120,7 @@ struct ValueStruct {
 }
 
 struct AddressStruct {
-  var ivar: EmptyStruct // expected-note {{'self.ivar' not initialized}}
+  var ivar: EmptyStruct
   var any: Any?
 
   init() { ivar = EmptyStruct(); any = nil }

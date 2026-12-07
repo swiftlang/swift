@@ -88,7 +88,7 @@ func connect_two_hop(_ x: inout sending NS, _ y: NS) -> sending NS {
 ////////////////////////////////////////////////////////////////////////////////
 
 func return_disconnected(_ x: inout sending NS) -> sending NS {
-  return x // expected-warning {{}} expected-note {{}}
+  return x // expected-warning {{'inout sending' parameter 'x' cannot be returned; this is an error in the Swift 6 language mode}} expected-note {{returning 'inout sending' parameter 'x' risks concurrent access as caller assumes 'x' and result can be sent to different isolation domains}}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -120,10 +120,10 @@ func diamond(_ x: inout sending NS, _ y: NS, _ cond: Bool) -> sending NS {
 func multi_return(_ x: inout sending NS, _ y: NS, _ cond: Bool) -> sending NS {
   x = y
   if cond {
-    return y // expected-warning {{}} expected-note {{}}
+    return y // expected-warning {{'y' cannot be returned; this is an error in the Swift 6 language mode}} expected-note {{returning 'y' risks concurrent access to 'inout sending' parameter 'x' as caller assumes 'x' and result can be sent to different isolation domains}}
   }
   // expected-note@+3 {{'x' is connected to 'y' which is accessible to code in the current isolation context}}
   // expected-note@+2 2 {{'y' is connected to 'x'}}
-  // expected-warning@+1 {{}} expected-note@+1 {{}}
+  // expected-warning@+1 {{'y' cannot be returned; this is an error in the Swift 6 language mode}} expected-note@+1 {{returning 'y' risks concurrent access to 'inout sending' parameter 'x' as caller assumes 'x' and result can be sent to different isolation domains}}
   return y
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{sending 'y' risks causing data races; this is an error in the Swift 6 language mode}} expected-note {{'y' cannot be a 'sending' result. Code in the current task may race with caller uses}}

@@ -85,6 +85,7 @@ add_compile_options(
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature Lifetimes>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-disable-upcoming-feature MemberImportVisibility>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-lexical-lifetimes=false>"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-sil-opaque-values>"
   "$<$<COMPILE_LANGUAGE:Swift>:-warn-implicit-overrides>"
   "$<$<COMPILE_LANGUAGE:Swift>:-cxx-interoperability-mode=default>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -experimental-spi-only-imports>"
@@ -92,12 +93,11 @@ add_compile_options(
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_PRESPECIALIZATION}>,$<COMPILE_LANGUAGE:Swift>>:SHELL:-Xfrontend -prespecialize-generic-metadata>")
 
 # Generate BacktracingDT 6.2
-set(backgtracingdt62_version)
-if(NOT SwiftCore_ENABLE_STRICT_AVAILABILITY AND CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "26.0")
-  set(backtracingdt62_version "macOS ${CMAKE_OSX_DEPLOYMENT_TARGET}")
-else()
-  set(backtracingdt62_version "macOS 26.0")
+set(backtracingdt62_macos_version "26.0")
+if(NOT SwiftCore_ENABLE_STRICT_AVAILABILITY AND APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "26.0")
+  set(backtracingdt62_macos_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
+set(backtracingdt62_version "macOS ${backtracingdt62_macos_version}, macCatalyst ${backtracingdt62_macos_version}, iOS 9999, tvOS 9999, watchOS 9999, visionOS 9999")
 
 add_compile_options(
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -define-availability>"

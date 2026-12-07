@@ -371,7 +371,7 @@ func isolated_generic_bad_4<T>(_ t: isolated Array<T>) {}
 func isolated_generic_ok_1<T: Actor>(_ t: isolated T) {}
 
 
-class NotSendable {} // expected-complete-note 5 {{class 'NotSendable' does not conform to the 'Sendable' protocol}}
+class NotSendable {}
 
 func optionalIsolated(_ ns: NotSendable, to actor: isolated (any Actor)?) async {}
 func optionalIsolatedSync(_ ns: NotSendable, to actor: isolated (any Actor)?) {}

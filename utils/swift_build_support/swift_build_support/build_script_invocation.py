@@ -266,6 +266,12 @@ class BuildScriptInvocation(object):
                 "--install-destdir", os.path.abspath(args.install_destdir)
             ]
 
+        if args.lldb_link_against_compiler_dylib_at_path:
+            impl_args += [
+                "--lldb-link-against-compiler-dylib-at-path",
+                args.lldb_link_against_compiler_dylib_at_path
+            ]
+
         if args.skip_build:
             impl_args += ["--skip-build"]
         if not args.build_benchmarks:
@@ -348,7 +354,7 @@ class BuildScriptInvocation(object):
         if not args.build_clang_tools_extra:
             impl_args += ["--skip-build-clang-tools-extra"]
 
-        if not args.test and not args.long_test and not args.stress_test:
+        if not args.test_swift:
             impl_args += ["--skip-test-swift"]
         if not args.test:
             impl_args += [
@@ -500,10 +506,12 @@ class BuildScriptInvocation(object):
                 os.path.abspath(args.coverage_db)
             ]
 
+        if args.install_swift:
+            impl_args += ["--install-swift"]
+
         # '--install-swiftsyntax' is a legacy form of 'swift-syntax-lib'
         # install component.
-        if (args.install_swiftsyntax and
-                '--install-swift' not in args.build_script_impl_args):
+        if args.install_swiftsyntax and not args.install_swift:
             impl_args += [
                 "--install-swift",
                 "--swift-install-components=swift-syntax-lib"
@@ -735,6 +743,10 @@ class BuildScriptInvocation(object):
                             is_enabled=self.args.build_wasistdlib)
         builder.add_product(products.WASIThreadsStdlib,
                             is_enabled=self.args.build_wasistdlib)
+        builder.add_product(
+            products.WASIP3Stdlib,
+            is_enabled=self.args.build_wasistdlib
+            and bool(self.args.wasm_component_tools_path))
         builder.add_product(products.WASISwiftSDK,
                             is_enabled=self.args.build_wasistdlib)
 

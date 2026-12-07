@@ -272,6 +272,7 @@ types where the metadata itself has unknown layout.)
   global ::= global 'Tm'                 // merged function
   global ::= entity                      // some identifiable thing
   global ::= type type generic-signature? 'TR'  // reabstraction thunk
+  global ::= type type generic-signature? 'TTv' // value conversion thunk
   global ::= impl-function-type type generic-signature? 'Tz' index?    // objc-to-swift-async completion handler block implementation
   global ::= impl-function-type type generic-signature? 'TZ' index?    // objc-to-swift-async completion handler block implementation predefined by runtime
   global ::= type type type generic-signature? 'Ty'  // reabstraction thunk with dynamic 'Self' capture
@@ -781,8 +782,13 @@ Types
   FUNCTION-KIND ::= 'zC' C-TYPE              // C function pointer / C++ method type with non-canonical C type
   FUNCTION-KIND ::= 'A'                      // @auto_closure function type (escaping)
   FUNCTION-KIND ::= 'E'                      // function type (noescape)
-  FUNCTION-KIND ::= 'O'                      // `@once` function type
-  FUNCTION-KIND ::= 'Oo'                     // `@callable(once)` function type
+
+#if SWIFT_RUNTIME_VERSION >= 6.6
+  FUNCTION-KIND ::= 'K' CALLED-ONCE          // @auto_closure function type with execution semantics (noescape)
+  FUNCTION-KIND ::= 'A' CALLED-ONCE          // @auto_closure function type with execution semantics (escaping)
+  FUNCTION-KIND ::= 'E' CALLED-ONCE          // function type with execution semantics (noescape)
+  FUNCTION-KIND ::= CALLED-ONCE              // function type with execution semantics (escaping)
+#endif
 
   C-TYPE ::= NATURAL IDENTIFIER-STRING       // raw Itanium mangling
 
@@ -903,7 +909,7 @@ mangled in to disambiguate.
   ISOLATION ::= 'N'                          // nonisolated(nonsending)
 #endif
 
-#if SWIFT_RUNTIME_VERSION >= 6.5
+#if SWIFT_RUNTIME_VERSION >= 6.6
   CALLED-ONCE ::= 'O'                        // @once
   CALLED-ONCE ::= 'Oo'                       // @callable(once)
 #endif

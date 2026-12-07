@@ -63,6 +63,10 @@ std::reverse_iterator<const Symbol *> Term::rend() const {
   return Ptr->getElements().rend();
 }
 
+Symbol Term::front() const {
+  return Ptr->getElements().front();
+}
+
 Symbol Term::back() const {
   return Ptr->getElements().back();
 }
@@ -125,6 +129,13 @@ bool Term::containsNameSymbols() const {
       return true;
   }
 
+  return false;
+}
+
+bool Term::isParameterPack() const {
+  auto first = front();
+  if (first.getKind() == Symbol::Kind::GenericParam)
+    return first.getGenericParam()->isParameterPack();
   return false;
 }
 

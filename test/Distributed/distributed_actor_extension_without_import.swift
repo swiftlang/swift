@@ -8,7 +8,7 @@
 import FakeDistributedActorSystems
 
 extension FakeRoundtripActorSystemDistributedActor {
-  // expected-error@+1{{}}
+  // expected-error@+1{{distributed instance method 'echo(name:)' declared without importing module 'Distributed'}}
   distributed func echo(name: String) -> String {
     return "Echo: \(name)"
   }

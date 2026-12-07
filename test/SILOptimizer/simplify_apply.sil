@@ -74,6 +74,60 @@ bb0:
   return %2 : $Int
 }
 
+sil @actually_not_throwing : $@convention(thin) () -> (Int, @error any Error)
+
+// A thin_to_thick_function can convert a throwing function to a non-throwing
+// one. The call of the throwing function must be non-throwing.
+// CHECK-LABEL: sil [ossa] @thick_to_thin_throwing_to_not_throwing :
+// CHECK:         [[F:%.*]] = function_ref @actually_not_throwing
+// CHECK:         apply [nothrow] [[F]]() : $@convention(thin) () -> (Int, @error any Error)
+// CHECK:       } // end sil function 'thick_to_thin_throwing_to_not_throwing'
+sil [ossa] @thick_to_thin_throwing_to_not_throwing : $@convention(thin) () -> Int {
+bb0:
+  %0 = function_ref @actually_not_throwing : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> Int
+  %2 = apply %1() : $@callee_guaranteed () -> Int
+  return %2
+}
+
+// CHECK-LABEL: sil [ossa] @thick_to_thin_once :
+// CHECK:         [[F:%.*]] = function_ref @cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         apply [[F]]() : $@convention(thin
+// CHECK:       } // end sil function 'thick_to_thin_once'
+sil [ossa] @thick_to_thin_once : $@convention(thin) () -> Int {
+bb0:
+  %0 = function_ref @cl : $@convention(thin) () -> Int
+  %1 = thin_to_thick_function %0 : $@convention(thin) () -> Int to $@once @callee_owned () -> Int
+  %2 = apply %1() : $@once @callee_owned () -> Int
+  return %2 : $Int
+}
+
+// CHECK-LABEL: sil [ossa] @thick_to_thin_at_most_once :
+// CHECK:         [[F:%.*]] = function_ref @cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         apply [[F]]() : $@convention(thin
+// CHECK:       } // end sil function 'thick_to_thin_at_most_once'
+sil [ossa] @thick_to_thin_at_most_once : $@convention(thin) () -> Int {
+bb0:
+  %0 = function_ref @cl : $@convention(thin) () -> Int
+  %1 = thin_to_thick_function %0 : $@convention(thin) () -> Int to $@callable(once) @callee_owned () -> Int
+  %2 = apply %1() : $@callable(once) @callee_owned () -> Int
+  return %2 : $Int
+}
+
+// CHECK-LABEL: sil [ossa] @dont_thick_to_thin_copyable_consumed :
+// CHECK:         [[T:%.*]] = thin_to_thick_function
+// CHECK:         apply [[T]]() : $@callee_owned
+// CHECK:       } // end sil function 'dont_thick_to_thin_copyable_consumed'
+sil [ossa] @dont_thick_to_thin_copyable_consumed : $@convention(thin) () -> Int {
+bb0:
+  %0 = function_ref @cl : $@convention(thin) () -> Int
+  %1 = thin_to_thick_function %0 : $@convention(thin) () -> Int to $@callee_owned () -> Int
+  %2 = apply %1() : $@callee_owned () -> Int
+  return %2 : $Int
+}
+
 // CHECK-LABEL: sil @devirt_class_method :
 // CHECK:         [[F:%.*]] = function_ref @bar_foo
 // CHECK:         apply [[F]]

@@ -775,6 +775,8 @@ private func extractCodeStringArgument(
       return string.content.text
     case .expressionSegment(_):
       throw CustomError.message("Macro cannot handle string interpolation")
+    @unknown default:
+      fatalError()
     }
   }.joined(separator: "")
 }
@@ -1120,6 +1122,9 @@ public struct AddAsyncMacro: PeerMacro {
 
       case .none:
         successReturnType = nil
+
+      @unknown default:
+        fatalError()
       }
     } else {
       successReturnType = returnType
@@ -2629,6 +2634,26 @@ public struct ClosureCallerMacro: ExpressionMacro {
             #sourceLocation()
         })
         """#
+    }
+}
+
+/// Expands to a closure whose body is attributed by `#sourceLocation` to the
+/// line of the expansion, in the file named by the argument or, by default,
+/// in the file identified by the expansion's `#fileID`.
+public struct SourceLocationDirectiveMacro: ExpressionMacro {
+    public static func expansion(
+      of node: some FreestandingMacroExpansionSyntax,
+      in context: some MacroExpansionContext
+    ) -> ExprSyntax {
+        let location = context.location(of: node)!
+        let file = node.arguments.first?.expression ?? location.file
+        return """
+        {
+            #sourceLocation(file: \(file), line: \(location.line))
+            let unused = 1
+            #sourceLocation()
+        }()
+        """
     }
 }
 

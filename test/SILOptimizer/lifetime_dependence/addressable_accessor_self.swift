@@ -25,23 +25,23 @@ struct Optionable<Wrapped: ~Copyable>: ~Copyable {
 extension Optionable: Copyable where Wrapped: Copyable {}
 
 func testProperty_mutate(_ o: inout Optionable<[Int]>, _ value: [Int]) -> Int {
-  let span = o.span // expected-note{{}}
+  let span = o.span // expected-note{{conflicting access is here}}
   o.set(value) // expected-error{{overlapping access}}
   return span.count
 }
 func testMethod_mutate(_ o: inout Optionable<[Int]>, _ value: [Int]) -> Int {
-  let span = o.getSpan() // expected-note{{}}
+  let span = o.getSpan() // expected-note{{conflicting access is here}}
   o.set(value) // expected-error{{overlapping access}}
   return span.count
 }
 
 func testProperty_reassign(_ o: inout Optionable<[Int]>, _ value: Optionable<[Int]>) -> Int {
-  let span = o.span // expected-error{{escapes}} expected-note{{}}
+  let span = o.span // expected-error{{escapes}} expected-note{{it depends on this scoped access to variable 'o'}}
   o = value
-  return span.count // expected-note{{}}
+  return span.count // expected-note{{this use of the lifetime-dependent value is out of scope}}
 }
 func testMethod_reassign(_ o: inout Optionable<[Int]>, _ value: Optionable<[Int]>) -> Int {
-  let span = o.getSpan() // expected-error{{escapes}} expected-note{{}}
+  let span = o.getSpan() // expected-error{{escapes}} expected-note{{it depends on this scoped access to variable 'o'}}
   o = value
-  return span.count // expected-note{{}}
+  return span.count // expected-note{{this use of the lifetime-dependent value is out of scope}}
 }

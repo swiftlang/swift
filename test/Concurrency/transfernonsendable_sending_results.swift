@@ -9,7 +9,7 @@
 // MARK: Declarations //
 ////////////////////////
 
-class NonSendableKlass {} // expected-note 2{{}}
+class NonSendableKlass {} // expected-note 2{{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
 
 struct NonSendableStruct {
   var first = NonSendableKlass()

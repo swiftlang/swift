@@ -1824,6 +1824,12 @@ namespace {
       if (!IGM.IRGen.Opts.EmitSingletonMetadataPointers)
         return false;
 
+      // Older runtimes don't check isGeneric() before treating this flag as
+      // HasCanonicalMetadataPrespecializations, so they would misread the
+      // pointer as a list of prespecializations.
+      if (!IGM.isSingletonMetadataPointerFeatureAvailable())
+        return false;
+
       bool isGeneric = Type->isGenericContext();
       bool noInitialization =
           MetadataInitialization ==
@@ -7725,9 +7731,11 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
 
   if (auto classDecl = dyn_cast<ClassDecl>(decl)) {
     if (classDecl->isForeignReferenceType()) {
-      assert(!isEmbedded && "emitting foregin reference type not supported");
       ForeignReferenceTypeMetadataBuilder builder(IGM, classDecl, init);
-      builder.layout();
+      if (isEmbedded)
+        builder.embeddedLayout();
+      else
+        builder.layout();
 
       IGM.defineTypeMetadata(type, /*isPattern=*/false,
                              builder.canBeConstant(),
@@ -8321,6 +8329,11 @@ llvm::Value *irgen::emitMetatypeInstanceType(IRGenFunction &IGF,
 }
 
 void IRGenModule::emitOpaqueTypeDecl(OpaqueTypeDecl *D) {
+  // Defer to emitLazyDefinitions() if the descriptor belongs to another IGM.
+  if (IRGen.getGenModuleForOpaqueType(D) != this) {
+    IRGen.DeferredOpaqueTypeDecls.push_back(D);
+    return;
+  }
   // Emit the opaque type descriptor.
   OpaqueTypeDescriptorBuilder(*this, D).emit();
 }

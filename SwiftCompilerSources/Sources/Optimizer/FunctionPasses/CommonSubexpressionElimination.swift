@@ -716,6 +716,10 @@ private func getHash(
     hasher.combine(ObjectIdentifier(x.protocolDecl))
 
   case let x as ValueMetatypeInst:
+    // The address form reads the dynamic type of mutable storage.
+    if x.operand.value.type.isAddress {
+      return nil
+    }
     hasher.combine(ObjectIdentifier(ValueMetatypeInst.self))
     hasher.combine(x.type)
     hasher.combine(x.operands[0].value.hashable)
@@ -795,9 +799,6 @@ struct InstructionReference: Hashable {
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
-    if let lv = lhs.inst as? TypeValueInst, let rv = rhs.inst as? TypeValueInst {
-      return lv.type == rv.type && lv.paramType == rv.paramType
-    }
     // `isIdenticalTo` requires exactly equal result types, but two
     // `open_existential_ref`s of the same existential always define
     // distinct opened archetypes as their result type.

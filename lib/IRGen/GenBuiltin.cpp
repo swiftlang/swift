@@ -283,12 +283,12 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
       auto &classTI = IGF.IGM.getTypeInfo(loweredTy).as<ClassTypeInfo>();
       auto &classLayout = classTI.getClassLayout(
           IGF.IGM, loweredTy, /*forBackwardDeployment=*/false);
-      descriptor =
-          classLayout.computeTypedMallocTypeDescriptor(IGF.IGM, loweredTy);
+      descriptor = classLayout.computeTypedMallocTypeDescriptor(
+          IGF.IGM, loweredTy, /*isAllocation=*/false);
     } else {
       SmallVector<SILType, 1> fieldTypes{loweredTy};
       descriptor = computeTypedMallocTypeDescriptor(
-          IGF.IGM, HeapHeaderKind::None, fieldTypes);
+          IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false);
     }
     if (descriptor) {
       out.add(llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor));
@@ -437,21 +437,39 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
 
-  case BuiltinValueKind::CreateSplitContinuation: {
-    // Ignore the metatype argument; the result type comes from the
-    // substitution.
-    (void)args.claimAll();
-    auto resultTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
-    auto metadata = IGF.emitTypeMetadataRef(resultTy);
-    auto call = IGF.Builder.CreateCall(
-        IGF.IGM.getContinuationCreateSplitFunctionPointer(), {metadata});
-    call->setCallingConv(IGF.IGM.SwiftCC);
-    // The call returns the RawUnsafeContinuation for the new continuation.
-    auto &rawContTI = IGF.IGM.getRawUnsafeContinuationTypeInfo();
-    out.add(IGF.Builder.CreateBitOrPointerCast(call,
-                                               rawContTI.getStorageType()));
+  case BuiltinValueKind::InitializeContinuationResult: {
+    auto continuation = args.claimNext();
+    auto valueTy = argTypes[1];
+    auto valuePtr = args.claimNext();
+    IGF.emitInitializeAsyncContinuationResult(continuation, valuePtr, valueTy);
     return;
   }
+
+  case BuiltinValueKind::InitializeContinuationError: {
+    auto continuation = args.claimNext();
+    auto error = args.claimNext();
+    emitInitializeContinuationError(IGF, continuation, error);
+    return;
+  }
+
+  case BuiltinValueKind::InitializeContinuationUnboxedError: {
+    auto continuation = args.claimNext();
+    auto errorTy = argTypes[1];
+    auto errorPtr = args.claimNext();
+    emitInitializeContinuationUnboxedError(IGF, continuation, errorPtr, errorTy);
+    return;
+  }
+
+  case BuiltinValueKind::ContinuationHasUnboxedError: {
+    auto continuation = args.claimNext();
+    out.add(emitContinuationHasUnboxedError(IGF, continuation));
+    return;
+  }
+
+  case BuiltinValueKind::CreateSplitContinuation:
+  case BuiltinValueKind::DestroySplitContinuation:
+    llvm_unreachable("lowered by IRGenSILFunction, which pairs the storage "
+                     "of the two");
 
   case BuiltinValueKind::GetSplitContinuationAddr: {
     // Binding the continuation to this frame is done by the
@@ -460,12 +478,6 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto continuation = args.claimNext();
     (void)args.claimAll();
     out.add(continuation);
-    return;
-  }
-
-  case BuiltinValueKind::DestroySplitContinuation: {
-    auto continuation = args.claimNext();
-    IGF.emitDestroySplitContinuation(continuation);
     return;
   }
 
@@ -731,7 +743,7 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
     llvm::Value *alloc;
     if (auto descriptor = computeTypedMallocTypeDescriptor(
-            IGF.IGM, HeapHeaderKind::None, fieldTypes,
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/true,
             TypedMemoryCallsiteFlags::Array)) {
       auto descriptorConst =
           llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
@@ -755,7 +767,7 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto boundTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
     SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
     if (auto descriptor = computeTypedMallocTypeDescriptor(
-            IGF.IGM, HeapHeaderKind::None, fieldTypes,
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false,
             TypedMemoryCallsiteFlags::Array)) {
       auto descriptorConst =
           llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
@@ -776,11 +788,11 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
     auto *typedMetadata =
         IGF.Builder.CreateBitCast(metadata, IGF.IGM.TypeMetadataPtrTy);
-    auto *alloc =
-        IGF.emitAllocObjectCall(typedMetadata, size, alignMask,
-                                computeTypedMallocTypeDescriptor(
-                                    IGF.IGM, HeapHeaderKind::Swift, fieldTypes),
-                                "builtin-allocErrorBoxTyped");
+    auto *alloc = IGF.emitAllocObjectCall(
+        typedMetadata, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/true),
+        "builtin-allocErrorBoxTyped");
     out.add(IGF.Builder.CreateBitCast(alloc, IGF.IGM.Int8PtrTy));
     return;
   }
@@ -793,9 +805,10 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
     auto *object =
         IGF.Builder.CreateBitCast(pointer, IGF.IGM.RefCountedPtrTy);
-    emitDeallocateHeapObject(IGF, object, size, alignMask,
-                             computeTypedMallocTypeDescriptor(
-                                 IGF.IGM, HeapHeaderKind::Swift, fieldTypes));
+    emitDeallocateHeapObject(
+        IGF, object, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/false));
     return;
   }
 

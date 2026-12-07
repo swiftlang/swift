@@ -307,8 +307,16 @@ extension ApplySite {
   @discardableResult
   func replace(withCallTo callee: Function, arguments newArguments: [Value],
                _ context: some MutatingContext) -> ApplySite {
+    let calleeRef = Builder(before: self, context).createFunctionRef(callee)
+    return replace(withCallee: calleeRef, arguments: newArguments, context)
+  }
+
+  /// Replaces this apply with an apply of the function value `calleeRef`, taking all other properties
+  /// from the original apply. Returns the new apply.
+  @discardableResult
+  func replace(withCallee calleeRef: Value, arguments newArguments: [Value],
+               _ context: some MutatingContext) -> ApplySite {
     let builder = Builder(before: self, context)
-    let calleeRef = builder.createFunctionRef(callee)
 
     // Preserve any per-argument SILLocations stored on the original apply.
     // The bridged Builder factories silently drop the locations when the
@@ -317,10 +325,15 @@ extension ApplySite {
     // count-match guard.
     switch self {
     case let applyInst as ApplyInst:
+      // The new callee can have an error result although the original one has none, for example
+      // the operand of a `thin_to_thick_function` which converts a throwing function to a
+      // non-throwing one. An `apply` can only call such a function if it's non-throwing.
+      let calleeHasErrorResult =
+        FunctionConvention(for: calleeRef.type.canonicalType, in: parentFunction).errorResult != nil
       let newApply = builder.createApply(function: calleeRef,
                                          applyInst.substitutionMap,
                                          arguments: newArguments,
-                                         isNonThrowing: applyInst.isNonThrowing,
+                                         isNonThrowing: applyInst.isNonThrowing || calleeHasErrorResult,
                                          isNonAsync: applyInst.isNonAsync,
                                          specializationInfo: applyInst.specializationInfo,
                                          argumentLocationsFrom: self)
@@ -782,6 +795,110 @@ extension StoreInst {
     context.erase(instruction: self)
   }
 
+  /// Splits the store along `projectionPath` and returns the store of the projected element.
+  ///
+  /// For an `.enumCase` component of a `store [assign]` the memory must contain a value of that enum case
+  /// and projecting the payload address must not be destructive.
+  ///
+  /// If `useConstructureOperands` is true and the stored value is a `struct` or `tuple` instruction,
+  /// its operands are stored directly instead of destructuring the aggregate. In this case the `struct`
+  /// or `tuple` instruction may be deleted.
+  func split(alongPath projectionPath: SmallProjectionPath, useConstructureOperands: Bool = false,
+             _ context: FunctionPassContext
+  ) -> StoreInst {
+    let (fieldKind, index, subPath) = projectionPath.pop()
+    var projectedStore: StoreInst? = nil
+    let constructedElements = useConstructureOperands ? self.constructedElements : nil
+
+    switch fieldKind {
+    case .root:
+      return self
+    case .structField:
+      assert(!(source.type.nominal as! StructDecl).hasUnreferenceableStorage)
+      let builder = Builder(before: self, context)
+      let fieldValues: [Value]
+      if let elements = constructedElements {
+        fieldValues = elements
+      } else {
+        let v = if source.ownership != .none,
+                   (source.type.nominal as! StructDecl).valueTypeDestructor != nil
+        {
+          builder.createDropDeinit(of: source)
+        } else {
+          source
+        }
+        fieldValues = Array(builder.createDestructureStruct(struct: v).results)
+      }
+      for (fieldIdx, fieldValue) in fieldValues.enumerated() {
+        let destFieldAddr = builder.createStructElementAddr(structAddress: destination, fieldIndex: fieldIdx)
+        let ownership = splitOwnership(for: fieldValue)
+        let s = builder.createStore(source: fieldValue, destination: destFieldAddr, ownership: ownership)
+        if fieldIdx == index {
+          projectedStore = s
+        }
+      }
+    case .tupleField:
+      let builder = Builder(before: self, context)
+      let elementValues = constructedElements ?? Array(builder.createDestructureTuple(tuple: source).results)
+      for (elementIdx, elementValue) in elementValues.enumerated() {
+        let elementAddr = builder.createTupleElementAddr(tupleAddress: destination, elementIndex: elementIdx)
+        let ownership = splitOwnership(for: elementValue)
+        let s = builder.createStore(source: elementValue, destination: elementAddr, ownership: ownership)
+        if elementIdx == index {
+          projectedStore = s
+        }
+      }
+    case .enumCase:
+      let builder = Builder(before: self, context)
+      let ty = source.type.getEnumCasePayload(of: index, in: parentFunction)!
+      let payload = builder.createUncheckedEnumData(enum: source, caseIndex: index, resultType: ty)
+      let payloadAddr: Value
+      if storeOwnership == .assign {
+        // The memory must already contain a value of that enum case.
+        assert(!(source.type.nominal as! EnumDecl).gettingPayloadAddressIsDestructive(in: parentFunction))
+        payloadAddr = builder.createUncheckedInPlaceEnumDataAddr(enumAddress: destination, caseIndex: index)
+      } else {
+        payloadAddr = builder.createInitEnumDataAddr(enumAddress: destination, caseIndex: index, type: ty.addressType)
+      }
+      let ownership = splitOwnership(for: payload)
+      projectedStore = builder.createStore(source: payload, destination: payloadAddr, ownership: ownership)
+      builder.createInjectEnumAddr(enumAddress: destination, caseIndex: index)
+    default:
+      fatalError("unsupported projection")
+    }
+    let constructure = source as? SingleValueInstruction
+    context.erase(instruction: self)
+    if let constructure, constructedElements != nil, constructure.uses.ignoreDebugUses.isEmpty {
+      context.erase(instruction: constructure)
+    }
+    guard let projectedStore else {
+      fatalError("wrong projection path")
+    }
+    return projectedStore.split(alongPath: subPath, useConstructureOperands: useConstructureOperands, context)
+  }
+
+  /// If the stored value is a `struct` or `tuple` instruction, returns its operands, so that the elements
+  /// can be stored directly instead of destructuring the aggregate. Destructuring a just constructed
+  /// aggregate would hide the original element values from other optimizations, like the reference
+  /// root of a `ref_element_addr`.
+  private var constructedElements: [Value]? {
+    guard let constructure = source as? SingleValueInstruction,
+          constructure is StructInst || constructure is TupleInst
+    else {
+      return nil
+    }
+    if source.ownership == .owned {
+      // The aggregate is consumed by this store. Its operands can only be moved to the new stores if
+      // there are no other uses.
+      guard constructure.uses.ignoreDebugUses.singleUse?.instruction == self,
+            (source.type.nominal as? StructDecl)?.valueTypeDestructor == nil
+      else {
+        return nil
+      }
+    }
+    return Array(constructure.operands.values)
+  }
+
   private func splitOwnership(for fieldValue: Value) -> StoreOwnership {
     switch self.storeOwnership {
     case .trivial, .unqualified:
@@ -822,38 +939,37 @@ extension LoadInst {
     }
   }
   
-  func trySplit(
-    alongPath projectionPath: SmallProjectionPath,
-    _ context: FunctionPassContext
-  ) -> [LoadInst]? {
-    if projectionPath.isEmpty {
-      return nil
-    }
-    
+  /// Splits the load along `projectionPath` and returns the load of the projected element.
+  ///
+  /// For an `.enumCase` component the payload is projected with an `unchecked_inplace_enum_data_addr`.
+  /// Therefore this is only supported for enums where projecting the payload address is not destructive.
+  /// Also, the loaded value must be of that enum case.
+  func split(alongPath projectionPath: SmallProjectionPath, _ context: FunctionPassContext) -> LoadInst {
     let (fieldKind, index, pathRemainder) = projectionPath.pop()
     
-    var elements: [LoadInst]
-    
     switch fieldKind {
+    case .root:
+      return self
     case .structField where type.isStruct:
-      guard !(type.nominal as! StructDecl).hasUnreferenceableStorage,
-            let fields = type.getNominalFields(in: parentFunction) else {
-        return nil
-      }
-      
-      elements = splitStruct(fields: fields, context)
+      assert(!(type.nominal as! StructDecl).hasUnreferenceableStorage)
+      let fields = type.getNominalFields(in: parentFunction)!
+
+      let elements = splitStruct(fields: fields, context)
+      return elements[index].split(alongPath: pathRemainder, context)
     case .tupleField where type.isTuple:
-      elements = splitTuple(context)
+      let elements = splitTuple(context)
+      return elements[index].split(alongPath: pathRemainder, context)
+    case .enumCase where type.isEnum:
+      assert(!(type.nominal as! EnumDecl).gettingPayloadAddressIsDestructive(in: parentFunction))
+      let builder = Builder(before: self, context)
+      let payloadAddr = builder.createUncheckedInPlaceEnumDataAddr(enumAddress: address, caseIndex: index)
+      let payload = builder.createLoad(fromAddress: payloadAddr, ownership: self.splitOwnership(for: payloadAddr))
+      let newEnum = builder.createEnum(caseIndex: index, payload: payload, enumType: self.type)
+      self.replace(with: newEnum, context)
+      return payload.split(alongPath: pathRemainder, context)
     default:
-      return nil
+      fatalError("unsupported projection")
     }
-    
-    if let recursiveSplitLoad = elements[index].trySplit(alongPath: pathRemainder, context) {
-      elements.remove(at: index)
-      elements += recursiveSplitLoad
-    }
-    
-    return elements
   }
   
   private func splitStruct(fields: NominalFieldsArray, _ context: FunctionPassContext) -> [LoadInst] {
@@ -1278,6 +1394,46 @@ extension CopyAddrInst {
   }
 }
 
+extension DestroyAddrInst {
+  /// Splits the `destroy_addr` of a struct or tuple into `destroy_addr`s of the non-trivial elements.
+  /// This enables to eliminate a `destroy_addr` for which the value is only available in the form of
+  /// stores to the elements, e.g.
+  ///
+  ///     %1 = struct_element_addr %0, #S.x
+  ///     store %2 to [init] %1
+  ///     ...
+  ///     destroy_addr %0
+  ///
+  func trySplit(_ context: FunctionPassContext) -> Bool {
+    let type = destroyedAddress.type
+    let elementTypes: [Type]
+    if type.isStruct {
+      guard let structDecl = type.nominal as? StructDecl,
+            !structDecl.hasUnreferenceableStorage,
+            // Destroying the fields individually would skip the deinit of the struct.
+            structDecl.valueTypeDestructor == nil,
+            let fields = type.getNominalFields(in: parentFunction)
+      else {
+        return false
+      }
+      elementTypes = Array(fields)
+    } else if type.isTuple {
+      elementTypes = Array(type.tupleElements)
+    } else {
+      return false
+    }
+    let builder = Builder(before: self, context)
+    for (index, elementType) in elementTypes.enumerated() where !elementType.isTrivial(in: parentFunction) {
+      let elementAddr = type.isStruct
+        ? builder.createStructElementAddr(structAddress: destroyedAddress, fieldIndex: index)
+        : builder.createTupleElementAddr(tupleAddress: destroyedAddress, elementIndex: index)
+      builder.createDestroyAddr(address: elementAddr)
+    }
+    context.erase(instruction: self)
+    return true
+  }
+}
+
 extension Type {
   /// True if a type can be expanded without a significant increase to code
   /// size.
@@ -1308,7 +1464,8 @@ extension Type {
       return self
     case .structField:
       guard let fields = getNominalFields(in: function),
-            index < fields.count
+            index < fields.count,
+            !(nominal as! StructDecl).hasUnreferenceableStorage
       else {
         return nil
       }
@@ -1323,6 +1480,10 @@ extension Type {
     default:
       return nil
     }
+  }
+
+  func canProject(path: SmallProjectionPath, in function: Function) -> Bool {
+    return project(path: path, in: function) != nil
   }
 }
 

@@ -1063,6 +1063,14 @@ public:
   void
   getModuleContextsForNameLookup(SmallVectorImpl<ModuleDecl *> &modules) const;
 
+  /// Retrieve the module whose import governs access to this declaration.
+  ///
+  /// Members of a Cxx `namespace` reside in the Clang header module, but are
+  /// governed by the import of the Clang module that declares them. A Cxx
+  /// `namespace` can span several Clang modules, so no single import governs
+  /// it, and the result for it is `getModuleContext()`.
+  ModuleDecl *getModuleContextForImportAccess() const;
+
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
@@ -1191,9 +1199,14 @@ public:
   /// will also visit the top-level extensions for any expanded extension
   /// macros. Use this with care since in an ASTWalker it would cause a
   /// non-source-order walk.
+  ///
+  /// When \p recursive is true (`false` by default), the auxiliary
+  /// declarations of each visited auxiliary declaration are visited as well,
+  /// immediately after the auxiliary declaration itself.
   void visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                            bool visitFreestandingExpanded = true,
-                           bool visitExtensions = false) const;
+                           bool visitExtensions = false,
+                           bool recursive = false) const;
 
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 
@@ -3648,7 +3661,7 @@ public:
   /// Get the representative for this value's opaque result type, if it has one.
   /// Returns a `TypeRepr` instead of an `OpaqueReturnTypeRepr` because 'some'
   /// types might appear in one or more structural positions, e.g.  (some P,
-  /// some Q), or we might have a `NamedOpaqueReturnTypeRepr`.
+  /// some Q).
   TypeRepr *getOpaqueResultTypeRepr() const;
 
   /// Get the representative for this value's result type, if it has one.
@@ -3760,6 +3773,13 @@ public:
     return D->getKind() >= DeclKind::First_GenericTypeDecl &&
            D->getKind() <= DeclKind::Last_GenericTypeDecl;
   }
+
+  /// Whether this type has a generic parameter list, or acts like one,
+  /// because it is a TypeAliasDecl whose underlying type is an
+  /// UnboundGenericType.
+  ///
+  /// FIXME: Remove this annoying special case.
+  bool isGenericOrUnboundTypeAlias() const;
 };
 
 /// OpaqueTypeDecl - This is a declaration of an opaque type. The opaque type
@@ -7123,11 +7143,27 @@ public:
   VarDecl *getOverriddenDecl() const {
     return cast_or_null<VarDecl>(AbstractStorageDecl::getOverriddenDecl());
   }
-  
-  /// Is this an immutable 'let' property?
+
+  /// Whether this variable holds a non-escaping function.
+  bool isNonEscapingFunction() const;
+
+  /// Whether this variable was declared using 'let' or some other way that
+  /// requires it to be immutable. For a \c ParamDecl, its specifier may make it
+  /// immutable in the function body.
   ///
-  /// For \c ParamDecl instances, using \c isImmutable is preferred.
+  /// Some bindings may be immutable due to their type, regardless of how they
+  /// were written. To definitively check whether a variable can be modified,
+  /// use \c isImmutable instead.
   bool isLet() const;
+
+  /// Whether modification of this variable is disallowed after it's
+  /// initialized.
+  ///
+  /// Variables declared with 'let' are immutable. Parameters are typically
+  /// immutable as long as they aren't 'inout' or 'consuming'. However, a
+  /// 'consuming' parameter is also immutable if it holds a non-escaping
+  /// noncopyable function.
+  bool isImmutable() const;
 
   /// Is this an "async let" property?
   bool isAsyncLet() const;
@@ -7892,9 +7928,10 @@ public:
   /// Is the type of this parameter 'inout'?
   bool isInOut() const { return getSpecifier() == Specifier::InOut; }
 
-  bool isImmutableInFunctionBody() const {
-    return isSpecifierImmutableInFunctionBody(getSpecifier());
-  }
+  /// Whether a parameter with the specifier \p sp prevents mutation in the body
+  /// of its function. Note that the specifier alone cannot completely determine
+  /// mutability. To check the mutability of a specific parameter, use
+  /// \c VarDecl::isImmutable, which also considers the type.
   static bool isSpecifierImmutableInFunctionBody(Specifier sp) {
     switch (sp) {
     case Specifier::Default:
@@ -8614,6 +8651,12 @@ public:
     BodyAndFP.setFingerprint(fp);
   }
 
+  /// Record the fingerprint of the tokens of the parsed body, for a body whose
+  /// parsed form has already been provided.
+  void setBodyFingerprint(std::optional<Fingerprint> fp) {
+    BodyAndFP.setFingerprint(fp);
+  }
+
   /// Was there a nested type declaration detected when parsing this
   /// function was skipped?
   bool hasNestedTypeDeclarations() const {
@@ -9154,6 +9197,10 @@ public:
   /// Same as above, but only yields
   void
   getYieldInterfaceTypes(SmallVectorImpl<AnyFunctionType::Yield> &yields) const;
+
+  bool isSingleYieldFunction() const;
+
+  AnyFunctionType::Yield getSingleYieldType() const;
 
   /// Returns the result interface type of this function if it has already been
   /// computed, otherwise `nullopt`. This should only be used for dumping.

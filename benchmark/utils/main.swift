@@ -20,6 +20,7 @@ import AnyHashableWithAClass
 import Array2D
 import ArrayAppend
 import ArrayCastTest
+import ArrayHashing
 import ArrayInClass
 import ArrayLiteral
 import ArrayOfGenericPOD
@@ -62,6 +63,7 @@ import CodableTest
 import Combos
 import ContiguousArrayTests
 import ContinuationResume
+import SplitContinuation
 import CountAlgo
 import CreateObjects
 import CxxAssignment
@@ -248,6 +250,7 @@ register(AnyHashableWithAClass.benchmarks)
 register(Array2D.benchmarks)
 register(ArrayAppend.benchmarks)
 register(ArrayCastTest.benchmarks)
+register(ArrayHashing.benchmarks)
 register(ArrayInClass.benchmarks)
 register(ArrayLiteral.benchmarks)
 register(ArrayOfGenericPOD.benchmarks)
@@ -288,6 +291,7 @@ register(CodableTest.benchmarks)
 register(Combos.benchmarks)
 register(ContiguousArrayTests.benchmarks)
 register(ContinuationResume.benchmarks)
+register(SplitContinuation.benchmarks)
 register(CountAlgo.benchmarks)
 register(ClassArrayGetter.benchmarks)
 register(ClockMeasure.benchmarks)

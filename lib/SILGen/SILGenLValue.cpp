@@ -3174,7 +3174,7 @@ static ManagedValue visitRecNonInOutBase(SILGenLValue &SGL, Expr *e,
       // All let values are guaranteed to be held alive across their lifetime,
       // and won't change once initialized.  Any loaded value is good for the
       // duration of this expression evaluation.
-      if (VD->isLet()) {
+      if (VD->isImmutable()) {
         ctx = SGFContext::AllowGuaranteedPlusZero;
       }
     }
@@ -4043,7 +4043,7 @@ RValue SILGenFunction::emitRValueForNonMemberVarDecl(SILLocation loc,
     // i.e. ones whose lifetime is assured for the duration of the evaluation.
     // Therefore, if the variable is a constant, the value is guaranteed
     // valid as well.
-    if (var->isLet())
+    if (var->isImmutable())
       guaranteedValid = true;
 
     // Protect the lvalue read with access markers. The !is<LValueType> assert
@@ -5801,7 +5801,8 @@ static ManagedValue drillIntoComponent(SILGenFunction &SGF,
   ManagedValue addr = std::move(component).project(SGF, loc, base);
 
   if ((SGF.getModule().getOptions().Sanitizers & SanitizerKind::Thread) &&
-      tsanKind == TSanKind::InoutAccess && !isRValue) {
+      tsanKind == TSanKind::InoutAccess && !isRValue &&
+      addr.getType().isAddress()) {
     emitTsanInoutAccess(SGF, loc, addr);
   }
 
@@ -6073,8 +6074,19 @@ RValue SILGenFunction::emitRValueForStorageLoad(
     // rvalue.
     SILValue ElementPtr = B.createStructElementAddr(loc, accessAddress, field);
 
-    result = emitLoad(loc, ElementPtr, abstractedTL,
-                      hasAbstractionChange ? SGFContext() : C, IsNotTake);
+    // Read __ptrauth fields through a signed access.
+    if (getOptions().EnableImportPtrauthFieldFunctionPointers &&
+        field->getPointerAuthQualifier().isPresent()) {
+      auto *signedAccess = B.createBeginAccess(
+          loc, ElementPtr, SILAccessKind::Read, SILAccessEnforcement::Signed,
+          /*noNestedConflict*/ false, /*fromBuiltin*/ false);
+      result = emitLoad(loc, signedAccess, abstractedTL, SGFContext(),
+                        IsNotTake);
+      B.createEndAccess(loc, signedAccess, /*aborted*/ false);
+    } else {
+      result = emitLoad(loc, ElementPtr, abstractedTL,
+                        hasAbstractionChange ? SGFContext() : C, IsNotTake);
+    }
     access.endAccess(*this);
   }
 

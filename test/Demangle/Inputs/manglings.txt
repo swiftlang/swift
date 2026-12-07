@@ -541,9 +541,19 @@ $syyXOD ---> @once () -> ()
 $syyXOoD ---> @callable(once) () -> ()
 $sSiIeOxd_SiIeOxr_TR ---> {T:} reabstraction thunk helper from @escaping @once @callee_owned () -> (@unowned Swift.Int) to @escaping @once @callee_owned () -> (@out Swift.Int)
 $sSiIeOoxd_SiIeOoxr_TR ---> {T:} reabstraction thunk helper from @escaping @callable(once) @callee_owned () -> (@unowned Swift.Int) to @escaping @callable(once) @callee_owned () -> (@out Swift.Int)
+$s4main12noEscapeOnceyyyyXEOnF ---> main.noEscapeOnce(__owned @once () -> ()) -> ()
+$s4main18noEscapeAtMostOnceyyyyXEOonF ---> main.noEscapeAtMostOnce(__owned @callable(once) () -> ()) -> ()
+$s4main15autoclosureOnceyS2iyXKOnF ---> main.autoclosureOnce(__owned @autoclosure @once () -> Swift.Int) -> Swift.Int
+$s4main21autoclosureAtMostOnceyS2iyXKOonF ---> main.autoclosureAtMostOnce(__owned @autoclosure @callable(once) () -> Swift.Int) -> Swift.Int
+$s4main23escapingAutoclosureOnceyS2iyXAOnF ---> main.escapingAutoclosureOnce(__owned @autoclosure @once () -> Swift.Int) -> Swift.Int
+$s4main29escapingAutoclosureAtMostOnceyS2iyXAOonF ---> main.escapingAutoclosureAtMostOnce(__owned @autoclosure @callable(once) () -> Swift.Int) -> Swift.Int
+$syyXEO ---> @once () -> ()
+$syyXEOo ---> @callable(once) () -> ()
 async_Main ---> async main entry point
 async_MainTY1_ ---> (2) suspend resume partial function for async main entry point
 async_MainTQ0_ ---> (1) await resume partial function for async main entry point
 async_MainTu ---> async function pointer to async main entry point
 _async_MainTY1_ ---> (2) suspend resume partial function for async main entry point
 $s1AyycfcySiGfD1BV ---> $s1AyycfcySiGfD1BV
+$sSiSSIegyd_SiSSIeghyd_TTv ---> value conversion thunk from @escaping @callee_guaranteed (@unowned Swift.Int) -> (@unowned Swift.String) to @escaping @callee_guaranteed @Sendable (@unowned Swift.Int) -> (@unowned Swift.String)
+$sxIegn_xIeAgn_lTTv ---> value conversion thunk <A> from @escaping @callee_guaranteed (@in_guaranteed A) -> () to @escaping @isolated(any) @callee_guaranteed (@in_guaranteed A) -> ()

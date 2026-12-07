@@ -89,11 +89,13 @@ SILCombiner::legacyVisitPartialApplyInst(PartialApplyInst *pai) {
   if (argsAreKeptAlive)
     invalidatedStackNesting = true;
 
-  // Try to delete the partial_apply.
+  // Try to delete the partial_apply, unless tryOptimizeApplyOfPartialApply
+  // already did.
   // In case it became dead because of tryOptimizeApplyOfPartialApply, we don't
   // need to copy all arguments again (to extend their lifetimes), because it
   // was already done in tryOptimizeApplyOfPartialApply.
-  if (tryDeleteDeadClosure(pai, getInstModCallbacks(), !argsAreKeptAlive))
+  if (!pai->isDeleted() &&
+      tryDeleteDeadClosure(pai, getInstModCallbacks(), !argsAreKeptAlive))
     invalidatedStackNesting = true;
 
   return nullptr;
@@ -1155,6 +1157,39 @@ static bool canReplaceCopiedArg(FullApplySite Apply, SILValue Arg,
     if (isDestroy(use)) {
       if (!DT->properlyDominates(AI, user))
         return false;
+    } else if (auto *open = dyn_cast<OpenExistentialAddrInst>(user)) {
+      // The concrete value can also be destroyed or moved out through the
+      // opened address, e.g. by
+      //   copy_addr [take] %opened to [init] %temp
+      // before the call. Then the existential's memory no longer holds the
+      // value, and copying it for the call would copy a dead value.
+      for (auto *openUse : open->getUses()) {
+        SILInstruction *openUser = openUse->getUser();
+        // The call itself consuming the opened value is fine: the copy is
+        // made before the call. So is anything after the call.
+        if (openUser == AI || DT->properlyDominates(AI, openUser))
+          continue;
+        if (openUse->isTypeDependent() || openUser->isDebugInstruction())
+          continue;
+        // Otherwise, only allow uses that are known to leave the value in
+        // place.
+        if (auto *copy = dyn_cast<CopyAddrInst>(openUser)) {
+          if (copy->getSrc() == openUse->get() && !copy->isTakeOfSrc())
+            continue;
+        } else if (auto *load = dyn_cast<LoadInst>(openUser)) {
+          if (load->getOwnershipQualifier() != LoadOwnershipQualifier::Take)
+            continue;
+        } else if (isa<LoadBorrowInst>(openUser)) {
+          continue;
+        } else if (auto apply = FullApplySite::isa(openUser)) {
+          if (apply.isArgumentOperand(*openUse) &&
+              !apply.getArgumentConvention(*openUse)
+                   .isOwnedConventionInCaller() &&
+              !apply.getArgumentConvention(*openUse).isInoutConvention())
+            continue;
+        }
+        return false;
+      }
     } else {
       // The caller has to guarantee that there are no other instructions which
       // use the address. This is done in findInitExistential called from
@@ -1827,17 +1862,6 @@ SILInstruction *SILCombiner::legacyVisitApplyInst(ApplyInst *AI) {
       .getInstruction();
   }
 
-  // (apply (thin_to_thick_function f)) to (apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
-  }
-
   // (apply (witness_method)) -> propagate information about
   // a concrete type from init_existential_addr or init_existential_ref.
   if (auto *WMI = dyn_cast<WitnessMethodInst>(AI->getCallee())) {
@@ -1948,17 +1972,6 @@ SILInstruction *SILCombiner::legacyVisitTryApplyInst(TryApplyInst *AI) {
       }
     }
     // We found a user that we can't handle.
-  }
-
-  // (try_apply (thin_to_thick_function f)) to (try_apply f)
-  if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(AI->getCallee())) {
-    // We currently don't remove any possible retain associated with the thick
-    // function when rewriting the callsite. This should be ok because the
-    // ABI normally expects a guaranteed callee.
-    if (!AI->getOrigCalleeType()->isCalleeConsumed())
-      return cloneFullApplySiteReplacingCallee(AI, TTTFI->getOperand(),
-                                               Builder.getBuilderContext())
-          .getInstruction();
   }
 
   // (apply (witness_method)) -> propagate information about

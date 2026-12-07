@@ -10,12 +10,17 @@
 #
 # ----------------------------------------------------------------------------
 
+import collections
 import os
+import shlex
 
 from . import product
 from . import wasisysroot
 from ..helpers import wasmswiftsdkhelpers as helpers
-from .wasistdlib import WASIStdlib, WASIThreadsStdlib
+from .wasistdlib import WASIP3Stdlib, WASIStdlib, WASIThreadsStdlib
+
+_Target = collections.namedtuple(
+    '_Target', ['stdlib', 'has_pthread', 'link_driver', 'sdk_name'])
 
 
 class WASISwiftSDK(product.Product):
@@ -37,9 +42,9 @@ class WASISwiftSDK(product.Product):
     def should_test(self, host_target):
         return False
 
-    def _append_platform_cmake_options(self, cmake_options,
-                                       swift_host_triple, threading_flags,
+    def _append_platform_cmake_options(self, cmake_options, target,
                                        sysroot, extra_swift_flags):
+        swift_host_triple = target.stdlib.swift_triple()
         cmake_options.define('CMAKE_SYSTEM_NAME:STRING', 'WASI')
         cmake_options.define('CMAKE_SYSTEM_PROCESSOR:STRING', 'wasm32')
         cmake_options.define('CMAKE_C_COMPILER_TARGET', swift_host_triple)
@@ -47,6 +52,14 @@ class WASISwiftSDK(product.Product):
         cmake_options.define(
             'CMAKE_Swift_COMPILER_TARGET', swift_host_triple)
         cmake_options.define('CMAKE_SYSROOT', sysroot)
+        # Foundation's install subdirectory, `wasi` by default.
+        cmake_options.define('SWIFT_SYSTEM_NAME', target.stdlib.sdk_subdir())
+        if target.link_driver:
+            # The toolchain lacks wasm-component-ld, clang's default
+            # linker for wasip3, and CMake's checks link executables.
+            cmake_options.define(
+                'CMAKE_EXE_LINKER_FLAGS',
+                '-fuse-ld=' + shlex.quote(target.link_driver))
 
         dest_dir = helpers.target_package_path(
             self.build_dir, swift_host_triple)
@@ -54,7 +67,8 @@ class WASISwiftSDK(product.Product):
             dest_dir, 'usr', 'lib', 'swift_static')
         clang_resource_dir = os.path.join(swift_resource_dir, 'clang')
 
-        threading_swift_flags, threading_clang_flags = threading_flags
+        threading_swift_flags, threading_clang_flags = \
+            target.stdlib.threading_compile_flags()
         swift_flags = ['-sdk', sysroot, '-resource-dir',
                        swift_resource_dir] + extra_swift_flags
         swift_flags.extend(threading_swift_flags)
@@ -78,6 +92,17 @@ class WASISwiftSDK(product.Product):
             cmake_options.define('CMAKE_RANLIB', os.path.join(
                 native_toolchain_path, 'bin', 'llvm-ranlib'))
 
+    def _targets(self, swift_version):
+        targets = [_Target(WASIStdlib, False, None, None),
+                   _Target(WASIThreadsStdlib, True, None, None)]
+        component_tools = wasisysroot.WASISysroot.component_tool_paths(
+            self.args)
+        if component_tools:
+            targets.append(_Target(
+                WASIP3Stdlib, False, component_tools[1],
+                '%s_wasm-wasip3' % swift_version))
+        return targets
+
     def build(self, host_target):
         build_root = os.path.dirname(self.build_dir)
 
@@ -87,10 +112,8 @@ class WASISwiftSDK(product.Product):
             self.args, self.toolchain, host_target,
             self.install_toolchain_path(host_target))
 
-        for stdlib_product, has_pthread in [
-            (WASIStdlib, False),
-            (WASIThreadsStdlib, True),
-        ]:
+        for target in self._targets(swift_version):
+            stdlib_product = target.stdlib
             swift_host_triple = stdlib_product.swift_triple()
             clang_multiarch_triple = stdlib_product.multiarch_triple()
             stdlib_build_path = os.path.join(
@@ -107,16 +130,11 @@ class WASISwiftSDK(product.Product):
                 self.toolchain.cmake, stdlib_build_path,
                 resource_dir, dest_dir)
 
-            threading_flags = stdlib_product.threading_compile_flags()
-
             # Create a closure capturing WASI-specific platform config.
             def append_cmake_opts(cmake_options, extra_swift_flags,
-                                  _triple=swift_host_triple,
-                                  _flags=threading_flags,
-                                  _sysroot=sysroot):
+                                  _target=target, _sysroot=sysroot):
                 self._append_platform_cmake_options(
-                    cmake_options, _triple, _flags,
-                    _sysroot, extra_swift_flags)
+                    cmake_options, _target, _sysroot, extra_swift_flags)
 
             host_toolchain_path = self.native_toolchain_path(
                 self.args.host_target)
@@ -124,7 +142,7 @@ class WASISwiftSDK(product.Product):
             helpers.build_libxml2(
                 self.args, self.toolchain, self.source_dir, self.build_dir,
                 swift_host_triple, clang_multiarch_triple,
-                has_pthread, sysroot, append_cmake_opts)
+                target.has_pthread, sysroot, append_cmake_opts)
             helpers.build_foundation(
                 self.args, self.toolchain, self.source_dir, self.build_dir,
                 swift_host_triple, clang_multiarch_triple,
@@ -137,8 +155,8 @@ class WASISwiftSDK(product.Product):
                 swift_host_triple, dest_dir, append_cmake_opts)
 
             # Append this triple's Swift SDK to the shared wasm
-            # `.artifactbundle`. The bundle is reused across wasi /
-            # wasi-threads / emscripten via `--incremental` + `--bundle-name
+            # `.artifactbundle`. The bundle is reused across the wasm
+            # triples via `--incremental` + `--bundle-name
             # canonical_bundle_name(swift_version)`.
             helpers.generate_swift_sdk(
                 swift_run=swift_run,
@@ -149,6 +167,7 @@ class WASISwiftSDK(product.Product):
                 package_path=dest_dir,
                 bundle_name=helpers.canonical_bundle_name(swift_version),
                 swift_version=swift_version,
+                sdk_name=target.sdk_name,
             )
 
     def test(self, host_target):
@@ -159,4 +178,4 @@ class WASISwiftSDK(product.Product):
 
     @classmethod
     def get_dependencies(cls):
-        return [WASIStdlib, WASIThreadsStdlib]
+        return [WASIStdlib, WASIThreadsStdlib, WASIP3Stdlib]

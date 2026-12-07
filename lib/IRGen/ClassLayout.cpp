@@ -111,7 +111,7 @@ void ClassLayout::collectAllStoredPropertyTypes(
 }
 
 std::optional<uint64_t> ClassLayout::computeTypedMallocTypeDescriptor(
-    IRGenModule &IGM, SILType selfType,
+    IRGenModule &IGM, SILType selfType, bool isAllocation,
     ArrayRef<SILType> tailElementTypes) const {
   if (!IGM.isTypedAllocationAvailable())
     return std::nullopt;
@@ -132,11 +132,12 @@ std::optional<uint64_t> ClassLayout::computeTypedMallocTypeDescriptor(
   collectAllStoredPropertyTypes(IGM, selfType, storageEntries);
 
   if (tailElementTypes.empty())
-    return irgen::computeTypedMallocTypeDescriptor(IGM, header, storageEntries);
+    return irgen::computeTypedMallocTypeDescriptor(IGM, header, storageEntries,
+                                                   isAllocation);
 
   // The tail-allocated arrays follow the header. Their counts aren't known
   // here, so describe them as one array of a union of their element types.
   return irgen::computeTypedMallocTypeDescriptor(
-      IGM, header, storageEntries,
+      IGM, header, storageEntries, isAllocation,
       TypedMemoryCallsiteFlags::HeaderPrefixedArray, tailElementTypes);
 }

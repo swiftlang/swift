@@ -418,6 +418,65 @@ TEST(MetadataReader, TruncatedExistentialMetadataFailsToRead) {
   EXPECT_FALSE(metadataReader.readMetadata(RemoteAddress(metadataAddr, 0)));
 }
 
+// Test that, without Objective-C interop, the stored properties of a class
+// start at the instance size of its immediate superclass.
+TEST(MetadataReader, InstanceStartOfClassWithSuperclassChain) {
+  struct ClassMetadataBytes {
+    uint64_t Kind;
+    uint64_t Superclass;
+    uint32_t Flags;
+    uint32_t InstanceAddressPoint;
+    uint32_t InstanceSize;
+    uint16_t InstanceAlignMask;
+    uint16_t Reserved;
+    uint32_t ClassSize;
+    uint32_t ClassAddressPoint;
+    uint64_t Description;
+    uint64_t IVarDestroyer;
+  };
+  static_assert(sizeof(ClassMetadataBytes) ==
+                    sizeof(TargetClassMetadataType<Runtime>),
+                "class metadata layout changed");
+
+  // The isa pointer and the reference counts take 16 bytes.
+  // class Base { var a: Int }        // instance size 24
+  // class Middle: Base { var b: Int } // instance size 32
+  // class Leaf: Middle { var c: Int } // instance size 40
+  const uint64_t baseAddr = 0x1000;
+  const uint64_t middleAddr = 0x2000;
+  const uint64_t leafAddr = 0x3000;
+
+  ClassMetadataBytes base = {};
+  base.Kind = uint64_t(MetadataKind::Class);
+  base.InstanceSize = 24;
+
+  ClassMetadataBytes middle = {};
+  middle.Kind = uint64_t(MetadataKind::Class);
+  middle.Superclass = baseAddr;
+  middle.InstanceSize = 32;
+
+  ClassMetadataBytes leaf = {};
+  leaf.Kind = uint64_t(MetadataKind::Class);
+  leaf.Superclass = middleAddr;
+  leaf.InstanceSize = 40;
+
+  auto reader = std::make_shared<MockMemoryReader>();
+  reader->addMemory(baseAddr, &base, sizeof(base));
+  reader->addMemory(middleAddr, &middle, sizeof(middle));
+  reader->addMemory(leafAddr, &leaf, sizeof(leaf));
+
+  TestMetadataReader metadataReader(reader);
+  EXPECT_EQ(metadataReader.readInstanceStartFromClassMetadata(
+                RemoteAddress(baseAddr, 0)),
+            16u);
+  EXPECT_EQ(metadataReader.readInstanceStartFromClassMetadata(
+                RemoteAddress(middleAddr, 0)),
+            24u);
+  EXPECT_EQ(metadataReader.readInstanceStartFromClassMetadata(
+                RemoteAddress(leafAddr, 0)),
+            32u);
+}
+
 // Test that a context descriptor whose trailing objects run past the reader's
 // size limit fails to read.
 TEST(MetadataReader, OversizedContextDescriptorFailsToRead) {

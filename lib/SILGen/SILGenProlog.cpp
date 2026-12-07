@@ -69,16 +69,21 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   uint16_t ArgNo = 1; // Hardcoded for destructors.
   auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
 
-  //Mark the value with  mark_unresolved_non_copyable_value so we can't escape
+  // Mark the value with mark_unresolved_non_copyable_value so we can't escape
   // it.
-  SILValue addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
-  addr = B.createMarkUnresolvedNonCopyableValueInst(
-      selfDecl, addr,
-      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
+  SILValue addr;
   if (selfValue->getType().isObject()) {
+    addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, addr,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
     B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
   } else {
-    B.createCopyAddr(selfDecl, selfValue, addr, IsTake, IsInitialization);
+    // An address-only self is passed @in, so the deinit owns its memory and
+    // can use it in place, like any other consumed @in parameter.
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, selfValue,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
   // drop_deinit invalidates any user-defined struct/enum deinit
   // before the individual members are destroyed.
@@ -91,6 +96,17 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   enterFormalScopeCleanup(PrologueLoc, selfValue);
   B.emitDebugDescription(PrologueLoc, selfValue, dv);
   return selfValue;
+}
+
+/// Binds an owned noncopyable value as a value, which the move checker checks
+/// like an owned noncopyable `let`.
+static ManagedValue bindOwnedNoncopyableValue(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              ManagedValue value) {
+  value = SGF.B.createMoveValue(loc, value, IsLexical);
+  return SGF.B.createMarkUnresolvedNonCopyableValueInst(
+      loc, value,
+      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
 }
 
 namespace {
@@ -896,6 +912,13 @@ private:
         return completeUpdate(argrv);
       }
 
+      // Some owned noncopyable parameters are bound as a value instead of in a
+      // box.
+      if (argrv.getOwnershipKind() == OwnershipKind::Owned &&
+          isNoncopyableBoundAsValue(pd)) {
+        return completeUpdate(bindOwnedNoncopyableValue(SGF, loc, argrv));
+      }
+
       // At this point, we have a noncopyable type. If it is owned, create an
       // alloc_box for it.
       if (argrv.getOwnershipKind() == OwnershipKind::Owned) {
@@ -916,10 +939,11 @@ private:
         // We manually set calledCompletedUpdate to true since we want to use
         // the debug info from the box rather than insert a custom debug_value.
         calledCompletedUpdate = true;
-        SGF.VarLocs[pd] = SILGenFunction::VarLoc(destAddr,
-           pd->isImmutableInFunctionBody() ? SILAccessEnforcement::Unknown
-                                           : SILAccessEnforcement::Dynamic,
-           box);
+        SGF.VarLocs[pd] = SILGenFunction::VarLoc(
+            destAddr,
+            pd->isImmutable() ? SILAccessEnforcement::Unknown
+                              : SILAccessEnforcement::Dynamic,
+            box);
         return;
       }
 
@@ -996,7 +1020,7 @@ private:
       assert(argrv.getType().isAddress() && "expected inout to be address");
     } else if (argrv.getType().is<SILPackType>()) {
       assert(argrv.getType().isAddress() && "expected pack to be address");
-    } else if (!pd->isImmutableInFunctionBody()) {
+    } else if (!pd->isImmutable()) {
       // If it's a locally mutable parameter, then we need to move the argument
       // value into a local box to hold the mutated value.
       // We don't need to mark_uninitialized since we immediately initialize.
@@ -1007,11 +1031,11 @@ private:
       argrv.ensurePlusOne(SGF, loc).forwardInto(SGF, loc, mutableBox.get());
       return;
     }
-    
+
     // If the variable is immutable, we can bind the value as is.
     // Leave the cleanup on the argument, if any, in place to consume the
     // argument if we're responsible for it.
-    SILDebugVariable varinfo(pd->isImmutableInFunctionBody(), ArgNo);
+    SILDebugVariable varinfo(pd->isImmutable(), ArgNo);
     if (!argrv.getType().isAddress()) {
       // Under opaque values, an argument that the caller passes by address is a
       // guaranteed object. The binding below can be a copy of it, so remember
@@ -1424,6 +1448,9 @@ static void emitCaptureArguments(SILGenFunction &SGF,
           Loc, val,
           MarkUnresolvedNonCopyableValueInst::CheckKind::
               ConsumableAndAssignable);
+    } else if (isNoncopyableBoundAsValue(VD)) {
+      // Some consumed captures are bound as a value instead of in storage.
+      val = bindOwnedNoncopyableValue(SGF, Loc, val);
     } else {
       // Sema treats the captured decl as an lvalue since it's `Var`-introduced;
       // materialize an address for it, moving (not copying) the incoming

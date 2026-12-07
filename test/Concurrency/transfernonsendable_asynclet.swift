@@ -11,7 +11,7 @@
 
 /// Classes are always non-Sendable, so this is non-Sendable
 class NonSendableKlass {
-  // expected-note @-1 {{}}
+  // expected-note @-1 {{class 'NonSendableKlass' does not conform to the 'Sendable' protocol}}
   var field: NonSendableKlass? = nil
   var field2: NonSendableKlass? = nil
 

@@ -85,6 +85,19 @@ void unsafeFunc(View v1 [[clang::noescape]], View v2); // expected-note {{non-'E
 // expected-warning@+1{{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 View returnsViewNoAnnotation(const Owner &o); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
 
+// A function template is diagnosed, and so is the specialization Swift calls.
+template <typename T>
+// expected-warning@+1 2 {{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
+View returnsViewNoAnnotationTemplate(const T &t); // expected-note {{this returns a non-'Escapable' value whose lifetime Swift had to infer; annotate the C++ declaration with SWIFT_LIFETIMEBOUND to say what the result depends on}}
+
+template <typename T>
+View returnsViewLifetimeboundTemplate(const T &t [[clang::lifetimebound]]);
+
+// The template parameter Swift imports is Escapable, so a value of it passed
+// by value has no storage to borrow, as for a function that is not a template.
+template <typename T>
+View returnsViewFromValueTemplate(T t [[clang::lifetimebound]]); // expected-note {{Swift cannot represent the lifetime annotation on parameter 't', which has no borrowable storage}}
+
 struct InferredNonEscapable {
   View v;
 };
@@ -139,6 +152,22 @@ inline void releaseSharedObject(SharedObject *) {}
 
 struct DerivedFromSharedObject : SharedObject {};
 
+// Swift retains an unretained foreign reference result, so 'lifetimebound' on
+// its source does not make the API unsafe.
+class SharedParent {
+public:
+  SharedObject *getChild() const SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimebound() const [[clang::lifetimebound]] SWIFT_RETURNS_UNRETAINED;
+  SharedObject *getChildLifetimeboundRetained() const [[clang::lifetimebound]] SWIFT_RETURNS_RETAINED;
+} SWIFT_SHARED_REFERENCE(retainSharedParent, releaseSharedParent);
+
+inline void retainSharedParent(SharedParent *) {}
+inline void releaseSharedParent(SharedParent *) {}
+
+SharedObject *childOfSharedParent(SharedParent *p [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwner(const Owner &o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+SharedObject *childOfOwnerByValue(Owner o [[clang::lifetimebound]]) SWIFT_RETURNS_UNRETAINED;
+
 // Unsafety of a reference type is inherited by the types derived from it, just
 // like for value types.
 struct HasUnsafeReferenceBase : UnsafeReference {}; // expected-note {{'UnsafeReference' is annotated unsafe in C++}}
@@ -188,6 +217,7 @@ using TTakeUnsafeTuple = TTake<UnsafeTuple>;
 struct HoldsShared {
   SharedObject* obj;
 
+  // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'getObj'; it returns a pointer to foreign reference type 'SharedObject'}}
   SharedObject* getObj() const SWIFT_RETURNS_INDEPENDENT_VALUE
                                SWIFT_RETURNS_UNRETAINED;
 };
@@ -332,6 +362,10 @@ func useInferredLifetimeDependency(o: Owner, g: HasUnannotatedViewGetter) {
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = returnsViewNoAnnotation(o) // expected-note{{reference to unsafe global function 'returnsViewNoAnnotation'}}
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+    let _ = returnsViewNoAnnotationTemplate(o) // expected-note{{reference to unsafe global function 'returnsViewNoAnnotationTemplate'}}
+    // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+    let _ = returnsViewFromValueTemplate(o) // expected-note{{reference to unsafe global function 'returnsViewFromValueTemplate'}}
+    // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = returnsInferredNonEscapable(o) // expected-note{{reference to unsafe global function 'returnsInferredNonEscapable'}}
     // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
     let _ = g.getView() // expected-note{{reference to unsafe instance method 'getView()'}}
@@ -345,6 +379,7 @@ func useDefaultConstructedView() {
 
 func useAnnotatedLifetimeDependency(o: Owner) {
     let _ = returnsViewLifetimebound(o)
+    let _ = returnsViewLifetimeboundTemplate(o)
     let _ = returnsViewHandWrittenLifetime(o)
     let _ = returnsViewByValueLifetime(o)
     let _ = returnsViewAuditedSafe(o)
@@ -363,6 +398,16 @@ func useSharedReference(frt: SharedObject, x: OwnedData) {
   let _ = frt.getView() // expected-note{{reference to unsafe instance method 'getView()'}}
   // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
   let _ = getViewFromSharedObject(frt) // expected-note{{reference to unsafe global function 'getViewFromSharedObject'}}
+}
+
+@available(SwiftStdlib 5.8, *)
+func useLifetimeboundSharedReference(p: SharedParent, o: Owner) {
+  let _ = p.getChild()
+  let _ = p.getChildLifetimebound()
+  let _ = p.getChildLifetimeboundRetained()
+  let _ = childOfSharedParent(p)
+  let _ = childOfOwner(o)
+  let _ = childOfOwnerByValue(o)
 }
 
 @available(SwiftStdlib 5.8, *)

@@ -19,6 +19,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -2064,6 +2065,12 @@ bool DeclAttribute::printImpl(ASTPrinter &Printer, const PrintOptions &Options,
       OVERRIDE_PRINT_OPTION(scope, PrintPatternBindingIntroducerAsWritten,
                             true);
 
+      // The counterpart is always printed inside its API counterpart's
+      // declaration, so never qualify its name with its type, as generated
+      // interfaces would otherwise do: `@abi(func S.foo())`.
+      OVERRIDE_PRINT_OPTION(scope, ShouldQualifyNestedDeclarations,
+                            PrintOptions::QualifyNestedDeclarations::Never);
+
       // Don't print any attributes marked with `ForbiddenInABIAttr`.
       // (Reminder: There is manual logic in `PrintAST::printAttributes()`
       // to handle non-ABI attributes when `PrintImplicitAttrs` is set.)
@@ -3261,8 +3268,10 @@ void SpecializedAttr::getTypeLevelSpecializations(
     // Skip the member if the requirements conflict (e.g. 'T == Int' with
     // 'T: StringProtocol' from its extension) or leave a generic parameter
     // unbound.
-    auto sig = sigWithError.getPointer();
-    if (sigWithError.getInt().contains(
+    //
+    // FIXME: Diagnose something instead of just dropping the error?
+    auto sig = sigWithError.getGenericSignature();
+    if (sigWithError.Errors.contains(
             GenericSignatureErrorFlags::HasInvalidRequirements) ||
         !sig || !llvm::all_of(sig.getGenericParams(), [&](auto param) {
           return sig->isConcreteType(param);
@@ -4104,4 +4113,10 @@ bool swift::hasAttribute(const LangOptions &langOpts,
     return true;
 
   return false;
+}
+
+bool CArrayProjectionAttr::isVisible(const ASTContext &ctx) const {
+  auto *clangLoader = ctx.getClangModuleLoader();
+  return !clangLoader ||
+         clangLoader->getVisibleCArrayProjection() == getProjection();
 }

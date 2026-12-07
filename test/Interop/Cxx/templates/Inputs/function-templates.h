@@ -4,18 +4,16 @@
 template <class T> T addSameTypeParams(T a, T b) { return a + b; }
 
 template <class A, class B> A addMixedTypeParams(A a, B b) { return a + b; }
-// expected-error@-1 {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'addMixedTypeParams' could not be converted: any A & B, any A & C}}
+// expected-note@-1 {{C++ function template 'addMixedTypeParams' declared here}}
 
 template <class T> T passThrough(T value) { return value; }
-// expected-error@-1 {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'passThrough' could not be converted: any A & B}}
+// expected-note@-1 {{C++ function template 'passThrough' declared here}}
 
 template <class T> const T passThroughConst(const T value) { return value; }
 
 void takesString(const char * _Null_unspecified) {}
-// expected-note@-1 {{candidate function not viable: no known conversion from 'int' to 'const char * _Null_unspecified' for 1st argument}}
 
 template <class T> void expectsConstCharPtr(T str) { takesString(str); }
-// expected-error@-1 {{no matching function for call to 'takesString'}}
 
 template <long x> void hasNonTypeTemplateParameter() {}
 template <long x = 0> void hasDefaultedNonTypeTemplateParameter() {}

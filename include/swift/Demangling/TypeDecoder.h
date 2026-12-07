@@ -666,19 +666,19 @@ decodeShape(NodePointer Node) {
   return {Protocol, Requirements};
 }
 
-/// Returns the node kind for an escaping Swift function type with the given
-/// execution semantics.
-inline Node::Kind
-getEscapingSwiftFunctionNodeKind(FunctionMetadataExecutionSemantics semantics) {
+/// Returns the kind of the node that represents the given execution semantics
+/// of a Swift function type, if any.
+inline std::optional<Node::Kind>
+getExecutionSemanticsNodeKind(FunctionMetadataExecutionSemantics semantics) {
   switch (semantics) {
   case FunctionMetadataExecutionSemantics::None:
-    return Node::Kind::FunctionType;
+    return std::nullopt;
   case FunctionMetadataExecutionSemantics::AtMostOnce:
     return Node::Kind::CalledAtMostOnceFunctionType;
   case FunctionMetadataExecutionSemantics::Once:
     return Node::Kind::CalledOnceFunctionType;
   }
-  return Node::Kind::FunctionType;
+  return std::nullopt;
 }
 
 #define MAKE_NODE_TYPE_ERROR(Node, Fmt, ...)                                   \
@@ -1055,8 +1055,6 @@ protected:
     case NodeKind::NoEscapeFunctionType:
     case NodeKind::AutoClosureType:
     case NodeKind::EscapingAutoClosureType:
-    case NodeKind::CalledOnceFunctionType:
-    case NodeKind::CalledAtMostOnceFunctionType:
     case NodeKind::FunctionType: {
       if (Node->getNumChildren() < 2)
         return MAKE_NODE_TYPE_ERROR(Node,
@@ -1079,6 +1077,15 @@ protected:
       if (Node->getChild(firstChildIdx)->getKind() == NodeKind::ClangType) {
         // [TODO: synthesize-Clang-type-from-mangled-name] Use the first child
         // to create a ClangTypeInfo.
+        ++firstChildIdx;
+      }
+
+      auto semantics = FunctionMetadataExecutionSemantics::None;
+      if (isFunctionExecutionSemantics(Node->getChild(firstChildIdx))) {
+        semantics = Node->getChild(firstChildIdx)->getKind() ==
+                            NodeKind::CalledOnceFunctionType
+                        ? FunctionMetadataExecutionSemantics::Once
+                        : FunctionMetadataExecutionSemantics::AtMostOnce;
         ++firstChildIdx;
       }
 
@@ -1196,26 +1203,18 @@ protected:
       if (optError)
         return *optError;
 
-      flags =
-          flags.withNumParameters(parameters.size())
-              .withParameterFlags(hasParamFlags)
-              .withEscaping(
-                  Node->getKind() == NodeKind::FunctionType ||
-                  Node->getKind() == NodeKind::EscapingAutoClosureType ||
-                  Node->getKind() == NodeKind::EscapingObjCBlock ||
-                  // Only escaping function types with execution semantics
-                  // have their own manglings.
-                  Node->getKind() == NodeKind::CalledOnceFunctionType ||
-                  Node->getKind() == NodeKind::CalledAtMostOnceFunctionType);
+      flags = flags.withNumParameters(parameters.size())
+                  .withParameterFlags(hasParamFlags)
+                  .withEscaping(Node->getKind() == NodeKind::FunctionType ||
+                                Node->getKind() ==
+                                    NodeKind::EscapingAutoClosureType ||
+                                Node->getKind() == NodeKind::EscapingObjCBlock);
 
       // Function types record their execution semantics, along with the
       // invertible protocols that they suppress.
-      if (Node->getKind() == NodeKind::CalledOnceFunctionType ||
-          Node->getKind() == NodeKind::CalledAtMostOnceFunctionType) {
-        bool isOnce = Node->getKind() == NodeKind::CalledOnceFunctionType;
-        extFlags = extFlags.withExecutionSemantics(
-            isOnce ? FunctionMetadataExecutionSemantics::Once
-                   : FunctionMetadataExecutionSemantics::AtMostOnce);
+      if (semantics != FunctionMetadataExecutionSemantics::None) {
+        bool isOnce = semantics == FunctionMetadataExecutionSemantics::Once;
+        extFlags = extFlags.withExecutionSemantics(semantics);
         auto inverted = extFlags.getInvertedProtocols();
         inverted.insert(InvertibleProtocolKind::Copyable);
         if (isOnce)

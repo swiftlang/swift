@@ -54,7 +54,7 @@ struct BothChained {
     // expected-note@+2 {{'b' is connected to 'self.customField' which is accessible to global actor 'CustomActor'-isolated code}}
     // expected-note@+1 {{'a' is connected to 'self.mainField' which is accessible to main actor-isolated code}}
     let b = customField!
-    mergeValues(a, b) // expected-warning {{}}
+    mergeValues(a, b) // expected-warning {{passing arguments to global function 'mergeValues' could allow for references between values exposed to global actor 'CustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   }
 }
 
@@ -74,7 +74,7 @@ struct Mixed {
     let a = mainField!
     // expected-note@+2 {{'self.customField' is exposed to global actor 'CustomActor'-isolated code}}
     // expected-note@+1 {{'a' is connected to 'self.mainField' which is accessible to main actor-isolated code}}
-    mergeValues(a, customField!) // expected-warning {{}}
+    mergeValues(a, customField!) // expected-warning {{passing arguments to global function 'mergeValues' could allow for references between values exposed to global actor 'CustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   }
 }
 
@@ -90,7 +90,7 @@ struct Neither {
   init() {
     // expected-note@+2 {{'self.customField' is exposed to global actor 'CustomActor'-isolated code}}
     // expected-note@+1 {{'self.mainField' is exposed to main actor-isolated code}}
-    mergeValues(mainField!, customField!) // expected-warning {{}}
+    mergeValues(mainField!, customField!) // expected-warning {{passing arguments to global function 'mergeValues' could allow for references between values exposed to global actor 'CustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
   }
 }
 
@@ -118,7 +118,7 @@ struct AssignReason {
     // expected-note@+2 {{'b' is connected to 'self.customField' which is accessible to global actor 'CustomActor'-isolated code}}
     // expected-note@+1 {{'a' is connected to 'self.mainField' which is accessible to main actor-isolated code}}
     let b = customField!
-    let t = (a, b) // expected-warning {{}}
+    let t = (a, b) // expected-warning {{assignment could allow for references between values exposed to global actor 'CustomActor'-isolated code and main actor-isolated code risking data races; this will be an error in a future Swift language mode}}
     _ = t
   }
 }
@@ -129,6 +129,6 @@ struct AssignReason {
 final class TaskIsolatedSelf { // expected-note {{class 'TaskIsolatedSelf' does not conform to the 'Sendable' protocol}}
   @MainActor var x: Int { 0 }
   func call() async { // expected-note {{'self' is exposed to code in the current isolation context}}
-    _ = await x // expected-warning {{}} expected-warning {{}}
+    _ = await x // expected-warning {{passing 'self' to main actor-isolated getter for property 'x' could allow for references between values exposed to code in the current isolation context and main actor-isolated code risking data races; this will be an error in a future Swift language mode}} expected-warning {{non-Sendable type 'TaskIsolatedSelf' cannot be sent into main actor-isolated context in call to property 'x'; this is an error in the Swift 6 language mode}}
   }
 }

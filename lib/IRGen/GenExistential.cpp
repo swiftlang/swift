@@ -2574,7 +2574,8 @@ static llvm::Function *getAllocateBoxedOpaqueExistentialBufferFunction(
           if (useMallocTypeDescriptor) {
             llvm::SmallVector<SILType> fieldTypes;
             maybeDescriptor = computeTypedMallocTypeDescriptor(
-                IGF.IGM, HeapHeaderKind::Swift, fieldTypes);
+                IGF.IGM, HeapHeaderKind::Swift, fieldTypes,
+                /*isAllocation=*/true);
           }
           IGF.emitAllocBoxCall(metadata, maybeDescriptor, box, address);
           addressInBox =
@@ -2625,7 +2626,7 @@ Address irgen::emitAllocateBoxedOpaqueExistentialBuffer(
         llvm::SmallVector<SILType> fieldTypes;
         fieldTypes.push_back(valueType);
         maybeDescriptor = computeTypedMallocTypeDescriptor(
-            IGF.IGM, HeapHeaderKind::Swift, fieldTypes);
+            IGF.IGM, HeapHeaderKind::Swift, fieldTypes, /*isAllocation=*/true);
       }
       IGF.emitAllocBoxCall(metadata, maybeDescriptor, box, address);
       llvm::Value *addressInBox =

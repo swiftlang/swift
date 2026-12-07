@@ -348,6 +348,12 @@ struct BridgedType {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
   getFunctionTypeWithCalleeConvention(
       BridgedArgumentConvention convention) const;
+  BRIDGED_INLINE BridgedOptionalExecutionSemantics
+  getFunctionExecutionSemantics() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
+  getFunctionTypeWithExecutionSemantics(
+      bool hasExecutionSemantics,
+      swift::ExecutionSemantics executionSemantics) const;
   BRIDGED_INLINE BridgedArgumentConvention getCalleeConvention() const;
 
   BRIDGED_INLINE SwiftInt getNumPackElements() const;
@@ -645,6 +651,7 @@ struct BridgedFunction {
   BRIDGED_INLINE void addSemanticsAttr(BridgedStringRef attrName) const;
   BRIDGED_INLINE bool isResilientNominalDecl(BridgedDeclObj decl) const;
   BRIDGED_INLINE bool isEffectivelyExhaustiveEnumDecl(BridgedDeclObj decl) const;
+  BRIDGED_INLINE bool isDestructiveEnumDecl(BridgedDeclObj decl) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType getLoweredType(BridgedASTType type, bool maximallyAbstracted) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
   getLoweredTypeWithAbstractionPattern(BridgedCanType type) const;
@@ -780,6 +787,8 @@ struct BridgedSILDebugVariable {
   BRIDGED_INLINE swift::SILDebugVariable unbridge() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDebugScope getScope() const;
   BRIDGED_INLINE bool isLet() const;
+  BRIDGED_INLINE void clearType();
+  BRIDGED_INLINE void clearDIExpr();
 };
 
 struct BridgedInstruction {
@@ -811,6 +820,7 @@ struct BridgedInstruction {
   BRIDGED_INLINE bool mayRelease() const;
   BRIDGED_INLINE bool mayHaveSideEffects() const;
   BRIDGED_INLINE bool maySuspend() const;
+  BRIDGED_INLINE bool isAllocatingStack() const;
   BRIDGED_INLINE bool shouldBeForwarding() const;
   BRIDGED_INLINE bool isIdenticalTo(BridgedInstruction inst) const;
   BRIDGED_INLINE SwiftInt getRawIndexInBlock() const;
@@ -1114,8 +1124,8 @@ struct BridgedInstruction {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj
   RefElementAddr_getDecl() const;
 
-  BRIDGED_INLINE bool DebugValue_hasVarInfo() const;
   BRIDGED_INLINE BridgedSILDebugVariable DebugValue_getVarInfo() const;
+  BRIDGED_INLINE BridgedType DebugValue_getVarType() const;
 
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedBasicBlock
   DebugValue_getDebugReconstructionBlock() const;
@@ -1467,6 +1477,8 @@ struct BridgedBuilder{
       BridgedCanType targetFormalType, bool isCopy) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedOwnershipConversion(
         BridgedValue op, BridgedValue::Ownership ownership) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedOwnership(
+        BridgedValue op, BridgedValue::Ownership forwardingOwnership) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createLoad(BridgedValue op, SwiftInt ownership) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createLoadBorrow(BridgedValue op) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createBeginDeallocRef(BridgedValue reference,
@@ -1497,6 +1509,8 @@ struct BridgedBuilder{
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createExtendLifetime(BridgedValue op) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createDebugValue(BridgedValue src,
                                                                          BridgedSILDebugVariable var) const;
+  /// Creates a debug value which describes `var` as optimized out. `var` must have a type.
+  SWIFT_IMPORT_UNSAFE BridgedInstruction createKilledDebugValue(BridgedSILDebugVariable var) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createDebugStep() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction
   createApply(BridgedValue function, BridgedSubstitutionMap subMap,
@@ -1534,6 +1548,8 @@ struct BridgedBuilder{
                                                                                         SwiftInt caseIdx) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedInPlaceEnumDataAddr(BridgedValue enumAddr,
                                                                                         SwiftInt caseIdx) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createInjectEnumAddr(BridgedValue enumAddr,
+                                                                            SwiftInt caseIdx) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createUncheckedBorrowEnumDataAddr(BridgedValue enumAddr,
                                                                                         BridgedValue scratchAddr,
                                                                                         SwiftInt caseIdx) const;
@@ -1896,6 +1912,9 @@ using SwiftNativeFunctionTestThunk =
 
 void registerTestThunk(SwiftNativeFunctionTestThunk);
 void registerTest(BridgedStringRef, void *_Nonnull nativeSwiftContext);
+
+/// Returns the value of the `-mutation-test` option. Used by the mutation-tester utility.
+SwiftInt getMutationTestValue();
 
 SWIFT_END_NULLABILITY_ANNOTATIONS
 

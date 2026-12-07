@@ -1749,7 +1749,15 @@ NodePointer Demangler::demanglePlainFunction() {
   return result;
 }
 
-NodePointer Demangler::popFunctionType(Node::Kind kind, bool hasClangType) {
+NodePointer Demangler::demangleExecutionSemantics() {
+  if (!nextIf('O'))
+    return nullptr;
+  return createNode(nextIf('o') ? Node::Kind::CalledAtMostOnceFunctionType
+                                : Node::Kind::CalledOnceFunctionType);
+}
+
+NodePointer Demangler::popFunctionType(Node::Kind kind, bool hasClangType,
+                                       NodePointer executionSemantics) {
   NodePointer FuncType = createNode(kind);
 
   // Demangle a C function type if the function node kind says that
@@ -1759,6 +1767,7 @@ NodePointer Demangler::popFunctionType(Node::Kind kind, bool hasClangType) {
     ClangType = demangleClangType();
   }
   addChild(FuncType, ClangType);
+  addChild(FuncType, executionSemantics);
 
   // The components of function-signature. Note that these need to be
   // popped in the reverse of the order they're mangled. If you add a
@@ -1825,12 +1834,12 @@ NodePointer Demangler::popFunctionParamLabels(NodePointer Type) {
     FuncType = FuncType->getChild(1)->getFirstChild();
 
   if (FuncType->getKind() != Node::Kind::FunctionType &&
-      FuncType->getKind() != Node::Kind::NoEscapeFunctionType &&
-      FuncType->getKind() != Node::Kind::CalledOnceFunctionType &&
-      FuncType->getKind() != Node::Kind::CalledAtMostOnceFunctionType)
+      FuncType->getKind() != Node::Kind::NoEscapeFunctionType)
     return nullptr;
 
   unsigned FirstChildIdx = 0;
+  if (isFunctionExecutionSemantics(FuncType->getChild(FirstChildIdx)))
+    ++FirstChildIdx;
   if (FuncType->getChild(FirstChildIdx)->getKind() ==
       Node::Kind::SendingResultFunctionType)
     ++FirstChildIdx;
@@ -3044,6 +3053,14 @@ NodePointer Demangler::demangleThunkOrSpecialization() {
       switch (nextChar()) {
       case 'I':
         return createWithChild(Node::Kind::SILThunkIdentity, popNode(isEntity));
+      case 'v': {
+        NodePointer Thunk = createNode(Node::Kind::ValueConversionThunk);
+        if (NodePointer GenSig = popNode(Node::Kind::DependentGenericSignature))
+          addChild(Thunk, GenSig);
+        addChild(Thunk, popNode(Node::Kind::Type));
+        addChild(Thunk, popNode(Node::Kind::Type));
+        return Thunk;
+      }
       default:
         return nullptr;
       }
@@ -4043,13 +4060,19 @@ NodePointer Demangler::demangleWitness() {
 NodePointer Demangler::demangleSpecialType() {
   switch (auto specialChar = nextChar()) {
     case 'E':
-      return popFunctionType(Node::Kind::NoEscapeFunctionType);
+      return popFunctionType(Node::Kind::NoEscapeFunctionType,
+                             /*hasClangType=*/false,
+                             demangleExecutionSemantics());
     case 'A':
-      return popFunctionType(Node::Kind::EscapingAutoClosureType);
+      return popFunctionType(Node::Kind::EscapingAutoClosureType,
+                             /*hasClangType=*/false,
+                             demangleExecutionSemantics());
     case 'f':
       return popFunctionType(Node::Kind::ThinFunctionType);
     case 'K':
-      return popFunctionType(Node::Kind::AutoClosureType);
+      return popFunctionType(Node::Kind::AutoClosureType,
+                             /*hasClangType=*/false,
+                             demangleExecutionSemantics());
     case 'U':
       return popFunctionType(Node::Kind::UncurriedFunctionType);
     case 'L':
@@ -4059,9 +4082,11 @@ NodePointer Demangler::demangleSpecialType() {
     case 'C':
       return popFunctionType(Node::Kind::CFunctionPointer);
     case 'O':
-      if (nextIf('o'))
-        return popFunctionType(Node::Kind::CalledAtMostOnceFunctionType);
-      return popFunctionType(Node::Kind::CalledOnceFunctionType);
+      // An escaping function type with execution semantics. The 'O' is the
+      // execution semantics.
+      pushBack();
+      return popFunctionType(Node::Kind::FunctionType, /*hasClangType=*/false,
+                             demangleExecutionSemantics());
     case 'g':
     case 'G':
       return demangleExtendedExistentialShape(specialChar);

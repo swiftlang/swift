@@ -1188,7 +1188,7 @@ private:
         std::string typeStr;
         llvm::raw_string_ostream typeOS(typeStr);
         owningPrinter.printTypeName(typeOS, type, emittedModule);
-        result.push_back(typeStr);
+        result.push_back(std::move(typeStr));
       }
     }
     return result;
@@ -1221,13 +1221,8 @@ private:
     if (!canPrintInheritedFunctionName(funcDecl, cxxName))
       return false;
     auto paramTypes = getCxxParamTypes(funcDecl);
-    auto [overloadIt, inserted] = overloads.try_emplace(
-        cxxName,
-        llvm::SmallVector<CxxDeclEmissionScope::EmittedFunctionOverload, 2>(
-            {{funcDecl, paramTypes}}));
-    if (inserted)
-      return true;
-    for (const auto &overload : overloadIt->second) {
+    auto &overloadList = overloads[cxxName];
+    for (const auto &overload : overloadList) {
       if (overload.cxxParamTypes == paramTypes) {
         owningPrinter.getCxxDeclEmissionScope()
             .additionalUnrepresentableDeclarations.insert(
@@ -1237,7 +1232,7 @@ private:
         return false;
       }
     }
-    overloadIt->second.push_back({funcDecl, paramTypes});
+    overloadList.push_back({funcDecl, std::move(paramTypes)});
     return true;
   }
 
@@ -1245,6 +1240,11 @@ private:
                                      bool isClassMethod,
                                      bool isNSUIntegerSubscript = false,
                                      const SubscriptDecl *SD = nullptr) {
+    // Members are filtered on their storage, which can be valid while its
+    // accessor is not, e.g. after parse errors. An accessor's isInvalid() only
+    // consults its interface type once computed, so compute it here.
+    if (AFD->getInterfaceType()->hasError() || AFD->isInvalid())
+      return;
     std::optional<ForeignAsyncConvention> asyncConvention =
         AFD->getForeignAsyncConvention();
     std::optional<ForeignErrorConvention> errorConvention =
@@ -1633,9 +1633,25 @@ private:
     os << "SWIFT_EXTERN ";
     printFunctionDeclAsCFunctionDecl(FD, FD->getCDeclName(), resultTy);
     os << " SWIFT_NOEXCEPT";
+    printCFunctionSymbolUSR(FD);
     printFunctionClangAttributes(FD, funcTy, resultTy);
     printAvailability(FD);
     os << ";\n";
+  }
+
+  /// Print the USR of the Swift declaration of the C function \p FD, so that
+  /// clang indexes references to the function under that USR. Otherwise, the
+  /// 'external_source_symbol' attribute applied to the whole header makes
+  /// clang qualify the USR of the function by the module.
+  void printCFunctionSymbolUSR(FuncDecl *FD) {
+    auto usr = evaluateOrDefault(getASTContext().evaluator,
+                                 USRGenerationRequest{FD, {}}, std::string());
+    if (usr.empty())
+      return;
+    os << " SWIFT_SYMBOL_USR(\"";
+    ClangSyntaxPrinter(getASTContext(), os)
+        .printBaseName(FD->getModuleContext());
+    os << "\", \"" << usr << "\")";
   }
 
   struct FunctionSwiftABIInformation {

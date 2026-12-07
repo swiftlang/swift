@@ -123,7 +123,6 @@ UNINTERESTING_FEATURE(MemberImportVisibility)
 // ----------------------------------------------------------------------------
 
 UNINTERESTING_FEATURE(StaticAssert)
-UNINTERESTING_FEATURE(NamedOpaqueTypes)
 UNINTERESTING_FEATURE(FlowSensitiveConcurrencyCaptures)
 UNINTERESTING_FEATURE(CodeItemMacros)
 UNINTERESTING_FEATURE(PreambleMacros)
@@ -529,6 +528,7 @@ UNINTERESTING_FEATURE(ForeignReferenceTypeInheritance)
 UNINTERESTING_FEATURE(ForeignReferenceTypeSubclassing)
 UNINTERESTING_FEATURE(CxxImplementation)
 UNINTERESTING_FEATURE(GenerateBindingsForNoncopyableTypesInCXX)
+UNINTERESTING_FEATURE(CxxExistentialInterop)
 UNINTERESTING_FEATURE(CoroutineAccessorsUnwindOnCallerError)
 UNINTERESTING_FEATURE(AllowRuntimeSymbolDeclarations)
 UNINTERESTING_FEATURE(DistributedActorResignRemoteID)
@@ -563,8 +563,17 @@ static bool usesFeatureCoroutineAccessors(Decl *decl) {
 
 static bool usesFeatureCoroutineFunctions(Decl *decl) {
   if (auto *FD = dyn_cast<FuncDecl>(decl))
-    return FD->isCoroutine() && !isa<AccessorDecl>(FD);
-  
+    return FD->isCoroutine() && !isa<AccessorDecl>(FD) &&
+           !FD->isSingleYieldFunction();
+
+  return false;
+}
+
+static bool usesFeatureSingleYieldFunctions(Decl *decl) {
+  if (auto *FD = dyn_cast<FuncDecl>(decl)) {
+    return FD->isSingleYieldFunction();
+  }
+
   return false;
 }
 
@@ -959,6 +968,7 @@ static bool usesFeatureNondeinitableTypes(Decl *decl) {
 
 UNINTERESTING_FEATURE(ModernImportedCArrays)
 UNINTERESTING_FEATURE(ModernImportedCArraysOnly)
+UNINTERESTING_FEATURE(NewMoveChecker)
 
 
 // ----------------------------------------------------------------------------

@@ -1,4 +1,7 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift -solver-enable-diagnose-valid-salvage
+
+// Note that -solver-enable-diagnose-valid-salvage is on by default for tests,
+// but we force it on here in case it gets disabled for some reason.
 
 // See test/Compatibility/tuple_arguments_4.swift for some
 // Swift 4-specific tests.
@@ -1808,8 +1811,25 @@ func variadicSplat() {
   }
 }
 
-func tuple_splat_with_a_label() {
+func tupleSplatWithLabel() {
   func test(vals: Int, _: String, _: Float) {} // expected-note 2 {{'test(vals:_:_:)' declared here}}
   test(vals: (23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
   test((vals: 23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
+}
+
+// This used to fail with "failed to produce diagnostic" due to a bug
+// where disjunction pruning would compare splatted arguments in the
+// wrong direction.
+class Base {}
+class Derived: Base {}
+
+// FIXME: Can't overload local functions so these must be top-level
+func splatOverloadVariance(_: ((Derived, Derived)) -> ()) {}
+func splatOverloadVariance(_: Int) {}
+
+func tupleSplatWithVariance() {
+  splatOverloadVariance { (x: Base, y: Base) in }
+
+  let multi: (Base, Base) -> () = { x, y in }
+  splatOverloadVariance(multi)
 }

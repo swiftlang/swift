@@ -248,7 +248,7 @@ func testP4(_ s4a: S4a, s4b: S4b, s4c: S4c, s4d: S4d) {
 
 
 // ----------------------------------------------------------------------------
-// Protocol extensions with a superclass constraint on Self
+// Protocol extensions with a superclass requirement on Self
 // ----------------------------------------------------------------------------
 
 protocol ConformedProtocol {
@@ -304,6 +304,25 @@ extension EmptyProtocol where Self : NonPolymorphicInit {
     self.init()
     // expected-error@-1 {{constructing an object of class type 'Self' with a metatype value must use a 'required' initializer}}
   }
+}
+
+// ----------------------------------------------------------------------------
+// Protocol extensions with a same-type requirement on Self
+// ----------------------------------------------------------------------------
+
+struct NestedTypeHolder: EmptyProtocol {
+  struct NestedNominal {}
+
+  typealias NestedAlias = Int
+}
+
+extension EmptyProtocol where Self == NestedTypeHolder {
+  // FIXME: Perhaps this should work?
+  func referenceNestedTypesUnqualified(_: NestedNominal, _: NestedAlias) {}
+  // expected-error@-1 {{cannot find type 'NestedNominal' in scope}}
+  // expected-error@-2 {{cannot find type 'NestedAlias' in scope}}
+
+  func referenceNestedTypesQualified(_: Self.NestedNominal, _: Self.NestedAlias) {}
 }
 
 // ----------------------------------------------------------------------------
@@ -694,10 +713,6 @@ protocol PTypeAliasSub2 : PTypeAliasSuper2 {
 struct STypeAliasSub2a : PTypeAliasSub2 { }
 
 struct STypeAliasSub2b<T, U> : PTypeAliasSub2 { }
-
-
-
-
 
 // ----------------------------------------------------------------------------
 // Partial ordering of protocol extension members

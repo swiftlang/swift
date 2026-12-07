@@ -324,22 +324,23 @@ RewriteSystem::computeCriticalPair(ArrayRef<Symbol>::const_iterator from,
   return true;
 }
 
-/// Runs the Knuth-Bendix algorithm and returns a pair consisting of a
-/// status code and code-specific result.
-///
-/// The status is CompletionResult::MaxRuleCount if we add more than
-/// \p maxRuleCount rules.
-///
-/// The status is CompletionResult::MaxRuleLength if we produce a rewrite rule
-/// whose left hand side has a length exceeding \p maxRuleLength.
-///
-/// In the above two cases, the second element of the pair is a rule ID.
-///
-/// Otherwise, the status is CompletionResult::Success and the second element
-/// is zero.
-std::pair<CompletionResult, unsigned>
+CompletionError RewriteSystem::makeErrorResult(CompletionError::FailureKind kind,
+                                               unsigned ruleID) const {
+  const auto &rule = getRule(ruleID);
+
+  std::string result;
+  llvm::raw_string_ostream out(result);
+  out << rule;
+
+  return CompletionError(kind, out.str());
+}
+
+/// Runs the Knuth-Bendix algorithm. Returns std::nullopt if completion
+/// succeeds, otherwise an error value indicating which limit was hit.
+std::optional<CompletionError>
 RewriteSystem::performKnuthBendix(unsigned maxRuleCount,
-                                  unsigned maxRuleLength) {
+                                  unsigned maxRuleLength,
+                                  unsigned maxTypeDifferences) {
   ASSERT(Initialized);
   ASSERT(!Minimized);
   ASSERT(!Frozen);
@@ -449,14 +450,14 @@ RewriteSystem::performKnuthBendix(unsigned maxRuleCount,
     for (const auto &pair : resolvedCriticalPairs) {
       // Check if we've already done too much work.
       if (getLocalRules().size() > maxRuleCount)
-        return std::make_pair(CompletionResult::MaxRuleCount, Rules.size() - 1);
+        return makeErrorResult(CompletionError::MaxRuleCount, Rules.size() - 1);
 
       if (!addRule(pair.LHS, pair.RHS, &pair.Path))
         continue;
 
       // Check if the new rule is too long.
       if (Rules.back().getDepth() > maxRuleLength + getLongestInitialRule())
-        return std::make_pair(CompletionResult::MaxRuleLength, Rules.size() - 1);
+        return makeErrorResult(CompletionError::MaxRuleLength, Rules.size() - 1);
     }
 
     for (const auto &loop : resolvedLoops) {
@@ -467,8 +468,13 @@ RewriteSystem::performKnuthBendix(unsigned maxRuleCount,
     resolvedLoops.clear();
 
     simplifyRightHandSides();
-    simplifyLeftHandSideSubstitutions(/*map=*/nullptr);
+    simplifyLeftHandSideSubstitutions(/*map=*/nullptr, maxTypeDifferences);
+
+    if (getTypeDifferenceCount() > maxTypeDifferences) {
+      return makeErrorResult(CompletionError::MaxTypeDifferences,
+                             getRules().size() - 1);
+    }
   } while (Rules.size() > ruleCount);
 
-  return std::make_pair(CompletionResult::Success, 0);
+  return std::nullopt;
 }

@@ -363,7 +363,6 @@ OPTIONAL_LANGUAGE_FEATURE(LibraryEvolution, 0, "Library evolution")
 //===----------------------------------------------------------------------===//
 
 EXPERIMENTAL_FEATURE(StaticAssert, false)
-EXPERIMENTAL_FEATURE(NamedOpaqueTypes, false)
 EXPERIMENTAL_FEATURE(FlowSensitiveConcurrencyCaptures, false)
 EXPERIMENTAL_FEATURE(CodeItemMacros, false)
 EXPERIMENTAL_FEATURE(PreambleMacros, false)
@@ -564,6 +563,9 @@ EXPERIMENTAL_FEATURE(GenerateBindingsForNoncopyableTypesInCXX, true)
 /// Allow a Swift class to subclass a C++ foreign reference type.
 EXPERIMENTAL_FEATURE(ForeignReferenceTypeSubclassing, true)
 
+/// Enable C++ existential wrappers for Swift protocol types.
+EXPERIMENTAL_FEATURE(CxxExistentialInterop, false)
+
 /// `yielding borrow`/`yielding mutate` single-yield coroutine accessors
 // TODO: When this is turned on by default, take care of:
 // * "TODO" around line 8100 of lib/Parse/ParseDecl.cpp
@@ -579,6 +581,10 @@ EXPERIMENTAL_FEATURE(CoroutineAccessorsUnwindOnCallerError, false)
 
 /// normal coroutines (as functions)
 EXPERIMENTAL_FEATURE(CoroutineFunctions, false)
+
+/// Single-yield functions, declared with `-> yield T`, `-> yield borrow T`
+/// or `-> yield inout T`.
+EXPERIMENTAL_FEATURE(SingleYieldFunctions, false)
 
 EXPERIMENTAL_FEATURE(AddressableParameters, true)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AddressableTypes, true)
@@ -711,7 +717,8 @@ EXPERIMENTAL_FEATURE(ScopeRestrictions, false)
 /// Builtins for relaxed floating-point operations.
 LANGUAGE_FEATURE(BuiltinRelaxedFP, 0, "Support for Builtin.F[Add,Sub,Mul]Relaxed")
 
-/// Enable usage of `Cell`, `ConstCell`, and `Volatile` from the standard library.
+/// Enable usage of `Cell`, `MutableCell`, and `ConstCell` from the standard
+/// library.
 EXPERIMENTAL_FEATURE(Cells, true)
 
 /// Extend `@specialized` for `@specialized(exported: true, ...)`.
@@ -733,6 +740,10 @@ EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
 /// availability of affected declarations and is not expected to be incorporated
 /// into a future language version.
 EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
+
+/// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
+/// passing `-enable-lifetime-resolution`.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
 
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE

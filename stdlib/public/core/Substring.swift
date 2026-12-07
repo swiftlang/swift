@@ -403,6 +403,10 @@ extension Substring: StringProtocol {
     return count
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter i: The position of the element to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   public subscript(i: Index) -> Character {
     // Note: SE-0180 requires us not to round `i` down to the nearest whole
     // `Character` boundary.
@@ -697,6 +701,11 @@ extension Substring.UTF8View: BidirectionalCollection {
   @inlinable
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.ensureMatchingEncoding(index)
@@ -720,12 +729,32 @@ extension Substring.UTF8View: BidirectionalCollection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // Note: deferred bounds check
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -774,6 +803,10 @@ extension Substring.UTF8View: BidirectionalCollection {
     _base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   public subscript(r: Range<Index>) -> Substring.UTF8View {
     // FIXME(strings): tests.
@@ -1032,6 +1065,11 @@ extension Substring.UTF16View: BidirectionalCollection {
   @inlinable
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.ensureMatchingEncoding(index)
@@ -1055,12 +1093,32 @@ extension Substring.UTF16View: BidirectionalCollection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // Note: deferred bounds check
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -1102,6 +1160,10 @@ extension Substring.UTF16View: BidirectionalCollection {
     _base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   public subscript(r: Range<Index>) -> Substring.UTF16View {
     let r = _wholeGuts.validateSubscalarRange(r, in: _bounds)
@@ -1287,6 +1349,11 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
   @inlinable @inline(__always)
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.validateScalarIndex(index, in: _bounds)
@@ -1308,11 +1375,31 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
     _slice._base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     _slice._base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -1347,6 +1434,10 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
     _slice._base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   public subscript(r: Range<Index>) -> Substring.UnicodeScalarView {
     // Note: This used to be inlinable until Swift 5.7
     let r = _wholeGuts.validateScalarRange(r, in: _bounds)
@@ -1444,6 +1535,9 @@ extension Substring: RangeReplaceableCollection {
     self.init(String(elements))
   }
 
+  /// Appends the elements of a sequence to the end of the substring.
+  ///
+  /// - Parameter elements: The sequence of elements to append.
   @inlinable // specialize
   public mutating func append<S: Sequence>(contentsOf elements: S)
   where S.Element == Character {
@@ -1520,6 +1614,10 @@ extension Substring: ExpressibleByStringLiteral {
 
 // String/Substring Slicing
 extension String {
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> Substring {
     var r = _guts.validateScalarRange(r)
@@ -1540,6 +1638,10 @@ extension String {
 }
 
 extension Substring {
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> Substring {
     let r = _wholeGuts.validateScalarRange(r, in: _bounds)

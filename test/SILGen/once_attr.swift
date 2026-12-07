@@ -3,12 +3,17 @@
 // REQUIRES: swift_feature_OnceFunctions
 
 // Exactly-once parameters are `@owned` and `@callee_owned`, just like
-// at-most-once parameters, and calling one consumes it.
-// CHECK-LABEL: sil hidden [ossa] @$s9once_attr19testCallExactlyOnceyyyyXEnF : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> () {
+// at-most-once parameters, and calling one consumes it. A non-escaping
+// parameter is bound as a value, not a box, so it's never stored to memory.
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr19testCallExactlyOnceyyyyXEOnF : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> () {
 // CHECK: bb0([[F:%.*]] : @owned $@noescape @once @callee_owned () -> ()):
-// CHECK:   [[VALUE:%.*]] = load [copy] {{%.*}} : $*@noescape @once @callee_owned () -> ()
+// CHECK-NOT: alloc_box
+// CHECK:   [[MOVE:%.*]] = move_value [lexical] [[F]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[MOVE]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[BORROW:%.*]] = begin_borrow [[MARK]] : $@noescape @once @callee_owned () -> ()
+// CHECK:   [[VALUE:%.*]] = copy_value [[BORROW]] : $@noescape @once @callee_owned () -> ()
 // CHECK:   apply [[VALUE]]() : $@noescape @once @callee_owned () -> ()
-// CHECK: } // end sil function '$s9once_attr19testCallExactlyOnceyyyyXEnF'
+// CHECK: } // end sil function '$s9once_attr19testCallExactlyOnceyyyyXEOnF'
 func testCallExactlyOnce(_ f: @once () -> Void) {
   f()
 }
@@ -19,6 +24,22 @@ func testCallExactlyOnce(_ f: @once () -> Void) {
 func testCallExactlyOnceEscaping(_ f: @escaping @once () -> Void) {
   f()
 }
+
+// The execution semantics of a parameter are part of its mangling, so these
+// overloads don't collide with the `__owned` overloads of the plain function
+// types.
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr13ownedOverloadyyyyXEnF :
+func ownedOverload(_ f: __owned () -> Void) {}
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr13ownedOverloadyyyyXEOnF :
+func ownedOverload(_ f: @once () -> Void) { f() }
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr24ownedAutoclosureOverloadyySiyXKnF :
+func ownedAutoclosureOverload(_ f: __owned @autoclosure () -> Int) {}
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr24ownedAutoclosureOverloadyySiyXKOnF :
+func ownedAutoclosureOverload(_ f: @autoclosure @once () -> Int) { _ = f() }
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr32ownedEscapingAutoclosureOverloadyySiyXAnF :
+func ownedEscapingAutoclosureOverload(_ f: __owned @escaping @autoclosure () -> Int) {}
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr32ownedEscapingAutoclosureOverloadyySiyXAOnF :
+func ownedEscapingAutoclosureOverload(_ f: @escaping @autoclosure @once () -> Int) { _ = f() }
 
 // A captureless closure is formed directly by `thin_to_thick_function`. The
 // closure body itself is a plain thin function.
@@ -104,41 +125,41 @@ struct Runner: RunsAtMostOnce {
 func inspect(_ f: borrowing @once () -> Void) {}
 func run(_ body: () -> Void) { body() }
 
-// CHECK-LABEL: sil hidden [ossa] @$s9once_attr17borrowedForwardedyyyyXEF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr17borrowedForwardedyyyyXEOF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
 // CHECK: bb0([[F:%.*]] : @guaranteed $@noescape @once @callee_owned () -> ()):
 // CHECK:   [[COPY:%.*]] = copy_value [[F]]
 // CHECK:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]]
 // CHECK:   [[BORROW:%.*]] = begin_borrow [[MARK]]
-// CHECK:   [[INSPECT:%.*]] = function_ref @$s9once_attr7inspectyyyyXEF
+// CHECK:   [[INSPECT:%.*]] = function_ref @$s9once_attr7inspectyyyyXEOF
 // CHECK:   apply [[INSPECT]]([[BORROW]])
 // CHECK:   end_borrow [[BORROW]]
-// CHECK: } // end sil function '$s9once_attr17borrowedForwardedyyyyXEF'
+// CHECK: } // end sil function '$s9once_attr17borrowedForwardedyyyyXEOF'
 func borrowedForwarded(_ f: borrowing @once () -> Void) {
   inspect(f)
 }
 
 // An owned value can be borrowed before it's called.
-// CHECK-LABEL: sil hidden [ossa] @$s9once_attr18borrowedThenCalledyyyyXEnF : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> () {
-// CHECK:   [[INSPECT:%.*]] = function_ref @$s9once_attr7inspectyyyyXEF
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr18borrowedThenCalledyyyyXEOnF : $@convention(thin) (@owned @noescape @once @callee_owned () -> ()) -> () {
+// CHECK:   [[INSPECT:%.*]] = function_ref @$s9once_attr7inspectyyyyXEOF
 // CHECK:   apply [[INSPECT]]({{%.*}}) : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
 // CHECK:   apply {{%.*}}() : $@noescape @once @callee_owned () -> ()
-// CHECK: } // end sil function '$s9once_attr18borrowedThenCalledyyyyXEnF'
+// CHECK: } // end sil function '$s9once_attr18borrowedThenCalledyyyyXEOnF'
 func borrowedThenCalled(_ f: @once () -> Void) {
   inspect(f)
   f()
 }
 
 // An ordinary nonescaping closure can borrow a captured exactly-once value.
-// CHECK-LABEL: sil hidden [ossa] @$s9once_attr28borrowedByNonescapingClosureyyyyXEF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
-// CHECK:   [[CLOSURE:%.*]] = function_ref @$s9once_attr28borrowedByNonescapingClosureyyyyXEFyyXEfU_ : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
+// CHECK-LABEL: sil hidden [ossa] @$s9once_attr28borrowedByNonescapingClosureyyyyXEOF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s9once_attr28borrowedByNonescapingClosureyyyyXEOFyyXEfU_ : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
 // CHECK:   [[CAPTURE:%.*]] = copy_value {{%.*}} : $@noescape @once @callee_owned () -> ()
 // CHECK:   partial_apply [callee_guaranteed] [[CLOSURE]]([[CAPTURE]]) : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
-// CHECK: } // end sil function '$s9once_attr28borrowedByNonescapingClosureyyyyXEF'
+// CHECK: } // end sil function '$s9once_attr28borrowedByNonescapingClosureyyyyXEOF'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s9once_attr28borrowedByNonescapingClosureyyyyXEFyyXEfU_ : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s9once_attr28borrowedByNonescapingClosureyyyyXEOFyyXEfU_ : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
 // CHECK: bb0({{%.*}} : @closureCapture @guaranteed $@noescape @once @callee_owned () -> ()):
 // CHECK:   mark_unresolved_non_copyable_value [no_consume_or_assign]
-// CHECK: } // end sil function '$s9once_attr28borrowedByNonescapingClosureyyyyXEFyyXEfU_'
+// CHECK: } // end sil function '$s9once_attr28borrowedByNonescapingClosureyyyyXEOFyyXEfU_'
 func borrowedByNonescapingClosure(_ f: borrowing @once () -> Void) {
   run { inspect(f) }
 }

@@ -12,8 +12,8 @@ import _Concurrency
 import _StringProcessing
 import _SwiftConcurrencyShims
 #if compiler(>=5.3) && $NoncopyableGenerics
-public enum Maybe<Wrapped> : ~Swift.Copyable where Wrapped : ~Copyable { // expected-note {{}}
-  case just(Wrapped) // expected-error {{}}
+public enum Maybe<Wrapped> : ~Swift.Copyable where Wrapped : ~Copyable { // expected-note {{'Wrapped' has '~Copyable' constraint preventing implicit 'Copyable' conformance}}
+  case just(Wrapped) // expected-error {{associated value 'just' of 'Copyable'-conforming generic enum 'Maybe' has non-'Copyable' type 'Wrapped'}}
   case none
 }
 #else
@@ -23,7 +23,7 @@ public enum Maybe<Wrapped> {
 }
 #endif
 #if compiler(>=5.3) && $NoncopyableGenerics
-extension bug.Maybe : Swift.Copyable { // expected-error {{conditional conformance to 'Copyable' must explicitly state whether 'Wrapped' is required to conform to 'Copyable' or not}} // expected-error {{}}
+extension bug.Maybe : Swift.Copyable { // expected-error {{conditional conformance to 'Copyable' must explicitly state whether 'Wrapped' is required to conform to 'Copyable' or not}} // expected-error {{generic enum 'Maybe' required to be 'Copyable' but is marked with '~Copyable'}}
 }
 #else
 extension bug.Maybe {

@@ -579,6 +579,28 @@ BridgedType BridgedType::getFunctionTypeWithCalleeConvention(
   return swift::SILType::getPrimitiveObjectType(newType);
 }
 
+BridgedOptionalExecutionSemantics
+BridgedType::getFunctionExecutionSemantics() const {
+  if (auto semantics =
+          unbridged().castTo<swift::SILFunctionType>()->getExecutionSemantics())
+    return *semantics;
+  return {};
+}
+
+BridgedType BridgedType::getFunctionTypeWithExecutionSemantics(
+    bool hasExecutionSemantics,
+    swift::ExecutionSemantics executionSemantics) const {
+  auto fnType = unbridged().castTo<swift::SILFunctionType>();
+  auto newType = fnType->getWithExtInfo(
+      fnType->getExtInfo()
+          .intoBuilder()
+          .withExecutionSemantics(hasExecutionSemantics
+                                      ? std::optional(executionSemantics)
+                                      : std::nullopt)
+          .build());
+  return swift::SILType::getPrimitiveObjectType(newType);
+}
+
 BridgedArgumentConvention BridgedType::getCalleeConvention() const {
   auto fnType = unbridged().getAs<swift::SILFunctionType>();
   return getArgumentConvention(fnType->getCalleeConvention());
@@ -1234,6 +1256,10 @@ bool BridgedFunction::isEffectivelyExhaustiveEnumDecl(BridgedDeclObj decl) const
       getFunction()->getResilienceExpansion());
 }
 
+bool BridgedFunction::isDestructiveEnumDecl(BridgedDeclObj decl) const {
+  return swift::UncheckedEnumDataAddrInstBase::isDestructive(decl.getAs<swift::EnumDecl>(), getFunction());
+}
+
 BridgedType BridgedFunction::getLoweredType(BridgedASTType type, bool maximallyAbstracted) const {
   if (maximallyAbstracted) {
     return BridgedType(getFunction()->getLoweredType(swift::Lowering::AbstractionPattern::getOpaque(), type.type));
@@ -1416,6 +1442,10 @@ bool BridgedInstruction::mayHaveSideEffects() const {
 
 bool BridgedInstruction::maySuspend() const {
   return unbridged()->maySuspend();
+}
+
+bool BridgedInstruction::isAllocatingStack() const {
+  return unbridged()->isAllocatingStack();
 }
 
 bool BridgedInstruction::shouldBeForwarding() const {
@@ -2425,6 +2455,14 @@ bool BridgedSILDebugVariable::isLet() const {
   return unbridge().isLet();
 }
 
+void BridgedSILDebugVariable::clearType() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->Type = std::nullopt;
+}
+
+void BridgedSILDebugVariable::clearDIExpr() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->DIExpr = {};
+}
+
 OptionalBridgedDeclObj BridgedInstruction::DebugValue_getDecl() const {
   return {getAs<swift::DebugValueInst>()->getDecl()};
 }
@@ -2445,11 +2483,11 @@ OptionalBridgedDeclObj BridgedInstruction::RefElementAddr_getDecl() const {
   return {getAs<swift::RefElementAddrInst>()->getField()};
 }
 
-bool BridgedInstruction::DebugValue_hasVarInfo() const {
-  return getAs<swift::DebugValueInst>()->getVarInfo().has_value();
-}
 BridgedSILDebugVariable BridgedInstruction::DebugValue_getVarInfo() const {
-  return BridgedSILDebugVariable(getAs<swift::DebugValueInst>()->getVarInfo().value());
+  return BridgedSILDebugVariable(getAs<swift::DebugValueInst>()->getCompleteVarInfo());
+}
+BridgedType BridgedInstruction::DebugValue_getVarType() const {
+  return getAs<swift::DebugValueInst>()->getVarType();
 }
 
 OptionalBridgedBasicBlock BridgedInstruction::DebugValue_getDebugReconstructionBlock() const {
@@ -3094,6 +3132,12 @@ BridgedInstruction BridgedBuilder::createUncheckedOwnershipConversion(BridgedVal
                                                          BridgedValue::unbridge(ownership))};
 }
 
+BridgedInstruction BridgedBuilder::createUncheckedOwnership(BridgedValue op,
+                                                            BridgedValue::Ownership forwardingOwnership) const {
+  return {unbridged().createUncheckedOwnership(regularLoc(), op.getSILValue(),
+                                               BridgedValue::unbridge(forwardingOwnership))};
+}
+
 BridgedInstruction BridgedBuilder::createLoadBorrow(BridgedValue op) const {
   return {unbridged().createLoadBorrow(regularLoc(), op.getSILValue())};
 }
@@ -3325,6 +3369,11 @@ BridgedInstruction BridgedBuilder::createUncheckedTakeEnumDataAddr(BridgedValue 
 BridgedInstruction BridgedBuilder::createUncheckedInPlaceEnumDataAddr(BridgedValue enumAddr, SwiftInt caseIdx) const {
   swift::SILValue en = enumAddr.getSILValue();
   return {unbridged().createUncheckedInPlaceEnumDataAddr(regularLoc(), en, en->getType().getEnumElement(caseIdx))};
+}
+
+BridgedInstruction BridgedBuilder::createInjectEnumAddr(BridgedValue enumAddr, SwiftInt caseIdx) const {
+  swift::SILValue en = enumAddr.getSILValue();
+  return {unbridged().createInjectEnumAddr(regularLoc(), en, en->getType().getEnumElement(caseIdx))};
 }
 
 BridgedInstruction BridgedBuilder::createUncheckedBorrowEnumDataAddr(BridgedValue enumAddr, BridgedValue scratchAddr, SwiftInt caseIdx) const {

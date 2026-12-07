@@ -616,7 +616,10 @@ extension ScopeExtension {
 
   mutating func gatherAccessExtensions(beginAccess: BeginAccessInst) {
     let accessBaseAndScopes = beginAccess.accessBaseWithScopes
-    if let baseAddress = accessBaseAndScopes.base.address {
+    if case let .class(refElementAddr) = accessBaseAndScopes.base {
+      // The extended access protects the stored property, so its base only needs the class reference to stay alive.
+      gatherExtensions(valueOrAddress: refElementAddr.instance)
+    } else if let baseAddress = accessBaseAndScopes.base.address {
       gatherExtensions(valueOrAddress: baseAddress)
     }
     for nestedScope in accessBaseAndScopes.scopes.reversed() {

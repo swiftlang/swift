@@ -2032,6 +2032,13 @@ extension Array: Hashable where Element: Hashable {
   @inlinable
   public func hash(into hasher: inout Hasher) {
     hasher.combine(count) // discriminator
+    // `UInt8` and `Int8` hash by feeding their single byte into the hasher, so
+    // feeding all elements' bytes at once produces exactly the same hash value,
+    // without making one `Hasher` call per element.
+    if Element.self == UInt8.self || Element.self == Int8.self {
+      self.withUnsafeBytes { unsafe hasher.combine(bytes: $0) }
+      return
+    }
     for element in self {
       hasher.combine(element)
     }

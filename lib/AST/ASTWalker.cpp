@@ -2448,10 +2448,6 @@ bool Traversal::visitOpaqueReturnTypeRepr(OpaqueReturnTypeRepr *T) {
   return doIt(T->getConstraint());
 }
 
-bool Traversal::visitNamedOpaqueReturnTypeRepr(NamedOpaqueReturnTypeRepr *T) {
-  return doIt(T->getBase());
-}
-
 bool Traversal::visitExistentialTypeRepr(ExistentialTypeRepr *T) {
   return doIt(T->getConstraint());
 }
@@ -2485,6 +2481,10 @@ bool Traversal::visitSILBoxTypeRepr(SILBoxTypeRepr *T) {
 }
 
 bool Traversal::visitLifetimeDependentTypeRepr(LifetimeDependentTypeRepr *T) {
+  return doIt(T->getBase());
+}
+
+bool Traversal::visitYieldTypeRepr(YieldTypeRepr *T) {
   return doIt(T->getBase());
 }
 

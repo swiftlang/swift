@@ -563,3 +563,198 @@ bb4:
   return %8 : $()
 }
 
+// rdar://193883674: Wrapping the counter past IntN.min/max prevents unrolling.
+
+// A 'counter >= Int8.min' can never take the exit of a wrapping
+// count-down loop, so the trip count is unknown.
+//
+// CHECK-LABEL: sil @dont_unroll_count_down_ge_min :
+// CHECK:         builtin "sub_Int8"
+// CHECK-NOT:     builtin "sub_Int8"
+// CHECK-LABEL: } // end sil function 'dont_unroll_count_down_ge_min'
+sil @dont_unroll_count_down_ge_min : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int8, -126
+  %1 = integer_literal $Builtin.Int8, 1
+  %2 = integer_literal $Builtin.Int8, -128
+  br bb1(%0 : $Builtin.Int8)
+
+bb1(%4 : $Builtin.Int8):
+  %5 = builtin "sub_Int8"(%4 : $Builtin.Int8, %1 : $Builtin.Int8) : $Builtin.Int8
+  %6 = builtin "cmp_sge_Int8"(%5 : $Builtin.Int8, %2 : $Builtin.Int8) : $Builtin.Int1
+  cond_br %6, bb2, bb3
+
+bb2:
+  br bb1(%5 : $Builtin.Int8)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// Likewise, with 'counter <= Int8.max'.
+//
+// CHECK-LABEL: sil @dont_unroll_count_up_le_max :
+// CHECK:         builtin "add_Int8"
+// CHECK-NOT:     builtin "add_Int8"
+// CHECK-LABEL: } // end sil function 'dont_unroll_count_up_le_max'
+sil @dont_unroll_count_up_le_max : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int8, 125
+  %1 = integer_literal $Builtin.Int8, 1
+  %2 = integer_literal $Builtin.Int8, 127
+  br bb1(%0 : $Builtin.Int8)
+
+bb1(%4 : $Builtin.Int8):
+  %5 = builtin "add_Int8"(%4 : $Builtin.Int8, %1 : $Builtin.Int8) : $Builtin.Int8
+  %6 = builtin "cmp_sle_Int8"(%5 : $Builtin.Int8, %2 : $Builtin.Int8) : $Builtin.Int1
+  cond_br %6, bb2, bb3
+
+bb2:
+  br bb1(%5 : $Builtin.Int8)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// One step away from the boundary the exit is reachable, so unrolling is fine.
+//
+// CHECK-LABEL: sil @unroll_count_down_ge_min_plus_one :
+// CHECK:         builtin "sub_Int8"
+// CHECK:         builtin "sub_Int8"
+// CHECK-NOT:     builtin "sub_Int8"
+// CHECK-LABEL: } // end sil function 'unroll_count_down_ge_min_plus_one'
+sil @unroll_count_down_ge_min_plus_one : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int8, -126
+  %1 = integer_literal $Builtin.Int8, 1
+  %2 = integer_literal $Builtin.Int8, -127
+  br bb1(%0 : $Builtin.Int8)
+
+bb1(%4 : $Builtin.Int8):
+  %5 = builtin "sub_Int8"(%4 : $Builtin.Int8, %1 : $Builtin.Int8) : $Builtin.Int8
+  %6 = builtin "cmp_sge_Int8"(%5 : $Builtin.Int8, %2 : $Builtin.Int8) : $Builtin.Int1
+  cond_br %6, bb2, bb3
+
+bb2:
+  br bb1(%5 : $Builtin.Int8)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// The same applies to other integer widths.
+//
+// CHECK-LABEL: sil @dont_unroll_count_down_ge_min_int64 :
+// CHECK:         builtin "sub_Int64"
+// CHECK-NOT:     builtin "sub_Int64"
+// CHECK-LABEL: } // end sil function 'dont_unroll_count_down_ge_min_int64'
+sil @dont_unroll_count_down_ge_min_int64 : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int64, -9223372036854775806
+  %1 = integer_literal $Builtin.Int64, 1
+  %2 = integer_literal $Builtin.Int64, -9223372036854775808
+  br bb1(%0 : $Builtin.Int64)
+
+bb1(%4 : $Builtin.Int64):
+  %5 = builtin "sub_Int64"(%4 : $Builtin.Int64, %1 : $Builtin.Int64) : $Builtin.Int64
+  %6 = builtin "cmp_sge_Int64"(%5 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1
+  cond_br %6, bb2, bb3
+
+bb2:
+  br bb1(%5 : $Builtin.Int64)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// Unsigned comparisons are not recognized, so an unsigned counter compared
+// against 0 (always true for `>=`) is not unrolled.
+//
+// CHECK-LABEL: sil @dont_unroll_count_down_uge_zero_uint64 :
+// CHECK:         builtin "usub_with_overflow_Int64"
+// CHECK-NOT:     builtin "usub_with_overflow_Int64"
+// CHECK-LABEL: } // end sil function 'dont_unroll_count_down_uge_zero_uint64'
+sil @dont_unroll_count_down_uge_zero_uint64 : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int64, 2
+  %1 = integer_literal $Builtin.Int64, 1
+  %2 = integer_literal $Builtin.Int64, 0
+  %3 = integer_literal $Builtin.Int1, 1
+  br bb1(%0 : $Builtin.Int64)
+
+bb1(%4 : $Builtin.Int64):
+  %5 = builtin "usub_with_overflow_Int64"(%4 : $Builtin.Int64, %1 : $Builtin.Int64, %3 : $Builtin.Int1) : $(Builtin.Int64, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Int64, Builtin.Int1), 0
+  %7 = builtin "cmp_uge_Int64"(%6 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1
+  cond_br %7, bb2, bb3
+
+bb2:
+  br bb1(%6 : $Builtin.Int64)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// An unsigned counter that stops with `==` at 0 reaches the exit, so it is
+// still unrolled.
+//
+// CHECK-LABEL: sil @unroll_count_down_eq_zero_uint64 :
+// CHECK:         builtin "usub_with_overflow_Int64"
+// CHECK:         builtin "usub_with_overflow_Int64"
+// CHECK-NOT:     builtin "usub_with_overflow_Int64"
+// CHECK-LABEL: } // end sil function 'unroll_count_down_eq_zero_uint64'
+sil @unroll_count_down_eq_zero_uint64 : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int64, 2
+  %1 = integer_literal $Builtin.Int64, 1
+  %2 = integer_literal $Builtin.Int64, 0
+  %3 = integer_literal $Builtin.Int1, 1
+  br bb1(%0 : $Builtin.Int64)
+
+bb1(%4 : $Builtin.Int64):
+  %5 = builtin "usub_with_overflow_Int64"(%4 : $Builtin.Int64, %1 : $Builtin.Int64, %3 : $Builtin.Int1) : $(Builtin.Int64, Builtin.Int1)
+  %6 = tuple_extract %5 : $(Builtin.Int64, Builtin.Int1), 0
+  %7 = builtin "cmp_eq_Int64"(%6 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1
+  cond_br %7, bb3, bb2
+
+bb2:
+  br bb1(%6 : $Builtin.Int64)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}
+
+// Comparing the counter before the decrement against Int8.min reaches the exit
+// without wrapping, so this loop is still unrolled: the header value is -126,
+// -127, then -128 (exit).
+//
+// CHECK-LABEL: sil @unroll_count_down_header_eq_min :
+// CHECK:         builtin "sub_Int8"
+// CHECK:         builtin "sub_Int8"
+// CHECK-NOT:     builtin "sub_Int8"
+// CHECK-LABEL: } // end sil function 'unroll_count_down_header_eq_min'
+sil @unroll_count_down_header_eq_min : $@convention(thin) () -> () {
+bb0:
+  %0 = integer_literal $Builtin.Int8, -126
+  %1 = integer_literal $Builtin.Int8, 1
+  %2 = integer_literal $Builtin.Int8, -128
+  br bb1(%0 : $Builtin.Int8)
+
+bb1(%4 : $Builtin.Int8):
+  %6 = builtin "cmp_eq_Int8"(%4 : $Builtin.Int8, %2 : $Builtin.Int8) : $Builtin.Int1
+  cond_br %6, bb3, bb2
+
+bb2:
+  %5 = builtin "sub_Int8"(%4 : $Builtin.Int8, %1 : $Builtin.Int8) : $Builtin.Int8
+  br bb1(%5 : $Builtin.Int8)
+
+bb3:
+  %9 = tuple()
+  return %9 : $()
+}

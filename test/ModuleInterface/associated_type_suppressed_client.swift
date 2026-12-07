@@ -78,7 +78,7 @@ check(S<String, String>())
 #if EXPECTED_ERROR
 ncIter2(S<NC, NC>()) // expected-error {{global function 'ncIter2' requires that 'NC' conform to 'Copyable'}}
 
-func requireCopyable<T: Copyable>(_ t: T) {} // expected-note {{}}
+func requireCopyable<T: Copyable>(_ t: T) {} // expected-note {{'where T: Copyable' is implicit here}}
 
 func test<T: OldVersion>(_ t: borrowing T, _ e: borrowing T.Element) {
   requireCopyable(e) // expected-error {{global function 'requireCopyable' requires that 'T.Element' conform to 'Copyable'}}

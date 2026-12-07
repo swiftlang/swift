@@ -37,7 +37,8 @@ RequirementEnvironment::RequirementEnvironment(
                                            GenericSignature reqSig,
                                            ProtocolDecl *proto,
                                            ClassDecl *covariantSelf,
-                                           RootProtocolConformance *conformance)
+                                           RootProtocolConformance *conformance,
+                                           std::optional<CompletionError> *result)
     : reqSig(reqSig) {
   ASTContext &ctx = conformanceDC->getASTContext();
 
@@ -203,10 +204,17 @@ RequirementEnvironment::RequirementEnvironment(
     requirements.push_back(req);
   }
 
-  witnessThunkSig = buildGenericSignature(ctx, GenericSignature(),
-                                          std::move(genericParamTypes),
-                                          std::move(requirements),
-                                          DefaultRequirementOptions());
+  auto sigWithError = buildGenericSignatureWithError(ctx, GenericSignature(),
+                                                     std::move(genericParamTypes),
+                                                     std::move(requirements),
+                                                     DefaultRequirementOptions());
+  if (result) {
+    *result = sigWithError.CompletionResult;
+    witnessThunkSig = sigWithError.getGenericSignatureUnchecked();
+  } else {
+    witnessThunkSig = sigWithError.getGenericSignature();
+  }
+
   reqToWitnessThunkSigMap = reqToWitnessThunkSigMap.subst(
       witnessThunkSig.getGenericEnvironment()
           ->getForwardingSubstitutionMap());

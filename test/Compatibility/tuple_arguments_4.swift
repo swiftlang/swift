@@ -1,4 +1,7 @@
-// RUN: %target-typecheck-verify-swift -swift-version 4
+// RUN: %target-typecheck-verify-swift -swift-version 4 -solver-enable-diagnose-valid-salvage
+
+// Note that -solver-enable-diagnose-valid-salvage is on by default for tests,
+// but we force it on here in case it gets disabled for some reason.
 
 // https://github.com/apple/swift/issues/49386
 
@@ -33,4 +36,19 @@ do {
 
   func h(_: ()) {} // expected-note {{'h' declared here}}
   h() // expected-error {{missing argument for parameter #1 in call}}
+}
+
+// This used to fail with "failed to produce diagnostic" due to a bug
+// where disjunction pruning would compare unsplatted arguments in the
+// wrong direction.
+class Base {}
+class Derived: Base {}
+
+// FIXME: Can't overload local functions so these must be top-level
+func unsplatOverloadVariance(_: (Derived, Derived) -> ()) {}
+func unsplatOverloadVariance(_: Int) {}
+
+func tupleUnsplatWithVariance() {
+  let single: ((Base, Base)) -> () = { x in }
+  unsplatOverloadVariance(single)
 }

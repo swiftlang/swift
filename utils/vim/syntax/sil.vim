@@ -123,6 +123,10 @@ syn match swiftVarName /\<[A-Za-z_][A-Za-z_0-9]*\>/ skipwhite contained
 
 syn keyword swiftDefinitionModifier static
 
+" The body of a debug_value's `transform { ... }` block is debug-info metadata.
+syn region silTransformBlock keepend
+      \ start=/\(\<transform\s*\)\@<={\s*$/ end=/^\s\+}/
+
 syn match swiftImplicitVarName /\$\<[A-Za-z_0-9]\+\>/
 
 hi def link swiftImport Include
@@ -167,5 +171,6 @@ hi def link silIdentifier Identifier
 hi def link silFunctionType Special
 hi def link silMetatypeType Special
 hi def link silAttribute PreProc
+hi def link silTransformBlock Comment
 
 let b:current_syntax = "sil"

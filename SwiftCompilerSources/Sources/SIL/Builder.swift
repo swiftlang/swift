@@ -399,6 +399,13 @@ public struct Builder {
     return notifyNew(uoc.getAs(UncheckedOwnershipConversionInst.self))
   }
 
+  public func createUncheckedOwnership(
+    operand: Value, forwardingOwnership: Ownership
+  ) -> UncheckedOwnershipInst {
+    let uo = bridged.createUncheckedOwnership(operand.bridged, forwardingOwnership._bridged)
+    return notifyNew(uo.getAs(UncheckedOwnershipInst.self))
+  }
+
   public func createLoad(fromAddress: Value, ownership: LoadInst.LoadOwnership) -> LoadInst {
     let load = bridged.createLoad(fromAddress.bridged, ownership.rawValue)
     return notifyNew(load.getAs(LoadInst.self))
@@ -518,6 +525,12 @@ public struct Builder {
     return notifyNew(bridged.createDebugValue(value.bridged, debugVariable).getAs(DebugValueInst.self))
   }
 
+  /// Creates a debug value which describes `debugVariable` as optimized out. The variable must have a type.
+  @discardableResult
+  public func createKilledDebugValue(debugVariable: DebugVariableInstruction.DebugVariable) -> DebugValueInst {
+    return notifyNew(bridged.createKilledDebugValue(debugVariable).getAs(DebugValueInst.self))
+  }
+
   @discardableResult
   public func createDebugStep() -> DebugStepInst {
     return notifyNew(bridged.createDebugStep().getAs(DebugStepInst.self))
@@ -626,6 +639,12 @@ public struct Builder {
                                               caseIndex: Int) -> UncheckedBorrowEnumDataAddrInst {
     let uteda = bridged.createUncheckedBorrowEnumDataAddr(enumAddress.bridged, scratchAddress.bridged, caseIndex)
     return notifyNew(uteda.getAs(UncheckedBorrowEnumDataAddrInst.self))
+  }
+
+  @discardableResult
+  public func createInjectEnumAddr(enumAddress: Value, caseIndex: Int) -> InjectEnumAddrInst {
+    let inject = bridged.createInjectEnumAddr(enumAddress.bridged, caseIndex)
+    return notifyNew(inject.getAs(InjectEnumAddrInst.self))
   }
 
   public func createUncheckedInPlaceEnumDataAddr(enumAddress: Value,

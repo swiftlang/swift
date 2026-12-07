@@ -2949,6 +2949,11 @@ ERROR(unable_to_convert_generic_swift_types,none,
 ERROR(unable_to_substitute_cxx_function_template,none,
       "could not substitute parameters for C++ function template '%0': %1",
       (StringRef, StringRef))
+ERROR(cxx_function_template_constraints_not_satisfied,none,
+      "constraints not satisfied for C++ function template '%0' %1",
+      (StringRef, StringRef))
+NOTE(cxx_function_template_declared_here,none,
+     "C++ function template %0 declared here", (const clang::NamedDecl *))
 ERROR(unable_to_substitute_cxx_template_argument_with_swift_closure_inout_param,none,
       "could not substitute parameters for C++ function template '%0' with "
       "Swift closure of %1 type that has an inout parameter",
@@ -3931,8 +3936,8 @@ WARNING(associated_type_override_typealias,none,
         (Identifier, const NominalTypeDecl *))
 
 ERROR(requirement_machine_completion_failed,none,
-      "cannot build rewrite system for %select{generic signature|protocol}0; "
-      "%select{%error|rule count|rule length|concrete type nesting|concrete type size|concrete type difference}1 limit exceeded",
+      "cannot build rewrite system for %select{generic signature|protocol|opaque return type|witness matching}0; "
+      "%select{rule count|rule length|concrete type nesting|concrete type size|concrete type difference}1 limit exceeded",
       (unsigned, unsigned))
 NOTE(requirement_machine_completion_rule,none,
      "failed rewrite rule is %0", (StringRef))
@@ -5792,6 +5797,10 @@ ERROR(assignment_lhs_is_apply_expression,none,
       "expression is not assignable: %0", (StringRef))
 ERROR(assignment_lhs_is_immutable_variable,none,
       "cannot assign to value: %0", (StringRef))
+GROUPED_ERROR(nonescaping_function_var, MutableNonEscapingFunction, none,
+              "%0 must be declared with 'let' because it holds a "
+              "non-escaping %select{|'@callable(once)' |'@once' }1function",
+              (const ValueDecl *, unsigned))
 ERROR(assignment_lhs_is_immutable_property,none,
       "cannot assign to property: %0", (StringRef))
 ERROR(assignment_subscript_has_immutable_base,none,
@@ -8334,6 +8343,10 @@ NOTE(change_caller_default_to_match_callee, none,
      (Identifier, StringRef))
 NOTE(silence_default_magic_identifier_mismatch, none,
      "add parentheses to silence this warning", ())
+GROUPED_WARNING(magic_file_path_prefix_mapped, PrefixMappedFilePath, none,
+                "'%0' evaluates to the prefix-mapped path '%1', not the "
+                "original path of the source file",
+                (StringRef, StringRef))
 
 
 //------------------------------------------------------------------------------
@@ -8393,6 +8406,11 @@ NOTE(redundant_particular_literal_case_here,none,
 ERROR(non_exhaustive_switch_unknown_only,none,
       "switch covers known cases, but %0 may have additional unknown values"
       "%select{|, possibly added in future versions}1", (Type, bool))
+
+GROUPED_ERROR(exhaustive_switch_replace_default_with_unknown,StrictExhaustiveSwitches,none,
+      "switch covers all known cases of %0 before reaching 'default'; "
+      "replace with '@unknown default'",
+      (Type))
 
 ERROR(override_nsobject_hashvalue_error,none,
       "'NSObject.hashValue' is not overridable; "
@@ -9286,6 +9304,12 @@ ERROR(scoped_nonescapable_in_typealias, none,
 ERROR(scoped_nonescapable_in_generic_argument, none,
       "non-escapable type in a generic argument is not supported when scope "
       "restrictions are enabled", ())
+ERROR(scoped_nonescapable_in_storage, none,
+      "non-escapable type in %select{a computed property|a subscript}0 is "
+      "not supported when scope restrictions are enabled", (bool))
+ERROR(scoped_lifetime_attr_unsupported, none,
+      "'@%0' is not supported when scope restrictions are enabled",
+      (StringRef))
 ERROR(scoped_elided, none,
       "non-escapable type in a function signature must have its scope "
       "written with '@_scoped'", ())
@@ -9351,6 +9375,8 @@ ERROR(lifetime_dependence_function_type, none,
       ())
 ERROR(lifetime_dependence_immortal_alone, none,
       "cannot specify any other dependence source along with immortal", ())
+ERROR(lifetime_dependence_immortal_param_target, none,
+      "invalid 'immortal' lifetime dependence for parameter '%0'", (StringRef))
 ERROR(lifetime_dependence_invalid_inherit_escapable_type, none,
       "cannot copy the lifetime of an Escapable type", ())
 ERROR(lifetime_dependence_parsed_borrow_with_ownership, none,
@@ -10038,6 +10064,22 @@ GROUPED_WARNING(oslog_missing_string_section,OSLog,none,
                 "global variable 'osLogStringSectionName' is missing from the 'os' module; defaulting to '__TEXT,__oslogstring,cstring_literals'", ())
 GROUPED_ERROR(oslog_string_section_not_literal,OSLog,none,
               "global variable 'osLogStringSectionName' requires a string literal initializer", ())
+
+//------------------------------------------------------------------------------
+// MARK: single-yield functions
+//------------------------------------------------------------------------------
+
+ERROR(single_yield_requires_feature,none,
+      "'-> yield' requires '-enable-experimental-feature SingleYieldFunctions'",
+      ())
+ERROR(single_yield_operator,none,
+      "operator functions cannot be single-yield functions", ())
+ERROR(single_yield_async_unsupported,none,
+      "single-yield functions cannot be '%0'", (StringRef))
+ERROR(single_yield_function_type_unsupported,none,
+      "single-yield function types are not yet supported", ())
+ERROR(yield_type_invalid_position,none,
+      "'yield' can only be used in the result of a single-yield function", ())
 
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

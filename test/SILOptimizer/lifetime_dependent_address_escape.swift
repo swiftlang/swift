@@ -30,3 +30,26 @@ func updateLocalViaSpan() -> Int {
 
 // CHECK: 43
 print(updateLocalViaSpan())
+
+// Check that IRGen doesn't mark an inout argument with a scoped lifetime
+// dependence 'captures(none)', so LLVM doesn't fold the load after a write
+// through the returned span (#94606).
+
+@inline(never)
+@_lifetime(&x)
+func makeSpan(_ x: inout Int) -> MutableSpan<Int> {
+  MutableSpan(ofOne: &x)
+}
+
+@inline(never)
+func writeLocalViaReturnedSpan() -> Int {
+  var x = 1
+  do {
+    var s = makeSpan(&x)
+    s[0] = 2
+  }
+  return x
+}
+
+// CHECK: 2
+print(writeLocalViaReturnedSpan())

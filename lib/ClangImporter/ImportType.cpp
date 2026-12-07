@@ -434,6 +434,18 @@ namespace {
       return Type();
     }
 
+#if LLVM_VERSION_MAJOR >= 24
+    ImportResult
+    VisitCooperativeMatrixType(const clang::CooperativeMatrixType *type) {
+      Impl.addImportDiagnostic(
+          type,
+          Diagnostic(diag::unsupported_builtin_type, type->getTypeClassName()),
+          clang::SourceLocation());
+      // OpenCL cooperative matrix types are not supported in Swift.
+      return Type();
+    }
+#endif
+
     ImportResult VisitComplexType(const clang::ComplexType *type) {
       Impl.addImportDiagnostic(type, Diagnostic(diag::unsupported_builtin_type,
                                                 type->getTypeClassName()),
@@ -1259,10 +1271,10 @@ namespace {
             auto *genericEnv = imported->getGenericEnvironment();
 
             for (auto typeParam : imported->getGenericParams()->getParams()) {
-              Type importedTypeArg = genericEnv->mapTypeIntoEnvironment(
-                  typeParam->getDeclaredInterfaceType())
-                  ->castTo<ArchetypeType>()
-                  ->getExistentialType();
+              Type importedTypeArg = importer::getExistentialBoundForParam(
+                  genericEnv, typeParam->getDeclaredInterfaceType());
+              assert(importedTypeArg &&
+                     "generic context must map its own parameters");
               importedTypeArgs.push_back(importedTypeArg);
             }
           }
@@ -4093,6 +4105,9 @@ public:
 
   RECURSE(Vector, getElementType())
   RECURSE(Matrix, getElementType())
+#if LLVM_VERSION_MAJOR >= 24
+  RECURSE(CooperativeMatrix, getElementType())
+#endif
 
   CArrayProjection VisitFunctionType(const clang::FunctionType *funcType) {
     auto result = CArrayProjection::Modern;
@@ -4247,6 +4262,13 @@ static Type computeLegacyCArrayTypeImpl(Type modernType,
 
     return tupleType;
   });
+}
+
+Type importer::getExistentialBoundForParam(GenericEnvironment *env,
+                                              Type param) {
+  auto *archetype =
+      env->mapTypeIntoEnvironment(param)->getAs<ArchetypeType>();
+  return archetype ? archetype->getExistentialType() : Type();
 }
 
 ImportedType importer::computeLegacyCArrayType(ImportedType modernType,

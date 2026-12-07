@@ -16,6 +16,7 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/AvailabilityRange.h"
+#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/IRGenRequests.h"
@@ -122,6 +123,14 @@ createClangCodeGenerator(ASTContext &Context, llvm::LLVMContext &LLVMContext,
   // Here we set the AST-benign CodeGenOpts options only. Set the
   // AST-affecting ones early in ClangImporter::create.
   CGO.DiscardValueNames = !Opts.shouldProvideValueNames();
+  // Clang's frontend instrumentation (-Xcc -fprofile-instr-generate) is only
+  // lowered when Swift's own profiling is enabled. The options are shared, so
+  // this warns once.
+  if (!Opts.GenerateProfile && CGO.hasProfileClangInstr()) {
+    CGO.setProfileInstr(clang::CodeGenOptions::ProfileInstrKind::ProfileNone);
+    Context.Diags.diagnose(SourceLoc(), diag::ignoring_option_requires_option,
+                           "-Xcc -fprofile-instr-generate", "-profile-generate");
+  }
   switch (Opts.DebugInfoFormat) {
   case IRGenDebugInfoFormat::None:
     break;
@@ -733,7 +742,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -744,7 +753,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -2398,7 +2407,13 @@ bool IRGenModule::finalize() {
   }
 
   const char *ModuleHashVarName = "llvm.swift_module_hash";
+  // Don't emit the module hash on Wasm. It would end up in a data segment that
+  // the linker can't strip from the final binary, and incremental LLVM codegen
+  // can't read it back from a Wasm object file anyway.
+  // FIXME: Move modhash to a custom section and add support to wasm-ld to
+  // remove those sections so we don't leak modhashes into final .wasm binaries.
   if (IRGen.Opts.OutputKind == IRGenOutputKind::ObjectFile &&
+      TargetInfo.OutputObjectFormat != llvm::Triple::Wasm &&
       !Module.getGlobalVariable(ModuleHashVarName) &&
       !getSILModule().getOptions().StopOptimizationAfterSerialization) {
     // Create a global variable into which we will store the hash of the
@@ -2418,7 +2433,6 @@ bool IRGenModule::finalize() {
       ModuleHash->setSection("__LLVM,__swift_modhash");
       break;
     case llvm::Triple::ELF:
-    case llvm::Triple::Wasm:
       ModuleHash->setSection(".swift_modhash");
       break;
     case llvm::Triple::COFF:
@@ -2631,6 +2645,19 @@ IRGenModule *IRGenerator::getGenModule(DeclContext *ctxt) {
   }
 
   return getGenModule(SF);
+}
+
+IRGenModule *
+IRGenerator::getGenModuleForOpaqueType(const OpaqueTypeDecl *opaque) {
+  // The dynamic replacement tables in the primary IGM reference a
+  // replacement's opaque type descriptor and accessor directly, which can't
+  // cross object files on e.g. x86_64 Mach-O. See also emitGlobalTopLevel().
+  if (GenModules.size() > 1) {
+    if (auto *namingDecl = opaque->getNamingDecl())
+      if (namingDecl->getDynamicallyReplacedDecl())
+        return getPrimaryIGM();
+  }
+  return getGenModule(opaque->getDeclContext());
 }
 
 IRGenModule *IRGenerator::getGenModule(SILFunction *f) {

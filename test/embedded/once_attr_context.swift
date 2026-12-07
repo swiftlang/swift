@@ -40,10 +40,10 @@ public func callAtMostOnce(_ f: @callable(once) () -> Void) { f() }
 // The context of a non-escaping at-most-once closure is on the stack, and it
 // borrows the captures that the closure doesn't consume, so its forwarder
 // neither destroys nor releases the context.
-// AT-MOST-ONCE-LABEL: define {{.*}}swiftcc void @"$e{{.*}}16borrowedCapturesyySiFyyXEfU_TA"(ptr swiftself %0)
+// AT-MOST-ONCE-LABEL: define {{.*}}swiftcc void @"$e{{.*}}16borrowedCapturesyySiFyyXEOofU_TA"(ptr swiftself %0)
 // AT-MOST-ONCE-NOT: swift_release
 // AT-MOST-ONCE-NOT: __swift_closure_destructor
-// AT-MOST-ONCE: call swiftcc void @"$e{{.*}}16borrowedCapturesyySiFyyXEfU_"(
+// AT-MOST-ONCE: call swiftcc void @"$e{{.*}}16borrowedCapturesyySiFyyXEOofU_"(
 // AT-MOST-ONCE-NEXT: ret void
 public func borrowedCaptures(_ x: Int) {
   let t = Tracker()
@@ -60,7 +60,7 @@ public func dropIf(_ flag: Bool, _ f: @callable(once) () -> Void) {
 
 // Dropping an at-most-once closure calls the destructor of its context
 // directly instead of releasing the context.
-// AT-MOST-ONCE-LABEL: define {{.*}}swiftcc void @"$e{{.*}}6dropIfyySb_yyXEntF"(i1 %0, ptr %1, ptr %2)
+// AT-MOST-ONCE-LABEL: define {{.*}}swiftcc void @"$e{{.*}}6dropIfyySb_yyXEOontF"(i1 %0, ptr %1, ptr %2)
 // AT-MOST-ONCE-NOT: swift_release
 // AT-MOST-ONCE: call void @__swift_destroy_noncopyable_closure_context(ptr %{{.*}})
 // AT-MOST-ONCE-NOT: swift_release
@@ -91,7 +91,7 @@ public func dropIf(_ flag: Bool, _ f: @callable(once) () -> Void) {
 // the destructor of the class must not run when the closure is dropped.
 // AT-MOST-ONCE-LABEL: define {{.*}}swiftcc void @"$e{{.*}}18singleClassCaptureyyAA7TrackerCF"(ptr %0)
 // AT-MOST-ONCE: [[CONTEXT:%.*]] = call ptr @swift_initStackObject(
-// AT-MOST-ONCE: call swiftcc void @"$e{{.*}}6dropIfyySb_yyXEntF"(i1 false, ptr @"$e{{.*}}18singleClassCaptureyyAA7TrackerCFyyXEfU_TA{{[^"]*}}", ptr [[CONTEXT]])
+// AT-MOST-ONCE: call swiftcc void @"$e{{.*}}6dropIfyySb_yyXEOontF"(i1 false, ptr @"$e{{.*}}18singleClassCaptureyyAA7TrackerCFyyXEOofU_TA{{[^"]*}}", ptr [[CONTEXT]])
 @inline(never)
 public func singleClassCapture(_ t: Tracker) {
   dropIf(false) { _ = t }

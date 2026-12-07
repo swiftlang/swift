@@ -574,6 +574,14 @@ namespace {
       LoadableClangRecordTypeInfo::initialize(IGF, params, addr, isOutlined);
     }
 
+    void consume(IRGenFunction &IGF, Explosion &explosion,
+                 Atomicity atomicity, SILType T) const override {
+      // Run the deinit synthesized from a destroy operation, if any.
+      if (tryEmitConsumeUsingDeinit(IGF, explosion, T))
+        return;
+      StructTypeInfoBase::consume(IGF, explosion, atomicity, T);
+    }
+
     void addToAggLowering(IRGenModule &, SwiftAggLowering &lowering,
                           Size offset) const override {
       for (const auto &input : AggLoweringInputs) {
@@ -647,11 +655,8 @@ namespace {
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
-                          bool useStructLayouts) const override {
-      if (!useStructLayouts) {
-        return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
-      }
-      assert(false && "Implement proper type layout info in the future");
+                          bool /*useStructLayouts*/) const override {
+      // Address-diversified fields can't be copied field-wise.
       return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
     }
 

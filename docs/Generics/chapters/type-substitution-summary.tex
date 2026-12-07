@@ -38,7 +38,7 @@ Identity substitution map:\\
 \qquad $\XP \otimes 1_G = \XP$ \> for all $\XP\in\ConfObj{G}$\\
 \qquad $1_G \otimes \Sigma = \Sigma \otimes 1_H = \Sigma$ \> for all $\Sigma\in\SubMapObj{G}{H}$
 \end{tabbing}
-Every generic nominal type \tX\ is can be written as $\tX=\tXd\otimes\Sigma$ for some nominal type declaration~$d$ and substitution map~$\Sigma$ (\SecRef{sec:nominal types}).
+Every generic nominal type \tX\ can be written as $\tX=\tXd\otimes\Sigma$ for some nominal type declaration~$d$ and substitution map~$\Sigma$ (\SecRef{sec:nominal types}).
 
 \paragraph{Conformances.} A normal conformance $\NormalConf$ declares a series of \index{type witness!summary}type witnesses and \index{associated conformance!summary}associated conformances. If $\tX=\tXd\otimes\Sigma$, then $\XP=\NormalConf \otimes \Sigma$ is a specialized conformance formed from the normal conformance $\NormalConf$ and substitution map $\Sigma$.
 
@@ -46,7 +46,7 @@ Every generic nominal type \tX\ is can be written as $\tX=\tXd\otimes\Sigma$ for
 XXXXXXXXX \= XXXXXXXXXXXXXXX \= X \= XXXXXXXXX \= \kill
 \IndexSet{proto}{\ProtoObj}$\ProtoObj$ \> \index{protocol declaration!summary}All protocol declarations\\
 \IndexSet{assoctype}{\AssocTypeObj{P}}$\AssocTypeObj{P}$ \> \index{associated type declaration!summary}All associated type declarations of $\tP\in\ProtoObj$\\
-\IndexSet{assocconf}{\AssocConfObj{P}}$\AssocConfObj{P}$ \> \index{associated conformance requirement!summary}All associated conformance requirements declared of $\tP\in\ProtoObj$\\
+\IndexSet{assocconf}{\AssocConfObj{P}}$\AssocConfObj{P}$ \> \index{associated conformance requirement!summary}All associated conformance requirements stated in $\tP\in\ProtoObj$\\
 \IndexSet{confp}{\ConfPObj{P}{G}}$\ConfPObj{P}{G}$ \> The set of all $\XP\in\ConfObj{G}$ for a fixed $\tP\in\ProtoObj$\\[\medskipamount]
 $\PP$ \> Protocol declaration named \tP\\
 $\AssocType{P}{A}$ \> Associated type declaration named \nA\ in protocol \tP\\

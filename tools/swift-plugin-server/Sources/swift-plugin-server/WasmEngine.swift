@@ -25,6 +25,9 @@ protocol WasmEngine {
   /// Copies the plugin's oldest unread output into `storage` and returns how many bytes it
   /// copied, fewer than `storage.count` only when the plugin has written no more.
   func readFromPlugin(into storage: UnsafeMutableRawBufferPointer) throws -> Int
+  /// Discards the plugin's unread input and the host's unread output, and returns how many
+  /// output bytes it discarded.
+  func discardUnreadData() -> Int
 
   func shutDown() throws
 }
@@ -37,7 +40,11 @@ struct WasmEnginePlugin<Engine: WasmEngine>: WasmPlugin {
   let engine: Engine
 
   init(path: FilePath) throws {
-    let engine = try Engine(pluginPath: path)
+    try self.init(engine: Engine(pluginPath: path))
+  }
+
+  /// Starts the plugin in `engine`, shutting the engine down if that fails.
+  init(engine: Engine) throws {
     do {
       self.pumpFunction = try Self.start(engine)
     } catch {
@@ -60,6 +67,16 @@ struct WasmEnginePlugin<Engine: WasmEngine>: WasmPlugin {
   }
 
   func handleMessage(_ json: [UInt8]) throws -> [UInt8] {
+    let result = Result { try roundTrip(json) }
+    let unreadByteCount = engine.discardUnreadData()
+    let response = try result.get()
+    guard unreadByteCount == 0 else {
+      throw WasmEngineError(message: "Wasm plugin sent \(unreadByteCount) bytes after its response")
+    }
+    return response
+  }
+
+  private func roundTrip(_ json: [UInt8]) throws -> [UInt8] {
     try withUnsafeBytes(of: UInt64(json.count).littleEndian) {
       try engine.writeToPlugin($0)
     }

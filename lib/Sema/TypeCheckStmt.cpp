@@ -2183,13 +2183,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
     auto &ctx = DC->getASTContext();
 
     TypeCheckExprOptions options = TypeCheckExprFlags::IsExprStmt;
-    bool isDiscarded =
-        (!ctx.LangOpts.Playground && !ctx.LangOpts.DebuggerSupport);
-    if (isDiscarded)
-      options |= TypeCheckExprFlags::IsDiscarded;
-
-    auto resultTy =
-        TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
+    TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
 
     // Check for a freestanding macro expansion that produced declarations or
     // code items.
@@ -2207,7 +2201,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
         ctx.Diags.diagnose(CE->getStartLoc(), diag::brace_stmt_suggest_do)
             .fixItInsert(CE->getStartLoc(), "do ");
       }
-    } else if (isDiscarded && resultTy) {
+    } else {
       TypeChecker::checkIgnoredExpr(E);
     }
 
@@ -2289,8 +2283,7 @@ static Expr* constructCallToSuperInit(ConstructorDecl *ctor,
     r = new (Context) TryExpr(SourceLoc(), r, Type(), /*implicit=*/true);
 
   DiagnosticSuppression suppression(ctor->getASTContext().Diags);
-  auto resultTy = TypeChecker::typeCheckExpression(
-      r, ctor, /*contextualInfo=*/{}, TypeCheckExprFlags::IsDiscarded);
+  auto resultTy = TypeChecker::typeCheckExpression(r, ctor, /*contextInfo=*/{});
   if (!resultTy)
     return nullptr;
   
@@ -2327,12 +2320,11 @@ bool TypeChecker::diagnoseForeignReferenceSuperInit(ConstructorDecl *ctor,
 static bool checkSuperInit(ConstructorDecl *fromCtor,
                            ApplyExpr *apply, bool implicitlyGenerated) {
   // Make sure we are referring to a designated initializer.
-  auto otherCtorRef = dyn_cast<OtherConstructorDeclRefExpr>(
-                        apply->getSemanticFn());
-  if (!otherCtorRef)
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(
+      apply->getCalledValue(/*skipFunctionConversions=*/true));
+  if (!ctor)
     return false;
-  
-  auto ctor = otherCtorRef->getDecl();
+
   if (!ctor->isDesignatedInit()) {
     // A Swift subclass of a C++ FRT calls the base's imported constructor.
     // There is no designated initializer to chain to.

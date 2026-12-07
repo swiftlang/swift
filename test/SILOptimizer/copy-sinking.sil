@@ -841,3 +841,207 @@ bb6:
   %r = tuple ()
   return %r
 }
+
+// The borrow scope %1 is still alive at the cast. After removing the copy, the cast would consume %0
+// while it is borrowed by %1.
+// This pattern is generated for
+//   switch c {
+//   case is SubKlass:
+//     guard let s = c as? SubKlass else { fatalError() }
+//     return s
+//   default:
+//     fatalError()
+//   }
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_across_cast :
+// CHECK:       bb1({{%.*}} : @guaranteed $SubKlass):
+// CHECK-NEXT:    [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    checked_cast_br C in [[C]] to SubKlass, bb2, bb3
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_borrowed_across_cast'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_across_cast : $@convention(thin) (@owned C) -> @owned SubKlass {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0
+  checked_cast_br C in %1 to SubKlass, bb1, bb5
+
+bb1(%3 : @guaranteed $SubKlass):
+  %4 = copy_value %0
+  checked_cast_br C in %4 to SubKlass, bb2, bb3
+
+bb2(%6 : @owned $SubKlass):
+  end_borrow %1
+  destroy_value %0
+  return %6
+
+bb3(%10 : @owned $C):
+  destroy_value %10
+  br bb4
+
+bb4:
+  end_borrow %1
+  destroy_value [dead_end] %0
+  unreachable
+
+bb5(%15 : @guaranteed $C):
+  end_borrow %1
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block :
+// CHECK:         copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in {{%[0-9]+}} to C, bb1, bb2
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = begin_borrow %0
+  %2 = copy_value %0
+  checked_cast_br AnyObject in %2 to C, bb1, bb2
+
+bb1(%4 : @owned $C):
+  end_borrow %1
+  destroy_value %0
+  destroy_value %4
+  br bb3
+
+bb2(%8 : @owned $AnyObject):
+  destroy_value %8
+  end_borrow %1
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+sil @yield_object_field : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+
+// The coroutine borrows %0 until the end_apply/abort_apply, across the cast.
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_coroutine_scope :
+// CHECK:         copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in {{%[0-9]+}} to C, bb1, bb2
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_in_coroutine_scope'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_coroutine_scope : $@convention(thin) (@owned AnyObject) -> Builtin.Int64 {
+bb0(%0 : @owned $AnyObject):
+  %1 = function_ref @yield_object_field : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+  (%2, %3) = begin_apply %1(%0) : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+  %4 = copy_value %0
+  checked_cast_br AnyObject in %4 to C, bb1, bb2
+
+bb1(%6 : @owned $C):
+  %7 = end_apply %3 as $()
+  destroy_value %0
+  destroy_value %6
+  br bb3
+
+bb2(%10 : @owned $AnyObject):
+  destroy_value %10
+  abort_apply %3
+  destroy_value %0
+  br bb3
+
+bb3:
+  return %2
+}
+
+// A borrow scope which ends before the copy doesn't prevent the optimization.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_before_copy :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    fix_lifetime [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_borrowed_before_copy'
+sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_before_copy : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = begin_borrow %0
+  fix_lifetime %1
+  end_borrow %1
+  %4 = copy_value %0
+  checked_cast_br AnyObject in %4 to C, bb1, bb2
+
+bb1(%6 : @owned $C):
+  destroy_value %0
+  destroy_value %6
+  br bb3
+
+bb2(%9 : @owned $AnyObject):
+  destroy_value %9
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// A borrow scope which begins in the failure block is rewritten to borrow the failure argument.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_in_failure_block :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow [[F]]
+// CHECK-NEXT:    fix_lifetime [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_borrowed_in_failure_block'
+sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_in_failure_block : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb1, bb2
+
+bb1(%3 : @owned $C):
+  destroy_value %0
+  destroy_value %3
+  br bb3
+
+bb2(%6 : @owned $AnyObject):
+  destroy_value %6
+  %8 = begin_borrow %0
+  fix_lifetime %8
+  end_borrow %8
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// Debug uses don't prevent the optimization.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_with_debug_uses :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_with_debug_uses'
+sil [ossa] @remove_copy_of_owned_cast_operand_with_debug_uses : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  debug_value %0, let, name "x"
+  %2 = copy_value %0
+  checked_cast_br AnyObject in %2 to C, bb1, bb2
+
+bb1(%4 : @owned $C):
+  debug_value %0, let, name "x"
+  destroy_value %0
+  destroy_value %4
+  br bb3
+
+bb2(%8 : @owned $AnyObject):
+  destroy_value %8
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}

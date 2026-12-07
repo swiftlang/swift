@@ -254,6 +254,27 @@ void SpecializedFunction::computeTypeReplacements(const ApplySite &apply) {
   }
 }
 
+/// Returns true if at least one replacement type of \p newSubs is strictly
+/// contained in the corresponding replacement type of \p oldSubs.
+/// A chain of specializations in which such a replacement type shrinks at each
+/// step is finite, even if other replacement types are growing.
+static bool shrinkingSubstitutions(SubstitutionMap oldSubs,
+                                   SubstitutionMap newSubs) {
+  auto oldReplacements = oldSubs.getReplacementTypes();
+  auto newReplacements = newSubs.getReplacementTypes();
+  assert(oldReplacements.size() == newReplacements.size());
+  for (unsigned idx : indices(oldReplacements)) {
+    CanType oldTy = oldReplacements[idx]->getCanonicalType();
+    CanType newTy = newReplacements[idx]->getCanonicalType();
+    if (oldTy != newTy && oldTy.findIf([newTy](Type t) {
+          return t->getCanonicalType() == newTy;
+        })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Checks whether specializing a given generic apply would create an infinite
 /// cycle in the generic specializations graph. This can be the case if there is
 /// a loop in the specialization graph and generic parameters at each iteration
@@ -318,8 +339,14 @@ static bool createsInfiniteSpecializationLoop(ApplySite Apply, bool isMandatory)
                                  "substitutions\n");
       // Consider if components of the substitution list gets bigger compared to
       // the previously seen specialization of the same generic function.
+      // In mandatory mode, don't count the cycle if a replacement type strictly
+      // shrinks, e.g. when recursing into the type's structure.
+      // Such a chain is bounded by the size of the shrinking type.
       if (growingSubstitutions(CurSpecializationInfo->getSubstitutions(),
-                               Apply.getSubstitutionMap())) {
+                               Apply.getSubstitutionMap()) &&
+          !(isMandatory &&
+            shrinkingSubstitutions(CurSpecializationInfo->getSubstitutions(),
+                                   Apply.getSubstitutionMap()))) {
         LLVM_DEBUG(llvm::dbgs() << "Found a generic specialization loop!\n");
 
         // Accept a cycles up to a limit. This is necessary to generate

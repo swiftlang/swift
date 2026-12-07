@@ -624,28 +624,16 @@ ManagedValue Transform::transform(ManagedValue v,
     auto *inputStruct = inputSubstType->getStructDecl();
     auto *outputStruct = outputSubstType->getStructDecl();
 
-    // Attempt collection upcast only if input and output declarations match.
-    if (inputStruct == outputStruct) {
-      FuncDecl *fn = nullptr;
-      if (inputSubstType->isArray()) {
-        fn = SGF.SGM.getArrayForceCast(Loc);
-      } else if (inputSubstType->isDictionary()) {
-        fn = SGF.SGM.getDictionaryUpCast(Loc);
-      } else if (inputSubstType->isSet()) {
-        fn = SGF.SGM.getSetUpCast(Loc);
-      } else {
-        ABORT([&](llvm::raw_ostream &out) {
-          out << "Unsupported collection upcast kind\n";
-          v.dump(out);
-          loweredResultTy.getASTType()->dump(out);
-          inputSubstType->dump(out);
-          outputSubstType->dump(out);
-        });
-      }
-
-      return SGF.emitCollectionConversion(Loc, fn, inputSubstType,
-                                          outputSubstType, v, ctxt)
-                .getScalarValue();
+    // Attempt collection upcast only if input and output declarations match
+    // and the type is a known collection (Array, Dictionary, or Set).
+    if (inputStruct == outputStruct &&
+        (inputSubstType->isArray() || inputSubstType->isDictionary() ||
+         inputSubstType->isSet())) {
+      return SGF
+          .emitCollectionConversion(Loc, inputSubstType, outputSubstType, v,
+                                    SILGenFunction::CollectionCastKind::Upcast,
+                                    ctxt)
+          .getScalarValue();
     }
   }
 
@@ -832,8 +820,27 @@ ManagedValue Transform::transform(ManagedValue v,
   }
 
   // Should have handled the conversion in one of the cases above.
-  v.dump();
-  llvm_unreachable("Unhandled transform?");
+  ABORT([&](llvm::raw_ostream &out) {
+    out << "Unhandled SILGen transform: no case handles converting this "
+           "value between the given abstraction patterns and types.\n";
+    out << "Function: " << SGF.F.getName() << "\n";
+    out << "Location: ";
+    Loc.print(out, SGF.getSourceManager());
+    out << "\nValue: ";
+    v.print(out);
+    out << "Expected lowered result type: ";
+    loweredResultTy.print(out);
+    out << "\nInput is optional: " << inputIsOptional
+        << ", output is optional: " << outputIsOptional << "\n";
+    out << "Input orig type: ";
+    inputOrigType.print(out);
+    out << "\nInput subst type:\n";
+    inputSubstType->dump(out);
+    out << "Output orig type: ";
+    outputOrigType.print(out);
+    out << "\nOutput subst type:\n";
+    outputSubstType->dump(out);
+  });
 }
 
 ManagedValue Transform::transformMetatype(ManagedValue meta,

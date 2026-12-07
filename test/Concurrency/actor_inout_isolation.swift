@@ -106,7 +106,6 @@ extension TestActor {
 @available(SwiftStdlib 5.1, *)
 class NonAsyncClass {
   // expected-complete-note @-1 {{class 'NonAsyncClass' does not conform to the 'Sendable' protocol}}
-  // expected-tns-note @-2 {{class 'NonAsyncClass' does not conform to the 'Sendable' protocol}}
   func modifyOtherAsync(_ other : inout Int) async {
     // ...
   }

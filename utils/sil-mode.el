@@ -14,12 +14,31 @@
 (eval-when-compile
   (require 'cl))
 
+;; The body of a debug_value's `transform { ... }` block is debug-info metadata.
+(defface sil-transform-block-face
+  '((t :inherit shadow))
+  "Face for the body of a debug_value transform block in SIL mode."
+  :group 'faces)
+
+(defun sil-match-transform-block (limit)
+  "Font-lock matcher for a transform block's body, up to LIMIT.
+On success, the match data spans from after the opening brace through the
+closing brace."
+  (when (re-search-forward "\\<transform[ \t]*{[ \t]*$" limit t)
+    (let ((beg (match-end 0)))
+      (when (re-search-forward "^[ \t]+}" nil t)
+        (put-text-property beg (point) 'font-lock-multiline t)
+        (set-match-data (list beg (point)))
+        t))))
+
 ;; Create mode-specific tables.
 (defvar sil-mode-syntax-table nil
   "Syntax table used while in SIL mode.")
 
 (defvar sil-font-lock-keywords
   (list
+   ;; Transform blocks. This must come first so that later rules don't recolor it.
+   '(sil-match-transform-block (0 'sil-transform-block-face t))
    ;; Comments
    '("^#!.*" . font-lock-comment-face)
    ;; Floating point constants

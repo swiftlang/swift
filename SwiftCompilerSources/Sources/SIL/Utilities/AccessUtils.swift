@@ -429,7 +429,14 @@ public struct AccessPath : CustomStringConvertible, Hashable {
   public func isEqualOrContains(_ other: AccessPath) -> Bool {
     return getProjection(to: other) != nil
   }
-  
+
+  public func isEqual(to other: AccessPath) -> Bool {
+    if let diff = getProjection(to: other), diff.isEmpty {
+      return true
+    }
+    return false
+  }
+
   /// Returns true if this access contains `other` access and is not equal.
   public func contains(_ other: AccessPath) -> Bool {
     return !(getProjection(to: other)?.isEmpty ?? true)
@@ -820,6 +827,18 @@ extension Value {
   /// Computes the access path of this address value and also returns the scope.
   public var accessPathWithScope: (AccessPath, scope: BeginAccessInst?) {
     var walker = AccessPathWalker()
+    walker.walk(startAt: self)
+    let baseAndScopes = AccessBaseAndScopes(base: walker.result.base, scopes: walker.foundEnclosingScopes)
+    return (walker.result, baseAndScopes.innermostAccess)
+  }
+
+  /// Like `accessPathWithScope`, but with a "constant" projection path (see `constantAccessPath`).
+  ///
+  /// Note that the scope is the one enclosing the access path's `base`. If the base is an
+  /// `AccessBase.index` - i.e. the walk stopped at an `index_addr` with a non-constant index -
+  /// a `begin_access` above that `index_addr` is _not_ returned.
+  public var constantAccessPathWithScope: (AccessPath, scope: BeginAccessInst?) {
+    var walker = AccessPathWalker(enforceConstantProjectionPath: true)
     walker.walk(startAt: self)
     let baseAndScopes = AccessBaseAndScopes(base: walker.result.base, scopes: walker.foundEnclosingScopes)
     return (walker.result, baseAndScopes.innermostAccess)

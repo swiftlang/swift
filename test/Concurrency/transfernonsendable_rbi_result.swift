@@ -17,7 +17,7 @@ struct CustomActor {
   static let shared = Custom()
 }
 
-class NonSendable {} // expected-note 3{{}}
+class NonSendable {} // expected-note 3{{class 'NonSendable' does not conform to the 'Sendable' protocol}}
 
 func passNonSendable(_: NonSendable) async { }
 func passTwoNonSendable(_: NonSendable, _: NonSendable) async { }

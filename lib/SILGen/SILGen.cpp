@@ -465,6 +465,22 @@ FuncDecl *SILGenModule::getCreateExecutors() {
   return lookupConcurrencyIntrinsic(getASTContext(), "_createExecutors");
 }
 
+static FuncDecl *lookupCExit(ASTContext &C, ModuleDecl *module) {
+  auto *exitFunction = evaluateOrDefault(
+      C.evaluator, LookupIntrinsicRequest{module, C.getIdentifier("exit")},
+      /*default=*/nullptr);
+  // The caller uses the foreign entry point of exit(). A Swift function named
+  // exit() is therefore not usable.
+  if (!exitFunction || !exitFunction->hasClangNode())
+    return nullptr;
+  auto *params = exitFunction->getParameters();
+  ASSERT(params->size() == 1 &&
+         params->get(0)->getInterfaceType()->isEqual(C.getInt32Type()) &&
+         exitFunction->getResultInterfaceType()->isNever() &&
+         "exit() must have type (Int32) -> Never");
+  return exitFunction;
+}
+
 FuncDecl *SILGenModule::getExit() {
   ASTContext &C = getASTContext();
 
@@ -479,17 +495,17 @@ FuncDecl *SILGenModule::getExit() {
     mostLikelyIdentifier = C.getIdentifier("SwiftEmscriptenLibc");
   } else if (triple.isWindowsMSVCEnvironment()) {
     mostLikelyIdentifier = C.getIdentifier("ucrt");
+  } else if (triple.isAndroid()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftAndroid");
+  } else if (triple.isMusl()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftMusl");
   } else {
     mostLikelyIdentifier = C.getIdentifier("SwiftGlibc");
   }
   ModuleDecl *exitModule = C.getModuleByIdentifier(mostLikelyIdentifier);
   FuncDecl *exitFunction = nullptr;
-  if (exitModule) {
-    exitFunction = evaluateOrDefault(
-        C.evaluator,
-        LookupIntrinsicRequest{exitModule, C.getIdentifier("exit")},
-        /*default=*/nullptr);
-  }
+  if (exitModule)
+    exitFunction = lookupCExit(C, exitModule);
 
   if (!exitFunction) {
     // No go, look for it in any loaded module. Several of the internal
@@ -501,12 +517,8 @@ FuncDecl *SILGenModule::getExit() {
       }
 
       ModuleDecl *loadedModule = loadedModuleVector.second;
-      if (loadedModule) {
-        exitFunction = evaluateOrDefault(
-            C.evaluator,
-            LookupIntrinsicRequest{loadedModule, C.getIdentifier("exit")},
-            /*default=*/nullptr);
-      }
+      if (loadedModule)
+        exitFunction = lookupCExit(C, loadedModule);
       if (exitFunction) {
         break;
       }
@@ -539,13 +551,8 @@ Type SILGenModule::getConfiguredExecutorFactory() {
       auto *genericDecl = cast<GenericTypeDecl>(decl);
 
       // Skip generic declarations.
-      if (genericDecl->hasGenericParamList())
+      if (genericDecl->isGenericOrUnboundTypeAlias())
         continue;
-
-      // Skip typealiases with an unbound generic type as their underlying type.
-      if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-        if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-          continue;
 
       return genericDecl->getDeclaredInterfaceType();
     }
@@ -779,16 +786,13 @@ static bool isEmittedOnDemand(SILModule &M, SILDeclRef constant) {
   switch (constant.kind) {
   case SILDeclRef::Kind::Func: {
     auto *fd = cast<FuncDecl>(d);
-    if (!shouldEmitFunctionBody(fd))
-      return false;
-
-    if (isa<ClangModuleUnit>(dc->getModuleScopeContext()))
-      return true;
-
-    if (fd->hasForcedStaticDispatch())
-      return true;
-
-    break;
+    if (!isa<ClangModuleUnit>(dc->getModuleScopeContext()) &&
+        !fd->hasForcedStaticDispatch()) {
+      break;
+    }
+    // NOTE: This kicks function body type-checking for lazy type-checking so
+    // must be checked last.
+    return shouldEmitFunctionBody(fd);
   }
   case SILDeclRef::Kind::Allocator: {
     auto *cd = cast<ConstructorDecl>(d);
@@ -2270,6 +2274,13 @@ SILGenModule::canStorageUseStoredKeyPathComponent(AbstractStorageDecl *decl,
     if (decl->getInterfaceType()->is<ReferenceStorageType>() ||
         decl->isStatic())
       return false;
+
+    // Use accessors, which sign and authenticate, for __ptrauth fields.
+    if (auto *var = dyn_cast<VarDecl>(decl)) {
+      if (M.getOptions().EnableImportPtrauthFieldFunctionPointers &&
+          var->getPointerAuthQualifier().isPresent())
+        return false;
+    }
 
     // If the field offset depends on the generic instantiation, we have to
     // load it from metadata when instantiating the keypath component.

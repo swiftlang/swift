@@ -1,12 +1,16 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift
 
 // Simple case.
 var fn : @autoclosure () -> Int = 4  // expected-error {{'@autoclosure' may only be used on parameters}}
 
 @autoclosure func func1() {}  // expected-error {{attribute can only be applied to types, not declarations}}
 
-func func1a(_ v1 : @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
-
+func funcInvalid1(_: @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
+func funcInvalid2(_: @escaping @autoclosure Int) {}
+// expected-error@-1 {{'@escaping' only applies to function types}}
+// expected-error@-2 {{'@autoclosure' only applies to function types}}
+func funcInvalid3(_: sending @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
+func funcInvalid3(_: _const @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
 
 func func2(_ fp : @autoclosure () -> Int) { func2(4)}
 

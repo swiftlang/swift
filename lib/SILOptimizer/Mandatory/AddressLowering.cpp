@@ -192,6 +192,27 @@ static IsTake_t getMoveKind(SILType type, SILFunction *function) {
   return type.isTrivial(*function) ? IsNotTake : IsTake;
 }
 
+/// Does \p call return a @guaranteed_address result of loadable type?
+///
+/// A @guaranteed_address result is an object before lowering and the address
+/// the callee returns after it. A loadable one has no storage in
+/// `valueStorageMap`, which only holds address-only values, so nothing would
+/// rewrite its uses. Such a call is rewritten by
+/// rewriteLoadableGuaranteedAddressApply, which reloads the result from the
+/// returned address and leaves those uses with the object they expect.
+///
+/// An address-only @guaranteed_address result needs none of this: it is mapped
+/// through `valueStorageMap` and rewritten by the DefRewriter.
+static bool hasLoadableGuaranteedAddressResult(ApplySite call,
+                                               SILFunction *function) {
+  if (!getLoweredCallConv(call).hasGuaranteedAddressResult())
+    return false;
+  auto fullApply = call.asFullApplySite();
+  if (!fullApply || fullApply.getKind() != FullApplySiteKind::ApplyInst)
+    return false;
+  return !fullApply.getResult()->getType().isAddressOnly(*function);
+}
+
 //===----------------------------------------------------------------------===//
 //                                Multi-Result
 //
@@ -296,6 +317,36 @@ static bool isPseudoReturnValue(SILValue value) {
   return false;
 }
 
+/// Return the lowered indirect result argument that receives the function's
+/// \p directResultIdx'th direct result before address lowering. Pack results
+/// are indirect both before and after address lowering.
+///
+/// FIXME: Drop the pack case once packs are opaque values.
+///
+/// Precondition: indirect function arguments have already been rewritten
+///               (see insertIndirectReturnArgs()).
+static SILValue getIndirectResultArgForDirectResult(SILFunction *function,
+                                                    unsigned directResultIdx) {
+  auto loweredFnConv = getLoweredFnConv(function);
+  unsigned argIdx = 0;
+  for (SILResultInfo result : loweredFnConv.getResults()) {
+    if (!result.isPack() &&
+        directResultIdx == 0) {
+      assert(loweredFnConv.isSILIndirect(result));
+      // Cannot call function->getIndirectSILResults here because that API
+      // uses the function conventions before address lowering.
+      return function->getArguments()[argIdx];
+    }
+
+    if (!result.isPack())
+      directResultIdx -= 1;
+
+    if (loweredFnConv.isSILIndirect(result))
+      ++argIdx;
+  }
+  llvm_unreachable("direct result index out of range");
+}
+
 /// Return the value representing storage of an address-only or indirectly
 /// returned tuple element. For real tuples, return the tuple value itself. If
 /// the tuple is a pseudo-return value, return the indirect function argument
@@ -317,20 +368,11 @@ static SILValue getTupleStorageValue(Operand *operand) {
   if (!isPseudoReturnValue(tuple))
     return tuple;
 
-  unsigned resultIdx = tuple->getElementIndex(operand);
-
   auto *function = tuple->getFunction();
-  auto loweredFnConv = getLoweredFnConv(function);
-  assert(loweredFnConv.getResults().size() == tuple->getElements().size());
-
-  unsigned indirectResultIdx = 0;
-  for (SILResultInfo result : loweredFnConv.getResults().slice(0, resultIdx)) {
-    if (loweredFnConv.isSILIndirect(result))
-      ++indirectResultIdx;
-  }
-  // Cannot call function->getIndirectSILResults here because that API uses the
-  // function conventions before address lowering.
-  return function->getArguments()[indirectResultIdx];
+  assert(function->getConventions().getNumDirectSILResults() ==
+         tuple->getElements().size());
+  return getIndirectResultArgForDirectResult(function,
+                                             tuple->getElementIndex(operand));
 }
 
 /// Return the value representing storage for a single return value.
@@ -343,11 +385,8 @@ static SILValue getSingleReturnAddress(Operand *operand) {
   assert(!isPseudoReturnValue(operand->get()));
 
   auto *function = operand->getParentFunction();
-  assert(getLoweredFnConv(function).getNumIndirectSILResults() == 1);
-
-  // Cannot call getIndirectSILResults here because that API uses the
-  // function conventions before address lowering.
-  return function->getArguments()[0];
+  assert(function->getConventions().getNumDirectSILResults() == 1);
+  return getIndirectResultArgForDirectResult(function, 0);
 }
 
 //===----------------------------------------------------------------------===//
@@ -569,6 +608,12 @@ struct AddressLoweringState {
   // with only indirect arguments are rewritten in a post-pass, only after all
   // parameters are rewritten.
   SmallBlotSetVector<ApplySite, 16> indirectApplies;
+
+  // All applies of a loadable @guaranteed_address result. They have no
+  // indirect results to convert, and their result never enters the
+  // valueStorageMap, so they are rewritten on their own rather than through
+  // `indirectApplies`.
+  SmallVector<ApplyInst *, 2> loadableGuaranteedAddressApplies;
 
   // unconditional_checked_cast instructions of loadable type which need to be
   // rewritten.
@@ -856,8 +901,7 @@ static void convertDirectToIndirectFunctionArgs(AddressLoweringState &pass) {
     }
     ++argIdx;
   }
-  assert(argIdx ==
-         fnConv.getSILArgIndexOfFirstParam() + fnConv.getNumSILArguments());
+  assert(argIdx == fnConv.getNumSILArguments());
 }
 
 /// Before populating the ValueStorageMap, insert function arguments for any
@@ -896,8 +940,14 @@ static unsigned insertIndirectReturnOrErrorArgs(AddressLoweringState &pass) {
   };
 
   unsigned argIdx = 0;
-  for (auto resultTy : pass.loweredFnConv.getIndirectSILResultTypes(typeCtx))
-    createIndirectResult(resultTy, "$return_value", argIdx++);
+  for (SILResultInfo result : pass.loweredFnConv.getIndirectSILResults()) {
+    // FIXME: Drop the pack case once packs are opaque values.
+    if (!result.isPack()) {
+      createIndirectResult(pass.loweredFnConv.getSILType(result, typeCtx),
+                           "$return_value", argIdx);
+    }
+    ++argIdx;
+  }
 
   assert(argIdx == pass.loweredFnConv.getNumIndirectSILResults());
 
@@ -946,7 +996,7 @@ protected:
 } // end anonymous namespace
 
 /// Top-level entry. Populates AddressLoweringState's `valueStorageMap`,
-/// `indirectApplies`, and `exitingInsts`.
+/// `indirectApplies`, `loadableGuaranteedAddressApplies`, and `exitingInsts`.
 ///
 /// Find all Opaque/Resilient SILValues and add them
 /// to valueStorageMap in RPO.
@@ -962,8 +1012,13 @@ void OpaqueValueVisitor::mapValueStorage() {
       }
     }
     for (auto &inst : *block) {
-      if (auto apply = ApplySite::isa(&inst))
-        checkForIndirectApply(apply);
+      if (auto apply = ApplySite::isa(&inst)) {
+        if (hasLoadableGuaranteedAddressResult(apply, pass.function))
+          pass.loadableGuaranteedAddressApplies.push_back(
+              cast<ApplyInst>(&inst));
+        else
+          checkForIndirectApply(apply);
+      }
 
       if (auto *yieldInst = dyn_cast<YieldInst>(&inst)) {
         pass.yieldInsts.push_back(yieldInst);
@@ -1473,6 +1528,8 @@ protected:
   bool checkStorageDominates(ArrayRef<SILValue> dominands,
                              ArrayRef<SILValue> incomingValues);
 
+  bool projectsIntoExistential(Operand *use, SILValue userValue) const;
+
   void allocatePhi(PhiValue phi);
 
   void removeAllocation(SILValue value);
@@ -1667,6 +1724,14 @@ bool OpaqueStorageAllocation::findProjectionIntoUseImpl(
       continue;
     }
 
+    // Materializing an address within an existential's payload initializes the
+    // existential, possibly allocating its box. Only the composing use
+    // completes that initialization, so it must be the only way \p value's
+    // lifetime ends.
+    if (value->getSingleConsumingUse() != use &&
+        projectsIntoExistential(use, userValue))
+      continue;
+
     // Recurse through all storage projections to find (1) the point where the
     // storage has been allocated and (2) any opening instructions involved in
     // any of those projections' types.
@@ -1689,6 +1754,23 @@ bool OpaqueStorageAllocation::findProjectionIntoUseImpl(
     return true;
   }
   return false;
+}
+
+/// Return true if projecting into \p use places its operand's storage within
+/// the payload of an existential composed by init_existential_value, either
+/// directly or through the storage of \p userValue.
+bool OpaqueStorageAllocation::projectsIntoExistential(
+    Operand *use, SILValue userValue) const {
+  if (isa<InitExistentialValueInst>(use->getUser()))
+    return true;
+
+  return llvm::any_of(
+      pass.valueStorageMap.getProjections(userValue), [&](auto *pair) {
+        return pair->storage.isComposingUseProjection() &&
+               isa<InitExistentialValueInst>(
+                   pass.valueStorageMap.getProjectedStorage(pair->storage)
+                       .value);
+      });
 }
 
 bool OpaqueStorageAllocation::checkStorageDominates(
@@ -2269,11 +2351,8 @@ AddressMaterialization::materializeProjectionIntoUseImpl(Operand *operand,
   case SILInstructionKind::TupleInst: {
     auto *tupleInst = cast<TupleInst>(user);
     if (isPseudoReturnValue(tupleInst)) {
-      unsigned resultIdx = tupleInst->getElementIndex(operand);
-      assert(resultIdx < pass.loweredFnConv.getNumIndirectSILResults());
-      // Cannot call getIndirectSILResults here because that API uses the
-      // original function type.
-      return pass.function->getArguments()[resultIdx];
+      return getIndirectResultArgForDirectResult(
+          pass.function, tupleInst->getElementIndex(operand));
     }
     SILValue tupleAddr = materializeComposingUser(tupleInst, intoPhiOperand);
     return projectionBuilder.createTupleElementAddr(
@@ -2521,7 +2600,7 @@ bool CallArgRewriter::rewriteArguments() {
   bool changed = false;
 
   auto origConv = apply.getSubstCalleeConv();
-  assert((apply.getNumArguments() == origConv.getNumParameters() &&
+  assert((apply.getNumArguments() == origConv.getNumSILArguments() &&
           apply.asFullApplySite()) ||
          (apply.getNumArguments() <= origConv.getNumParameters() &&
           !apply.asFullApplySite()) &&
@@ -2813,6 +2892,7 @@ public:
 
   void convertApplyWithIndirectResults();
   void convertBeginApplyWithOpaqueYield();
+  void convertLoadableGuaranteedAddressApply();
 
 protected:
   SILBasicBlock::iterator getCallResultInsertionPoint() {
@@ -2847,6 +2927,10 @@ protected:
 
   SILValue materializeIndirectOutputAddress(ApplyOutput kind,
                                             SILValue oldResult, SILType argTy);
+
+  void reloadGuaranteedAddressResult(SILValue oldResult, SILValue resultAddr);
+
+  void createLoweredApply(ArrayRef<SILValue> newCallArgs);
 
   void rewriteApply(ArrayRef<SILValue> newCallArgs);
 
@@ -3002,6 +3086,9 @@ void ApplyRewriter::makeIndirectArgs(MutableArrayRef<SILValue> newCallArgs) {
   unsigned newResultArgIdx =
       loweredCalleeConv.getSILArgIndexOfFirstIndirectResult();
 
+  // The address for each direct call result that becomes indirect, in the
+  // order of direct results.
+  SmallVector<SILValue, 4> directResultAddrs;
   auto visitCallResult = [&](SILValue result, SILResultInfo resultInfo) {
     assert(!opaqueCalleeConv.isSILIndirect(resultInfo) &&
            "canonical call results are always direct");
@@ -3010,12 +3097,26 @@ void ApplyRewriter::makeIndirectArgs(MutableArrayRef<SILValue> newCallArgs) {
       SILValue indirectResultAddr = materializeIndirectOutputAddress(
           ApplyOutput::Result,
           result, loweredCalleeConv.getSILType(resultInfo, typeCtx));
-      // Record the new indirect call argument.
-      newCallArgs[newResultArgIdx++] = indirectResultAddr;
+      directResultAddrs.push_back(indirectResultAddr);
     }
     return true;
   };
   visitCallResults(apply, visitCallResult);
+
+  // Record the new indirect result call arguments, keeping the existing ones.
+  // FIXME: Only pack results are indirect before address lowering. Drop this
+  // once packs are opaque values.
+  unsigned oldResultArgIdx =
+      opaqueCalleeConv.getSILArgIndexOfFirstIndirectResult();
+  auto directResultAddrIter = directResultAddrs.begin();
+  for (SILResultInfo resultInfo : loweredCalleeConv.getIndirectSILResults()) {
+    if (resultInfo.isPack()) {
+      newCallArgs[newResultArgIdx++] = apply.getArgument(oldResultArgIdx++);
+      continue;
+    }
+    assert(directResultAddrIter != directResultAddrs.end());
+    newCallArgs[newResultArgIdx++] = *directResultAddrIter++;
+  }
 
   // Handle a try_apply for @error_indirect, who in the opaque convention has
   // a direct error result, but needs an indirect error result when lowered.
@@ -3105,16 +3206,11 @@ SILValue ApplyRewriter::materializeIndirectOutputAddress(ApplyOutput kind,
   return SILValue(allocInst);
 }
 
-void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
+/// Replace the apply with one that passes \p newCallArgs and returns its
+/// results in lowered form. Updates `this->apply` to the new instruction; the
+/// old one remains in place.
+void ApplyRewriter::createLoweredApply(ArrayRef<SILValue> newCallArgs) {
   auto *oldCall = cast<ApplyInst>(apply.getInstruction());
-
-  // A borrow accessor's @guaranteed_address result changes to returning a
-  // single direct address after lowering. We capture the old result value
-  // so that uses of it are redirected to that returned address.
-  SILValue guaranteedResult;
-  if (loweredCalleeConv.hasGuaranteedAddressResult()) {
-    guaranteedResult = apply.getResult();
-  }
 
   // Address lowering may change the rewritten apply's argument count
   // when opaque-value lowering inserts or merges operands. Forward the
@@ -3133,6 +3229,18 @@ void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
       /*isolationCrossing=*/std::nullopt, argLocs);
 
   this->apply = FullApplySite(newCall);
+}
+
+void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
+  // A borrow accessor's @guaranteed_address result changes to returning a
+  // single direct address after lowering. We capture the old result value
+  // so that uses of it are redirected to that returned address.
+  SILValue guaranteedResult;
+  if (loweredCalleeConv.hasGuaranteedAddressResult()) {
+    guaranteedResult = apply.getResult();
+  }
+
+  createLoweredApply(newCallArgs);
 
   // No need to delete this apply. It either has a single address-only result
   // and will be deleted at the end of the pass. Or it has multiple results and
@@ -3157,6 +3265,105 @@ static void
 emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
                                             SILValue enclosingValue,
                                             AddressLoweringState &pass);
+
+/// Top-level entry: Replace an apply of a loadable @guaranteed_address result
+/// with an apply that returns the address, and reload the result from it. The
+/// original apply remains in place, with no uses.
+///
+/// Input (L = Loadable):
+///
+///   %result = apply : $() -> @guaranteed_address L  // %result is an object
+///
+/// Output:
+///
+///   %addr    = apply() : $() -> @guaranteed_address L  // %addr is an address
+///   %result  = <load, copy or borrow of %addr>
+///   %oldCall = apply() : $() -> @guaranteed_address L  // original, no uses
+///
+/// The call has no other results, so there is no indirect result to allocate
+/// storage for.
+void ApplyRewriter::convertLoadableGuaranteedAddressApply() {
+  SILValue oldResult = apply.getResult();
+
+  // The arguments were already lowered to addresses by CallArgRewriter.
+  SmallVector<SILValue, 8> newCallArgs;
+  for (SILValue arg : apply.getArguments())
+    newCallArgs.push_back(arg);
+
+  createLoweredApply(newCallArgs);
+
+  reloadGuaranteedAddressResult(oldResult, apply.getResult());
+}
+
+/// Reload the loadable value that \p resultAddr, the address returned by the
+/// lowered call, points at and redirect the uses of \p oldResult to it.
+///
+/// The reload goes immediately after the call, ahead of the teardown of any
+/// temporary that was materialized for an argument: the returned address may
+/// point into one. Subscripting an InlineArray held in a register does exactly
+/// that -- self is materialized into a store_borrow temporary whose
+/// dealloc_stack follows the call, and the element address points into it.
+///
+/// So a non-trivial value cannot be borrowed in place; it has to be copied out
+/// of the address while that address is still valid. Uses that expect the
+/// guaranteed ownership of the original result get a borrow of the copy.
+void ApplyRewriter::reloadGuaranteedAddressResult(SILValue oldResult,
+                                                  SILValue resultAddr) {
+  // SILGen ends the borrow scope of a non-trivial result with an end_borrow
+  // right after its uses. The reloaded value gets its own scope ends below, at
+  // the boundary of the uses it is rewritten for, so drop the old ones. Left in
+  // place they would move onto the new borrow, which would then be ended
+  // twice, and they would also hide a lone copy behind a second use.
+  SmallVector<EndBorrowInst *, 2> oldScopeEnds;
+  for (auto *use : oldResult->getUses()) {
+    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
+      oldScopeEnds.push_back(endBorrow);
+  }
+  for (auto *endBorrow : oldScopeEnds)
+    pass.deleter.forceDelete(endBorrow);
+
+  if (oldResult->use_empty())
+    return;
+
+  auto reloadBuilder = pass.getBuilder(getResultInsertionPoint());
+
+  if (oldResult->getType().isTrivial(*pass.function)) {
+    auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
+                                          LoadOwnershipQualifier::Trivial);
+    oldResult->replaceAllUsesWith(load);
+    return;
+  }
+
+  // A lone copy of the result is served by loading that copy directly.
+  if (auto *use = oldResult->getSingleUse()) {
+    if (auto *copy = dyn_cast<CopyValueInst>(use->getUser())) {
+      auto *load = reloadBuilder.createLoad(copy->getLoc(), resultAddr,
+                                            LoadOwnershipQualifier::Copy);
+      copy->replaceAllUsesWith(load);
+      pass.deleter.forceDelete(copy);
+      return;
+    }
+  }
+
+  // Otherwise the uses expect a guaranteed value. Borrow the copy for as long
+  // as they need it, then destroy it.
+  auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
+                                        LoadOwnershipQualifier::Copy);
+  auto *borrow = reloadBuilder.createBeginBorrow(callLoc, load);
+  oldResult->replaceAllUsesWith(borrow);
+
+  emitEndBorrows(borrow, pass);
+
+  SmallVector<EndBorrowInst *, 4> scopeEnds;
+  for (auto *use : borrow->getUses()) {
+    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
+      scopeEnds.push_back(endBorrow);
+  }
+  for (auto *endBorrow : scopeEnds) {
+    pass.getBuilder(std::next(endBorrow->getIterator()))
+        .createDestroyValue(pass.genLoc(), load);
+  }
+}
 
 void ApplyRewriter::convertBeginApplyWithOpaqueYield() {
   // Avoid revisiting this apply.
@@ -3753,6 +3960,10 @@ void ReturnRewriter::rewriteReturn(ReturnInst *returnInst) {
 
   // Gather direct function results.
   unsigned numOldResults = opaqueFnConv.getNumDirectSILResults();
+  // Every result is already indirect.
+  // FIXME: Drop this, and the pack case below, once packs are opaque values.
+  if (numOldResults == 0)
+    return;
   SmallVector<SILValue, 8> oldResults;
   TupleInst *pseudoReturnVal = nullptr;
   if (numOldResults == 1)
@@ -3769,26 +3980,30 @@ void ReturnRewriter::rewriteReturn(ReturnInst *returnInst) {
       pass.loweredFnConv.getSILArgIndexOfFirstIndirectResult();
 
   // Initialize the indirect result arguments and populate newDirectResults.
-  for_each(pass.function->getLoweredFunctionType()->getResults(), oldResults,
-           [&](SILResultInfo resultInfo, SILValue oldResult) {
-             // Assume that all original results are direct in SIL.
-             assert(!opaqueFnConv.isSILIndirect(resultInfo));
-             if (!pass.loweredFnConv.isSILIndirect(resultInfo)) {
-               // A @guaranteed_address's lowering directly returns an address.
-               if (pass.loweredFnConv.isAddressResult(resultInfo) &&
-                   oldResult->getType().isObject()) {
-                 newDirectResults.push_back(
-                     getGuaranteedAddressResultAddress(oldResult, pass));
-                 return;
-               }
-               newDirectResults.push_back(oldResult);
-               return;
-             }
-             SILArgument *newResultArg =
-                 pass.function->getArgument(newResultArgIdx);
-             rewriteElement(oldResult, newResultArg, returnBuilder);
-             ++newResultArgIdx;
-           });
+  auto oldResultIter = oldResults.begin();
+  for (SILResultInfo resultInfo :
+       pass.function->getLoweredFunctionType()->getResults()) {
+    if (resultInfo.isPack()) {
+      ++newResultArgIdx;
+      continue;
+    }
+    SILValue oldResult = *oldResultIter++;
+    if (!pass.loweredFnConv.isSILIndirect(resultInfo)) {
+      // A @guaranteed_address's lowering directly returns an address.
+      if (pass.loweredFnConv.isAddressResult(resultInfo) &&
+          oldResult->getType().isObject()) {
+        newDirectResults.push_back(
+            getGuaranteedAddressResultAddress(oldResult, pass));
+        continue;
+      }
+      newDirectResults.push_back(oldResult);
+      continue;
+    }
+    SILArgument *newResultArg = pass.function->getArgument(newResultArgIdx);
+    rewriteElement(oldResult, newResultArg, returnBuilder);
+    ++newResultArgIdx;
+  }
+  assert(oldResultIter == oldResults.end());
 
   assert(newDirectResults.size() ==
          pass.loweredFnConv.getNumDirectSILResults());
@@ -4102,7 +4317,6 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::CanBeObjCClass:
   case BuiltinValueKind::CopyArray:
   case BuiltinValueKind::CreateAsyncTask:
-  case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::CreateTaskGroup:
   case BuiltinValueKind::CreateTaskGroupWithFlags:
   case BuiltinValueKind::DeallocRawTyped:
@@ -4116,6 +4330,7 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::IsOptionalType:
   case BuiltinValueKind::IsPOD:
   case BuiltinValueKind::IsSameMetatype:
+  case BuiltinValueKind::ContinuationHasUnboxedError:
   case BuiltinValueKind::Sizeof:
   case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
   case BuiltinValueKind::Strideof:
@@ -4126,6 +4341,7 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
   case BuiltinValueKind::TypedAllocationID:
   // The existential is always a boxed `any Error`.
   case BuiltinValueKind::ErrorInMain:
+  case BuiltinValueKind::InitializeContinuationError:
   case BuiltinValueKind::ResumeThrowingContinuationThrowing:
   case BuiltinValueKind::UnexpectedError:
   case BuiltinValueKind::WillThrow:
@@ -4144,8 +4360,11 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
 
   case BuiltinValueKind::AddTaskLocalValue:
   case BuiltinValueKind::AddressOfRawLayout:
+  case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::GetEnumTag:
   case BuiltinValueKind::GetSplitContinuationAddr:
+  case BuiltinValueKind::InitializeContinuationResult:
+  case BuiltinValueKind::InitializeContinuationUnboxedError:
   case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
   case BuiltinValueKind::ResumeThrowingContinuationReturning:
   case BuiltinValueKind::TaskLocalValuePush:
@@ -4978,7 +5197,11 @@ void UseRewriter::rewriteDestructure(SILInstruction *destructure) {
 }
 
 static void markStorageLexical(SILValue address) {
-  if (auto base = getAccessBase(address)) {
+  SILValue base = getAccessBase(address);
+  while (auto *initExistential = dyn_cast_or_null<InitExistentialAddrInst>(base))
+    base = getAccessBase(initExistential->getOperand());
+
+  if (base) {
     if (auto *allocStack = dyn_cast<AllocStackInst>(base)) {
       allocStack->setIsLexical();
       return;
@@ -5066,7 +5289,7 @@ void UseRewriter::rewriteStore(SILValue srcVal, SILValue destAddr,
   SILBuilderWithScope::insertAfter(storeInst, [&](auto &builder) {
     builder.createCopyAddr(loc, srcAddr, destAddr, isTake, isInit);
   });
-  pass.deleter.forceDelete(storeInst);
+  storeInst->eraseFromParent();
 }
 
 // If the source is a copy that projects storage from its def, then the copy
@@ -5981,6 +6204,18 @@ static void rewriteIndirectApply(ApplySite anyApply,
   }
 }
 
+// Rewrite an apply of a loadable @guaranteed_address result, which is neither
+// mapped to storage nor visited as an indirect apply.
+static void rewriteLoadableGuaranteedAddressApply(ApplyInst *apply,
+                                                  AddressLoweringState &pass) {
+  // The arguments may still include loadable indirect parameters.
+  CallArgRewriter(apply, pass).rewriteArguments();
+
+  ApplyRewriter(apply, pass).convertLoadableGuaranteedAddressApply();
+
+  pass.deleter.forceDelete(apply);
+}
+
 static void rewriteNonopaqueUnconditionalCheckedCast(
     UnconditionalCheckedCastInst *uncondCheckedCast,
     AddressLoweringState &pass) {
@@ -6046,6 +6281,10 @@ static void rewriteFunction(AddressLoweringState &pass) {
     if (optionalApply) {
       rewriteIndirectApply(optionalApply.value(), pass);
     }
+  }
+
+  for (auto *apply : pass.loadableGuaranteedAddressApplies) {
+    rewriteLoadableGuaranteedAddressApply(apply, pass);
   }
 
   for (auto *ucci : pass.nonopaqueResultUCCs) {

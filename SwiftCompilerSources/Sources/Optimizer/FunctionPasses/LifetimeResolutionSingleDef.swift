@@ -337,10 +337,10 @@ struct PartitionedUses: CustomStringConvertible {
     // Convert the set of *all* consumes into a set that only contains *boundary* consumes.
     var boundaryConsumes: Stack<Operand> = Stack(context)
     while let cons = consumes.pop() {
-      // TODO: how to handle consume and use within the same instruction efficiently?
-      // It's effectively when the instructions among the 'consumes' overlap with each other, or with any overlap with
-      // the instructions in the 'consumes' set.
-      if liverange.contains(cons.instruction) {
+      // Consumes within the boundary need copies, as that means they're not last uses.
+      // If any other kind of use exists within the same instruction, then we consider the
+      // consuming ones to be within the boundary too.
+      if liverange.contains(cons.instruction) || hasOtherUseOfRoot(cons) {
         log("will insert a copy for operand: \(cons) to convert this into a non-consuming use: \(cons.instruction)")
         replaceWithCopy(cons, context)
         uses.append(cons)
@@ -351,6 +351,10 @@ struct PartitionedUses: CustomStringConvertible {
     }
     consumes.deinitialize()
     consumes = boundaryConsumes
+  }
+
+  private func hasOtherUseOfRoot(_ use: Operand) -> Bool {
+    use.instruction.operands.contains { $0 != use && $0.value == root }
   }
 
   // Insert destroy_value instructions along the boundary of the live range, anywhere the value

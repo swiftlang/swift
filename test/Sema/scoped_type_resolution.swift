@@ -1,8 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file --leading-lines %s %t
+// RUN: %target-swift-frontend -dump-ast -enable-experimental-feature ScopeRestrictions %t/types.swift -primary-file %t/resolved.swift -o - | %FileCheck %s
 // RUN: %target-swift-frontend -dump-ast -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes %t/types.swift -primary-file %t/resolved.swift -o - | %FileCheck %s
+// RUN: %target-swift-frontend -typecheck -verify -enable-experimental-feature ScopeRestrictions %t/types.swift %t/invalid.swift %t/unsupported.swift
 // RUN: %target-swift-frontend -typecheck -verify -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes %t/types.swift %t/invalid.swift %t/unsupported.swift
-// RUN: %target-swift-frontend -typecheck -enable-experimental-feature ScopeRestrictions -enable-experimental-feature Lifetimes %t/types.swift %t/secondary.swift -primary-file %t/primary.swift
+// RUN: %target-swift-frontend -typecheck -enable-experimental-feature ScopeRestrictions %t/types.swift %t/secondary.swift -primary-file %t/primary.swift
 
 // REQUIRES: concurrency
 // REQUIRES: swift_feature_ScopeRestrictions
@@ -16,8 +18,6 @@ struct MyArray {}
 // parameter.
 // TODO: @_scopeParams(dep) ?
 struct MyRef: ~Escapable {
-  // Use a lifetime annotation so we can write the type...
-  @_lifetime(immortal)
   init() {}
 }
 
@@ -114,6 +114,9 @@ func accessAndValue(x: @_scoped(s) MyRef, _ a: borrowing @_accessScope(s) MyArra
 // CHECK: (func_decl{{.*}}"resultOnly()" interface_type="@_scopeParams(σ_0) () -> @_scoped(σ_0) MyRef"
 @_scopeParams(a) func resultOnly() -> @_scoped(a) MyRef { fatalError() }
 
+// CHECK: (func_decl{{.*}}"reassign(_:)" interface_type="@_scopeParams(σ_0) (inout @_scoped(σ_0) MyRef) -> ()"
+@_scopeParams(s) func reassign(_ r: inout @_scoped(s) MyRef) {}
+
 extension Container {
   // CHECK: (constructor_decl{{.*}}"init(x:y:)" interface_type="(Container.Type) -> @_scopeParams(σ_0) (@_scoped(σ_0) MyRef, @_scoped(σ_0) MyRef) -> Container"
   @_scopeParams(a) init(x: @_scoped(a) MyRef, y: @_scoped(a) MyRef) {}
@@ -138,8 +141,7 @@ func withRefNonsending(_ body: nonisolated(nonsending) @_scopeParams(s) (@_scope
 // CHECK: (func_decl{{.*}}"with(a:body:)" interface_type="@_scopeParams(σ_0) (@_accessScope(σ_0) MyArray, (@_scoped(σ_0) MyRef) -> Void) -> ()"
 func with(a: MyArray, body: (@_scoped(&a) MyRef) -> Void) {}
 
-// FIXME: The closure type also gets an inferred lifetime dependence.
-// CHECK: (func_decl{{.*}}"make(a:body:)" interface_type="@_scopeParams(σ_0) (@_accessScope(σ_0) MyArray, @_lifetime(captures) () -> @_scoped(σ_0) MyRef) -> ()"
+// CHECK: (func_decl{{.*}}"make(a:body:)" interface_type="@_scopeParams(σ_0) (@_accessScope(σ_0) MyArray, () -> @_scoped(σ_0) MyRef) -> ()"
 func make(a: MyArray, body: () -> @_scoped(&a) MyRef) {}
 
 // CHECK: (func_decl{{.*}}"withNested(a:body:)" interface_type="@_scopeParams(σ_0) (@_accessScope(σ_0) MyArray, ((@_scoped(σ_0) MyRef) -> Void) -> Void) -> ()"
@@ -162,9 +164,7 @@ func withNamed(body: @_scopeParams(b) (@_scoped(b) MyRef, @_scoped(b) MyRef) -> 
 // CHECK: (func_decl{{.*}}"outerNamed(x:body:)" interface_type="@_scopeParams(σ_0) (@_scoped(σ_0) MyRef, (@_scoped(σ_0) MyRef) -> Void) -> ()"
 @_scopeParams(a) func outerNamed(x: @_scoped(a) MyRef, body: (@_scoped(a) MyRef) -> Void) {}
 
-// FIXME: The closure type also gets an inferred lifetime dependence, on the
-// parameter whose type, scope included, is the result's.
-// CHECK: (func_decl{{.*}}"bothNamed(x:body:)" interface_type="@_scopeParams(σ_0) (@_scoped(σ_0) MyRef, @_lifetime(captures, copy 0) @_scopeParams(σ_1) (@_scoped(σ_1) MyRef, @_scoped(σ_0) MyRef) -> @_scoped(σ_1) MyRef) -> ()"
+// CHECK: (func_decl{{.*}}"bothNamed(x:body:)" interface_type="@_scopeParams(σ_0) (@_scoped(σ_0) MyRef, @_scopeParams(σ_1) (@_scoped(σ_1) MyRef, @_scoped(σ_0) MyRef) -> @_scoped(σ_1) MyRef) -> ()"
 @_scopeParams(a)
 func bothNamed(x: @_scoped(a) MyRef, body: @_scopeParams(b) (@_scoped(b) MyRef, @_scoped(a) MyRef) -> @_scoped(b) MyRef) {}
 
@@ -175,8 +175,7 @@ func withAccess(_ a: borrowing MyArray, body: (borrowing @_accessScope(&a) MyArr
 // function, to store dependent things from the outer function. In this case,
 // body is able to return Refs into `a`, but can also store captures between
 // calls.
-// FIXME: The closure type also gets an inferred lifetime dependence.
-// CHECK: (func_decl{{.*}}"withBorrows(_:body:)" interface_type="@_scopeParams(σ_0) (borrowing @_accessScope(σ_0) MyArray, @_lifetime(captures) (borrowing @_accessScope(σ_0) MyArray) -> @_scoped(σ_0) MyRef) -> ()"
+// CHECK: (func_decl{{.*}}"withBorrows(_:body:)" interface_type="@_scopeParams(σ_0) (borrowing @_accessScope(σ_0) MyArray, (borrowing @_accessScope(σ_0) MyArray) -> @_scoped(σ_0) MyRef) -> ()"
 @_scopeParams(s)
 func withBorrows(_ a: borrowing @_accessScope(s) MyArray, body: (borrowing @_accessScope(s) MyArray) -> @_scoped(s) MyRef) {}
 
@@ -311,10 +310,39 @@ class InheritedScopes: InheritedScopesBase {}
 
 // FIXME: Diagnose the parameters of a memberwise initializer of a
 // non-escapable type, which aren't written.
+// FIXME: The accessors of a stored property have neither scopes nor lifetime
+// dependencies.
 // CHECK-LABEL: (struct_decl{{.*}}"MemberwiseScopes"
-// CHECK: (constructor_decl{{.*}}implicit{{.*}}"init(r:)" interface_type="@_lifetime(copy 0) (MemberwiseScopes.Type) -> (MyRef) -> MemberwiseScopes"
+// CHECK: (accessor_decl{{.*}}implicit{{.*}}interface_type="(MemberwiseScopes) -> () -> MyRef" access=internal get for="r"
+// CHECK: (constructor_decl{{.*}}implicit{{.*}}"init(r:)" interface_type="(MemberwiseScopes.Type) -> (MyRef) -> MemberwiseScopes"
 struct MemberwiseScopes: ~Escapable {
   var r: MyRef
+}
+
+extension MyRef {
+  // FIXME: Nothing restricts an initializer's result.
+  // CHECK: (constructor_decl{{.*}}"init(a:)" interface_type="(MyRef.Type) -> (borrowing MyArray) -> MyRef"
+  init(a: borrowing MyArray) {}
+
+  // FIXME: Nothing restricts what a mutating method assigns to a non-escapable
+  // `self`.
+  // CHECK: (func_decl{{.*}}"mutate()" interface_type="(inout MyRef) -> () -> ()"
+  mutating func mutate() {}
+}
+
+// FIXME: Nothing restricts a non-escapable type without scope parameters, like
+// `Span` or a `~Escapable` generic parameter.
+// CHECK: (func_decl{{.*}}"span(_:)" interface_type="([Int]) -> Span<Int>"
+func span(_ a: [Int]) -> Span<Int> { fatalError() }
+// CHECK: (func_decl{{.*}}"identity(_:)" "<T : ~Escapable>" interface_type="<T where T : ~Escapable> (T) -> T"
+func identity<T: ~Escapable>(_ x: T) -> T { x }
+
+// FIXME: Diagnose the scope-unsaturated function type.
+// CHECK-LABEL: (func_decl{{.*}}"localUnsaturated()"
+// CHECK: (var_decl{{.*}}"f" interface_type="((MyArray) -> MyRef)?"
+func localUnsaturated() {
+  let f: ((MyArray) -> MyRef)? = nil
+  _ = f
 }
 
 //--- invalid.swift
@@ -606,7 +634,6 @@ func local() {
 extension MyArray {
   subscript(i: Int) -> @_scoped(&self) MyRef {
   // expected-error@-1:25 {{'@_scoped' is not supported here}}
-    @_lifetime(borrow self)
     get { fatalError() }
   }
 }
@@ -691,6 +718,96 @@ typealias Body = (MyRef) -> Void
 
 func aliasParam(_ r: MyRefAlias) {}
 
+// MARK: - Storage
+
+var globalRef: MyRef { fatalError() }
+// expected-error@-1:16 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+struct ComputedStorage {
+  var ref: MyRef { fatalError() }
+  // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+  static var staticRef: MyRef { fatalError() }
+  // expected-error@-1:25 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+  var optional: MyRef? { fatalError() }
+  // expected-error@-1:17 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+  var make: () -> MyRef { fatalError() }
+  // expected-error@-1:13 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+  subscript(i: Int) -> MyRef { fatalError() }
+  // expected-error@-1:24 {{non-escapable type in a subscript is not supported when scope restrictions are enabled}}
+}
+
+protocol StorageRequirements {
+  var ref: MyRef { get }
+  // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+
+  subscript(i: Int) -> MyRef { get }
+  // expected-error@-1:24 {{non-escapable type in a subscript is not supported when scope restrictions are enabled}}
+}
+
+func localComputed() {
+  var ref: MyRef { fatalError() }
+  // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+}
+
+struct LazyStorage: ~Escapable {
+  lazy var ref = MyRef()
+  // expected-error@-1:12 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+}
+
+// Stored properties are allowed.
+struct StoredStorage: ~Escapable {
+  var ref: MyRef
+  let constant: MyRef
+  var observed: MyRef {
+    didSet {}
+  }
+}
+
+struct StoredFunction {
+  // FIXME: Diagnose the scope-unsaturated function type.
+  var take: (MyRef) -> Void
+}
+
+// MARK: - Lifetime dependencies
+
+@_lifetime(copy r)
+// expected-error@-1:2 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+func written(_ r: @_scoped(immortal) MyRef) -> @_scoped(immortal) MyRef { fatalError() }
+
+func writtenOnFunctionType(_ body: @_lifetime(copy r) (_ r: @_scoped(immortal) MyRef) -> @_scoped(immortal) MyRef) {}
+// expected-error@-1:37 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+
+extension MyRef {
+  @_lifetime(immortal)
+  // expected-error@-1:4 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+  init(y: Int) {}
+}
+
+@abi(@_lifetime(copy r) func abiWritten(_ r: MyRef) -> MyRef)
+// expected-error@-1:7 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+@_lifetime(copy r)
+// expected-error@-1:2 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+func abiWritten(_ r: @_scoped(immortal) MyRef) -> @_scoped(immortal) MyRef { fatalError() }
+
+func localLifetime() {
+  let f: (@_lifetime(copy r) (_ r: MyRef) -> MyRef)? = nil
+  // expected-error@-1:12 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+  _ = f
+}
+
+extension MyArray {
+  var view: MyRef {
+  // expected-error@-1:13 {{non-escapable type in a computed property is not supported when scope restrictions are enabled}}
+    @_lifetime(borrow self)
+    // expected-error@-1:6 {{'@_lifetime' is not supported when scope restrictions are enabled}}
+    get { fatalError() }
+  }
+}
+
 // MARK: - Generic arguments
 
 typealias Fn<T: ~Escapable> = (T) -> Void
@@ -754,12 +871,10 @@ func elidedBesideOpaqueResult(_ a: MyArray) -> (MyRef, some P) { fatalError() }
 
 func scopedInOpaqueResult(_ a: MyArray) -> (@_scoped(&a) MyRef) -> some P { fatalError() }
 // expected-error@-1:46 {{'@_scoped' is not supported here}}
-// expected-error@-2:77 {{underlying type for opaque result type '(_) -> some P' could not be inferred from return expression}}
 
 extension MyArray {
   func selfScopedInOpaqueResult() -> (@_scoped(&self) MyRef) -> some P { fatalError() }
   // expected-error@-1:40 {{'@_scoped' is not supported here}}
-  // expected-error@-2:74 {{underlying type for opaque result type '(_) -> some P' could not be inferred from return expression}}
 }
 
 // TODO: Can we not cascade here?

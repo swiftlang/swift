@@ -3397,19 +3397,18 @@ synthesizeMainBody(AbstractFunctionDecl *fn, void *arg) {
 
   FuncDecl *mainFunction = params->mainFunction;
   auto location = params->attr->getLocation();
-  NominalTypeDecl *nominal = fn->getDeclContext()->getSelfNominalTypeDecl();
 
-  auto *typeExpr = TypeExpr::createImplicit(nominal->getDeclaredType(), context);
+  // This is the type that is @main. It should not be generic.
+  auto mainType = fn->getDeclContext()->getDeclaredInterfaceType();
+  ASSERT(!mainType->hasTypeParameter());
 
-  SubstitutionMap substitutionMap;
-  if (auto *environment = mainFunction->getGenericEnvironment()) {
-    substitutionMap = SubstitutionMap::get(
-      environment->getGenericSignature(),
-      [&](SubstitutableType *type) { return nominal->getDeclaredType(); },
-      LookUpConformanceInModule());
-  } else {
-    substitutionMap = SubstitutionMap();
-  }
+  auto *typeExpr = TypeExpr::createImplicit(mainType, context);
+
+  // The main() function itself might be in a generic superclass or
+  // protocol extension. Form the correct substitution map for the
+  // call.
+  auto substitutionMap = mainType->getContextSubstitutionMap(
+      mainFunction->getDeclContext());
 
   auto funcDeclRef = ConcreteDeclRef(mainFunction, substitutionMap);
 
@@ -4206,8 +4205,7 @@ SerializeAttrGenericSignatureRequest::evaluate(Evaluator &evaluator,
       ExpandDefaults};
 
   auto specializedSig = evaluateOrDefault(Ctx.evaluator, request,
-                                          GenericSignatureWithError())
-      .getPointer();
+                                          GenericSignature());
 
   // Check the validity of provided requirements.
   checkSpecializeAttrRequirements(attr, genericSig, specializedSig, Ctx);
@@ -7803,8 +7801,7 @@ bool resolveDifferentiableAttrDerivativeGenericSignature(
 
     // Compute generic signature for derivative functions.
     derivativeGenSig = evaluateOrDefault(ctx.evaluator, request,
-                                         GenericSignatureWithError())
-        .getPointer();
+                                         GenericSignature());
 
     bool hadInvalidRequirements = false;
     for (auto req : derivativeGenSig.requirementsNotSatisfiedBy(originalGenSig)) {
@@ -9826,6 +9823,12 @@ void AttributeChecker::visitWeakLinkedAttr(WeakLinkedAttr *attr) {
 }
 
 void AttributeChecker::visitLifetimeAttr(LifetimeAttr *attr) {
+  if (scopeRestrictionsEnabled(D->getDeclContext())) {
+    diagnoseAndRemoveAttr(attr, diag::scoped_lifetime_attr_unsupported,
+                          attr->getAttrName());
+    return;
+  }
+
   if (!attr->isUnderscored()) {
     // Allow @lifetime only in the stdlib, cxx and backward compatibility
     // modules under -enable-experimental-feature LifetimeDependence

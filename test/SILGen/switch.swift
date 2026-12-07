@@ -1,5 +1,5 @@
-// FIXME: crashes under opaque values
-// RUN: not --crash %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name switch %s
+// RUN: %target-swift-emit-silgen-ossa -enable-sil-opaque-values -Xllvm -sil-print-types -module-name switch %s | %FileCheck %s --check-prefix=CHECK-OPAQUE
+// RUN: %target-swift-emit-sil -o /dev/null -enable-sil-opaque-values -module-name switch %s
 
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name switch %s | %FileCheck %s
 
@@ -1538,6 +1538,18 @@ func testVoidType() {
 // CHECK:   destroy_addr [[ABBC_PHI]]
 // CHECK:   return
 // CHECK: } // end sil function '$s6switch28addressOnlyFallthroughCalleeyyAA015MultipleAddressC8CaseEnumOyxGSzRzlF'
+//
+// With opaque values the first hop copies a bound variable, which is an object.
+// A case that is itself the destination of a fallthrough keeps its variable in
+// a temporary, so the later hops copy from that temporary's address.
+// CHECK-OPAQUE-LABEL: sil hidden [ossa] [opaque] @$s6switch28addressOnlyFallthroughCalleeyyAA015MultipleAddressC8CaseEnumOyxGSzRzlF : $@convention(thin) <T where T : BinaryInteger> (@in_guaranteed MultipleAddressOnlyCaseEnum<T>) -> () {
+// CHECK-OPAQUE:   [[TEMP_B_WHERE:%.*]] = alloc_stack $T
+// CHECK-OPAQUE:   [[TEMP_B:%.*]] = alloc_stack $T
+// CHECK-OPAQUE:   [[TEMP_C:%.*]] = alloc_stack $T
+// CHECK-OPAQUE:   store {{%.*}} to [init] [[TEMP_B_WHERE]] : $*T
+// CHECK-OPAQUE:   copy_addr [[TEMP_B_WHERE]] to [init] [[TEMP_B]] : $*T
+// CHECK-OPAQUE:   copy_addr [[TEMP_B]] to [init] [[TEMP_C]] : $*T
+// CHECK-OPAQUE: } // end sil function '$s6switch28addressOnlyFallthroughCalleeyyAA015MultipleAddressC8CaseEnumOyxGSzRzlF'
 func addressOnlyFallthroughCallee<T : BinaryInteger>(_ e : MultipleAddressOnlyCaseEnum<T>) {
   switch e {
   case .a(let x): fallthrough

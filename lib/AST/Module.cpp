@@ -4026,6 +4026,19 @@ bool SourceFile::FileIDStr::matches(const SourceFile *file) const {
          fileName == llvm::sys::path::filename(file->getFilename());
 }
 
+StringRef SourceFile::resolveVirtualFileName(StringRef fileName) const {
+  auto fileID = FileIDStr::parse(fileName);
+  if (!fileID)
+    return fileName;
+
+  for (auto *enclosing = getEnclosingSourceFile(); enclosing;
+       enclosing = enclosing->getEnclosingSourceFile())
+    if (fileID->matches(enclosing))
+      return enclosing->getFilename();
+
+  return fileName;
+}
+
 FileDefaults SourceFile::getFileDefaults() const {
   return evaluateOrDefault(getASTContext().evaluator, FileDefaultsRequest{this},
                            {});
@@ -4209,10 +4222,11 @@ visitAllAuxiliaryExtensions(Decl *D,
 ArrayRef<ASTNode>
 FileUnit::getTopLevelItemsWithAuxiliaryDecls(SmallVectorImpl<ASTNode> &scratch,
                                              bool visitFreestanding) const {
-  std::function<void(Decl *)> addDecl;
-  addDecl = [&](Decl *decl) {
-    scratch.push_back(decl);
-    decl->visitAuxiliaryDecls(addDecl, visitFreestanding);
+  auto add = [&](Decl *decl) { scratch.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
   };
   // Currently only SourceFiles have top-level code items.
   if (auto *SF = dyn_cast<SourceFile>(this)) {
@@ -4239,10 +4253,11 @@ FileUnit::getTopLevelItemsWithAuxiliaryDecls(SmallVectorImpl<ASTNode> &scratch,
 
 void FileUnit::getTopLevelDeclsWithAuxiliaryDecls(
     SmallVectorImpl<Decl *> &results, bool visitFreestanding) const {
-  std::function<void(Decl *)> addDecl;
-  addDecl = [&](Decl *decl) {
-    results.push_back(decl);
-    decl->visitAuxiliaryDecls(addDecl, visitFreestanding);
+  auto add = [&](Decl *decl) { results.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
   };
   SmallVector<Decl *, 32> nonExpandedDecls;
   getTopLevelDecls(nonExpandedDecls);

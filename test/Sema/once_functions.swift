@@ -1083,14 +1083,14 @@ func rethrowsForwardConsumed<R>(_ body: @once () throws -> R) rethrows -> R {
 
 // A parameter that's modified no longer holds the argument.
 func rethrowsCallReassigned(
-  _ body: @callable(once) () throws -> Void
+  _ body: @escaping @callable(once) () throws -> Void
 ) rethrows {
   body = { throw RethrowsError() }
   try body() // expected-error {{call can throw, but the error is not handled; a function declared 'rethrows' may only throw if its parameter does}}
 }
 
 func rethrowsCallReassignedInClosure(
-  _ body: @callable(once) () throws -> Void
+  _ body: @escaping @callable(once) () throws -> Void
 ) rethrows {
   func reassign() { body = { throw RethrowsError() } }
   reassign()

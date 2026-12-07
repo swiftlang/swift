@@ -472,11 +472,19 @@ void Decl::attachParsedAttrs(DeclAttributes attrs) {
 
 void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                                bool visitFreestandingExpanded,
-                               bool visitExtensions) const {
+                               bool visitExtensions, bool recursive) const {
   auto &ctx = getASTContext();
   auto *mutableThis = const_cast<Decl *>(this);
   SourceManager &sourceMgr = ctx.SourceMgr;
   auto *moduleDecl = getModuleContext();
+
+  auto visit = [&](Decl *aux) {
+    callback(aux);
+    if (recursive) {
+      aux->visitAuxiliaryDecls(callback, visitFreestandingExpanded,
+                               visitExtensions, recursive);
+    }
+  };
 
   auto peerBuffers =
       evaluateOrDefault(ctx.evaluator,
@@ -487,7 +495,7 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
     auto startLoc = sourceMgr.getLocForBufferStart(bufferID);
     auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
     for (auto *peer : sourceFile->getTopLevelDecls()) {
-      callback(peer);
+      visit(peer);
     }
   }
 
@@ -516,14 +524,14 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
         auto startLoc = sourceMgr.getLocForBufferStart(*bufferID);
         auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
         for (auto *decl : sourceFile->getTopLevelDecls())
-          callback(decl);
+          visit(decl);
       }
     }
   }
 
   if (visitExtensions) {
     if (auto *NTD = dyn_cast<NominalTypeDecl>(this))
-      NTD->visitAuxiliaryExtensions(callback);
+      NTD->visitAuxiliaryExtensions(visit);
   }
 
   // FIXME: fold VarDecl::visitAuxiliaryVars into this.
@@ -1672,6 +1680,10 @@ bool AbstractFunctionDecl::isCoroutine() const {
   // Check if the declaration had the attribute.
   if (getAttrs().hasAttribute<CoroutineAttr>())
     return true;
+
+  if (auto *FD = dyn_cast<FuncDecl>(this)) {
+    return FD->isSingleYieldFunction();
+  }
 
   return false;
 }
@@ -5556,6 +5568,11 @@ DeclABIRoleInfoRequest::evaluate(Evaluator &evaluator, Decl *decl) const {
 abi_role_detail::Storage abi_role_detail::computeStorage(Decl *decl) {
   ASSERT(decl);
 
+  // Imported declarations can't have an `@abi` attribute or be the ABI-only
+  // counterpart of one, so don't fill the request cache with them.
+  if (decl->hasClangNode())
+    return Storage(decl, ABIRole::Either);
+
   auto &ctx = decl->getASTContext();
 
   auto result = evaluateOrDefault(ctx.evaluator, DeclABIRoleInfoRequest{decl},
@@ -6346,8 +6363,16 @@ bool ValueDecl::isAccessibleFrom(const DeclContext *useDC,
                      [&]() { return getFormalAccess(); });
 }
 
+ModuleDecl *Decl::getModuleContextForImportAccess() const {
+  auto *module = getModuleContext();
+  if (!module->isClangBridgingHeaderImportModule() ||
+      isa_and_nonnull<clang::NamespaceDecl>(getClangDecl()))
+    return module;
+  return getModuleContextForNameLookup();
+}
+
 ImportAccessLevel Decl::getImportAccessFrom(const DeclContext *useDC) const {
-  ModuleDecl *Mod = getModuleContext();
+  ModuleDecl *Mod = getModuleContextForImportAccess();
   if (useDC && useDC->getParentModule() != Mod) {
     if (auto useSF = useDC->getParentSourceFile()) {
       return useSF->getImportAccessLevel(Mod);
@@ -6924,6 +6949,16 @@ GenericTypeDecl::GenericTypeDecl(DeclKind K, DeclContext *DC,
                                  GenericParamList *GenericParams) :
     GenericContext(DeclContextKind::GenericTypeDecl, DC, GenericParams),
     TypeDecl(K, DC, name, nameLoc, inherited) {}
+
+bool GenericTypeDecl::isGenericOrUnboundTypeAlias() const {
+  if (hasGenericParamList())
+    return true;
+
+  if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(this))
+    return typeAliasDecl->getUnderlyingType()->is<UnboundGenericType>();
+
+  return false;
+}
 
 TypeAliasDecl::TypeAliasDecl(SourceLoc TypeAliasLoc, SourceLoc EqualLoc,
                              Identifier Name, SourceLoc NameLoc,
@@ -8377,7 +8412,7 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(
@@ -9003,13 +9038,14 @@ static StorageMutability storageIsMutable(bool isMutable) {
 StorageMutability
 VarDecl::mutability(const DeclContext *UseDC,
                     std::optional<const DeclRefExpr *> base) const {
-  // Parameters are settable or not depending on their ownership convention.
-  if (auto *PD = dyn_cast<ParamDecl>(this))
-    return storageIsMutable(!PD->isImmutableInFunctionBody());
+  // Parameters are settable or not depending on their ownership convention
+  // and their type.
+  if (isa<ParamDecl>(this))
+    return storageIsMutable(!isImmutable());
 
   // If this is a 'var' decl, then we're settable if we have storage or a
   // setter.
-  if (!isLet()) {
+  if (!isImmutable()) {
     if (hasInitAccessor()) {
       if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(UseDC)) {
         // If we're referencing 'self.', it's mutable.
@@ -9489,15 +9525,33 @@ bool VarDecl::isMemberwiseInitialized(
   return true;
 }
 
+bool VarDecl::isNonEscapingFunction() const {
+  if (auto *PD = dyn_cast<ParamDecl>(this); PD && PD->isInOut())
+    return false;
+  auto *fnType = getInterfaceType()->getAs<AnyFunctionType>();
+  return fnType && fnType->isNoEscape();
+}
+
+bool VarDecl::isImmutable() const {
+  if (isLet())
+    return true;
+
+  // A parameter that holds a non-escaping noncopyable function is implicitly
+  // consuming. However, a binding holding a non-escaping closure may not be
+  // re-assigned, so the parameter is still immutable in this case.
+  auto *PD = dyn_cast<ParamDecl>(this);
+  if (!PD || !PD->isNonEscapingFunction())
+    return false;
+  return PD->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
+
 bool VarDecl::isLet() const {
-  // An awful hack that stabilizes the value of 'isLet' for ParamDecl instances.
-  //
-  // All of the callers in SIL are actually looking for the semantic
-  // "is immutable" predicate (present on ParamDecl) and should be migrated to
-  // a high-level request. Once this is done, all callers of the introducer and
-  // specifier setters can be removed.
+  // The introducer of a ParamDecl is only updated once its specifier is
+  // computed, so ask for the specifier instead.
   if (auto *PD = dyn_cast<ParamDecl>(this)) {
-    return PD->isImmutableInFunctionBody();
+    return ParamDecl::isSpecifierImmutableInFunctionBody(PD->getSpecifier());
   }
   return getIntroducer() == Introducer::Let
     || getIntroducer() == Introducer::Borrowing;
@@ -12366,6 +12420,14 @@ FuncDecl *FuncDecl::create(ASTContext &Context, SourceLoc StaticLoc,
       AsyncLoc, Throws, ThrowsLoc, ThrownTyR, GenericParams, Parent,
       ClangNode());
   FD->setParameters(BodyParams);
+  if (auto *yieldRepr = dyn_cast_or_null<YieldTypeRepr>(ResultTyR)) {
+    if (!BodyYields) {
+      BodyYields = YieldList::create(
+          Context, Yield(yieldRepr, YieldTypeFlags(yieldRepr->getSpecifier())),
+          YieldListKind::YieldResult);
+      ResultTyR = nullptr;
+    }
+  }
   FD->setYields(BodyYields);
   FD->FnRetType = TypeLoc(ResultTyR);
   if (llvm::isa_and_nonnull<SendingTypeRepr>(ResultTyR))
@@ -12773,7 +12835,7 @@ void FuncDecl::getYieldInterfaceTypes(
   for (auto [idx, yield] : llvm::enumerate(*yieldList)) {
     auto type = ctx.evaluator(YieldsTypeRequest{mutableThis, unsigned(idx)},
                               [&ctx]() { return ErrorType::get(ctx); });
-    YieldTypeFlags flags;
+    YieldTypeFlags flags = yieldList->get(idx).getFlags();
     if (auto *inoutType = type->getAs<InOutType>()) {
       type = inoutType->getObjectType();
       flags = flags.withInOut(true);
@@ -12781,6 +12843,18 @@ void FuncDecl::getYieldInterfaceTypes(
 
     yields.emplace_back(type, flags);
   }
+}
+
+bool FuncDecl::isSingleYieldFunction() const {
+  auto *yields = getYields();
+  return yields && yields->getKind() == YieldListKind::YieldResult;
+}
+
+AnyFunctionType::Yield FuncDecl::getSingleYieldType() const {
+  ASSERT(isSingleYieldFunction());
+  SmallVector<AnyFunctionType::Yield, 1> yields;
+  getYieldInterfaceTypes(yields);
+  return yields.front();
 }
 
 bool FuncDecl::isUnaryOperator() const {
@@ -12958,6 +13032,13 @@ SourceLoc FuncDecl::getEndLoc() const {
   auto resultTyEnd = getResultTypeSourceRange().End;
   if (resultTyEnd)
     return resultTyEnd;
+
+  if (isSingleYieldFunction()) {
+    auto yieldEnd = getYields()->getSourceRange().End;
+    if (yieldEnd) {
+      return yieldEnd;
+    }
+  }
 
   auto sigEnd = getSignatureSourceRange().End;
   if (sigEnd)

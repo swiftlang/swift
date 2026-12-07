@@ -21,7 +21,7 @@ func test_empty_init_accessor() {
 }
 
 func test_invalid_init_accessor_use() {
-  var other: String = "" // expected-warning {{}}
+  var other: String = "" // expected-warning {{variable 'other' was never used; consider replacing with '_' or removing it}}
   var x: Int {
     @storageRestrictions(initializes: other)
     init(initialValue) {}

@@ -58,7 +58,7 @@ actor MyActor {
   func oneHop(_ x: inout sending NonSendableKlass) {
     // expected-note@+1 {{'x' is connected to 'self.ns' which is accessible to 'self'-isolated code}}
     x = ns
-  } // expected-warning {{}} expected-note {{}}
+  } // expected-warning {{'inout sending' parameter 'x' cannot be 'self'-isolated at end of function; this is an error in the Swift 6 language mode}} expected-note {{'self'-isolated 'x' risks causing races in between 'self'-isolated uses and caller uses since caller assumes value is not actor isolated}}
 
   // FIXME: Truncated chain -- see the FIXME in the header comment. This reports
   // only the first hop and never explains how 'z' became 'self'-isolated, so
@@ -71,14 +71,14 @@ actor MyActor {
   func twoHop(_ x: inout sending NonSendableKlass) {
     let z = ns
     x = z // expected-note {{'x' is connected to 'z'}}
-  } // expected-warning {{}} expected-note {{}}
+  } // expected-warning {{'inout sending' parameter 'x' cannot be 'self'-isolated at end of function; this is an error in the Swift 6 language mode}} expected-note {{'self'-isolated 'x' risks causing races in between 'self'-isolated uses and caller uses since caller assumes value is not actor isolated}}
 }
 
 @MainActor
 func globalOneHop(_ x: inout sending NonSendableKlass) {
   // expected-note@+1 {{'x' is connected to 'globalKlass' which is accessible to main actor-isolated code}}
   x = globalKlass
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameter 'x' cannot be main actor-isolated at end of function; this is an error in the Swift 6 language mode}} expected-note {{main actor-isolated 'x' risks causing races in between main actor-isolated uses and caller uses since caller assumes value is not actor isolated}}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Two hops — routed through a named local. Unlike the actor case above, a
@@ -91,7 +91,7 @@ func globalTwoHop(_ x: inout sending NonSendableKlass) {
   // expected-note@+1 {{'z' is connected to 'globalKlass' which is accessible to main actor-isolated code}}
   let z = globalKlass
   x = z // expected-note {{'x' is connected to 'z'}}
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameter 'x' cannot be main actor-isolated at end of function; this is an error in the Swift 6 language mode}} expected-note {{main actor-isolated 'x' risks causing races in between main actor-isolated uses and caller uses since caller assumes value is not actor isolated}}
 
 ////////////////////////////////////////////////////////////////////////////////
 // CFG diamond — only one arm merges the parameter into the isolated region.
@@ -108,4 +108,4 @@ func diamond(_ x: inout sending NonSendableKlass, _ cond: Bool) {
     let fresh = NonSendableKlass()
     x = fresh
   }
-} // expected-warning {{}} expected-note {{}}
+} // expected-warning {{'inout sending' parameter 'x' cannot be main actor-isolated at end of function; this is an error in the Swift 6 language mode}} expected-note {{main actor-isolated 'x' risks causing races in between main actor-isolated uses and caller uses since caller assumes value is not actor isolated}}

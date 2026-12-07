@@ -1426,7 +1426,7 @@ void PatternMatchEmission::bindVariable(Pattern *pattern, VarDecl *var,
   // If this binding is one of multiple patterns, each individual binding
   // will just be let, and then the chosen value will get forwarded into
   // a var box in the final shared case block.
-  bool immutable = var->isLet() || hasMultipleItems;
+  bool immutable = var->isImmutable() || hasMultipleItems;
 
   // Initialize the variable value.
   InitializationPtr init = SGF.emitInitializationForVarDecl(var, immutable);
@@ -3207,7 +3207,10 @@ void PatternMatchEmission::
 emitAddressOnlyInitialization(VarDecl *dest, SILValue value) {
   auto found = Temporaries.find(dest);
   assert(found != Temporaries.end());
-  if (SGF.useLoweredAddresses()) {
+  // With opaque values the source is an object, except when this case is
+  // itself the destination of an earlier fallthrough: its variable then lives
+  // in a temporary, so the source is that temporary's address.
+  if (SGF.useLoweredAddresses() || value->getType().isAddress()) {
     SGF.B.createCopyAddr(dest, value, found->second, IsNotTake,
                          IsInitialization);
     return;
@@ -3318,7 +3321,7 @@ void PatternMatchEmission::emitSharedCaseBlocks(
       
       SGF.enterFormalScopeCleanup(vd, mv.getValue());
 
-      if (vd->isLet()) {
+      if (vd->isImmutable()) {
         // Just emit a let and leave the cleanup alone.
         SGF.VarLocs[vd].value = mv.getValue();
         continue;
@@ -3328,7 +3331,7 @@ void PatternMatchEmission::emitSharedCaseBlocks(
       // passed in. Since we have a var, alloc a box for the var and forward in
       // the chosen value.
       SGF.VarLocs.erase(vd);
-      auto newVar = SGF.emitInitializationForVarDecl(vd, vd->isLet());
+      auto newVar = SGF.emitInitializationForVarDecl(vd, vd->isImmutable());
       newVar->copyOrInitValueInto(SGF, vd, mv, /*isInit*/ true);
       newVar->finishInitialization(SGF);
     }
@@ -3416,9 +3419,12 @@ static void emitDiagnoseOfUnexpectedEnumCaseValue(SILGenFunction &SGF,
       },
       LookUpConformanceInModule());
 
-  SGF.emitApplyOfLibraryIntrinsic(
-      loc, diagnoseFailure, subs,
-      {ueci.metatype, ueci.rawValue.materialize(SGF, loc)}, SGFContext());
+  ManagedValue rawValueArg = ueci.rawValue;
+  if (SGF.useLoweredAddresses()) {
+    rawValueArg = ueci.rawValue.materialize(SGF, loc);
+  }
+  SGF.emitApplyOfLibraryIntrinsic(loc, diagnoseFailure, subs,
+                                  {ueci.metatype, rawValueArg}, SGFContext());
 }
 
 static void emitDiagnoseOfUnexpectedEnumCase(SILGenFunction &SGF,

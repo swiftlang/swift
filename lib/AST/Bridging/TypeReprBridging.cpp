@@ -189,6 +189,13 @@ BridgedSendingTypeRepr BridgedSendingTypeRepr_createParsed(
       SendingTypeRepr(base.unbridged(), specifierLoc);
 }
 
+BridgedYieldTypeRepr BridgedYieldTypeRepr_createParsed(
+    BridgedASTContext cContext, BridgedTypeRepr base, SourceLoc yieldLoc,
+    BridgedParamSpecifier cSpecifier) {
+  return new (cContext.unbridged())
+      YieldTypeRepr(base.unbridged(), yieldLoc, unbridge(cSpecifier));
+}
+
 BridgedNonisolatedNonsendingTypeRepr BridgedNonisolatedNonsendingTypeRepr_createParsed(
     BridgedASTContext cContext, BridgedTypeRepr base, SourceLoc specifierLoc) {
   return new (cContext.unbridged())
@@ -275,14 +282,6 @@ BridgedFunctionTypeRepr BridgedFunctionTypeRepr_createParsed(
                        asyncLoc, throwsLoc, thrownType.unbridged(),
                        cast_or_null<TupleTypeRepr>(yieldsType.unbridged()),
                        arrowLoc, resultType.unbridged());
-}
-
-BridgedNamedOpaqueReturnTypeRepr BridgedNamedOpaqueReturnTypeRepr_createParsed(
-    BridgedASTContext cContext, BridgedTypeRepr baseTy,
-    BridgedGenericParamList genericParams) {
-  ASTContext &context = cContext.unbridged();
-  return new (context)
-      NamedOpaqueReturnTypeRepr(baseTy.unbridged(), genericParams.unbridged());
 }
 
 BridgedOpaqueReturnTypeRepr BridgedOpaqueReturnTypeRepr_createParsed(

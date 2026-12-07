@@ -38,27 +38,6 @@ class PropertyMap;
 class RewriteContext;
 class RewriteSystem;
 
-/// Result type for RequirementMachine::computeCompletion().
-enum class CompletionResult {
-  /// Completion was successful.
-  Success,
-
-  /// Maximum number of rules exceeded.
-  MaxRuleCount,
-
-  /// Maximum rule length exceeded.
-  MaxRuleLength,
-
-  /// Maximum concrete type nesting depth exceeded.
-  MaxConcreteNesting,
-
-  /// Maximum concrete type size exceeded.
-  MaxConcreteSize,
-
-  /// Maximum type difference count exceeded.
-  MaxTypeDifferences,
-};
-
 /// A term rewrite system for working with types in a generic signature.
 ///
 /// Out-of-line methods are documented in RewriteSystem.cpp.
@@ -221,14 +200,20 @@ public:
   /// Pairs of rules which have already been checked for overlap.
   llvm::DenseSet<std::tuple<unsigned, unsigned, unsigned>> CheckedOverlaps;
 
-  std::pair<CompletionResult, unsigned>
-  performKnuthBendix(unsigned maxRuleCount, unsigned maxRuleLength);
+  CompletionError makeErrorResult(CompletionError::FailureKind kind,
+                                  unsigned ruleID) const;
+
+  std::optional<CompletionError>
+  performKnuthBendix(unsigned maxRuleCount,
+                     unsigned maxRuleLength,
+                     unsigned maxTypeDifferences);
 
   void simplifyLeftHandSides();
 
   void simplifyRightHandSides();
 
-  void simplifyLeftHandSideSubstitutions(const PropertyMap *map);
+  void simplifyLeftHandSideSubstitutions(const PropertyMap *map,
+                                         unsigned maxTypeDifferences);
 
   enum ValidityPolicy {
     AllowInvalidRequirements,
