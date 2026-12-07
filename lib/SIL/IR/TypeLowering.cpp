@@ -20,6 +20,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/DistributedDecl.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/Module.h"
@@ -4816,7 +4817,15 @@ getDistributedAccessorBodyInterfaceType(TypeConverter &TC, SILDeclRef c) {
       Param::bodyAccess(C.TheRawPointerType),
       Param::bodyAccess(actorTy),
   };
-  if (getActorIsolation(thunk).isNonisolatedNonsending())
+  // The isolation is passed if the function the body calls is
+  // `nonisolated(nonsending)`: the thunk, or its resolvable proxy adapter
+  // thunk if it has one, see `getDistributedAccessorBodyTarget`.
+  ValueDecl *target = thunk;
+  if (!isa<ProtocolDecl>(thunk->getDeclContext()))
+    if (auto *original = getDistributedThunkOriginalDecl(thunk))
+      if (auto *adapter = original->getDistributedResolvableProxyAdapterThunk())
+        target = adapter;
+  if (getActorIsolation(target).isNonisolatedNonsending())
     params.push_back(
         Param::bodyAccess(SILType::getOpaqueIsolationType(C).getASTType()));
 
