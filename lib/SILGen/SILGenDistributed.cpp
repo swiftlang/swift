@@ -710,10 +710,6 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (!SILAddressConventions::forRawSIL(M).useLoweredAddresses())
     return false;
 
-  // Distributed computed properties are not supported yet.
-  if (isa<AccessorDecl>(thunk))
-    return false;
-
   // Only distributed actors, not protocol requirements or extensions of
   // protocols.
   //

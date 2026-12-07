@@ -123,6 +123,19 @@ distributed actor Greeter {
   // CHECK: try_apply {{%.*}}<τ_0_0>(
   // CHECK: } // end sil function '$s4main7GreeterC7genericySixYaKSeRzSERzlFTETwF'
   distributed func generic<T: Codable & Sendable>(_ t: T) -> Int { 1 }
+
+  // Distributed computed properties call the distributed thunk of their
+  // getter.
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s4main7GreeterC8computedAA3BoxCyYaKFTETwF : $@convention(thin) @async <τ_0_0 where τ_0_0 : DistributedTargetInvocationDecoder> (@inout τ_0_0, Builtin.RawPointer, @guaranteed Greeter) -> @error any Error {
+  // CHECK: bb0({{%.*}} : $*τ_0_0, [[BUFFER:%.*]] : $Builtin.RawPointer, [[SELF:%.*]] : @guaranteed $Greeter):
+  // CHECK-NOT: decodeNextArgument
+  // CHECK:   [[RESULT:%.*]] = pointer_to_address [[BUFFER]] to [strict] $*Box
+  // CHECK:   [[THUNK:%.*]] = function_ref @$s4main7GreeterC8computedAA3BoxCyYaKFTE :
+  // CHECK:   try_apply [[THUNK]]([[SELF]]) {{.*}}, normal [[RET:bb[0-9]+]], error
+  // CHECK: [[RET]]([[R:%.*]] : @owned $Box):
+  // CHECK:   store [[R]] to [init] [[RESULT]]
+  // CHECK: } // end sil function '$s4main7GreeterC8computedAA3BoxCyYaKFTETwF'
+  distributed var computed: Box { Box() }
 }
 
 // The IRGen emitted accessor is a thin entry point passing the decoder, the
