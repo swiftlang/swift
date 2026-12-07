@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{6}
+
 \chapter{Conformances}\label{chap:conformances}
 
 \lettrine{C}{onformances relate} types with the protocols they conform to. To be precise, a \index{protocol conformance|see{conformance}}\IndexDefinition{conformance}\emph{conformance} is a semantic object in the compiler for describing how its conforming type \emph{witnesses} the requirements of a protocol. We start by describing the representation of conformances, then move on to conformance lookup in \SecRef{conformance lookup}. We then expand the previous chapter's type substitution algebra to include conformances, which leads to substitution of dependent member types in \SecRef{abstract conformances}. Finally, we will study associated type inference, and its connection to Boolean satisfiability, in \SecRef{associated type inference}.
@@ -431,7 +433,7 @@ To make this concrete, with the \texttt{Element} type witness of $\ArrayIntSeque
 An \IndexDefinition{abstract conformance}\emph{abstract conformance} represents the conformance of a \index{type parameter}type parameter to a protocol:
 \[\PP\otimes\tT := \TP\]
 
-If \tT\ is a type parameter and \tP\ is a protocol, global conformance lookup forms the abstract conformance $\TP$ without knowledge of any fixed \index{generic signature}generic signature $G$. An abstract conformance $\TP$ is \IndexDefinition{valid abstract conformance}\emph{valid} for~$G$ if the \index{conformance requirement!type substitution}conformance requirement $\TP$ can be \index{derived requirement!abstract conformance}derived from~$G$ (\SecRef{derived req}). The client of the lookup establishes this validity separately with the appropriate generic signature~$G$, and we say that $\TP \in \ConfObj{G}$. The use of the same notation for conformance requirements and abstract conformances in the two respective formalisms will be mostly unambiguous.
+If \tT\ is a type parameter and \tP\ is a protocol, global conformance lookup forms the abstract conformance $\TP$ without knowledge of any fixed \index{generic signature}generic signature $G$. An abstract conformance $\TP$ is \IndexDefinition{valid abstract conformance}\emph{valid} for~$G$ if the \index{conformance requirement!type substitution}conformance requirement $\TP$ can be \index{derived requirement!abstract conformance}derived from~$G$ (\SecRef{sec:derived requirements}). The client of the lookup establishes this validity separately with the appropriate generic signature~$G$, and we say that $\TP \in \ConfObj{G}$. The use of the same notation for conformance requirements and abstract conformances in the two respective formalisms will be mostly unambiguous.
 
 We will use abstract conformances to fill in the part of \AlgRef{alg:substitute type} we have yet to explain, namely, how to apply a substitution map to a dependent member type. Before we can do this, we must define type witness projection and conformance substitution with an abstract conformance. Suppose that $G\vdash\TP$, and~\tP\ declares an associated type~\nA. In \SecRef{bound type params}, we saw that we can derive the \index{bound dependent member type!validity}\index{dependent member type!validity}bound dependent member type \texttt{T.[P]A} by applying the \IndexStep{AssocDecl}\textsc{AssocDecl} inference rule to a derivation of $\TP$:
 \begin{gather*}
