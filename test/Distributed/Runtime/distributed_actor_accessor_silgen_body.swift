@@ -10,6 +10,11 @@
 // RUN: %target-codesign %t/a-opt.out
 // RUN: %target-run %t/a-opt.out | %FileCheck %s
 
+// Same, with opaque values
+// RUN: %target-build-swift -module-name main -Xfrontend -enable-experimental-distributed -Xfrontend -enable-distributed-silgen-accessors -Xfrontend -enable-sil-opaque-values -target %target-swift-5.7-abi-triple -parse-as-library -I %t %s %S/../Inputs/FakeCodableForDistributedTests.swift %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-opaque.out
+// RUN: %target-codesign %t/a-opaque.out
+// RUN: %target-run %t/a-opaque.out | %FileCheck %s
+
 // REQUIRES: executable_test
 // REQUIRES: concurrency
 // REQUIRES: distributed

@@ -786,11 +786,6 @@ bool SILGenModule::canEmitDistributedAccessorBody(FuncDecl *thunk) {
   if (C.LangOpts.hasFeature(Feature::Embedded))
     return false;
 
-  // The body is emitted with lowered addresses, opaque values are not
-  // supported
-  if (!SILAddressConventions::forRawSIL(M).useLoweredAddresses())
-    return false;
-
   // Distributed actors, extensions of protocols and protocol requirements.
   //
   // In an extension of a protocol, `Self` is a generic parameter of the
@@ -982,9 +977,11 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     concreteDecoderAddr = B.createUncheckedAddrCast(
         loc, decoderAddr, concreteDecoderTy.getAddressType());
 
-    auto selfParam =
-        decodeMethodTy.castTo<SILFunctionType>()->getSelfParameter();
-    borrowConcreteDecoder = !selfParam.isFormalIndirect();
+    auto decodeFnTy = decodeMethodTy.castTo<SILFunctionType>();
+    SILFunctionConventions decodeConv(decodeFnTy,
+                                      SILAddressConventions::forFunction(F));
+    borrowConcreteDecoder =
+        !decodeConv.isSILIndirect(decodeFnTy->getSelfParameter());
     useClassMethod = getMethodDispatch(decodeFn) == MethodDispatch::Class;
   } else {
     // Call the requirement through the witness table of `D`.
@@ -1009,8 +1006,16 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   SILBasicBlock *throwBB = createErrorBlock();
 
   // ==== Decode all arguments
+  //
+  // With lowered addresses, each argument is decoded into a stack slot. With
+  // opaque values, `decodeNextArgument` returns the decoded argument as an
+  // owned value instead.
+  bool useLoweredAddresses = F.getConventions().useLoweredAddresses();
   struct DecodedArgument {
+    /// The slot the argument is decoded into, with lowered addresses.
     AllocStackInst *Slot;
+    /// The decoded argument, with opaque values.
+    SILValue Value;
     SILParameterInfo Param;
     bool IsTrivial;
   };
@@ -1020,18 +1025,27 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   /// deallocate all of the argument slots.
   auto emitDestroyAndDeallocDecodedArguments =
       [&](ArrayRef<DecodedArgument> toDestroy) {
-        for (auto &arg : llvm::reverse(toDestroy))
-          if (!arg.IsTrivial)
+        for (auto &arg : llvm::reverse(toDestroy)) {
+          if (arg.IsTrivial)
+            continue;
+          if (arg.Slot)
             B.createDestroyAddr(loc, arg.Slot);
+          else
+            B.createDestroyValue(loc, arg.Value);
+        }
         for (auto &arg : llvm::reverse(decoded))
-          B.createDeallocStack(loc, arg.Slot);
+          if (arg.Slot)
+            B.createDeallocStack(loc, arg.Slot);
       };
 
   for (unsigned i : indices(params)) {
     auto paramTy = F.mapTypeIntoEnvironment(getDecodedParameterType(target, i))
                        ->getCanonicalType();
     auto &slotTL = getTypeLowering(AbstractionPattern::getOpaque(), paramTy);
-    auto *slot = B.createAllocStack(loc, slotTL.getLoweredType());
+    bool isTrivial = slotTL.getLoweredType().isTrivial(F);
+    AllocStackInst *slot = nullptr;
+    if (useLoweredAddresses)
+      slot = B.createAllocStack(loc, slotTL.getLoweredType());
 
     SILValue callee;
     SubstitutionMap subs;
@@ -1057,18 +1071,24 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     }
 
     auto *normalBB = createBasicBlock();
-    normalBB->createPhiArgument(SILType::getEmptyTupleType(C),
-                                OwnershipKind::None);
     auto *errorBB = createErrorBlock();
-    B.createTryApply(loc, callee, subs, {slot, decoderSelf}, normalBB,
-                     errorBB);
+    if (useLoweredAddresses) {
+      normalBB->createPhiArgument(SILType::getEmptyTupleType(C),
+                                  OwnershipKind::None);
+      B.createTryApply(loc, callee, subs, {slot, decoderSelf}, normalBB,
+                       errorBB);
+    } else {
+      normalBB->createPhiArgument(slotTL.getLoweredType(),
+                                  isTrivial ? OwnershipKind::None
+                                            : OwnershipKind::Owned);
+      B.createTryApply(loc, callee, subs, {decoderSelf}, normalBB, errorBB);
+    }
 
     // --- Decoding failed: destroy all previously decoded arguments
     B.emitBlock(errorBB);
     if (borrowConcreteDecoder)
       B.emitEndBorrowOperation(loc, decoderSelf);
-    decoded.push_back(
-        {slot, params[i], slotTL.getLoweredType().isTrivial(F)});
+    decoded.push_back({slot, SILValue(), params[i], isTrivial});
     emitDestroyAndDeallocDecodedArguments(ArrayRef(decoded).drop_back());
     B.createBranch(loc, throwBB, {errorBB->getArgument(0)});
 
@@ -1076,6 +1096,8 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
     B.emitBlock(normalBB);
     if (borrowConcreteDecoder)
       B.emitEndBorrowOperation(loc, decoderSelf);
+    if (!useLoweredAddresses)
+      decoded.back().Value = normalBB->getArgument(0);
   }
 
   // ==== Call the distributed thunk
@@ -1109,6 +1131,14 @@ void SILGenFunction::emitDistributedAccessorBody(SILDeclRef body) {
   if (isolation)
     thunkArgs.push_back(B.convertToImplicitActor(loc, isolation));
   for (auto &arg : decoded) {
+    if (!useLoweredAddresses) {
+      // An owned value can be passed as a guaranteed argument too, the
+      // accessor then still owns it after the call.
+      thunkArgs.push_back(arg.Value);
+      if (!arg.Param.isConsumedInCallee())
+        guaranteedArgs.push_back(arg);
+      continue;
+    }
     switch (arg.Param.getConvention()) {
     case ParameterConvention::Indirect_In:
       // The thunk takes ownership of the decoded value.

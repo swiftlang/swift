@@ -4,6 +4,9 @@
 // RUN: %target-swift-frontend -emit-sil -O %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
 // RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IR
 // RUN: %target-swift-frontend -emit-ir %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=IRGEN
+// RUN: %target-swift-emit-silgen -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple | %FileCheck %s --check-prefix=OPAQUE
+// RUN: %target-swift-frontend -emit-ir -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
+// RUN: %target-swift-frontend -emit-ir -O -enable-sil-opaque-values %s -module-name main -enable-experimental-distributed -enable-distributed-silgen-accessors -target %target-swift-5.7-abi-triple -o /dev/null
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
@@ -106,6 +109,27 @@ distributed actor Greeter {
   // CHECK: [[RET]]({{%.*}} : @owned $Box):
   // CHECK-NOT: destroy_addr [[A]]
   // CHECK: } // end sil function '$s4main7GreeterC5ownedyAA3BoxCSSn_AFtYaKFTETwF'
+  //
+  // With opaque values, the decoded arguments are owned values, passed
+  // directly to the thunk.
+  // OPAQUE-LABEL: sil private [distributed] [ossa] [opaque] @$s4main7GreeterC5ownedyAA3BoxCSSn_AFtYaKFTETwF :
+  // OPAQUE: bb0({{%.*}} : $*τ_0_0, [[BUFFER:%.*]] : $Builtin.RawPointer, [[SELF:%.*]] : @guaranteed $Greeter):
+  // OPAQUE-NOT: alloc_stack
+  // OPAQUE:   try_apply {{%.*}}<String>({{%.*}}) {{.*}}, normal [[S_BB:bb[0-9]+]], error
+  // OPAQUE: [[S_BB]]([[S:%.*]] : @owned $String):
+  // OPAQUE:   try_apply {{%.*}}<Box>({{%.*}}) {{.*}}, normal [[B_BB:bb[0-9]+]], error [[B_ERR:bb[0-9]+]]
+  // OPAQUE: [[B_ERR]]({{%.*}} : @owned $any Error):
+  // OPAQUE-NEXT: end_borrow
+  // OPAQUE-NEXT: destroy_value [[S]]
+  // OPAQUE: [[B_BB]]([[B:%.*]] : @owned $Box):
+  // OPAQUE:   [[RESULT:%.*]] = pointer_to_address [[BUFFER]] to [strict] $*Box
+  // OPAQUE:   try_apply {{%.*}}([[S]], [[B]], [[SELF]]) {{.*}}, normal [[RET:bb[0-9]+]], error [[TERR:bb[0-9]+]]
+  // OPAQUE: [[TERR]]({{%.*}} : @owned $any Error):
+  // OPAQUE-NEXT: destroy_value [[B]]
+  // OPAQUE: [[RET]]([[R:%.*]] : @owned $Box):
+  // OPAQUE-NEXT: store [[R]] to [init] [[RESULT]]
+  // OPAQUE-NEXT: destroy_value [[B]]
+  // OPAQUE: } // end sil function '$s4main7GreeterC5ownedyAA3BoxCSSn_AFtYaKFTETwF'
   distributed func owned(_ s: sending String, _ b: Box) -> Box { b }
 
   // Trivial arguments need no cleanups.
