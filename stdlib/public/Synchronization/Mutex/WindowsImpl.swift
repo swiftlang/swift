@@ -39,13 +39,13 @@ internal func TryAcquireSRWLockExclusive(
 @_staticExclusiveOnly
 public struct _MutexHandle: ~Copyable {
   @usableFromInline
-  let value: _Cell<SRWLOCK>
+  let value: _Cell<SRWLock>
 
   @available(SwiftStdlib 6.0, *)
   @export(implementation)
   @_transparent
   public init() {
-    unsafe value = _Cell(SRWLOCK())
+    unsafe value = _Cell(SRWLock())
   }
 
   @available(SwiftStdlib 6.0, *)
