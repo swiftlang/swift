@@ -3101,16 +3101,11 @@ static Type getRequirementTypeForDisplay(NormalProtocolConformance *conformance,
 
     auto result = substType(fnTy->getResult(), /*result*/true);
 
+    // Show a requirement with no generic parameters of its own as a plain
+    // function type, which prints without argument labels.
     auto genericSig = fnTy->getOptGenericSignature();
-    if (genericSig) {
-      if (genericSig.getGenericParams().size() > 1) {
-        genericSig = GenericSignature::get(
-          genericSig.getGenericParams().slice(1),
-          genericSig.getRequirements());
-      } else {
-        genericSig = nullptr;
-      }
-    }
+    if (genericSig && genericSig.getGenericParams().size() == 1)
+      genericSig = nullptr;
 
     if (genericSig) {
       return GenericFunctionType::get(genericSig, params, yields, result,

@@ -458,6 +458,9 @@ public:
   /// Whether to print generic requirements in a where clause.
   bool PrintGenericRequirements = true;
 
+  /// Whether to omit a protocol's 'Self' from printed generic parameter lists.
+  bool SkipSelfGenericParam = false;
+
   /// Whether to print generic signatures with inverse requirements (ie,
   /// ~Copyable noting the absence of Copyable) or the internal desugared form
   /// (where the implicit Copyable conformance is spelled explicitly).
