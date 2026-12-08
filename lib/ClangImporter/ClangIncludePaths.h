@@ -29,6 +29,11 @@ std::optional<SmallString<128>>
 getResourceDirModuleMapPath(const SearchPathOptions &opts,
                             llvm::vfs::FileSystem &vfs);
 
+/// Returns true if \p clangArgs (the `-Xcc` arguments) disable Clang's
+/// implicit module map lookup, i.e. the last of `-fimplicit-module-maps` and
+/// `-fno-implicit-module-maps` is the latter.
+bool implicitModuleMapsDisabled(ArrayRef<std::string> clangArgs);
+
 } // namespace swift
 
 #endif // SWIFT_CLANG_INCLUDE_PATHS_H
