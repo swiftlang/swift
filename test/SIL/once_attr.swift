@@ -34,20 +34,76 @@ func passThroughParam(fn: @once () -> Void) {
   testCallOnce(fn) // Ok
 }
 
-func testDoubleCall(_ f: @once () -> Void) { // expected-error {{'f' consumed more than once}}
-  f() // expected-note {{consumed here}}
-  f() // expected-note {{consumed again here}}
+func testDoubleCall(_ f: @once () -> Void) { // expected-error {{'f' called more than once}}
+  f() // expected-note {{called here}}
+  f() // expected-note {{called again here}}
 }
 
-func testCalledInLoop(_ f: @once () -> Void) { // expected-error {{'f' consumed in a loop}}
+func testCalledInLoop(_ f: @once () -> Void) { // expected-error {{'f' called in a loop}}
   for _ in 0..<10 {
-    f() // expected-note {{consumed in loop here}}
+    f() // expected-note {{called in loop here}}
   }
 }
 
 func testCallThenForward(_ f: @once () -> Void) { // expected-error {{'f' consumed more than once}}
-  f() // expected-note {{consumed here}}
+  f() // expected-note {{called here; calling a '@once' function consumes it}}
   testCallOnce(f) // expected-note {{consumed again here}}
+}
+
+func testDoubleCallOfVar(_ f: @escaping @once () -> Void) {
+  var g = f // expected-error {{'g' called more than once}}
+  g() // expected-note {{called here}}
+  g() // expected-note {{called again here}}
+  g = {}
+  g()
+}
+
+func testVarCalledInLoop(_ f: @escaping @once () -> Void) {
+  var g = f // expected-error {{'g' called in a loop}}
+  for _ in 0..<10 {
+    g() // expected-note {{called in loop here}}
+  }
+  g = {}
+  g()
+}
+
+func testForwardThenCallOfVar(_ f: @escaping @once () -> Void) {
+  var g = f // expected-error {{'g' consumed more than once}}
+  testCallOnce(g) // expected-note {{consumed here}}
+  g() // expected-note {{called again here; calling a '@once' function consumes it}}
+  g = {}
+  g()
+}
+
+final class Token {}
+struct UniqueToken: ~Copyable {}
+
+func testDoubleCallWithConsumedArgument(_ f: @once (consuming Token) -> Void) { // expected-error {{'f' called more than once}}
+  f(Token()) // expected-note {{called here}}
+  f(Token()) // expected-note {{called again here}}
+}
+
+func testCallWithSendingArgumentInLoop(_ f: @once (sending Token) -> Void) { // expected-error {{'f' called in a loop}}
+  for _ in 0..<10 {
+    f(Token()) // expected-note {{called in loop here}}
+  }
+}
+
+func testDoubleCallWithSameConsumedArgument(
+  _ f: @once (consuming UniqueToken) -> Void, // expected-error {{'f' called more than once}}
+  _ t: consuming UniqueToken // expected-error {{'t' consumed more than once}}
+) {
+  f(t) // expected-note {{called here}} expected-note {{consumed here}}
+  f(t) // expected-note {{called again here}} expected-note {{consumed again here}}
+}
+
+func testUseAfterCall(_ f: @once () -> Void) { // expected-error {{'f' used after consume}}
+  f() // expected-note {{called here; calling a '@once' function consumes it}}
+  inspect(f) // expected-note {{used here}}
+}
+
+func testCallOfInoutWithoutReinit(_ f: inout @once () -> Void) { // expected-error {{missing reinitialization of inout parameter 'f' after consume}}
+  f() // expected-note {{called here; calling a '@once' function consumes it}}
 }
 
 // MARK: - Captures
@@ -63,19 +119,19 @@ func takesPlain(_: () -> Void) {}
 // section is redundant.
 func capturedByEscapingClosure(_ f: @escaping @once () -> Void) { // expected-error {{missing reinitialization of closure capture 'f' after consume}}
   // expected-error@-1 {{'f' is not called on all paths}}
-  let g = { f() } // expected-note {{consumed here}}
+  let g = { f() } // expected-note {{called here; calling a '@once' function consumes it}}
   g()
 } // expected-note {{path exits here without a call}}
 
 func capturedByNonescapingClosure(_ f: @escaping @once () -> Void) { // expected-error {{missing reinitialization of closure capture 'f' after consume}}
   // expected-error@-1 {{'f' is not called on all paths}}
-  takesPlain { f() } // expected-note {{consumed here}}
+  takesPlain { f() } // expected-note {{called here; calling a '@once' function consumes it}}
 } // expected-note {{path exits here without a call}}
 
 func capturedByLocalFunction(_ f: @escaping @once () -> Void) { // expected-error {{missing reinitialization of closure capture 'f' after consume}}
   // expected-error@-1 {{'f' is not called on all paths}}
   func local() {
-    f() // expected-note {{consumed here}}
+    f() // expected-note {{called here; calling a '@once' function consumes it}}
   }
   local()
 } // expected-note {{path exits here without a call}}
@@ -93,7 +149,7 @@ func capturedThroughPlainClosure(_ f: @escaping @once () -> Void) { // expected-
 // to call a captured exactly-once value.
 func capturedByDefer(_ f: @escaping @once () -> Void) { // expected-error {{missing reinitialization of closure capture 'f' after consume}}
   // expected-error@-1 {{'f' is not called on all paths}}
-  defer { f() } // expected-note {{consumed here}}
+  defer { f() } // expected-note {{called here; calling a '@once' function consumes it}}
   print("body")
 } // expected-note {{path exits here without a call}}
 
@@ -420,7 +476,7 @@ func borrowedEscapingToNonescaping(_ f: borrowing @escaping @once () -> Void) {
 func localToNonescaping(_ x: Int) {
   let f: @once () -> Void = { print(x) } // expected-error {{'f' consumed more than once}}
   inspect(f) // expected-note {{consumed here}}
-  f() // expected-note {{consumed again here}}
+  f() // expected-note {{called again here; calling a '@once' function consumes it}}
 }
 
 // FIXME: A closure that a coroutine uses isn't promoted to the stack, so it
