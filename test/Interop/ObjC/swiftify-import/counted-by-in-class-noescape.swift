@@ -29,10 +29,9 @@ module Method {
 #define __lifetimebound __attribute__((lifetimebound))
 
 @interface Foo
-// expected-expansion@+28:2{{
+// expected-expansion@+26:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func simple(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func simple(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func simple(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -43,10 +42,9 @@ module Method {
 //   expected-remark@10{{macro content: |    return unsafe simple(len, _pPtr.baseAddress)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
-// expected-expansion@+14:64{{
+// expected-expansion@+13:64{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func simple(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func simple(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func simple(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -59,180 +57,111 @@ module Method {
 // }}
 - (void) simple:(int)len :(int * __counted_by(len) __noescape)p;
 
-// expected-expansion@+94:2{{
+// expected-expansion@+56:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public class final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public class final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public class final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
 //   expected-remark@4{{macro content: |    if p1.count != len {|}}
-//   expected-experimental-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@8{{macro content: |        }|}}
-//   expected-experimental-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
-//   expected-stable-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@8{{macro content: |        }|}}
-//   expected-stable-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
-//   expected-experimental-remark@10{{macro content: |      }|}}
-//   expected-stable-remark@10{{macro content: |      }|}}
-//   expected-experimental-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
-//   expected-stable-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
+//   expected-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@8{{macro content: |        }|}}
+//   expected-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
+//   expected-remark@10{{macro content: |      }|}}
+//   expected-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
 //   expected-remark@12{{macro content: |    }|}}
-//   expected-experimental-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@14{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@14{{macro content: |        unsafe $0|}}
+//   expected-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@14{{macro content: |        unsafe $0|}}
 //   expected-remark@15{{macro content: |    }|}}
-//   expected-experimental-remark@16{{macro content: |    defer {|}}
-//   expected-stable-remark@16{{macro content: |    defer {|}}
-//   expected-experimental-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-stable-remark@17{{macro content: |        _fixLifetime(p1)|}}
+//   expected-remark@16{{macro content: |    defer {|}}
+//   expected-remark@17{{macro content: |        _fixLifetime(p1)|}}
 //   expected-remark@18{{macro content: |    }|}}
-//   expected-experimental-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@20{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@20{{macro content: |        unsafe $0|}}
+//   expected-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@20{{macro content: |        unsafe $0|}}
 //   expected-remark@21{{macro content: |    }|}}
-//   expected-experimental-remark@22{{macro content: |    defer {|}}
-//   expected-stable-remark@22{{macro content: |    defer {|}}
-//   expected-experimental-remark@23{{macro content: |        _fixLifetime(p2)|}}
-//   expected-stable-remark@23{{macro content: |        _fixLifetime(p2)|}}
-//   expected-experimental-remark@24{{macro content: |    }|}}
-//   expected-stable-remark@24{{macro content: |    }|}}
-//   expected-experimental-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
-//   expected-stable-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
-//   expected-experimental-remark@26{{macro content: |}|}}
-//   expected-stable-remark@26{{macro content: |}|}}
+//   expected-remark@22{{macro content: |    defer {|}}
+//   expected-remark@23{{macro content: |        _fixLifetime(p2)|}}
+//   expected-remark@24{{macro content: |    }|}}
+//   expected-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
+//   expected-remark@26{{macro content: |}|}}
 // }}
-// expected-expansion@+47:105{{
+// expected-expansion@+28:105{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_lifetime(p2: copy p2) @_disfavoredOverload public final func shared(_ p1: inout MutableSpan<CInt>, _ p2: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
 //   expected-remark@4{{macro content: |    if p1.count != len {|}}
-//   expected-experimental-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@8{{macro content: |        }|}}
-//   expected-experimental-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
-//   expected-stable-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@8{{macro content: |        }|}}
-//   expected-stable-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
-//   expected-experimental-remark@10{{macro content: |      }|}}
-//   expected-stable-remark@10{{macro content: |      }|}}
-//   expected-experimental-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
-//   expected-stable-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
+//   expected-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@8{{macro content: |        }|}}
+//   expected-remark@9{{macro content: |        _fail("shared", expected, actual)|}}
+//   expected-remark@10{{macro content: |      }|}}
+//   expected-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
 //   expected-remark@12{{macro content: |    }|}}
-//   expected-experimental-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@14{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@14{{macro content: |        unsafe $0|}}
+//   expected-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@14{{macro content: |        unsafe $0|}}
 //   expected-remark@15{{macro content: |    }|}}
-//   expected-experimental-remark@16{{macro content: |    defer {|}}
-//   expected-stable-remark@16{{macro content: |    defer {|}}
-//   expected-experimental-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-stable-remark@17{{macro content: |        _fixLifetime(p1)|}}
+//   expected-remark@16{{macro content: |    defer {|}}
+//   expected-remark@17{{macro content: |        _fixLifetime(p1)|}}
 //   expected-remark@18{{macro content: |    }|}}
-//   expected-experimental-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@20{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@20{{macro content: |        unsafe $0|}}
+//   expected-remark@19{{macro content: |    let _p2Ptr = p2.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@20{{macro content: |        unsafe $0|}}
 //   expected-remark@21{{macro content: |    }|}}
-//   expected-experimental-remark@22{{macro content: |    defer {|}}
-//   expected-stable-remark@22{{macro content: |    defer {|}}
-//   expected-experimental-remark@23{{macro content: |        _fixLifetime(p2)|}}
-//   expected-stable-remark@23{{macro content: |        _fixLifetime(p2)|}}
-//   expected-experimental-remark@24{{macro content: |    }|}}
-//   expected-stable-remark@24{{macro content: |    }|}}
-//   expected-experimental-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
-//   expected-stable-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
-//   expected-experimental-remark@26{{macro content: |}|}}
-//   expected-stable-remark@26{{macro content: |}|}}
+//   expected-remark@22{{macro content: |    defer {|}}
+//   expected-remark@23{{macro content: |        _fixLifetime(p2)|}}
+//   expected-remark@24{{macro content: |    }|}}
+//   expected-remark@25{{macro content: |    return unsafe shared(len, _p1Ptr.baseAddress, _p2Ptr.baseAddress)|}}
+//   expected-remark@26{{macro content: |}|}}
 // }}
 - (void) shared:(int)len :(int * __counted_by(len) __noescape)p1 :(int * __counted_by(len) __noescape)p2;
 
-// expected-expansion@+72:2{{
+// expected-expansion@+42:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    if p.count != (len - offset) {|}}
-//   expected-experimental-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@7{{macro content: |        }|}}
-//   expected-experimental-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
-//   expected-stable-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@7{{macro content: |        }|}}
-//   expected-stable-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
-//   expected-experimental-remark@9{{macro content: |      }|}}
-//   expected-stable-remark@9{{macro content: |      }|}}
-//   expected-experimental-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
-//   expected-stable-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
+//   expected-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@7{{macro content: |        }|}}
+//   expected-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
+//   expected-remark@9{{macro content: |      }|}}
+//   expected-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
 //   expected-remark@11{{macro content: |    }|}}
-//   expected-experimental-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@13{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@13{{macro content: |        unsafe $0|}}
+//   expected-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@13{{macro content: |        unsafe $0|}}
 //   expected-remark@14{{macro content: |    }|}}
-//   expected-experimental-remark@15{{macro content: |    defer {|}}
-//   expected-stable-remark@15{{macro content: |    defer {|}}
-//   expected-experimental-remark@16{{macro content: |        _fixLifetime(p)|}}
-//   expected-stable-remark@16{{macro content: |        _fixLifetime(p)|}}
-//   expected-experimental-remark@17{{macro content: |    }|}}
-//   expected-stable-remark@17{{macro content: |    }|}}
-//   expected-experimental-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
-//   expected-stable-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
-//   expected-experimental-remark@19{{macro content: |}|}}
-//   expected-stable-remark@19{{macro content: |}|}}
+//   expected-remark@15{{macro content: |    defer {|}}
+//   expected-remark@16{{macro content: |        _fixLifetime(p)|}}
+//   expected-remark@17{{macro content: |    }|}}
+//   expected-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
+//   expected-remark@19{{macro content: |}|}}
 // }}
-// expected-expansion@+36:92{{
+// expected-expansion@+21:92{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func complexExpr(_ len: CInt, _ offset: CInt, _ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    if p.count != (len - offset) {|}}
-//   expected-experimental-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@7{{macro content: |        }|}}
-//   expected-experimental-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
-//   expected-stable-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@7{{macro content: |        }|}}
-//   expected-stable-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
-//   expected-experimental-remark@9{{macro content: |      }|}}
-//   expected-stable-remark@9{{macro content: |      }|}}
-//   expected-experimental-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
-//   expected-stable-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
+//   expected-remark@4{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@5{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@7{{macro content: |        }|}}
+//   expected-remark@8{{macro content: |        _fail("complexExpr", expected, actual)|}}
+//   expected-remark@9{{macro content: |      }|}}
+//   expected-remark@10{{macro content: |      _boundsCheckFailure((len - offset), p.count)|}}
 //   expected-remark@11{{macro content: |    }|}}
-//   expected-experimental-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@13{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@13{{macro content: |        unsafe $0|}}
+//   expected-remark@12{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@13{{macro content: |        unsafe $0|}}
 //   expected-remark@14{{macro content: |    }|}}
-//   expected-experimental-remark@15{{macro content: |    defer {|}}
-//   expected-stable-remark@15{{macro content: |    defer {|}}
-//   expected-experimental-remark@16{{macro content: |        _fixLifetime(p)|}}
-//   expected-stable-remark@16{{macro content: |        _fixLifetime(p)|}}
-//   expected-experimental-remark@17{{macro content: |    }|}}
-//   expected-stable-remark@17{{macro content: |    }|}}
-//   expected-experimental-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
-//   expected-stable-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
-//   expected-experimental-remark@19{{macro content: |}|}}
-//   expected-stable-remark@19{{macro content: |}|}}
+//   expected-remark@15{{macro content: |    defer {|}}
+//   expected-remark@16{{macro content: |        _fixLifetime(p)|}}
+//   expected-remark@17{{macro content: |    }|}}
+//   expected-remark@18{{macro content: |    return unsafe complexExpr(len, offset, _pPtr.baseAddress)|}}
+//   expected-remark@19{{macro content: |}|}}
 // }}
 - (void) complexExpr:(int)len :(int) offset :(int * __counted_by(len - offset) __noescape)p;
 
-// expected-expansion@+28:2{{
+// expected-expansion@+26:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -243,10 +172,9 @@ module Method {
 //   expected-remark@10{{macro content: |    return unsafe nullUnspecified(len, _pPtr.baseAddress)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
-// expected-expansion@+14:91{{
+// expected-expansion@+13:91{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullUnspecified(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -259,10 +187,9 @@ module Method {
 // }}
 - (void) nullUnspecified:(int)len :(int * __counted_by(len) _Null_unspecified __noescape)p;
 
-// expected-expansion@+28:2{{
+// expected-expansion@+26:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -273,10 +200,9 @@ module Method {
 //   expected-remark@10{{macro content: |    return unsafe nonnull(len, _pPtr.baseAddress!)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
-// expected-expansion@+14:74{{
+// expected-expansion@+13:74{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nonnull(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -289,10 +215,9 @@ module Method {
 // }}
 - (void) nonnull:(int)len :(int * __counted_by(len) __noescape _Nonnull)p;
 
-// expected-expansion@+28:2{{
+// expected-expansion@+26:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullable(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullable(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func nullable(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -303,10 +228,9 @@ module Method {
 //   expected-remark@10{{macro content: |    return unsafe nullable(len, _pPtr.baseAddress)|}}
 //   expected-remark@11{{macro content: |}|}}
 // }}
-// expected-expansion@+14:76{{
+// expected-expansion@+13:76{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullable(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullable(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public final func nullable(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3 {{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4 {{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}
@@ -389,86 +313,55 @@ module Method {
 // }}
 - (int * __counted_by(len) _Nonnull) returnPointerNonnull:(int)len : (int * __counted_by(len) _Nonnull) __lifetimebound p;
 
-// expected-expansion@+74:2{{
+// expected-expansion@+44:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public class final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public class final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public class final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
 //   expected-remark@4{{macro content: |    if p1.count != len {|}}
-//   expected-experimental-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@8{{macro content: |        }|}}
-//   expected-experimental-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
-//   expected-stable-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@8{{macro content: |        }|}}
-//   expected-stable-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
-//   expected-experimental-remark@10{{macro content: |      }|}}
-//   expected-stable-remark@10{{macro content: |      }|}}
-//   expected-experimental-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
-//   expected-stable-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
+//   expected-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@8{{macro content: |        }|}}
+//   expected-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
+//   expected-remark@10{{macro content: |      }|}}
+//   expected-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
 //   expected-remark@12{{macro content: |    }|}}
-//   expected-experimental-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@14{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@14{{macro content: |        unsafe $0|}}
+//   expected-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@14{{macro content: |        unsafe $0|}}
 //   expected-remark@15{{macro content: |    }|}}
-//   expected-experimental-remark@16{{macro content: |    defer {|}}
-//   expected-stable-remark@16{{macro content: |    defer {|}}
-//   expected-experimental-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-stable-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-experimental-remark@18{{macro content: |    }|}}
-//   expected-stable-remark@18{{macro content: |    }|}}
-//   expected-experimental-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
-//   expected-stable-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
-//   expected-experimental-remark@20{{macro content: |}|}}
-//   expected-stable-remark@20{{macro content: |}|}}
+//   expected-remark@16{{macro content: |    defer {|}}
+//   expected-remark@17{{macro content: |        _fixLifetime(p1)|}}
+//   expected-remark@18{{macro content: |    }|}}
+//   expected-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
+//   expected-remark@20{{macro content: |}|}}
 // }}
-// expected-expansion@+37:105{{
+// expected-expansion@+22:105{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p1: copy p1) @_disfavoredOverload public final func mixedEscapability(_ p1: inout MutableSpan<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
 //   expected-remark@4{{macro content: |    if p1.count != len {|}}
-//   expected-experimental-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-experimental-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-experimental-remark@8{{macro content: |        }|}}
-//   expected-experimental-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
-//   expected-stable-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
-//   expected-stable-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
-//   expected-stable-remark@8{{macro content: |        }|}}
-//   expected-stable-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
-//   expected-experimental-remark@10{{macro content: |      }|}}
-//   expected-stable-remark@10{{macro content: |      }|}}
-//   expected-experimental-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
-//   expected-stable-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
+//   expected-remark@5{{macro content: |      @inline(never) func _boundsCheckFailure<E: BinaryInteger, A: BinaryInteger>(_ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@6{{macro content: |        @inline(never) func _fail(_ function: StaticString, _ expected: E, _ actual: A) -> Never {|}}
+//   expected-remark@7{{macro content: |          fatalError("bounds check failure in \\(function): expected \\(expected) but got \\(actual)")|}}
+//   expected-remark@8{{macro content: |        }|}}
+//   expected-remark@9{{macro content: |        _fail("mixedEscapability", expected, actual)|}}
+//   expected-remark@10{{macro content: |      }|}}
+//   expected-remark@11{{macro content: |      _boundsCheckFailure(len, p1.count)|}}
 //   expected-remark@12{{macro content: |    }|}}
-//   expected-experimental-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-stable-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
-//   expected-experimental-remark@14{{macro content: |        unsafe $0|}}
-//   expected-stable-remark@14{{macro content: |        unsafe $0|}}
+//   expected-remark@13{{macro content: |    let _p1Ptr = p1.withUnsafeMutableBufferPointer {|}}
+//   expected-remark@14{{macro content: |        unsafe $0|}}
 //   expected-remark@15{{macro content: |    }|}}
-//   expected-experimental-remark@16{{macro content: |    defer {|}}
-//   expected-stable-remark@16{{macro content: |    defer {|}}
-//   expected-experimental-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-stable-remark@17{{macro content: |        _fixLifetime(p1)|}}
-//   expected-experimental-remark@18{{macro content: |    }|}}
-//   expected-stable-remark@18{{macro content: |    }|}}
-//   expected-experimental-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
-//   expected-stable-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
-//   expected-experimental-remark@20{{macro content: |}|}}
-//   expected-stable-remark@20{{macro content: |}|}}
+//   expected-remark@16{{macro content: |    defer {|}}
+//   expected-remark@17{{macro content: |        _fixLifetime(p1)|}}
+//   expected-remark@18{{macro content: |    }|}}
+//   expected-remark@19{{macro content: |    return unsafe mixedEscapability(len, _p1Ptr.baseAddress, p2.baseAddress)|}}
+//   expected-remark@20{{macro content: |}|}}
 // }}
 - (void) mixedEscapability:(int)len :(int * __counted_by(len) __noescape)p1 :(int * __counted_by(len))p2;
 
-// expected-expansion@+14:70{{
+// expected-expansion@+13:70{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-experimental-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func staticMethod(_ p: inout MutableSpan<CInt>) {|}}
-//   expected-stable-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func staticMethod(_ p: inout MutableSpan<CInt>) {|}}
+//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(p: copy p) @_disfavoredOverload public class final func staticMethod(_ p: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeMutableBufferPointer {|}}
 //   expected-remark@5{{macro content: |        unsafe $0|}}

@@ -16,39 +16,40 @@ module Method {
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 
 @interface Foo
-// expected-expansion@+14:2{{
+-(void)bar:(float *)p count:(int)len __attribute__((swift_attr("@_SwiftifyImport(.countedBy(pointer: .param(1), count: \"len\"))")));
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func bar(_ p: UnsafeMutableBufferPointer<CFloat>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe bar(p.baseAddress, count: len)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-// expected-expansion@+7:37{{
+// expected-expansion@-8:37{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func bar(_ p: UnsafeMutableBufferPointer<CFloat>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe bar(p.baseAddress, count: len)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
--(void)bar:(float *)p count:(int)len __attribute__((swift_attr("@_SwiftifyImport(.countedBy(pointer: .param(1), count: \"len\"))")));
 
-// expected-expansion@+14:2{{
+- (void) simple:(int)len :(int * __counted_by(len))p;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func simple(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe simple(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-// expected-expansion@+7:53{{
+// expected-expansion@-8:53{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func simple(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe simple(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-- (void) simple:(int)len :(int * __counted_by(len))p;
 
-// expected-expansion@+32:2{{
+- (void) shared:(int)len :(int * __counted_by(len))p1 :(int * __counted_by(len))p2;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func shared(_ p1: UnsafeMutableBufferPointer<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
@@ -64,7 +65,7 @@ module Method {
 //   expected-remark@13{{macro content: |    return unsafe shared(len, p1.baseAddress, p2.baseAddress)|}}
 //   expected-remark@14{{macro content: |}|}}
 // }}
-// expected-expansion@+16:83{{
+// expected-expansion@-17:83{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func shared(_ p1: UnsafeMutableBufferPointer<CInt>, _ p2: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p2.count)!|}}
@@ -80,9 +81,9 @@ module Method {
 //   expected-remark@13{{macro content: |    return unsafe shared(len, p1.baseAddress, p2.baseAddress)|}}
 //   expected-remark@14{{macro content: |}|}}
 // }}
-- (void) shared:(int)len :(int * __counted_by(len))p1 :(int * __counted_by(len))p2;
 
-// expected-expansion@+30:2{{
+- (void) complexExpr:(int)len :(int) offset :(int * __counted_by(len - offset))p;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func complexExpr(_ len: CInt, _ offset: CInt, _ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    if p.count != (len - offset) {|}}
@@ -97,7 +98,7 @@ module Method {
 //   expected-remark@12{{macro content: |    return unsafe complexExpr(len, offset, p.baseAddress)|}}
 //   expected-remark@13{{macro content: |}|}}
 // }}
-// expected-expansion@+15:81{{
+// expected-expansion@-16:81{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func complexExpr(_ len: CInt, _ offset: CInt, _ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    if p.count != (len - offset) {|}}
@@ -112,78 +113,77 @@ module Method {
 //   expected-remark@12{{macro content: |    return unsafe complexExpr(len, offset, p.baseAddress)|}}
 //   expected-remark@13{{macro content: |}|}}
 // }}
-- (void) complexExpr:(int)len :(int) offset :(int * __counted_by(len - offset))p;
 
-// expected-expansion@+14:2{{
+- (void) nullUnspecified:(int)len :(int * __counted_by(len) _Null_unspecified)p;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func nullUnspecified(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nullUnspecified(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-// expected-expansion@+7:80{{
+// expected-expansion@-8:80{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func nullUnspecified(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nullUnspecified(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-- (void) nullUnspecified:(int)len :(int * __counted_by(len) _Null_unspecified)p;
 
-// expected-expansion@+14:2{{
+- (void) nonnull:(int)len :(int * __counted_by(len) _Nonnull)p;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func nonnull(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nonnull(len, p.baseAddress!)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-// expected-expansion@+7:63{{
+// expected-expansion@-8:63{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func nonnull(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nonnull(len, p.baseAddress!)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-- (void) nonnull:(int)len :(int * __counted_by(len) _Nonnull)p;
 
-// expected-expansion@+14:2{{
+- (void) nullable:(int)len :(int * __counted_by(len) _Nullable)p;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func nullable(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nullable(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-// expected-expansion@+7:65{{
+// expected-expansion@-8:65{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func nullable(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe nullable(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-- (void) nullable:(int)len :(int * __counted_by(len) _Nullable)p;
 
-// expected-expansion@+12:2{{
+- (int * __counted_by(len)) returnPointer:(int)len;
+// expected-expansion@-1:2{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func returnPointer(_ len: CInt) -> UnsafeMutableBufferPointer<CInt> {|}}
 //   expected-remark@3{{macro content: |    return unsafe UnsafeMutableBufferPointer<CInt>(start: unsafe returnPointer(len), count: Int(len))|}}
 //   expected-remark@4{{macro content: |}|}}
 // }}
-// expected-expansion@+6:51{{
+// expected-expansion@-7:51{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public final func returnPointer(_ len: CInt) -> UnsafeMutableBufferPointer<CInt> {|}}
 //   expected-remark@3{{macro content: |    return unsafe UnsafeMutableBufferPointer<CInt>(start: unsafe returnPointer(len), count: Int(len))|}}
 //   expected-remark@4{{macro content: |}|}}
 // }}
-- (int * __counted_by(len)) returnPointer:(int)len;
 
-// expected-expansion@+7:59{{
++ (void) staticMethod:(int)len :(int * __counted_by(len))p;
+// expected-expansion@-1:59{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public class final func staticMethod(_ p: UnsafeMutableBufferPointer<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: p.count)!|}}
 //   expected-remark@4{{macro content: |    return unsafe staticMethod(len, p.baseAddress)|}}
 //   expected-remark@5{{macro content: |}|}}
 // }}
-+ (void) staticMethod:(int)len :(int * __counted_by(len))p;
 @end
 
 //--- method.swift
