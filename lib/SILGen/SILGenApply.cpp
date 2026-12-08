@@ -7026,11 +7026,16 @@ void SILGenFunction::emitRawYield(SILLocation loc,
                                   JumpDest unwindDest,
                                   bool isUniqueYield) {
   SmallVector<SILValue, 4> yieldValues;
-  for (auto arg : yieldArgs) {
-    auto value = arg.getValue();
+  auto yieldInfos = F.getLoweredFunctionType()->getYields();
+  for (auto i : indices(yieldArgs)) {
+    bool isOwned = yieldInfos[i].isConsumedInCallee();
+    auto value =
+        isOwned ? yieldArgs[i].forward(*this) : yieldArgs[i].getValue();
     if (value->getType().isMoveOnlyWrapped()) {
       if (value->getType().isAddress()) {
         value = B.createMoveOnlyWrapperToCopyableAddr(loc, value);
+      } else if (isOwned) {
+        value = B.createOwnedMoveOnlyWrapperToCopyableValue(loc, value);
       } else {
         value = B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, value);
       }

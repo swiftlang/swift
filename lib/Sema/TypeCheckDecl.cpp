@@ -2360,7 +2360,8 @@ Type YieldsTypeRequest::evaluate(Evaluator &evaluator, FuncDecl *decl,
 
     TypeRepr *yieldTyRepr = YL->get(idx).getTypeRepr();
     assert(funcDecl->isCoroutine() && yieldTyRepr);
-    if (auto *yieldRepr = dyn_cast<YieldTypeRepr>(yieldTyRepr)) {
+    auto *yieldRepr = dyn_cast<YieldTypeRepr>(yieldTyRepr);
+    if (yieldRepr) {
       yieldTyRepr = yieldRepr->getBase();
     }
 
@@ -2369,11 +2370,15 @@ Type YieldsTypeRequest::evaluate(Evaluator &evaluator, FuncDecl *decl,
       options |= TypeResolutionFlags::Coroutine;
 
     auto *const dc = decl->getInnermostDeclContext();
-    return TypeResolution::forInterface(dc, options,
-                                        /*unboundTyOpener*/ nullptr,
-                                        /*placeholderOpener*/ nullptr,
-                                        /*packElementOpener*/ nullptr)
-        .resolveType(yieldTyRepr);
+    auto yieldTy = TypeResolution::forInterface(dc, options,
+                                                /*unboundTyOpener*/ nullptr,
+                                                /*placeholderOpener*/ nullptr,
+                                                /*packElementOpener*/ nullptr)
+                       .resolveType(yieldTyRepr);
+    if (yieldRepr && yieldRepr->getSpecifier() == ParamSpecifier::InOut) {
+      return InOutType::get(yieldTy);
+    }
+    return yieldTy;
   }
 
   ASSERT(false && "unexpected coroutine decl");

@@ -1834,3 +1834,43 @@ bb5:
 bb6:
   unreachable
 }
+
+// An @in yield hands the value to the coroutine's caller, so it's a consuming
+// use and the destroys after it go away.
+// CHECK-LABEL: sil [ossa] @yield_owned_address : $@yield_once_2 @convention(thin) <T where T : ~Copyable> (@in T) -> @yields @in T {
+// CHECK:       bb0([[ARG:%.*]] : $*T):
+// CHECK-NEXT:    [[STACK:%.*]] = alloc_stack [lexical] $T
+// CHECK-NEXT:    copy_addr [take] [[ARG]] to [init] [[STACK]]
+// CHECK-NEXT:    [[ACCESS:%.*]] = begin_access [deinit] [static] [[STACK]]
+// CHECK-NEXT:    yield [[ACCESS]] : $*T, resume bb1, unwind bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-NEXT:    dealloc_stack [[STACK]]
+// CHECK-NEXT:    tuple ()
+// CHECK-NEXT:    return
+// CHECK:       bb2:
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-NEXT:    dealloc_stack [[STACK]]
+// CHECK-NEXT:    unwind
+// CHECK-LABEL: } // end sil function 'yield_owned_address'
+sil [ossa] @yield_owned_address : $@yield_once_2 @convention(thin) <T where T : ~Copyable> (@in T) -> @yields @in T {
+bb0(%0 : $*T):
+  %1 = alloc_stack [lexical] $T
+  %2 = mark_unresolved_non_copyable_value [consumable_and_assignable] %1 : $*T
+  copy_addr [take] %0 to [init] %2 : $*T
+  %4 = begin_access [deinit] [static] %2 : $*T
+  yield %4 : $*T, resume bb1, unwind bb2
+
+bb1:
+  end_access %4 : $*T
+  destroy_addr %2 : $*T
+  dealloc_stack %1 : $*T
+  %9 = tuple ()
+  return %9 : $()
+
+bb2:
+  end_access %4 : $*T
+  destroy_addr %2 : $*T
+  dealloc_stack %1 : $*T
+  unwind
+}

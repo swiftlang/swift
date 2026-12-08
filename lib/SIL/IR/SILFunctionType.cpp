@@ -2654,19 +2654,20 @@ static FuncDecl *getAsCoroutine(std::optional<SILDeclRef> constant) {
   return fd;
 }
 
-static void destructureYieldsForReadAccessor(TypeConverter &TC,
-                                         TypeExpansionContext expansion,
-                                         AbstractionPattern origType,
-                                         CanType valueType,
-                                         SmallVectorImpl<SILYieldInfo> &yields){
+static void destructureNonInOutYields(TypeConverter &TC,
+                                      TypeExpansionContext expansion,
+                                      AbstractionPattern origType,
+                                      CanType valueType,
+                                      YieldTypeFlags yieldFlags,
+                                      SmallVectorImpl<SILYieldInfo> &yields) {
   // Recursively destructure tuples.
   if (origType.isTuple()) {
     auto valueTupleType = cast<TupleType>(valueType);
     for (auto i : indices(valueTupleType.getElementTypes())) {
       auto origEltType = origType.getTupleElementType(i);
       auto valueEltType = valueTupleType.getElementType(i);
-      destructureYieldsForReadAccessor(TC, expansion, origEltType, valueEltType,
-                                       yields);
+      destructureNonInOutYields(TC, expansion, origEltType, valueEltType,
+                                yieldFlags, yields);
     }
     return;
   }
@@ -2677,11 +2678,14 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
   auto &tl =
       TC.getTypeLowering(origType, valueType, expansion);
   auto convention = [&] {
-    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-      return ParameterConvention::Indirect_In_Guaranteed;
+    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv)) {
+      return yieldFlags.isOwned() ? ParameterConvention::Indirect_In
+                                  : ParameterConvention::Indirect_In_Guaranteed;
+    }
     if (tlConv.isTrivial())
       return ParameterConvention::Direct_Unowned;
-    return ParameterConvention::Direct_Guaranteed;
+    return yieldFlags.isOwned() ? ParameterConvention::Direct_Owned
+                                : ParameterConvention::Direct_Guaranteed;
   }();
   
   yields.push_back(SILYieldInfo(tl.getLoweredType().getASTType(),
@@ -2691,19 +2695,19 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
 static void
 destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
                               AbstractionPattern origType, CanType canValueType,
-                              bool isInOutYield,
+                              YieldTypeFlags yieldFlags,
                               SmallVectorImpl<SILYieldInfo> &yields) {
   // 'modify' yields an inout of the target type.
-  if (isInOutYield) {
+  if (yieldFlags.isInOut()) {
     auto loweredValueTy =
         TC.getLoweredType(origType, canValueType, expansion);
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
                                   ParameterConvention::Indirect_Inout));
   } else {
-    // 'read' yields a borrowed value of the target type, destructuring
-    // tuples as necessary.
-    destructureYieldsForReadAccessor(TC, expansion, origType, canValueType,
-                                     yields);
+    // Otherwise yield a borrowed or owned value of the target type,
+    // destructuring tuples as necessary.
+    destructureNonInOutYields(TC, expansion, origType, canValueType, yieldFlags,
+                              yields);
   }
 }
 
@@ -2834,7 +2838,7 @@ static CanSILFunctionType getSILFunctionType(
   AbstractionPattern coroutineOrigYieldType = AbstractionPattern::getInvalid();
   CanType coroutineSubstYieldType;
 
-  bool isInOutYield = false;
+  YieldTypeFlags yieldFlags;
   if (auto fd = getAsCoroutine(constant)) { // Derive yield type for declaration
     auto origFd = cast<FuncDecl>(origConstant->getDecl());
     auto &ctx = origFd->getASTContext();
@@ -2850,20 +2854,12 @@ static CanSILFunctionType getSILFunctionType(
 
     // Coroutines are always native, so fetch the native abstraction pattern.
     auto sig = origFd->getGenericSignatureOfContext().getCanonicalSignature();
-    const auto *origYL = origFd->getYields();
-    assert(origYL->size() == 1 && "only support a single yield type");
-    
-    auto origYieldType = origYL->front().getInterfaceType(origFd);
-    if (auto inoutTy = origYieldType->getAs<InOutType>()) {
-      isInOutYield = true;
-      origYieldType = inoutTy->getObjectType();
-    }
-    auto reducedYieldType = sig.getReducedType(origYieldType);
+    auto origYield = origFd->getSingleYieldType();
+    yieldFlags = origYield.getFlags();
+    auto reducedYieldType = sig.getReducedType(origYield.getType());
     coroutineOrigYieldType = AbstractionPattern(sig, reducedYieldType);
 
-    Type valueType = fd->getYields()->front().getInterfaceType(fd);
-    if (isInOutYield)
-      valueType = valueType->castTo<InOutType>()->getObjectType();
+    Type valueType = fd->getSingleYieldType().getType();
 
     if (reqtSubs) {
       valueType = valueType.subst(*reqtSubs);
@@ -2887,8 +2883,9 @@ static CanSILFunctionType getSILFunctionType(
 
     auto yieldType = substFnInterfaceType->getYields().front();
     auto valueType = yieldType.getType();
-    isInOutYield = yieldType.isInOut();
-    assert(isInOutYield == origType.getFunctionYieldFlags(0).isInOut());
+    yieldFlags = yieldType.getFlags();
+    assert(yieldFlags.isInOut() == origType.getFunctionYieldFlags(0).isInOut());
+    assert(yieldFlags.isOwned() == origType.getFunctionYieldFlags(0).isOwned());
 
     if (reqtSubs)
       valueType = valueType.subst(*reqtSubs);
@@ -3035,8 +3032,7 @@ static CanSILFunctionType getSILFunctionType(
   SmallVector<SILYieldInfo, 8> yields;
   if (coroutineKind != SILCoroutineKind::None) {
     destructureYieldsForCoroutine(TC, expansionContext, coroutineOrigYieldType,
-                                  coroutineSubstYieldType, isInOutYield,
-                                  yields);
+                                  coroutineSubstYieldType, yieldFlags, yields);
   }
 
   // Destructure the result tuple type.
