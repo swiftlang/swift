@@ -24,5 +24,19 @@ sil @var_scope : $@convention(thin) () -> () {
 bb0:
   // CHECK: debug_value undef : $(), let, (name "x", loc "bar.sil":5:6, scope 4), loc "bar.sil":7:8, scope 3
   debug_value undef : $(), let, (name "x", loc "bar.sil":5:6, scope 4), loc "bar.sil":7:8, scope 3
+  // CHECK: debug_value undef : $(), let, (name "y", loc null), loc "bar.sil":9:10, scope 3
+  debug_value undef : $(), let, (name "y", loc null), loc "bar.sil":9:10, scope 3
   return undef : $(), scope 3
+}
+
+// Locations without a position round trip as `loc null`.
+// CHECK: sil_scope 5 { loc null parent @null_locs : $@convention(thin) () -> () }
+          sil_scope 5 { loc null parent @null_locs : $@convention(thin) () -> () }
+
+sil @null_locs : $@convention(thin) () -> () {
+bb0:
+  // CHECK: mark_function_escape undef : $*(), loc null, scope 5
+  mark_function_escape undef : $*(), loc null, scope 5
+  // CHECK: return undef : $(), loc * null, scope 5
+  return undef : $(), loc * null, scope 5
 }
