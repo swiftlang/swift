@@ -964,9 +964,16 @@ static bool checkEmbeddedDistributedFunction(AbstractFunctionDecl *func) {
   return anyMissing;
 }
 
-/// The generic substitutions of a distributed target are recorded and decoded
-/// as metatypes, which neither value generic parameters nor parameter packs
-/// are, so reject those.
+/// Diagnose a distributed target (func or computed property) that has a value
+/// generic parameter (`<let N: Int>`) or a parameter pack (`<each T>`), in its
+/// own generic signature or the one of its context.
+///
+/// The caller records one generic substitution per generic parameter, and the
+/// runtime decodes them back as types (metatypes). A value or a pack has no
+/// such metatype, so the accessor could not bind it. Returns true if the
+/// target has such a parameter; `diagnose` controls whether an error
+/// (`distributed_actor_func_unsupported_generic_param`) is emitted.
+/// Tested in `test/Distributed/distributed_actor_func_value_generics_and_packs.swift`.
 static bool checkDistributedTargetGenericParams(ValueDecl *target,
                                                 bool diagnose) {
   auto sig = target->getInnermostDeclContext()->getGenericSignatureOfContext();

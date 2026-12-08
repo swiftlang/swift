@@ -5201,8 +5201,23 @@ llvm::Value *irgen::emitProtocolDescriptorRef(IRGenFunction &IGF,
 }
 
 llvm::Constant *
-IRGenModule::getAddrOfGenericEnvironment(CanGenericSignature signature,
-                                         bool forDistributedTarget) {
+IRGenModule::getAddrOfGenericEnvironment(CanGenericSignature signature) {
+  if (!signature)
+    return nullptr;
+
+  SmallVector<Requirement, 2> reqs;
+  SmallVector<InverseRequirement, 2> inverses;
+  signature->getRequirementsWithInverses(reqs, inverses);
+
+  IRGenMangler mangler(Context);
+  return getAddrOfGenericEnvironment(
+      mangler.mangleSymbolNameForGenericEnvironment(signature), signature,
+      reqs, inverses);
+}
+
+llvm::Constant *
+IRGenModule::getAddrOfDistributedTargetGenericEnvironment(
+    CanGenericSignature signature) {
   if (!signature)
     return nullptr;
 
@@ -5219,32 +5234,38 @@ IRGenModule::getAddrOfGenericEnvironment(CanGenericSignature signature,
   // already reflected in the mangled function type, which only refers to
   // reduced types, and they don't add any witness tables.
   bool droppedRequirements = false;
-  if (forDistributedTarget) {
-    llvm::SmallPtrSet<CanType, 4> nonKeyParams;
-    signature->forEachParam([&](GenericTypeParamType *param, bool canonical) {
-      if (!canonical)
-        nonKeyParams.insert(param->getCanonicalType());
+  llvm::SmallPtrSet<CanType, 4> nonKeyParams;
+  signature->forEachParam([&](GenericTypeParamType *param, bool canonical) {
+    if (!canonical)
+      nonKeyParams.insert(param->getCanonicalType());
+  });
+  if (!nonKeyParams.empty()) {
+    auto isNonKeyParam = [&](Type type) {
+      return type->is<GenericTypeParamType>() &&
+             nonKeyParams.count(type->getCanonicalType());
+    };
+    auto newEnd = std::remove_if(reqs.begin(), reqs.end(),
+                                 [&](const Requirement &req) {
+      return req.getKind() == RequirementKind::SameType &&
+             (isNonKeyParam(req.getFirstType()) ||
+              isNonKeyParam(req.getSecondType()));
     });
-    if (!nonKeyParams.empty()) {
-      auto isNonKeyParam = [&](Type type) {
-        return type->is<GenericTypeParamType>() &&
-               nonKeyParams.count(type->getCanonicalType());
-      };
-      auto newEnd = std::remove_if(reqs.begin(), reqs.end(),
-                                   [&](const Requirement &req) {
-        return req.getKind() == RequirementKind::SameType &&
-               (isNonKeyParam(req.getFirstType()) ||
-                isNonKeyParam(req.getSecondType()));
-      });
-      droppedRequirements = newEnd != reqs.end();
-      reqs.erase(newEnd, reqs.end());
-    }
+    droppedRequirements = newEnd != reqs.end();
+    reqs.erase(newEnd, reqs.end());
   }
 
   IRGenMangler mangler(Context);
   auto symbolName = mangler.mangleSymbolNameForGenericEnvironment(signature);
+  // The environment differs from the regular one of the same signature, so it
+  // must not share its symbol.
   if (droppedRequirements)
     symbolName = "distributed " + symbolName;
+  return getAddrOfGenericEnvironment(symbolName, signature, reqs, inverses);
+}
+
+llvm::Constant *IRGenModule::getAddrOfGenericEnvironment(
+    StringRef symbolName, CanGenericSignature signature,
+    ArrayRef<Requirement> reqs, ArrayRef<InverseRequirement> inverses) {
   return getAddrOfStringForMetadataRef(symbolName, /*alignment=*/0, false,
       [&] (ConstantInitBuilder &builder) -> ConstantInitFuture {
         /// Collect the cumulative count of parameters at each level.

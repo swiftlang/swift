@@ -290,3 +290,18 @@ public distributed actor MyOtherActor {
 // CHECK-NEXT: entry:
 // CHECK-NOT: decodeNextArgument
 // CHECK: call {{.*}} @llvm.coro.suspend.async.sl_p0p0s({{.*}}, ptr @"$s27distributed_actor_accessors12MyOtherActorC5emptyyyYaKFTETwF", ptr {{%[0-9]+}}, ptr [[DECODER]], ptr [[RESULT_BUFF]], ptr [[ACTOR]], ptr [[DECODER_TYPE]], ptr [[DECODER_PROTOCOL_WITNESS]])
+
+/// A loadable `sending` (+1) parameter used to crash IRGen with an invalid
+/// bitcast in the accessor.
+
+final class SendingRef: Codable, @unchecked Sendable {
+  init() {}
+  required init(from decoder: Decoder) throws { fatalError() }
+  func encode(to encoder: Encoder) throws {}
+}
+
+distributed actor SendingActor {
+  distributed func owned(_ a: sending SendingRef, _ b: SendingRef) -> Int { 1 }
+}
+
+// CHECK-LABEL: define{{.*}} @"$s27distributed_actor_accessors12SendingActorC5owned{{.*}}TETF"
