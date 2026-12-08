@@ -35,7 +35,7 @@ let _: any (P & Q)?
 // CHECK-NEXT:   (opaque_result_decl=opaque_type {{.*}}interface_type="(some P)?.Type"
 func f() -> some P? { S() }
 
-// CHECK:      (func_decl {{.*}}interface_type=" ((some P)?) -> ()"
+// CHECK:      (func_decl {{.*}}interface_type="((some P)?) -> ()"
 func g(_: some P?) {}
 
 // CHECK:      (func_decl {{.*}}interface_type="(borrowing (any ~Copyable)?) -> ()"

@@ -2374,6 +2374,12 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     auto resultIndices = Node->getChild(currentIndex--);
     auto paramIndices = Node->getChild(currentIndex--);
     auto kind = Node->getChild(currentIndex--);
+    NodePointer optionalGenSig = Node->getChild(currentIndex);
+    if (optionalGenSig->getKind() == Node::Kind::DependentGenericSignature) {
+      currentIndex--;
+    } else {
+      optionalGenSig = nullptr;
+    }
     print(kind, depth + 1);
     Printer << " from ";
     // Print the "from" thing.
@@ -2391,6 +2397,10 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     print(resultIndices, depth + 1);
     Printer << " to parameters ";
     print(toParamIndices, depth + 1);
+    if (optionalGenSig && Options.DisplayWhereClauses) {
+      Printer << " with ";
+      print(optionalGenSig, depth + 1);
+    }
     if (currentIndex > 0) {
       Printer << " of type ";
       print(Node->getChild(currentIndex), depth + 1); // "to" type
