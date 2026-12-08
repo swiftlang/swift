@@ -84,6 +84,19 @@ def is_swift_build_dir(path, unified_build_dir):
             os.path.isdir(os.path.join(*tests_path)))
 
 
+# Return the CMake that configured `build_dir`, as recorded in its
+# CMakeCache.txt. Falls back to "cmake" for the caller to resolve.
+def find_cmake(build_dir):
+    try:
+        with open(os.path.join(build_dir, "CMakeCache.txt")) as cache:
+            for line in cache:
+                if line.startswith("CMAKE_COMMAND:"):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "cmake"
+
+
 # Return the build directories that utils/build.ps1 tests Swift in, most
 # preferred first.  Honors SWIFT_BINARY_CACHE, which matches build.ps1's
 # -BinaryCache parameter.
@@ -341,7 +354,7 @@ def main():
             else:
                 dependency_targets += ["swift-%s-test-depends" % target]
 
-        cmake_build = ['cmake', '--build', build_dir, '--']
+        cmake_build = [find_cmake(build_dir), '--build', build_dir, '--']
         if args.build == 'verbose':
             cmake_build += ['-v']
 
