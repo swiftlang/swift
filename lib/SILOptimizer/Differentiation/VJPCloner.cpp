@@ -648,7 +648,8 @@ public:
       }
 
       AutoDiffConfig actualConfig(
-          paramIndices, originalFnTy->getDifferentiabilityResultIndices());
+          paramIndices, originalFnTy->getDifferentiabilityResultIndices(),
+          desiredConfig.derivativeGenericSignature);
       builder.emitScopedBorrowOperation(
           loc, origCallee, [&](SILValue borrowedDiffFunc) {
             auto origFnType = origCallee->getType().castTo<SILFunctionType>();
@@ -988,9 +989,11 @@ public:
         IndexSubset::get(getASTContext(),
                          ai->getArgumentsWithoutIndirectResults().size(),
                          activeParamIndices),
-        IndexSubset::get(getASTContext(),
-                         ai->getSubstCalleeType()->getNumAutoDiffSemanticResults(),
-                         activeResultIndices));
+        IndexSubset::get(
+            getASTContext(),
+            ai->getSubstCalleeType()->getNumAutoDiffSemanticResults(),
+            activeResultIndices),
+        getConfig().derivativeGenericSignature);
 
     // Emit VJP
     SILValue vjpValue;

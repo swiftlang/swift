@@ -182,17 +182,18 @@ DifferentiationMangler::mangleDerivativeFunctionSubsetParametersThunk(
 
 std::string DifferentiationMangler::mangleLinearMapSubsetParametersThunk(
     CanType fromType, AutoDiffLinearMapKind linearMapKind,
-    IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-    IndexSubset *toParamIndices) {
+    const AutoDiffConfig &fromConfig, const AutoDiffConfig &toConfig) {
   beginMangling();
   appendType(fromType, nullptr);
+  if (auto sig = fromConfig.derivativeGenericSignature)
+    appendGenericSignature(sig);
   auto functionKindCode = (char)getAutoDiffFunctionKind(linearMapKind);
   appendOperator("TJS", StringRef(&functionKindCode, 1));
-  appendIndexSubset(fromParamIndices);
+  appendIndexSubset(fromConfig.parameterIndices);
   appendOperator("p");
-  appendIndexSubset(fromResultIndices);
+  appendIndexSubset(fromConfig.resultIndices);
   appendOperator("r");
-  appendIndexSubset(toParamIndices);
+  appendIndexSubset(toConfig.parameterIndices);
   appendOperator("P");
   return finalize();
 }
