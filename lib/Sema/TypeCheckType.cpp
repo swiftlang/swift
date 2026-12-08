@@ -49,7 +49,6 @@
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeLoc.h"
-#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/TypeResolutionStage.h"
 #include "swift/AST/TypeWalker.h"
@@ -1281,87 +1280,91 @@ void swift::diagnoseInvalidGenericArguments(SourceLoc loc,
   decl->diagnose(diag::decl_declared_here_with_kind, decl);
 }
 
-namespace {
-  /// Visits a generic parameter and the type attempting to substitute for it
-  /// to see if it's a valid parameter for integer arguments or other value
-  /// generic parameters.
-  class ValueMatchVisitor : public TypeMatcher<ValueMatchVisitor> {
-    ValueMatchVisitor() {}
-
-  public:
-    static bool check(ASTContext &ctx, Type paramTy, Type argTy,
-                      SourceLoc loc) {
-      auto matcher = ValueMatchVisitor();
-      if (argTy->hasError() || matcher.match(paramTy, argTy))
-        return false;
-
-      // If the parameter is a value, then we're trying to substitute a
-      // non-value type like 'Int' or 'T' to our value.
-      if (paramTy->isValueParameter()) {
-        ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
-                           argTy, paramTy);
-      } else {
-        // Otherwise, we're trying to use a value type (either an integer
-        // directly or another generic value parameter) for a non-value
-        // parameter.
-        ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
-                           argTy, paramTy);
-      }
-      return true;
-    }
-
-    bool mismatch(TypeBase *firstType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      return true;
-    }
-
-    bool mismatch(GenericTypeParamType *paramType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      if (paramType->isValue()) {
-        if (secondType->is<IntegerType>())
-          return true;
-
-        if (secondType->is<PlaceholderType>())
-          return true;
-
-        // For type variable substitutions, the constraint system should
-        // handle any mismatches (currently this only happens for unbound
-        // opening though).
-        if (secondType->isTypeVariableOrMember())
-          return true;
-
-        return false;
-      }
-
-      if (secondType->is<IntegerType>())
-        return false;
-
-      return true;
-    }
-
-    bool mismatch(GenericTypeParamType *paramType,
-                  GenericTypeParamType *secondType, Type sugaredFirstType) {
-      // If either of these is a value parameter and the other is not, bail.
-      if (paramType->isValue() != secondType->isValue())
-        return false;
-
-      // If both of these aren't values then we're good.
-      if (!paramType->isValue())
+/// Returns true if this generic argument is not valid for the given
+/// parameter type.
+static bool checkValueGenericArgument(GenericTypeParamType *paramType, Type argType) {
+  if (paramType->isValue()) {
+    if (auto *secondType = argType->getAs<GenericTypeParamType>()) {
+      // If we're substituting a non-value generic parameter for a value generic
+      // parameter, we have an error.
+      if (!secondType->isValue())
         return true;
 
-      // If either value type has an error, we've already diagnosed the issue.
-      auto paramValueTy = paramType->getValueType();
-      auto secondValueTy = secondType->getValueType();
-      if (paramValueTy->hasError() || secondValueTy->hasError())
-        return true;
+      // Both are value parameters.
 
-      // Otherwise, these are both value parameters and check that both their
-      // value types are the same.
-      return paramValueTy->isEqual(secondValueTy);
+      // If either value parameter has an error, we've already diagnosed the issue.
+      if (paramType->getValueType()->hasError() ||
+          secondType->getValueType()->hasError())
+        return false;
+
+      // If we have two value parameters with distinct value types, we have
+      // an error.
+      return !paramType->getValueType()->isEqual(secondType->getValueType());
     }
 
-    bool alwaysMismatchTypeParameters() const { return true; }
-  };
+    // The argument type must be an integer, placeholder, or type variable.
+    //
+    // For type variable substitutions, the constraint system should
+    // handle any mismatches (currently this only happens for unbound
+    // opening though).
+    if (argType->is<IntegerType>() ||
+        argType->is<PlaceholderType>() ||
+        argType->isTypeVariableOrMember()) {
+      return false;
+    }
+
+    // Anything else is an error.
+    return true;
+  }
+
+  // We have a non-value parameter. If the argument is another value parameter
+  // or an integer, we have an error.
+  if (argType->isValueParameter() ||
+      argType->is<IntegerType>())
+    return true;
+
+  // All good.
+  return false;
+}
+
+static bool diagnoseValueGenericArgument(ASTContext &ctx,
+                                         GenericTypeParamType *paramType,
+                                         Type argType, SourceLoc loc) {
+  if (argType->hasError())
+    return false;
+
+  // For parameter packs, check each element in the pack individually.
+  if (auto *packType = argType->getAs<PackType>()) {
+    bool hadError = false;
+
+    for (auto eltType : packType->getElementTypes()) {
+      // Look through pack expansions to the pattern type.
+      if (auto *expType = eltType->getAs<PackExpansionType>())
+        eltType = expType->getPatternType();
+      if (diagnoseValueGenericArgument(ctx, paramType, eltType, loc))
+        hadError = true;
+    }
+
+    return hadError;
+  }
+
+  if (!checkValueGenericArgument(paramType, argType))
+    return false;
+
+  // If the parameter is a value, then we're trying to substitute a
+  // non-value type like 'Int' or 'T' to our value.
+  if (paramType->isValueParameter()) {
+    ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
+                       argType, paramType);
+  } else {
+    // Otherwise, we're trying to use a value type (either an integer
+    // directly or another generic value parameter) for a non-value
+    // parameter.
+    ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
+                       argType, paramType);
+  }
+
+  return true;
 }
 
 bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
@@ -1830,30 +1833,15 @@ Type TypeResolution::applyUnboundGenericArguments(
   // substitution map.
   auto innerParams = decl->getGenericParams()->getParams();
   for (unsigned i : indices(innerParams)) {
-    auto origTy = innerParams[i]->getDeclaredInterfaceType();
-    auto paramTy = origTy->getCanonicalType()->castTo<GenericTypeParamType>();
+    auto origTy = innerParams[i]->getDeclaredInterfaceType()
+        ->castTo<GenericTypeParamType>();
+    auto paramTy = origTy->getCanonicalType()
+        ->castTo<GenericTypeParamType>();
 
     auto substTy = genericArgs[i];
 
-    // For parameter packs, check each element in the pack individually.
-    if (innerParams[i]->isParameterPack() &&
-        isa<PackType>(substTy.getPointer())) {
-      auto *packTy = substTy->castTo<PackType>();
-      bool hadError = false;
-      for (auto eltTy : packTy->getElementTypes()) {
-        // Look through pack expansions to the pattern type.
-        if (auto *expTy = eltTy->getAs<PackExpansionType>())
-          eltTy = expTy->getPatternType();
-        if (ValueMatchVisitor::check(ctx, origTy, eltTy, loc))
-          hadError = true;
-      }
-      if (hadError) {
-        substTy = ErrorType::get(ctx);
-      }
-    } else {
-      if (ValueMatchVisitor::check(ctx, origTy, substTy, loc))
-        substTy = ErrorType::get(ctx);
-    }
+    if (diagnoseValueGenericArgument(ctx, origTy, substTy, loc))
+      substTy = ErrorType::get(ctx);
 
     // Enter the substitution.
     subs[paramTy] = substTy;
@@ -4556,20 +4544,12 @@ TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
     bool hadError = false;
     for (auto [paramTy, argTy] :
          llvm::zip(genericSig.getGenericParams(), args)) {
-      // For parameter packs, check each element in the pack individually.
-      if (auto *packTy = argTy->getAs<PackType>()) {
-        for (auto eltTy : packTy->getElementTypes()) {
-          // Look through pack expansions to the pattern type.
-          if (auto *expTy = eltTy->getAs<PackExpansionType>())
-            eltTy = expTy->getPatternType();
-          if (ValueMatchVisitor::check(getASTContext(), paramTy, eltTy, loc))
-            hadError = true;
-        }
-      } else if (ValueMatchVisitor::check(getASTContext(), paramTy, argTy,
-                                          loc)) {
+      if (diagnoseValueGenericArgument(getASTContext(), paramTy, argTy,
+                                       loc)) {
         hadError = true;
       }
     }
+
     if (hadError)
       return ErrorType::get(getASTContext());
 
