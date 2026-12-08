@@ -3939,7 +3939,8 @@ namespace {
           Impl.SwiftContext.evaluator,
           CxxRecordSemantics({decl, Impl.SwiftContext}), {});
 
-      if (cxxRecordsemanticsKind == CxxRecordSemanticsKind::SwiftClassType) {
+      if (cxxRecordsemanticsKind == CxxRecordSemanticsKind::SwiftClassType ||
+          cxxRecordsemanticsKind == CxxRecordSemanticsKind::SwiftExistentialType) {
         // FIXME: add a diagnostic here for unsupported imported use of Swift
         // type?
         return nullptr;
@@ -3992,6 +3993,14 @@ namespace {
     Decl *VisitClassTemplateSpecializationDecl(
                  const clang::ClassTemplateSpecializationDecl *decl) {
       if (getCArrayProjection() == CArrayProjection::HiddenStorage)
+        return nullptr;
+
+      // Skip existential wrapper template specializations (PAT protocols).
+      auto cxxRecordSemanticsKind = evaluateOrDefault(
+          Impl.SwiftContext.evaluator,
+          CxxRecordSemantics({decl, Impl.SwiftContext}), {});
+      if (cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftClassType ||
+          cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftExistentialType)
         return nullptr;
 
       // Importing std::conditional substantially increases compile times when
@@ -6031,6 +6040,15 @@ namespace {
 
     Decl *VisitClassTemplateDecl(const clang::ClassTemplateDecl *decl) {
       if (getCArrayProjection() == CArrayProjection::HiddenStorage)
+        return nullptr;
+
+      // Skip existential wrapper class templates (PAT protocols).
+      auto *templatedDecl = decl->getTemplatedDecl();
+      auto cxxRecordSemanticsKind = evaluateOrDefault(
+          Impl.SwiftContext.evaluator,
+          CxxRecordSemantics({templatedDecl, Impl.SwiftContext}), {});
+      if (cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftClassType ||
+          cxxRecordSemanticsKind == CxxRecordSemanticsKind::SwiftExistentialType)
         return nullptr;
 
       ImportedName importedName;
