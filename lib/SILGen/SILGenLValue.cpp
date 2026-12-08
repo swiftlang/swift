@@ -4887,10 +4887,29 @@ LValue SILGenLValue::visitTupleElementExpr(TupleElementExpr *e,
                        options.forProjectedBaseLValue());
 
   auto baseTypeData = lv.getTypeData();
+  auto origBaseType = baseTypeData.OrigFormalType;
+  auto substBaseType = cast<TupleType>(baseTypeData.SubstFormalType);
+
+  // The index is into the substituted tuple. Its elements do not line up
+  // with the elements of an original tuple that has pack expansions, and if
+  // the original tuple vanishes, the substituted tuple is its only element.
+  while (auto origVanishingEltType =
+             origBaseType.getVanishingTupleElementPatternType())
+    origBaseType = *origVanishingEltType;
+
+  std::optional<AbstractionPattern> origEltType;
+  unsigned substIndex = 0;
+  origBaseType.forEachExpandedTupleElement(
+      substBaseType,
+      [&](AbstractionPattern origElt, CanType, const TupleTypeElt &) {
+        if (substIndex++ == index)
+          origEltType = origElt;
+      });
+
   LValueTypeData typeData = {
     accessKind,
-    baseTypeData.OrigFormalType.getTupleElementType(index),
-    cast<TupleType>(baseTypeData.SubstFormalType).getElementType(index),
+    *origEltType,
+    substBaseType.getElementType(index),
     cast<TupleType>(baseTypeData.TypeOfRValue).getElementType(index)
   };
 

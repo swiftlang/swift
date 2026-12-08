@@ -134,3 +134,30 @@ public func passSingleStringClosure() {
 // CHECK-NEXT:    store [[ARGCOPY]] to [init] %0
 // CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    end_borrow [[ARG]]
+
+// Assignment to an element of a stored pack expansion tuple that vanishes
+// to a tuple.
+
+public struct MutableHolder<each T> {
+  public var values: (repeat each T)
+}
+
+// CHECK-LABEL: sil [ossa] @$s4main27assignVanishingTupleElementyyAA13MutableHolderVySi_Siyct_QPGzF :
+// CHECK:         [[VALUES:%.*]] = struct_element_addr {{%.*}} : $*MutableHolder<(Int, () -> Int)>, #MutableHolder.values
+// CHECK-NEXT:    [[ELT:%.*]] = tuple_element_addr [[VALUES]] : $*(Int, @callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>), 1
+// CHECK-NEXT:    assign {{%.*}} to [[ELT]] : $*@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>
+public func assignVanishingTupleElement(_ holder: inout MutableHolder<(Int, () -> Int)>) {
+  holder.values.1 = { 5 }
+}
+
+public struct NestedMutableHolder<each T> {
+  public var values: (repeat (repeat each T, each T))
+}
+
+// CHECK-LABEL: sil [ossa] @$s4main33assignNestedVanishingTupleElementyyAA0C13MutableHolderVySiyc_QPGzF :
+// CHECK:         [[VALUES:%.*]] = struct_element_addr {{%.*}} : $*NestedMutableHolder<() -> Int>, #NestedMutableHolder.values
+// CHECK-NEXT:    [[ELT:%.*]] = tuple_element_addr [[VALUES]] : $*(@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>, @callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>), 0
+// CHECK-NEXT:    assign {{%.*}} to [[ELT]] : $*@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>
+public func assignNestedVanishingTupleElement(_ holder: inout NestedMutableHolder<() -> Int>) {
+  holder.values.0 = { 5 }
+}

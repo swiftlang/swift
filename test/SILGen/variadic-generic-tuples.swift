@@ -300,6 +300,29 @@ func callVariadicMemberwiseInit(_ ms: MyString) -> MemberwiseTupleHolder<Int, My
   return MemberwiseTupleHolder(content: (0, ms))
 }
 
+// Assignment to an element of a stored pack expansion tuple. The element
+// index is into the substituted tuple.
+
+// CHECK-LABEL: sil {{.*}}@$s4main24assignTupleHolderElementyyAA010MemberwisecD0VySi_SiQPGzF :
+// CHECK:         [[CONTENT:%.*]] = struct_element_addr {{%.*}} : $*MemberwiseTupleHolder<Int, Int>, #MemberwiseTupleHolder.content
+// CHECK-NEXT:    [[ELT:%.*]] = tuple_element_addr [[CONTENT]] : $*(Int, Int), 1
+// CHECK-NEXT:    assign {{%.*}} to [[ELT]] : $*Int
+func assignTupleHolderElement(_ holder: inout MemberwiseTupleHolder<Int, Int>) {
+  holder.content.1 = 5
+}
+
+// CHECK-LABEL: sil {{.*}}@$s4main32assignTupleHolderClosureElementsyyAA010MemberwisecD0VySiyc_SSycQPGzF :
+// CHECK:         [[FN0:%.*]] = convert_function {{%.*}} : $@callee_guaranteed () -> @out Int to $@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>
+// CHECK:         [[ELT0:%.*]] = tuple_element_addr {{%.*}} : $*(@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>, @callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <String>), 0
+// CHECK-NEXT:    assign [[FN0]] to [[ELT0]]
+// CHECK:         [[FN1:%.*]] = convert_function {{%.*}} : $@callee_guaranteed () -> @out String to $@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <String>
+// CHECK:         [[ELT1:%.*]] = tuple_element_addr {{%.*}} : $*(@callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <Int>, @callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <String>), 1
+// CHECK-NEXT:    assign [[FN1]] to [[ELT1]]
+func assignTupleHolderClosureElements(_ holder: inout MemberwiseTupleHolder<() -> Int, () -> String>) {
+  holder.content.0 = { 5 }
+  holder.content.1 = { "hello" }
+}
+
 // rdar://107151145: when we tuple-destructure a black hole
 // initialization, the resulting element initializations need to
 // handle pack expansion initialization

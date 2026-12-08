@@ -154,4 +154,22 @@ types.test("SequenceElementTuple") {
               returnSize((Int8, Int16, Int32, Int64).self))
 }
 
+public struct StoredTuple<each T> {
+  public var values: (repeat each T)
+}
+
+types.test("StoredTupleElementAssignment") {
+  var t = StoredTuple<() -> Int, Int, () -> String>(values: ({ 1 }, 2, { "a" }))
+  t.values.0 = { 3 }
+  t.values.1 = 4
+  t.values.2 = { "b" }
+  expectEqual(3, t.values.0())
+  expectEqual(4, t.values.1)
+  expectEqual("b", t.values.2())
+
+  var v = StoredTuple<(Int, () -> Int)>(values: (1, { 2 }))
+  v.values.1 = { 5 }
+  expectEqual(5, v.values.1())
+}
+
 runAllTests()
