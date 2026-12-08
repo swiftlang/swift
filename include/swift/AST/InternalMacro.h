@@ -18,6 +18,7 @@
 #ifndef SWIFT_AST_INTERNAL_MACRO_H
 #define SWIFT_AST_INTERNAL_MACRO_H
 
+#include "llvm/ADT/StringRef.h"
 #include <string>
 
 namespace swift {
@@ -51,6 +52,13 @@ public:
   virtual std::string expandAttached(ASTContext &ctx,
                                      Decl *attachedTo) const = 0;
 };
+
+/// The names of the macros the compiler implements with \c InternalMacro.
+namespace InternalMacroName {
+/// The macro that generates the C entry point for a safe-interop
+/// \c @implementation.
+constexpr llvm::StringLiteral AddSafeFFImplPeer = "_AddSafeFFImplPeer";
+} // end namespace InternalMacroName
 
 } // end namespace swift
 

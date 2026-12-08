@@ -2378,6 +2378,13 @@ public:
   /// Used to avoid emitting the same warning once per imported function.
   bool DiagnosedMissingNullableAsEmptySpanParam = false;
 
+  void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                 DeclName introducedPeerName);
+
+  /// Create the internal _AddSafeFFImplPeer macro declaration for a single
+  /// attachment, whose peer introduces a peer with \p introducedName.
+  MacroDecl *createSafeFFImplMacroDecl(DeclName introducedName);
+
   /// Find the lookup table that corresponds to the given Clang module.
   ///
   /// \param clangModule The module, or null to indicate that we're talking
