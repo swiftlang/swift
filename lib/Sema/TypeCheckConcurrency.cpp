@@ -45,6 +45,7 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/RequirementEnvironment.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/IDETypeChecking.h"
@@ -8904,37 +8905,89 @@ bool swift::isAccessibleAcrossActors(
       value, isolation, fromDC, options, actorInstance);
 }
 
-bool swift::isAsyncWitnessUsableAcrossActors(ValueDecl *requirement,
-                                             ValueDecl *witness) {
-  if (!witness->isAsync())
+bool swift::isAsyncWitnessUsableAcrossActors(
+    NormalProtocolConformance *conformance, ValueDecl *requirement) {
+  auto witness = conformance->getWitness(requirement);
+  auto *witnessDecl = witness.getDecl();
+  // An opaque witness is represented by the requirement itself.
+  if (!witnessDecl || witnessDecl == requirement || !witnessDecl->isAsync())
     return false;
 
-  auto *dc = witness->getInnermostDeclContext();
-  auto isSendable = [&](Type type) {
-    return dc->mapTypeIntoEnvironment(type)->isSendableType();
+  // Map interface types into the witness thunk's generic environment (combining
+  // the conformance and requirement constraints) before checking sendability.
+  auto &ctx = conformance->getDeclContext()->getASTContext();
+  auto isSendable = [&](Type type, SubstitutionMap subs) {
+    if (!subs.empty())
+      type = type.subst(subs);
+    if (type->hasTypeParameter())
+      return false;
+    // Allow packs of Sendable type, as diagnoseNonSendableTypes() does.
+    if (auto *expansion = type->getAs<PackExpansionType>())
+      type = PackType::get(ctx, {expansion});
+    return type->isSendableType();
   };
 
-  if (auto *witnessParams = witness->getParameterList()) {
-    auto *requirementParams = requirement->getParameterList();
-    if (!requirementParams ||
-        requirementParams->size() != witnessParams->size())
-      return false;
+  auto reqSubs = witness.getRequirementToWitnessThunkSubs();
+  auto witnessSubs = witness.getSubstitutions();
 
-    for (unsigned i : indices(*witnessParams)) {
-      if (!requirementParams->get(i)->isSending() &&
-          !isSendable(witnessParams->get(i)->getInterfaceType()))
+  // Deserialized witnesses omit the thunk signature and store interface-type
+  // substitutions; rebuild the environment to map both sets of substitutions.
+  if (reqSubs.empty()) {
+    auto *dc = conformance->getDeclContext();
+    RequirementEnvironment reqEnv(
+        dc, getRequirementGenericSignature(conformance->getProtocol(),
+                                           requirement),
+        conformance->getProtocol(),
+        getCovariantSelfForWitness(dc, requirement, witnessDecl), conformance);
+    reqSubs = reqEnv.getRequirementToWitnessThunkSubs();
+    if (auto thunkSig = reqEnv.getWitnessThunkSignature())
+      witnessSubs = witnessSubs.subst(
+          thunkSig.getGenericEnvironment()->getForwardingSubstitutionMap());
+  }
+
+  // Arguments enter the actor with the requirement's types and 'sending'.
+  if (auto *params = requirement->getParameterList()) {
+    auto *witnessParams = witnessDecl->getParameterList();
+    for (unsigned i : indices(*params)) {
+      auto *param = params->get(i);
+      if (!param->isSending() &&
+          !isSendable(param->getInterfaceType(), reqSubs))
         return false;
+
+      // 'inout' values also exit the actor with the witness's parameter.
+      if (param->isInOut()) {
+        if (!witnessParams || i >= witnessParams->size())
+          return false;
+        auto *witnessParam = witnessParams->get(i);
+        if (!witnessParam->isSending() &&
+            !isSendable(witnessParam->getInterfaceType(), witnessSubs))
+          return false;
+      }
     }
   }
 
-  if (auto *func = dyn_cast<FuncDecl>(witness))
+  // Instance members pass 'self' into the actor; initializers return it.
+  if (witnessDecl->isInstanceMember() || isa<ConstructorDecl>(witnessDecl)) {
+    auto conformingType = conformance->getDeclContext()->mapTypeIntoEnvironment(
+        conformance->getType());
+    if (!conformingType->isSendableType())
+      return false;
+  }
+
+  // Results leave the actor with the witness's type and 'sending' flag.
+  if (auto *func = dyn_cast<FuncDecl>(witnessDecl))
     return func->hasSendingResult() ||
-           isSendable(func->getResultInterfaceType());
-  if (auto *subscript = dyn_cast<SubscriptDecl>(witness))
-    return isSendable(subscript->getElementInterfaceType());
-  if (auto *var = dyn_cast<VarDecl>(witness))
-    return isSendable(var->getValueInterfaceType());
-  return true;
+           isSendable(func->getResultInterfaceType(), witnessSubs);
+  if (auto *subscript = dyn_cast<SubscriptDecl>(witnessDecl)) {
+    // 'sending' on a subscript lives on its function type (currently lost on
+    // deserialization, so imported conformances conservatively stay isolated).
+    auto *fnType = subscript->getInterfaceType()->getAs<AnyFunctionType>();
+    return (fnType && fnType->hasExtInfo() && fnType->hasSendingResult()) ||
+           isSendable(subscript->getElementInterfaceType(), witnessSubs);
+  }
+  if (auto *var = dyn_cast<VarDecl>(witnessDecl))
+    return isSendable(var->getValueInterfaceType(), witnessSubs);
+  return isa<ConstructorDecl>(witnessDecl);
 }
 
 ActorReferenceResult ActorReferenceResult::forSameConcurrencyDomain(
@@ -9589,7 +9642,7 @@ ActorIsolation swift::inferConformanceIsolation(
     // function hops to its actor in preamble, so every call through the
     // conformance already runs on the witness's actor, as long as the values
     // passed in and out of it can cross.
-    if (isAsyncWitnessUsableAcrossActors(valueReq, witness))
+    if (isAsyncWitnessUsableAcrossActors(conformance, valueReq))
       continue;
 
     anyIsolatedWitness = true;

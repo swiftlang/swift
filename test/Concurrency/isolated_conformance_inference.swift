@@ -394,6 +394,226 @@ nonisolated func testAsyncWitnessesInExtensionsAndOtherActors(
   let _: any AsyncAndSyncRequirements = otherActorAndSync // expected-error{{main actor-isolated conformance of 'CAsyncOtherActorAndSyncWitnesses' to 'AsyncAndSyncRequirements' cannot be used in nonisolated context}}
 }
 
+// Check requirement types in the conformance's context, not the witness's.
+
+protocol SendableGenericRequirement {
+  func put<T: Sendable>(_: T) async
+}
+
+// The witness doesn't need 'T: Sendable', but every caller passes one.
+@MainActor
+final class CUnconstrainedGenericWitness: SendableGenericRequirement {
+  func put<T>(_: T) async { }
+}
+
+protocol GenericRequirement {
+  func put<T>(_: T) async
+}
+
+@MainActor
+final class CGenericWitness: GenericRequirement {
+  func put<T>(_: T) async { }
+}
+
+protocol SendablePayload: Sendable { }
+extension Int: SendablePayload { }
+
+protocol AssociatedTypeRequirement {
+  associatedtype Element
+  func put(_: Element) async
+}
+
+// The witness takes an unconstrained 'U', but the conformance only exists
+// when 'U' is Sendable.
+@MainActor
+final class CConditionalWitness<U> {
+  func put(_: U) async { }
+}
+
+extension CConditionalWitness: AssociatedTypeRequirement
+  where U: SendablePayload { }
+
+protocol AssociatedTypeResultRequirement {
+  associatedtype Element
+  func get() async -> Element
+}
+
+// The default implementation returns 'Self.Element', which is 'Int' here.
+extension AssociatedTypeResultRequirement {
+  @MainActor func get() async -> Element { fatalError() }
+}
+
+@MainActor
+final class CIsolatedDefaultWitness: AssociatedTypeResultRequirement {
+  typealias Element = Int
+}
+
+nonisolated func testAsyncWitnessesSeenThroughTheRequirement(
+  unconstrained: CUnconstrainedGenericWitness, generic: CGenericWitness,
+  conditional: CConditionalWitness<Int>, isolatedDefault: CIsolatedDefaultWitness
+) {
+  let _: any SendableGenericRequirement = unconstrained
+  let _: any AssociatedTypeRequirement = conditional
+  let _: any AssociatedTypeResultRequirement = isolatedDefault
+
+  let _: any GenericRequirement = generic // expected-error{{main actor-isolated conformance of 'CGenericWitness' to 'GenericRequirement' cannot be used in nonisolated context}}
+}
+
+// The result that leaves the actor is the witness's, which may be more
+// 'Sendable' than the requirement's.
+protocol ClosureResultRequirement {
+  func make() async -> () -> Void
+}
+
+@MainActor
+final class CSendableClosureResultWitness: ClosureResultRequirement {
+  func make() async -> @Sendable () -> Void { { } }
+}
+
+protocol EchoRequirement {
+  func echo<T: Sendable>(_: T) async -> T
+}
+
+// The witness's 'T' is the requirement's, which is Sendable.
+@MainActor
+final class CUnconstrainedEchoWitness: EchoRequirement {
+  func echo<T>(_ value: T) async -> T { value }
+}
+
+// Non-Sendable 'self' keeps instance-member and init conformances isolated.
+@MainActor
+final class CNonSendableSelfWitness: AsyncRequirement {
+  func f() async -> Int { 0 }
+}
+
+@available(*, unavailable)
+extension CNonSendableSelfWitness: Sendable { }
+
+protocol InitRequirement {
+  init() async
+}
+
+@MainActor
+final class CNonSendableInitWitness: InitRequirement {
+  init() async { }
+}
+
+@available(*, unavailable)
+extension CNonSendableInitWitness: Sendable { }
+
+@MainActor
+final class CInitWitness: InitRequirement {
+  init() async { }
+}
+
+nonisolated func makeThroughRequirement<T: InitRequirement>(
+  _: T.Type
+) async -> T {
+  await T()
+}
+
+nonisolated func testAsyncWitnessResultsAndSelf(
+  sendableResult: CSendableClosureResultWitness,
+  echo: CUnconstrainedEchoWitness, nonSendableSelf: CNonSendableSelfWitness
+) async {
+  let _: any ClosureResultRequirement = sendableResult
+  let _: any EchoRequirement = echo
+  _ = await makeThroughRequirement(CInitWitness.self)
+
+  let _: any AsyncRequirement = nonSendableSelf // expected-error{{main actor-isolated conformance of 'CNonSendableSelfWitness' to 'AsyncRequirement' cannot be used in nonisolated context}}
+  _ = await makeThroughRequirement(CNonSendableInitWitness.self) // expected-error{{main actor-isolated conformance of 'CNonSendableInitWitness' to 'InitRequirement' cannot be used in nonisolated context}}
+}
+
+// Packs of Sendable types, and 'sending' subscript results, can cross too.
+protocol SendablePackRequirement {
+  func put<each T: Sendable>(_: repeat each T) async
+}
+
+@MainActor
+final class CSendablePackWitness: SendablePackRequirement {
+  func put<each T: Sendable>(_: repeat each T) async { }
+}
+
+protocol PackRequirement {
+  func put<each T>(_: repeat each T) async
+}
+
+@MainActor
+final class CPackWitness: PackRequirement {
+  func put<each T>(_: repeat each T) async { }
+}
+
+protocol SendingSubscriptRequirement {
+  subscript(_: Int) -> sending NonSendableClass { get async }
+}
+
+@MainActor
+final class CSendingSubscriptWitness: SendingSubscriptRequirement {
+  subscript(_: Int) -> sending NonSendableClass {
+    get async { NonSendableClass() }
+  }
+}
+
+nonisolated func testAsyncWitnessesWithPacksAndSendingSubscripts(
+  sendablePack: CSendablePackWitness, pack: CPackWitness,
+  sendingSubscript: CSendingSubscriptWitness
+) {
+  let _: any SendablePackRequirement = sendablePack
+  let _: any SendingSubscriptRequirement = sendingSubscript
+
+  let _: any PackRequirement = pack // expected-error{{main actor-isolated conformance of 'CPackWitness' to 'PackRequirement' cannot be used in nonisolated context}}
+}
+
+// An 'inout' argument comes back out of the actor with whatever the witness
+// stored in it.
+protocol InoutRequirement {
+  func update(_: inout Int) async
+}
+
+@MainActor
+final class CInoutWitness: InoutRequirement {
+  func update(_ value: inout Int) async { value += 1 }
+}
+
+protocol SendableGenericInoutRequirement {
+  func update<T: Sendable>(_: inout T) async
+}
+
+// The witness's 'T' is the requirement's, which is Sendable.
+@MainActor
+final class CUnconstrainedGenericInoutWitness: SendableGenericInoutRequirement {
+  func update<T>(_: inout T) async { }
+}
+
+protocol InoutSendingRequirement {
+  func update(_: inout sending NonSendableClass) async
+}
+
+@MainActor
+final class CInoutSendingWitness: InoutSendingRequirement {
+  func update(_ value: inout sending NonSendableClass) async {
+    value = NonSendableClass()
+  }
+}
+
+// The witness doesn't promise to store a disconnected value, and it doesn't.
+@MainActor
+final class CInoutNonSendingWitness: InoutSendingRequirement {
+  var shared = NonSendableClass()
+  func update(_ value: inout NonSendableClass) async { value = shared }
+}
+
+nonisolated func testAsyncInoutWitnesses(
+  inoutWitness: CInoutWitness, genericInout: CUnconstrainedGenericInoutWitness,
+  inoutSending: CInoutSendingWitness, inoutNonSending: CInoutNonSendingWitness
+) {
+  let _: any InoutRequirement = inoutWitness
+  let _: any SendableGenericInoutRequirement = genericInout
+  let _: any InoutSendingRequirement = inoutSending
+
+  let _: any InoutSendingRequirement = inoutNonSending // expected-error{{main actor-isolated conformance of 'CInoutNonSendingWitness' to 'InoutSendingRequirement' cannot be used in nonisolated context}}
+}
+
 // Using the conformance off the actor is fine.
 @globalActor actor RuntimeActor {
   static let shared = RuntimeActor()

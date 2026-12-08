@@ -1245,6 +1245,73 @@ static PossibleEffects getEffects(ValueDecl *value) {
   return PossibleEffects();
 }
 
+GenericSignature swift::getRequirementGenericSignature(ProtocolDecl *proto,
+                                                       ValueDecl *req) {
+  if (auto *funcDecl = dyn_cast<AbstractFunctionDecl>(req)) {
+    if (funcDecl->hasGenericParamList())
+      return funcDecl->getGenericSignature();
+  } else if (auto *subscriptDecl = dyn_cast<SubscriptDecl>(req)) {
+    if (subscriptDecl->hasGenericParamList())
+      return subscriptDecl->getGenericSignature();
+  }
+  return proto->getGenericSignature();
+}
+
+ClassDecl *swift::getCovariantSelfForWitness(DeclContext *dc, ValueDecl *req,
+                                             ValueDecl *witness) {
+  if (!witness->getDeclContext()->getExtendedProtocolDecl())
+    return nullptr;
+
+  auto *classDecl = dc->getSelfClassDecl();
+  if (!classDecl || classDecl->isSemanticallyFinal())
+    return nullptr;
+
+  // If the requirement's type does not involve any associated types,
+  // we use a class-constrained generic parameter as the 'Self' type
+  // in the witness thunk.
+  //
+  // This allows the following code to type check:
+  //
+  // protocol P {
+  //   func f() -> Self
+  // }
+  //
+  // extension P {
+  //   func f() { return self }
+  // }
+  //
+  // class C : P {}
+  //
+  // When we call (C() as P).f(), we want to pass the 'Self' type
+  // from the call site, not the static 'Self' type of the conformance.
+  //
+  // On the other hand, if the requirement's type contains associated
+  // types, we use the static 'Self' type, to preserve backward
+  // compatibility with code that uses this pattern:
+  //
+  // protocol P {
+  //   associatedtype T = Self
+  //   func f() -> T
+  // }
+  //
+  // extension P where Self.T == Self {
+  //   func f() -> Self { return self }
+  // }
+  //
+  // class C : P {}
+  //
+  // It would have been much nicer to just ban this completely if
+  // the class 'C' is not final, but there is a great deal of existing
+  // code out there that relies on this behavior, most commonly by
+  // defining a non-final class conforming to 'Collection' which uses
+  // the default witness for 'Collection.Iterator', which is defined
+  // as 'IndexingIterator<Self>'.
+  if (findExistentialSelfReferences(req).hasDependentMemberTypeRef())
+    return nullptr;
+
+  return classDecl;
+}
+
 RequirementMatch
 swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
                     ProtocolDecl *proto, RootProtocolConformance *conformance,
@@ -1258,66 +1325,8 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
   Type witnessType, openWitnessType;
   Type reqType;
 
-  GenericSignature reqSig = proto->getGenericSignature();
-  if (auto *funcDecl = dyn_cast<AbstractFunctionDecl>(req)) {
-    if (funcDecl->hasGenericParamList())
-      reqSig = funcDecl->getGenericSignature();
-  } else if (auto *subscriptDecl = dyn_cast<SubscriptDecl>(req)) {
-    if (subscriptDecl->hasGenericParamList())
-      reqSig = subscriptDecl->getGenericSignature();
-  }
-
-  ClassDecl *covariantSelf = nullptr;
-  if (witness->getDeclContext()->getExtendedProtocolDecl()) {
-    if (auto *classDecl = dc->getSelfClassDecl()) {
-      if (!classDecl->isSemanticallyFinal()) {
-        // If the requirement's type does not involve any associated types,
-        // we use a class-constrained generic parameter as the 'Self' type
-        // in the witness thunk.
-        //
-        // This allows the following code to type check:
-        //
-        // protocol P {
-        //   func f() -> Self
-        // }
-        //
-        // extension P {
-        //   func f() { return self }
-        // }
-        //
-        // class C : P {}
-        //
-        // When we call (C() as P).f(), we want to pass the 'Self' type
-        // from the call site, not the static 'Self' type of the conformance.
-        //
-        // On the other hand, if the requirement's type contains associated
-        // types, we use the static 'Self' type, to preserve backward
-        // compatibility with code that uses this pattern:
-        //
-        // protocol P {
-        //   associatedtype T = Self
-        //   func f() -> T
-        // }
-        //
-        // extension P where Self.T == Self {
-        //   func f() -> Self { return self }
-        // }
-        //
-        // class C : P {}
-        //
-        // It would have been much nicer to just ban this completely if
-        // the class 'C' is not final, but there is a great deal of existing
-        // code out there that relies on this behavior, most commonly by
-        // defining a non-final class conforming to 'Collection' which uses
-        // the default witness for 'Collection.Iterator', which is defined
-        // as 'IndexingIterator<Self>'.
-        const auto selfRefInfo = findExistentialSelfReferences(req);
-        if (!selfRefInfo.hasDependentMemberTypeRef()) {
-          covariantSelf = classDecl;
-        }
-      }
-    }
-  }
+  GenericSignature reqSig = getRequirementGenericSignature(proto, req);
+  ClassDecl *covariantSelf = getCovariantSelfForWitness(dc, req, witness);
 
   const RequirementEnvironment &reqEnvironment =
       getOrCreateRequirementEnvironment(reqEnvCache, dc, reqSig, proto,

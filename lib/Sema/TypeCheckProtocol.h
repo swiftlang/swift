@@ -197,6 +197,15 @@ matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
              ProtocolDecl *proto, RootProtocolConformance *conformance,
              DeclContext *dc, ValueDecl *req, ValueDecl *witness);
 
+/// Returns \p req's generic signature if it is generic, otherwise \p proto's.
+GenericSignature getRequirementGenericSignature(ProtocolDecl *proto,
+                                                ValueDecl *req);
+
+/// Returns the class to use as a covariant 'Self' in the witness thunk
+/// signature for \p witness in conformance context \p dc, or nullptr.
+ClassDecl *getCovariantSelfForWitness(DeclContext *dc, ValueDecl *req,
+                                      ValueDecl *witness);
+
 enum class TypeAdjustment : uint8_t {
   NoescapeToEscaping,
   NonsendableToSendable,
