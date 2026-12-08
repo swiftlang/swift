@@ -110,6 +110,13 @@ void SILGenFunction::prepareCoroutineUnwindEpilog(CleanupLocation cleanupLoc) {
   CoroutineUnwindDest = JumpDest(unwindBB, getCleanupsDepth(), cleanupLoc);
 }
 
+/// The result type of the function being emitted, lowered in its context.
+static SILType getReturnResultType(SILGenFunction &SGF) {
+  auto fnConv = SGF.F.getConventions();
+  return SGF.F.getLoweredType(SGF.F.mapTypeIntoEnvironment(
+      fnConv.getSILResultType(SGF.getTypeExpansionContext())));
+}
+
 /// Given a list of direct results and a tuple type result value, reconstruct
 /// the tuple value by walking its type left -> to -> right, consuming one
 /// direct result per non-tuple type leaf. An empty tuple consumes none.
@@ -144,8 +151,7 @@ static SILValue buildReturnValue(SILGenFunction &SGF, SILLocation loc,
   if (!fnConv.useLoweredAddresses()) {
     // In opaque-values code, nested @out tuples are not flattened.  Reconstruct
     // nested tuples.
-    auto returnResultType = SGF.F.getLoweredType(SGF.F.mapTypeIntoEnvironment(
-        fnConv.getSILResultType(SGF.getTypeExpansionContext())));
+    auto returnResultType = getReturnResultType(SGF);
 
     // Exactly one direct result which is exactly the result type: there is
     // nothing to rebuild.
@@ -336,11 +342,16 @@ SILGenFunction::emitEpilogBB(SILLocation topLevel) {
   // results; this can happen for void functions, but also happens when
   // prepareEpilog was asked to not add result arguments to the epilog
   // block.
+  // In opaque values mode, a tuple of empty tuples has no leaves but is still
+  // built here. The result type is the one lowered in this function: an opaque
+  // result type that is revealed to `()` returns nothing.
   SILValue returnValue;
-  if (!directResults.empty()) {
+  auto fnConv = F.getConventions();
+  if (!directResults.empty() ||
+      (!fnConv.useLoweredAddresses() && NeedsReturn &&
+       !getReturnResultType(*this).getASTType()->isVoid())) {
     assert(directResults.size() ==
-           F.getConventions().getNumExpandedDirectSILResults(
-               getTypeExpansionContext()));
+           fnConv.getNumExpandedDirectSILResults(getTypeExpansionContext()));
     returnValue = buildReturnValue(*this, cleanupLoc, directResults);
   }
 

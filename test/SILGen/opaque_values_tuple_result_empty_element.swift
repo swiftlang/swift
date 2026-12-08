@@ -65,6 +65,48 @@ func twoReturns(_ c: Bool) {
   }
 }
 
+// A result made only of '()' elements has no leaves at all, so the epilog block
+// has no arguments and the whole value is built from empty tuples.
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}allEmptyyyF{{.*}} for <((), ())>
+// CHECK:         [[A:%.*]] = tuple ()
+// CHECK:         [[B:%.*]] = tuple ()
+// CHECK:         [[T:%.*]] = tuple ([[A]] : $(), [[B]] : $())
+// CHECK:         return [[T]] : $((), ())
+func allEmpty() { _ = g { ((), ()) } }
+
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}nestedEmptyyyF{{.*}} for <((), ((), ()))>
+// CHECK:         return {{%.*}} : $((), ((), ()))
+func nestedEmpty() { _ = g { ((), ((), ())) } }
+
+// Several returns of a leafless result: the epilog block takes no arguments.
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}emptyTwoReturns{{.*}} for <((), ())>
+// CHECK:       bb{{[0-9]+}}:
+// CHECK:         [[T:%.*]] = tuple ({{%.*}} : $(), {{%.*}} : $())
+// CHECK:         return [[T]] : $((), ())
+func emptyTwoReturns(_ c: Bool) {
+  _ = g { () -> ((), ()) in
+    if c { return ((), ()) } else { return ((), ()) }
+  }
+}
+
+// The epilog is still reached after a call to a '-> Never' function.
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}emptyAfterFatalError{{.*}} for <((), ())>
+// CHECK:         return {{%.*}} : $((), ())
+func emptyAfterFatalError() { _ = g { () -> ((), ()) in fatalError() } }
+
+// Control: a result that is just '()' is not a tuple of empty tuples, and keeps
+// returning a single empty tuple.
+// CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}unityyF{{.*}} for <()>
+// CHECK:         [[E:%.*]] = tuple ()
+// CHECK-NEXT:    return [[E]] : $()
+func unit() { g { } }
+
+// An opaque result type is lowered, inside the function, to its underlying
+// type. One that is revealed to '()' has no leaves, and one revealed to a tuple
+// of empty tuples is built like any other. These are checked by the verifier.
+func opaqueUnit() -> some Any { () }
+func opaqueEmpties() -> some Any { ((), ()) }
+
 // Controls: no '()' element, and unchanged by the rebuild.
 // CHECK-LABEL: sil private [closure] [ossa] [opaque] @$s4test{{[0-9]+}}pairyyF{{.*}} for <(Int, Int)>
 // CHECK-NOT:     tuple ()
