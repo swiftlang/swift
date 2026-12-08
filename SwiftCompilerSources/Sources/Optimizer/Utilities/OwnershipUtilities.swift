@@ -80,7 +80,7 @@ func extendBorrowScope(of value: Value,
   case .none:
     return true
   case .guaranteed:
-    var scopeExtension = BorrowScopeExtension(context)
+    var scopeExtension = BorrowScopeExtension(toOverlap: range, context)
     defer { scopeExtension.deinitialize() }
 
     // First collect all changes for all introducers without modifying anything. This ensures that the
@@ -88,7 +88,7 @@ func extendBorrowScope(of value: Value,
     // `end_borrow` which may write to the address of a `load_borrow`), and that nothing is changed
     // if one of the scopes cannot be extended.
     for beginBorrow in value.getBorrowIntroducers(context) {
-      guard scopeExtension.collect(extending: beginBorrow, toOverlap: range, context) else {
+      guard scopeExtension.collect(extending: beginBorrow, context) else {
         return false
       }
     }
@@ -100,6 +100,12 @@ func extendBorrowScope(of value: Value,
 /// The changes which are needed to extend one or more borrow scopes: the `end_borrow`s which are
 /// moved out of a range.
 private struct BorrowScopeExtension {
+  private let range: InstructionRange
+
+  // The ends and exits of `range`. Computed once, because `collect` recurses for enclosing scopes
+  // and the number of simultaneously allocated `InstructionSet`s is limited.
+  private var rangeEndInstructions: InstructionSet
+
   private var endBorrowsToErase: Stack<Instruction>
   private var newEndBorrows: Stack<(insertionPoint: Instruction,
                                     beginBorrow: Value,
@@ -109,13 +115,18 @@ private struct BorrowScopeExtension {
   // the enclosing scope of another introducer.
   private var handledScopes: ValueSet
 
-  init(_ context: FunctionPassContext) {
+  init(toOverlap range: InstructionRange, _ context: FunctionPassContext) {
+    self.range = range
+    rangeEndInstructions = InstructionSet(context)
+    rangeEndInstructions.insert(contentsOf: range.ends)
+    rangeEndInstructions.insert(contentsOf: range.exits)
     endBorrowsToErase = Stack(context)
     newEndBorrows = Stack(context)
     handledScopes = ValueSet(context)
   }
 
   mutating func deinitialize() {
+    rangeEndInstructions.deinitialize()
     endBorrowsToErase.deinitialize()
     newEndBorrows.deinitialize()
     handledScopes.deinitialize()
@@ -124,9 +135,7 @@ private struct BorrowScopeExtension {
   /// Collects the changes which are needed to extend the scope of `beginBorrow` - and of all scopes
   /// which must enclose it - so that it overlaps `range`. Doesn't modify anything.
   /// Returns false if the scope cannot be extended.
-  mutating func collect(extending beginBorrow: BeginBorrowValue,
-                        toOverlap range: InstructionRange,
-                        _ context: FunctionPassContext) -> Bool
+  mutating func collect(extending beginBorrow: BeginBorrowValue, _ context: FunctionPassContext) -> Bool
   {
     if case .functionArgument = beginBorrow {
       // The lifetime of a guaranteed function argument spans over the whole function.
@@ -145,11 +154,6 @@ private struct BorrowScopeExtension {
       // The borrow scope already completely overlaps the range. Nothing to do.
       return true
     }
-
-    var rangeEndInstructions = InstructionSet(context)
-    defer { rangeEndInstructions.deinitialize() }
-    rangeEndInstructions.insert(contentsOf: range.ends)
-    rangeEndInstructions.insert(contentsOf: range.exits)
 
     var insertionPoints: Stack<Instruction>
 
@@ -185,7 +189,7 @@ private struct BorrowScopeExtension {
     defer { insertionPoints.deinitialize() }
 
     if let enclosingBorrow,
-       !collect(extending: enclosingBorrow, toOverlap: range, context) {
+       !collect(extending: enclosingBorrow, context) {
       return false
     }
 

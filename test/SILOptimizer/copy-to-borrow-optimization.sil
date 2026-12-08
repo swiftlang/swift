@@ -6216,3 +6216,137 @@ bb3(%15 : $Builtin.Int1):
   destroy_value %4
   return %16
 }
+
+// Like `extend_enclosing_scope_of_load_borrow`, but with a long chain of nested `load_borrow` scopes,
+// all of which must be extended. The recursion over the enclosing scopes must not allocate a node set
+// per level, because the number of simultaneously alive node sets is limited.
+// CHECK-LABEL: sil [ossa] @extend_deeply_nested_borrow_scopes :
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    end_borrow %{{.*}}
+// CHECK-NEXT:    dealloc_stack
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'extend_deeply_nested_borrow_scopes'
+sil [ossa] @extend_deeply_nested_borrow_scopes : $@convention(thin) (@in_guaranteed Klass, Builtin.Int1) -> () {
+bb0(%0 : $*Klass, %1 : $Builtin.Int1):
+  %b0 = load_borrow %0
+  %a1 = ref_element_addr %b0, #Klass.base
+  %b1 = load_borrow %a1
+  %a2 = ref_element_addr %b1, #Klass.base
+  %b2 = load_borrow %a2
+  %a3 = ref_element_addr %b2, #Klass.base
+  %b3 = load_borrow %a3
+  %a4 = ref_element_addr %b3, #Klass.base
+  %b4 = load_borrow %a4
+  %a5 = ref_element_addr %b4, #Klass.base
+  %b5 = load_borrow %a5
+  %a6 = ref_element_addr %b5, #Klass.base
+  %b6 = load_borrow %a6
+  %a7 = ref_element_addr %b6, #Klass.base
+  %b7 = load_borrow %a7
+  %a8 = ref_element_addr %b7, #Klass.base
+  %b8 = load_borrow %a8
+  %a9 = ref_element_addr %b8, #Klass.base
+  %b9 = load_borrow %a9
+  %a10 = ref_element_addr %b9, #Klass.base
+  %b10 = load_borrow %a10
+  %a11 = ref_element_addr %b10, #Klass.base
+  %b11 = load_borrow %a11
+  %a12 = ref_element_addr %b11, #Klass.base
+  %b12 = load_borrow %a12
+  %a13 = ref_element_addr %b12, #Klass.base
+  %b13 = load_borrow %a13
+  %a14 = ref_element_addr %b13, #Klass.base
+  %b14 = load_borrow %a14
+  %a15 = ref_element_addr %b14, #Klass.base
+  %b15 = load_borrow %a15
+  %a16 = ref_element_addr %b15, #Klass.base
+  %b16 = load_borrow %a16
+  %a17 = ref_element_addr %b16, #Klass.base
+  %b17 = load_borrow %a17
+  %a18 = ref_element_addr %b17, #Klass.base
+  %b18 = load_borrow %a18
+  %a19 = ref_element_addr %b18, #Klass.base
+  %b19 = load_borrow %a19
+  %a20 = ref_element_addr %b19, #Klass.base
+  %b20 = load_borrow %a20
+  %5 = copy_value %b20
+  %6 = alloc_stack $Klass
+  store %5 to [init] %6
+  %8 = function_ref @use_inguaranteed : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %9 = apply %8(%6) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_addr %6
+  dealloc_stack %6
+  end_borrow %b20
+  end_borrow %b19
+  end_borrow %b18
+  end_borrow %b17
+  end_borrow %b16
+  end_borrow %b15
+  end_borrow %b14
+  end_borrow %b13
+  end_borrow %b12
+  end_borrow %b11
+  end_borrow %b10
+  end_borrow %b9
+  end_borrow %b8
+  end_borrow %b7
+  end_borrow %b6
+  end_borrow %b5
+  end_borrow %b4
+  end_borrow %b3
+  end_borrow %b2
+  end_borrow %b1
+  end_borrow %b0
+  %15 = tuple ()
+  return %15
+
+bb2:
+  end_borrow %b20
+  end_borrow %b19
+  end_borrow %b18
+  end_borrow %b17
+  end_borrow %b16
+  end_borrow %b15
+  end_borrow %b14
+  end_borrow %b13
+  end_borrow %b12
+  end_borrow %b11
+  end_borrow %b10
+  end_borrow %b9
+  end_borrow %b8
+  end_borrow %b7
+  end_borrow %b6
+  end_borrow %b5
+  end_borrow %b4
+  end_borrow %b3
+  end_borrow %b2
+  end_borrow %b1
+  end_borrow %b0
+  destroy_addr %6
+  dealloc_stack %6
+  unreachable
+}
