@@ -409,6 +409,8 @@ void SILGenFunction::emitDeallocatingMoveOnlyDestructor(DestructorDecl *dd) {
             dyn_cast<MarkUnresolvedNonCopyableValueInst>(ddi->getOperand())) {
       if (auto *asi = dyn_cast<AllocStackInst>(mu->getOperand())) {
         B.createDeallocStack(cleanupLoc, asi);
+      } else if (auto *vta = dyn_cast<ValueToAddressInst>(mu->getOperand())) {
+        B.createEndLifetime(cleanupLoc, vta->getOperand());
       }
     }
   }
