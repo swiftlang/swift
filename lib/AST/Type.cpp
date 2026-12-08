@@ -3367,6 +3367,57 @@ getObjCObjectRepresentable(Type type, const DeclContext *dc) {
   return ForeignRepresentableKind::None;
 }
 
+/// Whether a record can cross an ObjC boundary on member-wise copies.
+/// True when ObjC copy semantics suffice: no user-provided copy, move, or
+/// destroy, and no field needing other runtime support (weak, ptrauth,
+/// non-trivial union members). Checked recursively through bases, fields,
+/// and array elements.
+static bool usesObjCCopySemantics(const clang::RecordDecl *decl) {
+  if (!decl->isCompleteDefinition())
+    return false;
+  if (const auto *cxxDecl = dyn_cast<clang::CXXRecordDecl>(decl)) {
+    if (cxxDecl->hasUserDeclaredCopyConstructor() ||
+        cxxDecl->hasUserDeclaredMoveConstructor() ||
+        cxxDecl->hasUserDeclaredDestructor())
+      return false;
+    for (const auto &base : cxxDecl->bases()) {
+      const auto *baseRecord = base.getType()->getAsCXXRecordDecl();
+      if (!baseRecord || !usesObjCCopySemantics(baseRecord))
+        return false;
+    }
+  }
+
+  if (decl->hasNonTrivialToPrimitiveCopyCUnion() ||
+      decl->hasNonTrivialToPrimitiveDestructCUnion())
+    return false;
+
+  for (const auto *field : decl->fields()) {
+    clang::QualType fieldType = field->getType();
+    // Weak storage needs zeroing-table registration; ptrauth fields need
+    // resigning on copy.
+    if (fieldType.getObjCLifetime() == clang::Qualifiers::OCL_Weak ||
+        fieldType.hasAddressDiscriminatedPointerAuth())
+      return false;
+    // Look through arrays to the base element. Note this uses the
+    // canonical record queries: QualType::isNonTrivialToPrimitiveCopy
+    // cannot see through template specializations such as std::string,
+    // so a PCK-based walk would accept records it must reject.
+    const clang::Type *baseElement =
+        fieldType->getBaseElementTypeUnsafe();
+    if (const auto *inner = baseElement->getAsCXXRecordDecl()) {
+      if (!usesObjCCopySemantics(inner))
+        return false;
+      continue;
+    }
+    if (const auto *inner = baseElement->getAsRecordDecl()) {
+      if (!usesObjCCopySemantics(inner))
+        return false;
+      continue;
+    }
+  }
+  return true;
+}
+
 /// Determine the foreign representation of this type.
 ///
 /// This function determines when and how a particular type is mapped
@@ -3520,7 +3571,6 @@ getForeignRepresentable(Type type, ForeignLanguage language,
 
   auto nominal = type->getAnyNominal();
   if (!nominal) return failure();
-
   ASTContext &ctx = nominal->getASTContext();
 
   // Unmanaged<T> can be trivially represented in a foreign language if T
@@ -3576,15 +3626,15 @@ getForeignRepresentable(Type type, ForeignLanguage language,
 
     case ForeignLanguage::ObjectiveC:
       if (isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)) {
-        // Non-trivial C++ classes and structures are not
-        // supported by @objc attribute, even though they can
-        // be represented in Objective-C++. They are supported by C++.
+        // Non-trivial C++ records need ObjC copy semantics outside C++
+        // mode, where Clang lowers them instead.
         if (auto *cxxRec = dyn_cast_or_null<clang::CXXRecordDecl>(
                 nominal->getClangDecl())) {
           if (language != ForeignLanguage::Cxx &&
               (cxxRec->hasNonTrivialCopyConstructor() ||
                cxxRec->hasNonTrivialMoveConstructor() ||
-               cxxRec->hasNonTrivialDestructor()))
+               cxxRec->hasNonTrivialDestructor()) &&
+              !usesObjCCopySemantics(cxxRec))
             return failure();
         }
 
