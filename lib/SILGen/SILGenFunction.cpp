@@ -631,7 +631,7 @@ void SILGenFunction::emitCaptures(SILLocation loc,
     break;
   }
 
-  auto expansion = getTypeExpansionContext();
+  auto expansion = SGM.Types.getCaptureTypeExpansionContext(closure);
 
   for (auto capture : captureInfo.getCaptures()) {
     if (capture.isDynamicSelfMetadata()) {
@@ -783,12 +783,16 @@ void SILGenFunction::emitCaptures(SILLocation loc,
                                             DoesNotHaveDynamicLifetime,
                                             IsNotLexical, IsNotFromVarDecl,
                                             /*generateDebugInfo*/ false);
+
+        if (!callerTakesOwnership) {
+          auto borrowed = B.borrowObjectRValue(
+              *this, loc, entryValue, ManagedValue::ScopeKind::Lexical);
+          return B.createStoreBorrowOrTrivial(loc, borrowed, addr).getValue();
+        }
+
         auto val = B.emitCopyValueOperation(loc, entryValue);
         auto &lowering = getTypeLowering(entryValue->getType());
         lowering.emitStore(B, loc, val, addr, StoreOwnershipQualifier::Init);
-
-        if (!callerTakesOwnership)
-          enterDestroyCleanup(addr);
         return addr;
 
       } else if (isPack) {
