@@ -263,6 +263,11 @@ private:
       if (auto firstOpaqueArchetype = dyn_cast<OpaqueTypeArchetypeType>(firstArchetype)) {
         auto secondOpaqueArchetype = secondType->castTo<OpaqueTypeArchetypeType>();
         if (firstOpaqueArchetype->getDecl() == secondOpaqueArchetype->getDecl()) {
+          if (!firstOpaqueArchetype->getInterfaceType()
+                ->isEqual(secondOpaqueArchetype->getInterfaceType())) {
+            return mismatch(firstArchetype.getPointer(), secondType, sugaredFirstType);
+          }
+
           return visitSubstitutionMaps(firstArchetype,
                                        secondType,
                                        sugaredFirstType,
