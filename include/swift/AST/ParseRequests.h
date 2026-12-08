@@ -64,16 +64,16 @@ public:
   bool isCached() const { return true; }
 };
 
-/// The token hash of the header of a nominal type declaration or extension:
-/// every token from the start of the declaration, including its attributes
-/// and modifiers, through the '{' of its member list.
+/// The token hash of the header of a type declaration, an extension, or a
+/// function: every token from the start of the declaration, including its
+/// attributes and modifiers, through the '{' of its member list or body.
 ///
 /// The parser caches the result when it parses the header with token hashing
 /// enabled. Otherwise, such as for a deserialized declaration, the result is
 /// \c None.
 class DeclHeaderFingerprintRequest
     : public SimpleRequest<DeclHeaderFingerprintRequest,
-                           std::optional<Fingerprint>(IterableDeclContext *),
+                           std::optional<Fingerprint>(Decl *),
                            RequestFlags::Cached> {
 public:
   using SimpleRequest::SimpleRequest;
@@ -82,8 +82,7 @@ private:
   friend SimpleRequest;
 
   // Evaluation.
-  std::optional<Fingerprint> evaluate(Evaluator &evaluator,
-                                      IterableDeclContext *idc) const;
+  std::optional<Fingerprint> evaluate(Evaluator &evaluator, Decl *decl) const;
 
 public:
   // Caching

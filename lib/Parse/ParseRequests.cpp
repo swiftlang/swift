@@ -170,10 +170,11 @@ ParseMembersRequest::evaluate(Evaluator &evaluator,
 
 std::optional<Fingerprint>
 DeclHeaderFingerprintRequest::evaluate(Evaluator &evaluator,
-                                       IterableDeclContext *idc) const {
-  // parseMemberDeclList caches the result for every header that it parses
-  // with token hashing enabled. A declaration in a source file that reaches
-  // this point, such as one parsed by ASTGen, has no header hash.
+                                       Decl *decl) const {
+  // parseMemberDeclList and parseAbstractFunctionBody cache the result for
+  // every header that they parse with token hashing enabled. A declaration in
+  // a source file that reaches this point, such as one parsed by ASTGen, has
+  // no header hash.
   return std::nullopt;
 }
 

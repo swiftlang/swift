@@ -7734,7 +7734,7 @@ bool Parser::parseMemberDeclList(SourceLoc &LBLoc, SourceLoc &RBLoc,
   if (!DeclHeaderHashes.empty()) {
     StableHasher headerHash{DeclHeaderHashes.back()};
     Context.evaluator.cacheOutput(
-        DeclHeaderFingerprintRequest{IDC},
+        DeclHeaderFingerprintRequest{const_cast<Decl *>(IDC->getDecl())},
         std::optional<Fingerprint>(Fingerprint{std::move(headerHash)}));
   }
   llvm::SaveAndRestore<SmallVector<StableHasher, 2>> HeaderHashes(
@@ -9951,6 +9951,15 @@ void Parser::parseAbstractFunctionBody(AbstractFunctionDecl *AFD,
   if (!Tok.is(tok::l_brace)) {
     checkForInputIncomplete();
     return;
+  }
+
+  // The '{' ends a function's header. Cache the header's hash for the
+  // dependency graph.
+  if (!DeclHeaderHashes.empty()) {
+    StableHasher headerHash{DeclHeaderHashes.back()};
+    Context.evaluator.cacheOutput(
+        DeclHeaderFingerprintRequest{AFD},
+        std::optional<Fingerprint>(Fingerprint{std::move(headerHash)}));
   }
 
   // Record the curly braces but nothing inside.

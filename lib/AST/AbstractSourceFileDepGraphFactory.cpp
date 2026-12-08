@@ -13,8 +13,10 @@
 #include "swift/AST/AbstractSourceFileDepGraphFactory.h"
 
 // may not all be needed
+#include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/FineGrainedDependencies.h"
+#include "swift/AST/ParseRequests.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/StableHasher.h"
 #include "llvm/Support/VirtualOutputBackend.h"
@@ -87,6 +89,20 @@ AbstractSourceFileDepGraphFactory::getFingerprintIncludingHeader(
   hasher.combine(*headerFingerprint);
   hasher.combine(*bodyFingerprint);
   return Fingerprint{std::move(hasher)};
+}
+
+std::optional<Fingerprint>
+AbstractSourceFileDepGraphFactory::getFingerprintOfValue(const ValueDecl *value) {
+  // Only the parser records a header hash. An accessor's header belongs to its
+  // property or subscript.
+  const auto *function = dyn_cast<FuncDecl>(value);
+  if (!function || isa<AccessorDecl>(function) ||
+      !function->getParentSourceFile())
+    return std::nullopt;
+  auto *mutableFunction = const_cast<FuncDecl *>(function);
+  return evaluateOrDefault(function->getASTContext().evaluator,
+                           DeclHeaderFingerprintRequest{mutableFunction},
+                           std::nullopt);
 }
 
 void AbstractSourceFileDepGraphFactory::addExtensionFingerprints(

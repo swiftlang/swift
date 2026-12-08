@@ -640,8 +640,9 @@ ModuleDepGraphFactory::getFingerprintOfContext(const IterableDeclContext *idc) {
 
 std::optional<Fingerprint>
 ModuleDepGraphFactory::getFingerprintOfValue(const ValueDecl *value) {
-  // A client in another module can inline the body of such a function.
-  return combineInlinableBodies(std::nullopt, {value});
+  // A client in another module can inline the body of some functions.
+  return combineInlinableBodies(
+      AbstractSourceFileDepGraphFactory::getFingerprintOfValue(value), {value});
 }
 
 void ModuleDepGraphFactory::addAllDefinedDecls() {
