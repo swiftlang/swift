@@ -645,7 +645,7 @@ func testUseAfterIsCheckOfFunction(_ body: @callable(once) () -> Void) {
   // expected-casting-error@-1 {{'body' consumed more than once}}
   _ = andAtMostOnce(true, body is Int) // expected-casting-note {{consumed here}}
   // expected-casting-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
-  body() // expected-casting-note {{consumed again here}}
+  body() // expected-casting-note {{called again here; calling a '@callable(once)' function consumes it}}
 }
 
 // An `is` check of an optional only borrows its operand too
