@@ -723,6 +723,16 @@ void importer::getNormalInvocationArguments(
     }
   }
 
+  // The resource directory's parent module map declares the modules the
+  // standard library depends on (SwiftShims, SwiftPlatform, ...). Ensure that
+  // we find the versions of these modules we expect.
+  if (!ctx.CASOpts.HasImmutableFileSystem) {
+    if (auto path = getResourceDirModuleMapPath(
+            searchPathOpts, *ctx.SourceMgr.getFileSystem())) {
+      invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
+    }
+  }
+
   // Set C language options.
   if (triple.isOSDarwin()) {
     llvm::append_values(invocationArgStrs,

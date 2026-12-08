@@ -125,6 +125,24 @@ std::optional<SmallString<128>> swift::getCxxShimModuleMapPath(
                                 /*isArchSpecific*/ false, vfs);
 }
 
+std::optional<SmallString<128>>
+swift::getResourceDirModuleMapPath(const SearchPathOptions &opts,
+                                   llvm::vfs::FileSystem &vfs) {
+  if (opts.RuntimeResourcePath.empty())
+    return std::nullopt;
+
+  Path result(opts.RuntimeResourcePath);
+  llvm::sys::path::append(result, "module.modulemap");
+  if (!vfs.exists(result))
+    return std::nullopt;
+
+  // A relative -resource-dir produces a relative path here; make it absolute
+  // so it doesn't depend on Clang's working directory.
+  if (vfs.makeAbsolute(result))
+    return std::nullopt;
+  return result;
+}
+
 static llvm::opt::InputArgList
 parseClangDriverArgs(const clang::driver::Driver &clangDriver,
                      const ArrayRef<const char *> args) {

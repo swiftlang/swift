@@ -21,6 +21,14 @@ std::optional<SmallString<128>>
 getCxxShimModuleMapPath(SearchPathOptions &opts, const LangOptions &langOpts,
                         const llvm::Triple &triple, llvm::vfs::FileSystem &vfs);
 
+/// Returns the absolute path of the parent module map in the runtime
+/// resource directory (`<resource-dir>/module.modulemap`), which declares
+/// SwiftShims, SwiftPlatform, and the other modules the standard library
+/// depends on, or `std::nullopt` if it doesn't exist.
+std::optional<SmallString<128>>
+getResourceDirModuleMapPath(const SearchPathOptions &opts,
+                            llvm::vfs::FileSystem &vfs);
+
 } // namespace swift
 
 #endif // SWIFT_CLANG_INCLUDE_PATHS_H

@@ -1,4 +1,4 @@
-module SwiftShims {
+module SwiftShims [system] {
   header "AssertionReporting.h"
   header "CoreFoundationShims.h"
   header "ObjCShims.h"
@@ -25,21 +25,21 @@ module SwiftShims {
   export *
 }
 
-module _SwiftConcurrencyShims {
+module _SwiftConcurrencyShims [system] {
   header "_SwiftConcurrency.h"
 }
 
-module SwiftOverlayShims {
+module SwiftOverlayShims [system] {
   header "LibcOverlayShims.h"
   export *
 }
 
-module _SynchronizationShims {
+module _SynchronizationShims [system] {
   header "_SynchronizationShims.h"
   export *
 }
 
-module _SwiftCOMShims {
+module _SwiftCOMShims [system] {
   header "_SwiftCOMShims.h"
   export *
 }
