@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -30,27 +30,15 @@ namespace swift {
 /// mismatches.
 ///
 /// Subclasses must implement the 'mismatch' method, which will be called when
-/// a mismatch between the two given types is detected. The most general form
-/// of 'mismatch', which all subclasses will likely implement as a catch-all,
-/// takes two \c TypeBase pointers:
+/// a mismatch between the two given types is detected:
 ///
 /// \code
 /// bool mismatch(TypeBase *firstType, TypeBase *secondType,
 ///               Type sugaredFirstType);
 /// /\endcode
 ///
-/// \c mismatch will be called with the most specific types. Thus, a client that
-/// wants to (say) bind type variables in the first type to types in the second
-/// type could isolate that case with a 'mismatch' overload:
-///
-/// \code
-/// bool mismatch(TypeVariableType *firstTypeVar, TypeBase *secondType,
-///               Type sugaredFirstType);
-/// \endcode
-///
-/// While having other mismatches fall to the original case. The 'mismatch'
-/// function should return true to indicate that matching should continue,
-/// or false to indicate that matching should exit early.
+/// The 'mismatch' function should return true to indicate that matching
+/// should continue, or false to indicate that matching should exit early.
 template<typename ImplClass>
 class TypeMatcher {
 public:
@@ -73,15 +61,16 @@ private:
     MatchVisitor(TypeMatcher &matcher) : Matcher(matcher) { }
 
     /// Dispatch to the derived class.
-    bool mismatch(TypeBase *firstType, Type secondType,
+    bool mismatch(Type firstType, Type secondType,
                   Type sugaredFirstType) {
-      return Matcher.asDerived().mismatch(firstType, secondType.getPointer(),
+      return Matcher.asDerived().mismatch(firstType.getPointer(),
+                                          secondType.getPointer(),
                                           sugaredFirstType);
     }
 
     bool visit(CanType firstType, Type secondType, Type sugaredFirstType) {
       if (firstType->getKind() != secondType->getDesugaredType()->getKind())
-        return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+        return mismatch(firstType, secondType, sugaredFirstType);
 
       return Base::visit(firstType, secondType, sugaredFirstType);
     }
@@ -94,8 +83,7 @@ private:
           return true;                                                     \
                                                                            \
         /* Otherwise, let the derived class deal with the mismatch. */     \
-        return mismatch(firstType.getPointer(), secondType,                \
-                        sugaredFirstType);                                 \
+        return mismatch(firstType, secondType, sugaredFirstType);          \
       }
 
     TRIVIAL_CASE(ErrorType)
@@ -110,21 +98,21 @@ private:
 #define SINGLETON_TYPE(SHORT_ID, ID) TRIVIAL_CASE(ID##Type)
 #include "swift/AST/TypeNodes.def"
 
+#undef TRIVIAL_CASE
+
     bool visitTupleType(CanTupleType firstTuple, Type secondType,
                         Type sugaredFirstType) {
       auto secondTuple = secondType->castTo<TupleType>();
       auto sugaredFirstTuple = sugaredFirstType->getAs<TupleType>();
       if (firstTuple->getNumElements() != secondTuple->getNumElements())
-        return mismatch(firstTuple.getPointer(), secondTuple,
-                        sugaredFirstType);
+        return mismatch(firstTuple, secondTuple, sugaredFirstType);
 
       for (unsigned i = 0, n = firstTuple->getNumElements(); i != n; ++i) {
         const auto &firstElt = firstTuple->getElements()[i];
         const auto &secondElt = secondTuple->getElements()[i];
 
         if (firstElt.getName() != secondElt.getName()) {
-          return mismatch(firstTuple.getPointer(), secondTuple,
-                          sugaredFirstType);
+          return mismatch(firstTuple, secondTuple, sugaredFirstType);
         }
 
         // Recurse on the tuple elements.
@@ -140,8 +128,7 @@ private:
                           Type sugaredFirstType) {
       auto secondPack = secondType->castTo<SILPackType>();
       if (firstPack->getNumElements() != secondPack->getNumElements())
-        return mismatch(firstPack.getPointer(), secondPack,
-                        sugaredFirstType);
+        return mismatch(firstPack, secondPack, sugaredFirstType);
 
       for (auto [firstElt, secondElt] : llvm::zip(firstPack->getElementTypes(),
                                                   secondPack->getElementTypes())) {
@@ -159,8 +146,7 @@ private:
       auto secondPack = secondType->castTo<PackType>();
       auto sugaredFirstPack = sugaredFirstType->getAs<PackType>();
       if (firstPack->getNumElements() != secondPack->getNumElements())
-        return mismatch(firstPack.getPointer(), secondPack,
-                        sugaredFirstType);
+        return mismatch(firstPack, secondPack, sugaredFirstType);
 
       for (unsigned i = 0, n = firstPack->getNumElements(); i != n; ++i) {
         Type secondElt = secondPack->getElementType(i);
@@ -219,8 +205,7 @@ private:
       auto secondNominal = secondType->castTo<NominalType>();
       if (!Matcher.asDerived().areSameNominalTypeDecl(
           firstNominal->getDecl(), secondNominal->getDecl())) {
-        return mismatch(firstNominal.getPointer(), secondNominal,
-                        sugaredFirstType);
+        return mismatch(firstNominal, secondNominal, sugaredFirstType);
       }
 
       auto sugaredFirstNominal = sugaredFirstType->castTo<NominalType>();
@@ -233,8 +218,7 @@ private:
 
       if (firstNominal->getGenericArgs().size() !=
           secondNominal->getGenericArgs().size()) {
-        return mismatch(firstNominal.getPointer(), secondNominal,
-                        sugaredFirstType);
+        return mismatch(firstNominal, secondNominal, sugaredFirstType);
       }
 
       for (unsigned i = 0, n = firstNominal->getGenericArgs().size();
@@ -265,7 +249,7 @@ private:
         if (firstOpaqueArchetype->getDecl() == secondOpaqueArchetype->getDecl()) {
           if (!firstOpaqueArchetype->getInterfaceType()
                 ->isEqual(secondOpaqueArchetype->getInterfaceType())) {
-            return mismatch(firstArchetype.getPointer(), secondType, sugaredFirstType);
+            return mismatch(firstArchetype, secondType, sugaredFirstType);
           }
 
           return visitSubstitutionMaps(firstArchetype,
@@ -282,7 +266,7 @@ private:
       if (firstArchetype->isEqual(secondType))
         return true;
 
-      return mismatch(firstArchetype.getPointer(), secondType, sugaredFirstType);
+      return mismatch(firstArchetype, secondType, sugaredFirstType);
     }
 
     bool visitDynamicSelfType(CanDynamicSelfType firstDynamicSelf,
@@ -306,8 +290,7 @@ private:
         return true;
 
       /* Otherwise, let the derived class deal with the mismatch. */
-      return mismatch(firstType.getPointer(), secondType,
-                      sugaredFirstType);
+      return mismatch(firstType, secondType, sugaredFirstType);
     }
 
     bool visitGenericTypeParamType(CanGenericTypeParamType firstType,
@@ -319,8 +302,7 @@ private:
         return true;
 
       /* Otherwise, let the derived class deal with the mismatch. */
-      return mismatch(firstType.getPointer(), secondType,
-                      sugaredFirstType);
+      return mismatch(firstType, secondType, sugaredFirstType);
     }
 
     /// FIXME: Split this out into cases?
@@ -330,15 +312,15 @@ private:
 
       // FIXME: Compare the entire ExtInfo here?
       if (firstFunc->isNoEscape() != secondFunc->isNoEscape())
-        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
+        return mismatch(firstFunc, secondFunc, sugaredFirstType);
 
       if (!Matcher.asDerived().allowSendableFunctionMismatch() &&
           firstFunc->isSendable() != secondFunc->isSendable())
-        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstType);
+        return mismatch(firstFunc, secondFunc, sugaredFirstType);
 
       auto sugaredFirstFunc = sugaredFirstType->castTo<AnyFunctionType>();
       if (firstFunc->getParams().size() != secondFunc->getParams().size())
-        return mismatch(firstFunc.getPointer(), secondFunc, sugaredFirstFunc);
+        return mismatch(firstFunc, secondFunc, sugaredFirstFunc);
 
       for (unsigned i = 0, n = firstFunc->getParams().size(); i != n; ++i) {
         const auto &firstElt = firstFunc->getParams()[i];
@@ -347,7 +329,7 @@ private:
         if (firstElt.getLabel() != secondElt.getLabel() ||
             firstElt.isVariadic() != secondElt.isVariadic() ||
             firstElt.isInOut() != secondElt.isInOut())
-          return mismatch(firstFunc.getPointer(), secondType, sugaredFirstFunc);
+          return mismatch(firstFunc, secondType, sugaredFirstFunc);
 
         // Recurse on parameter components.
         if (!this->visit(firstElt.getOldType()->getCanonicalType(),
@@ -368,7 +350,7 @@ private:
       Type globalActor2 = secondFunc->getExtInfo().getGlobalActor();
       if (globalActor1 || globalActor2) {
         if ((bool) globalActor1 != (bool) globalActor2)
-          return mismatch(firstFunc.getPointer(), secondType, sugaredFirstFunc);
+          return mismatch(firstFunc, secondType, sugaredFirstFunc);
 
         if (!this->visit(globalActor1->getCanonicalType(),
                          globalActor2, globalActor1))
@@ -473,12 +455,12 @@ private:
                                SubstitutionMap subs2) {
       if (!subs1 || !subs2) {
         if ((bool)subs1 != (bool)subs2)
-          return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+          return mismatch(firstType, secondType, sugaredFirstType);
         return true;
       }
 
       if (!subs1.getGenericSignature()->isEqual(subs2.getGenericSignature())) {
-        return mismatch(firstType.getPointer(), secondType, sugaredFirstType);
+        return mismatch(firstType, secondType, sugaredFirstType);
       }
 
       auto array1 = subs1.getReplacementTypes();
@@ -500,20 +482,17 @@ private:
 
       if (layout1->getGenericSignature() != layout2->getGenericSignature() ||
           layout1->isMutable() != layout2->isMutable()) {
-        return mismatch(firstBoxType.getPointer(), secondType,
-                        sugaredFirstType);
+        return mismatch(firstBoxType, secondType, sugaredFirstType);
       }
 
       if (layout1->getFields().size() != layout2->getFields().size()) {
-        return mismatch(firstBoxType.getPointer(), secondType,
-                        sugaredFirstType);
+        return mismatch(firstBoxType, secondType, sugaredFirstType);
       }
 
       for (auto [field1, field2] : llvm::zip(layout1->getFields(),
                                              layout2->getFields())) {
         if (field1.isMutable() != field2.isMutable()) {
-          return mismatch(firstBoxType.getPointer(), secondType,
-                          sugaredFirstType);
+          return mismatch(firstBoxType, secondType, sugaredFirstType);
         }
 
         if (!this->visit(field1.getLoweredType(), field2.getLoweredType(),
@@ -533,7 +512,7 @@ private:
       auto secondProtocolComposition = secondType->castTo<ProtocolCompositionType>();
       if (firstProtocolComposition->hasExplicitAnyObject() !=
           secondProtocolComposition->hasExplicitAnyObject()) {
-        return mismatch(firstProtocolComposition.getPointer(), secondType,
+        return mismatch(firstProtocolComposition, secondType,
                         sugaredFirstType);
       }
 
@@ -611,8 +590,6 @@ private:
                          sugaredFirstType->castTo<InOutType>()
                            ->getObjectType());
     }
-
-#undef TRIVIAL_CASE
   };
 
   bool alwaysMismatchTypeParameters() const { return false; }
