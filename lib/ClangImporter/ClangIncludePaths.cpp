@@ -143,6 +143,16 @@ swift::getResourceDirModuleMapPath(const SearchPathOptions &opts,
   return result;
 }
 
+bool swift::implicitModuleMapsDisabled(ArrayRef<std::string> clangArgs) {
+  for (const auto &arg : llvm::reverse(clangArgs)) {
+    if (arg == "-fno-implicit-module-maps")
+      return true;
+    if (arg == "-fimplicit-module-maps")
+      return false;
+  }
+  return false;
+}
+
 static llvm::opt::InputArgList
 parseClangDriverArgs(const clang::driver::Driver &clangDriver,
                      const ArrayRef<const char *> args) {

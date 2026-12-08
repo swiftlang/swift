@@ -724,9 +724,13 @@ void importer::getNormalInvocationArguments(
   }
 
   // The resource directory's parent module map declares the modules the
-  // standard library depends on (SwiftShims, SwiftPlatform, ...). Ensure that
-  // we find the versions of these modules we expect.
-  if (!ctx.CASOpts.HasImmutableFileSystem) {
+  // standard library depends on (SwiftShims, SwiftPlatform, ...). Clang
+  // normally discovers it through the `-isystem <resource-dir>` above, but
+  // not when the client passes `-Xcc -fno-implicit-module-maps`; name it
+  // explicitly in that case so those modules can still be found.
+  if (!ctx.CASOpts.HasImmutableFileSystem &&
+      !importerOpts.DirectClangCC1ModuleBuild &&
+      implicitModuleMapsDisabled(importerOpts.ExtraArgs)) {
     if (auto path = getResourceDirModuleMapPath(
             searchPathOpts, *ctx.SourceMgr.getFileSystem())) {
       invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
