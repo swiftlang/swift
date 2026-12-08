@@ -104,3 +104,25 @@ distributed actor DependentSystem<Base: HasSystem> {
   // CHECK: function_ref @swift_distributed_actor_is_remote
   distributed func hello() { }
 }
+
+protocol LocalWorker: DistributedActor {
+  func localWork() async
+}
+
+// A local-only requirement is isolated to the actor, so a nonisolated(nonsending)
+// witness is given it as `any Actor` (rdar://193168161).
+distributed actor NonsendingLocalWitness: LocalWorker {
+  typealias ActorSystem = LocalTestingDistributedActorSystem
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s17distributed_thunk22NonsendingLocalWitnessCAA0D6WorkerA2aDP9localWorkyyYaFTW : $@convention(witness_method: LocalWorker) @async (@sil_isolated @guaranteed NonsendingLocalWitness) -> () {
+  // CHECK: bb0([[SELF:%.*]] : @guaranteed $NonsendingLocalWitness):
+  // CHECK:   [[SELF_COPY:%.*]] = copy_value [[SELF]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[SELF_COPY]] : $NonsendingLocalWitness : $NonsendingLocalWitness, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[SELF]]) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed NonsendingLocalWitness) -> ()
+  // CHECK: } // end sil function '$s17distributed_thunk22NonsendingLocalWitnessCAA0D6WorkerA2aDP9localWorkyyYaFTW'
+  nonisolated(nonsending) func localWork() async {}
+}

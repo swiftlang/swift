@@ -172,3 +172,21 @@ struct TestVarUse {
 func testUseOfVar(t: TestVarUse) async {
   _ = await t.test
 }
+
+protocol ActorIsolatedRequirement: Actor {
+  func requirement() async
+}
+
+// CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s30nonisolated_inherits_isolation26DefaultedNonsendingWitnessCAA24ActorIsolatedRequirementA2aDP11requirementyyYaFTW : $@convention(witness_method: ActorIsolatedRequirement) @async (@sil_isolated @guaranteed DefaultedNonsendingWitness) -> () {
+// CHECK: bb0([[SELF:%.*]] : @guaranteed $DefaultedNonsendingWitness):
+// CHECK:   [[SELF_COPY:%.*]] = copy_value [[SELF]]
+// CHECK:   [[ERASED:%.*]] = init_existential_ref [[SELF_COPY]] : $DefaultedNonsendingWitness : $DefaultedNonsendingWitness, $any Actor
+// CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+// CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+// CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+// CHECK:   hop_to_executor [[ISOLATION]]
+// CHECK:   apply {{%.*}}([[ISOLATION]], [[SELF]]) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed DefaultedNonsendingWitness) -> ()
+// CHECK: } // end sil function '$s30nonisolated_inherits_isolation26DefaultedNonsendingWitnessCAA24ActorIsolatedRequirementA2aDP11requirementyyYaFTW'
+actor DefaultedNonsendingWitness: ActorIsolatedRequirement {
+  nonisolated func requirement() async {}
+}

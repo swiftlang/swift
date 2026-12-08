@@ -183,3 +183,148 @@ struct TestSyncWitness: Q {
   // Tested in the `TestWitnessWithStorage`
   func fnTest() {}
 }
+
+// A nonisolated(nonsending) witness to a requirement isolated to an actor
+// instance has to be given that actor as its isolation (rdar://193168161).
+
+actor SomeActor {}
+
+protocol ActorP: Actor {
+  func selfIsolated() async
+  var selfIsolatedProp: Int { get async }
+}
+
+actor ActorWitness: ActorP {
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen12ActorWitnessCAA0D1PA2aDP12selfIsolatedyyYaFTW : $@convention(witness_method: ActorP) @async (@sil_isolated @guaranteed ActorWitness) -> () {
+  // CHECK: bb0([[SELF:%.*]] : @guaranteed $ActorWitness):
+  // CHECK:   [[SELF_COPY:%.*]] = copy_value [[SELF]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[SELF_COPY]] : $ActorWitness : $ActorWitness, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[SELF]]) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed ActorWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen12ActorWitnessCAA0D1PA2aDP12selfIsolatedyyYaFTW'
+  nonisolated(nonsending) func selfIsolated() async {}
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen12ActorWitnessCAA0D1PA2aDP16selfIsolatedPropSivgTW : $@convention(witness_method: ActorP) @async (@sil_isolated @guaranteed ActorWitness) -> Int {
+  // CHECK: bb0([[SELF:%.*]] : @guaranteed $ActorWitness):
+  // CHECK:   [[SELF_COPY:%.*]] = copy_value [[SELF]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[SELF_COPY]] : $ActorWitness : $ActorWitness, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[SELF]]) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed ActorWitness) -> Int
+  // CHECK: } // end sil function '$s21attr_execution_silgen12ActorWitnessCAA0D1PA2aDP16selfIsolatedPropSivgTW'
+  nonisolated(nonsending) var selfIsolatedProp: Int { get async { 0 } }
+}
+
+protocol ActorExtP: Actor {
+  func fromExtension() async
+}
+
+extension ActorExtP {
+  nonisolated(nonsending) func fromExtension() async {}
+}
+
+// CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen15ActorExtWitnessCAA0dE1PA2aDP13fromExtensionyyYaFTW : $@convention(witness_method: ActorExtP) @async (@sil_isolated @guaranteed ActorExtWitness) -> () {
+// CHECK: bb0([[SELF:%.*]] : @guaranteed $ActorExtWitness):
+// CHECK:   [[SELF_COPY:%.*]] = copy_value [[SELF]]
+// CHECK:   [[ERASED:%.*]] = init_existential_ref [[SELF_COPY]] : $ActorExtWitness : $ActorExtWitness, $any Actor
+// CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+// CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+// CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+// CHECK:   hop_to_executor [[ISOLATION]]
+// CHECK:   apply {{%.*}}<ActorExtWitness>([[ISOLATION]], [[SELF]])
+// CHECK: } // end sil function '$s21attr_execution_silgen15ActorExtWitnessCAA0dE1PA2aDP13fromExtensionyyYaFTW'
+actor ActorExtWitness: ActorExtP {}
+
+protocol IsolatedParamP {
+  func isolatedParam(_ a: isolated SomeActor) async
+  func consumingIsolatedParam(_ a: consuming isolated SomeActor) async
+  func optionalIsolatedParam(_ a: isolated SomeActor?) async
+  func existentialIsolatedParam(_ a: isolated any Actor) async
+  func opaqueIsolatedParam(_ a: isolated (any Actor)?) async
+  func genericIsolatedParam<A: Actor>(_ a: isolated A) async
+}
+
+struct IsolatedParamWitness: IsolatedParamP {
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP08isolatedE0yyAA9SomeActorCYiYaFTW : $@convention(witness_method: IsolatedParamP) @async (@sil_isolated @guaranteed SomeActor, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @guaranteed $SomeActor, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[ACTOR_COPY]] : $SomeActor : $SomeActor, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[ACTOR]], {{%.*}}) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed SomeActor, IsolatedParamWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP08isolatedE0yyAA9SomeActorCYiYaFTW'
+  nonisolated(nonsending) func isolatedParam(_ a: SomeActor) async {}
+
+  // The witness consumes the actor, so its isolation has to be a copy.
+  //
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP09consumingdE0yyAA9SomeActorCnYiYaFTW : $@convention(witness_method: IsolatedParamP) @async (@sil_isolated @owned SomeActor, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @owned $SomeActor, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[ACTOR_COPY]] : $SomeActor : $SomeActor, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[ACTOR]], {{%.*}}) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @owned SomeActor, IsolatedParamWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP09consumingdE0yyAA9SomeActorCnYiYaFTW'
+  nonisolated(nonsending) func consumingIsolatedParam(_ a: consuming SomeActor) async {}
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP08optionaldE0yyAA9SomeActorCSgYiYaFTW : $@convention(witness_method: IsolatedParamP) @async (@sil_isolated @guaranteed Optional<SomeActor>, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @guaranteed $Optional<SomeActor>, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   switch_enum [[ACTOR_COPY]], case #Optional.some!enumelt: [[SOME_BB:bb[0-9]+]], case #Optional.none!enumelt: [[NONE_BB:bb[0-9]+]]
+  // CHECK: [[SOME_BB]]([[PAYLOAD:%.*]] : @owned $SomeActor):
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[PAYLOAD]] : $SomeActor : $SomeActor, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   br [[CONT_BB:bb[0-9]+]]([[OPT]])
+  // CHECK: [[NONE_BB]]:
+  // CHECK:   [[NIL:%.*]] = enum $Optional<any Actor>, #Optional.none!enumelt
+  // CHECK:   br [[CONT_BB]]([[NIL]])
+  // CHECK: [[CONT_BB]]([[RESULT:%.*]] : @owned $Optional<any Actor>):
+  // CHECK:   [[RESULT_B:%.*]] = begin_borrow [[RESULT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[RESULT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[ACTOR]], {{%.*}}) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed Optional<SomeActor>, IsolatedParamWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP08optionaldE0yyAA9SomeActorCSgYiYaFTW'
+  nonisolated(nonsending) func optionalIsolatedParam(_ a: SomeActor?) async {}
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP011existentialdE0yyScA_pYiYaFTW : $@convention(witness_method: IsolatedParamP) @async (@sil_isolated @guaranteed any Actor, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @guaranteed $any Actor, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ACTOR_COPY]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[ACTOR]], {{%.*}}) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed any Actor, IsolatedParamWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP011existentialdE0yyScA_pYiYaFTW'
+  nonisolated(nonsending) func existentialIsolatedParam(_ a: any Actor) async {}
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP06opaquedE0yyScA_pSgYiYaFTW : $@convention(witness_method: IsolatedParamP) @async (@sil_isolated @guaranteed Optional<any Actor>, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @guaranteed $Optional<any Actor>, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   [[ACTOR_COPY_B:%.*]] = begin_borrow [[ACTOR_COPY]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[ACTOR_COPY_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}([[ISOLATION]], [[ACTOR]], {{%.*}}) : $@convention(method) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed Optional<any Actor>, IsolatedParamWitness) -> ()
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP06opaquedE0yyScA_pSgYiYaFTW'
+  nonisolated(nonsending) func opaqueIsolatedParam(_ a: (any Actor)?) async {}
+
+  // CHECK-LABEL: sil private [transparent] [thunk] [ossa] @$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP07genericdE0yyqd__YiYaScARd__lFTW : $@convention(witness_method: IsolatedParamP) @async <τ_0_0 where τ_0_0 : Actor> (@sil_isolated @guaranteed τ_0_0, @in_guaranteed IsolatedParamWitness) -> () {
+  // CHECK: bb0([[ACTOR:%.*]] : @guaranteed $τ_0_0, [[SELF:%.*]] : $*IsolatedParamWitness):
+  // CHECK:   [[ACTOR_COPY:%.*]] = copy_value [[ACTOR]]
+  // CHECK:   [[ERASED:%.*]] = init_existential_ref [[ACTOR_COPY]] : $τ_0_0 : $τ_0_0, $any Actor
+  // CHECK:   [[OPT:%.*]] = enum $Optional<any Actor>, #Optional.some!enumelt, [[ERASED]]
+  // CHECK:   [[OPT_B:%.*]] = begin_borrow [[OPT]]
+  // CHECK:   [[ISOLATION:%.*]] = unchecked_value_cast [[OPT_B]] to $Builtin.ImplicitActor
+  // CHECK:   hop_to_executor [[ISOLATION]]
+  // CHECK:   apply {{%.*}}<τ_0_0>([[ISOLATION]], [[ACTOR]], {{%.*}})
+  // CHECK: } // end sil function '$s21attr_execution_silgen20IsolatedParamWitnessVAA0dE1PA2aDP07genericdE0yyqd__YiYaScARd__lFTW'
+  nonisolated(nonsending) func genericIsolatedParam<A: Actor>(_ a: A) async {}
+}
