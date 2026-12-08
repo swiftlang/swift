@@ -39,6 +39,7 @@
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/MemAccessUtils.h"
+#include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILDebugScope.h"
 #include "swift/SIL/SILDeclRef.h"
@@ -7339,16 +7340,50 @@ void IRGenSILFunction::visitDeallocPackMetadataInst(
   cleanupStackAllocPacks(*this, iter->getSecond());
 }
 
+/// Returns the single allocation that \p ref can come from, or null if there
+/// is none.
+///
+/// Looks through casts and phis. A begin_dealloc_ref is resolved through its
+/// allocation operand, which the verifier requires to be an alloc_ref or
+/// alloc_ref_dynamic. Its reference operand can reach the alloc_ref through a
+/// struct or tuple phi, which findReferenceRoot does not look through.
+static AllocRefInstBase *findDeallocatedAllocation(SILValue ref) {
+  AllocRefInstBase *allocation = nullptr;
+  ValueWorklist worklist(ref);
+  while (SILValue value = worklist.pop()) {
+    if (auto *beginDealloc = dyn_cast<BeginDeallocRefInst>(value)) {
+      value = beginDealloc->getAllocation();
+    } else if (auto *phi = SILArgument::asPhi(value)) {
+      phi->visitIncomingPhiOperands([&](Operand *operand) {
+        worklist.pushIfNotVisited(operand->get());
+        return true;
+      });
+      continue;
+    } else if (auto *svi = dyn_cast<SingleValueInstruction>(value)) {
+      if (isIdentityPreservingRefCast(svi)) {
+        worklist.pushIfNotVisited(svi->getOperand(0));
+        continue;
+      }
+    }
+    auto *ARI = dyn_cast<AllocRefInstBase>(value);
+    if (!ARI || (allocation && allocation != ARI))
+      return nullptr;
+    allocation = ARI;
+  }
+  return allocation;
+}
+
 void IRGenSILFunction::visitDeallocRefInst(swift::DeallocRefInst *i) {
   // Lower the operand.
   Explosion self = getLoweredExplosion(i->getOperand());
   auto selfValue = self.claimNext();
-  // The operand may reach the allocation through begin_dealloc_ref, casts or
-  // phis. StripObjectHeaders looks through these when it marks an object as
-  // [bare], so a bare stack object must not get to emitClassDeallocation.
-  auto *ARI = dyn_cast<AllocRefInstBase>(findReferenceRoot(i->getOperand()));
+  // A dealloc_ref of a stack object comes from a devirtualized release or
+  // destroy, which wraps the object in a begin_dealloc_ref naming the
+  // allocation. The operand may reach that begin_dealloc_ref through casts or
+  // phis.
+  auto *ARI = findDeallocatedAllocation(i->getOperand());
   if (ARI && StackAllocs.count(ARI)) {
-    // We can ignore dealloc_refs for stack allocated objects.
+    // We can ignore dealloc_refs for bare stack allocated objects.
     //
     //   %0 = alloc_ref [stack]
     //     ...
