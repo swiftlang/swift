@@ -51,6 +51,7 @@
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/YAMLParser.h"
@@ -1499,8 +1500,13 @@ performModuleScanImpl(
   auto topologicallySortedModuleList =
       computeTopologicalSortOfExplicitDependencies(allModules, cache);
 
-  resolveDependencyCommandLineArguments(scanner, *instance, cache,
-                                        topologicallySortedModuleList);
+  [[maybe_unused]] bool failedToResolve = resolveDependencyCommandLineArguments(
+      scanner, *instance, cache, topologicallySortedModuleList);
+  // A module that fails to resolve is left incomplete, along with the modules
+  // resolved after it. The failure must be diagnosed for the scan to be
+  // handled as having errors below.
+  assert((!failedToResolve || ctx.hadError()) &&
+         "failure to resolve a module is not diagnosed");
   resolveImplicitLinkLibraries(*instance, cache);
   updateDependencyTracker(*instance, cache, allModules);
 
@@ -1515,13 +1521,25 @@ performModuleScanImpl(
   }
 
   // Serialize the dependency cache if -serialize-dependency-scan-cache
-  // is specified
+  // is specified. A failed scan can leave modules in the cache partially
+  // resolved, which would be treated as up-to-date by the next scan, so remove
+  // the prior cache instead to have the next scan start from scratch.
   if (opts.SerializeDependencyScannerCache) {
     auto savePath = opts.SerializedDependencyScannerCachePath;
-    module_dependency_cache_serialization::writeInterModuleDependenciesCache(
-        ctx.Diags, instance->getOutputBackend(), savePath, cache);
-    if (opts.EmitDependencyScannerCacheRemarks)
-      ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+    // Errors diagnosed by the scanning workers are not recorded in the main
+    // ASTContext, so also check the diagnostic collector.
+    bool hadError = ctx.hadError() ||
+                    (diagnosticCollector && diagnosticCollector->hadError());
+    if (hadError) {
+      llvm::sys::fs::remove(savePath);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_discard_cache, savePath);
+    } else {
+      module_dependency_cache_serialization::writeInterModuleDependenciesCache(
+          ctx.Diags, instance->getOutputBackend(), savePath, cache);
+      if (opts.EmitDependencyScannerCacheRemarks)
+        ctx.Diags.diagnose(SourceLoc(), diag::remark_save_cache, savePath);
+    }
   }
 
   return generateFullDependencyGraph(*instance, diagnosticCollector,
@@ -1695,6 +1713,24 @@ void swift::dependencies::incremental::validateInterModuleDependenciesCache(
                       emitRemarks, visited, modulesRequiringRescan);
   for (const auto &outOfDateModID : modulesRequiringRescan)
     cache.removeDependency(outOfDateModID);
+
+  // Modules that are not reachable from the root module are not validated
+  // above, so they cannot be reused.
+  std::vector<ModuleDependencyID> unreachableModules;
+  for (auto kind = ModuleDependencyKind::FirstKind;
+       kind != ModuleDependencyKind::LastKind; ++kind)
+    for (const auto &entry : cache.getDependenciesMap(kind)) {
+      ModuleDependencyID moduleID = {entry.getKey().str(), kind};
+      if (!visited.count(moduleID))
+        unreachableModules.push_back(moduleID);
+    }
+  for (const auto &moduleID : unreachableModules) {
+    if (emitRemarks)
+      diags.diagnose(SourceLoc(), diag::remark_scanner_invalidate_unreachable,
+                     moduleID.ModuleName);
+    cache.removeDependency(moduleID);
+  }
+
   // Regardless of invalidation, always re-scan main module.
   cache.removeDependency(rootModuleID);
 }
@@ -1812,6 +1848,15 @@ bool swift::dependencies::incremental::verifyModuleDependencyUpToDate(
       return false;
   if (const auto casID = moduleInfo.getCASFSRootID())
     if (!verifyCASID(*casID))
+      return false;
+
+  // The cache key of a module built from source is referenced by the command
+  // line of its dependents, so it must still be in CAS for their cache keys to
+  // be computed when they are re-scanned. The CAS inputs above do not ensure
+  // this since they can be shared by scans with different configurations.
+  if (!moduleInfo.isSwiftBinaryModule() &&
+      !moduleInfo.getModuleCacheKey().empty())
+    if (!verifyCASID(moduleInfo.getModuleCacheKey()))
       return false;
 
   // For swift binary module, the cache key and output is setup during scanning
