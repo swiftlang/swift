@@ -382,7 +382,7 @@ private:
                               Type sugaredFirstType) {
       auto secondFunc = secondType->castTo<SILFunctionType>();
 
-      if (!firstFunc->hasSameExtInfoAs(secondFunc) ||
+      if (!Matcher.asDerived().areSILExtInfosEqual(firstFunc, secondFunc) ||
           firstFunc->getCoroutineKind() != secondFunc->getCoroutineKind() ||
           firstFunc->getInvocationGenericSignature() !=
             secondFunc->getInvocationGenericSignature()) {
@@ -602,6 +602,11 @@ private:
   bool areSameNominalTypeDecl(NominalTypeDecl *decl1,
                               NominalTypeDecl *decl2) const {
     return decl1 == decl2;
+  }
+
+  bool areSILExtInfosEqual(SILFunctionType *first, SILFunctionType *second) const {
+    return first->getExtInfo().isEqualTo(second->getExtInfo(),
+                                         useClangTypes(first));
   }
 
   void pushPosition(Position pos) {}
