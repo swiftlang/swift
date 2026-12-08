@@ -22,15 +22,15 @@ internal typealias SRWLock = UInt32
 
 @usableFromInline
 @_extern(c, "AcquireSRWLockExclusive")
-internal func AcquireSRWLockExclusive(_: UnsafeMutableRawPointer<SRWLock>)
+internal func AcquireSRWLockExclusive(_: UnsafeMutablePointer<SRWLock>)
 
 @usableFromInline
 @_extern(c, "ReleaseSRWLockExclusive")
-internal func ReleaseSRWLockExclusive(_: UnsafeMutableRawPointer<SRWLock>)
+internal func ReleaseSRWLockExclusive(_: UnsafeMutablePointer<SRWLock>)
 
 @_extern(c, "TryAcquireSRWLockExclusive")
 internal func TryAcquireSRWLockExclusive(
-  _: UnsafeMutableRawPointer<SRWLock>
+  _: UnsafeMutablePointer<SRWLock>
 ) -> UInt8
 
 @available(SwiftStdlib 6.0, *)
