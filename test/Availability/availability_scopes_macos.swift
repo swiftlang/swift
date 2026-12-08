@@ -387,6 +387,31 @@ func switchStatementRefinement(e: SomeEnum) {
   }
 }
 
+// Refinement also applies when matching through an optional.
+
+// CHECK-NEXT: {{^}}  (decl version=51 decl=switchStatementOptionalRefinement(e:)
+// CHECK-NEXT: {{^}}    (switch_stmt version=51
+// CHECK-NEXT: {{^}}      (switch_case_body version=52
+// CHECK-NEXT: {{^}}      (switch_case_body version=53
+// CHECK-NEXT: {{^}}      (switch_case_body version=53
+// CHECK-NEXT: {{^}}      (switch_case_body version=51 unavailable=macOS
+
+@available(OSX 51, *)
+func switchStatementOptionalRefinement(e: SomeEnum?) {
+  switch e {
+  case .a:
+    someFunction()
+  case .some(.b):
+    someFunction()
+  case .c?:
+    someFunction()
+  case .d:
+    someFunction()
+  case .e, nil:
+    someFunction()
+  }
+}
+
 // Refinement also applies inside `switch` expressions.
 
 // CHECK-NEXT: {{^}}  (decl version=51 decl=switchExpressionRefinement(e:)
