@@ -181,7 +181,7 @@ DiagnosticState::DiagnosticState() {
 
 template <typename ValueType, typename ApplyFn>
 void DiagnosticState::setWarningGroupRules(
-    const llvm::SmallVector<WarningGroupRule<ValueType>, 4> &rules,
+    ArrayRef<WarningGroupRule<ValueType>> rules,
     ApplyFn apply) {
   for (const auto &rule : rules) {
     if (rule.hasGroup()) {
@@ -196,7 +196,7 @@ void DiagnosticState::setWarningGroupRules(
 }
 
 void DiagnosticState::setWarningGroupAuditRules(
-    const llvm::SmallVector<WarningGroupAuditRule, 4> &rules) {
+    ArrayRef<WarningGroupAuditRule> rules) {
   setWarningGroupRules(rules, [&](auto group, auto rule) {
     addWarningGroupAudit(group.id, rule.getValue());
   });
@@ -663,7 +663,7 @@ bool DiagnosticEngine::isDiagnosticGroupEnabled(SourceFile *sf, DiagGroupID grou
 }
 
 void DiagnosticState::setWarningGroupControlRules(
-    const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
+    ArrayRef<WarningGroupBehaviorRule> rules) {
   setWarningGroupRules(rules, [&](auto group, auto rule) {
     // A global override for all groups of `-warnings-as-errors` or
     // `-no-warnings-as-errors` does not apply to warnings which are default

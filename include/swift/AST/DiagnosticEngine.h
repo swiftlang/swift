@@ -766,7 +766,7 @@ namespace swift {
     /// Configure the command-line warning group handling
     /// rules (`-Werrr`,`-Wwarning`,`-warnings-as-errors`)
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules);
+        ArrayRef<WarningGroupBehaviorRule> rules);
 
     /// Add an individual command-line warning group behavior
     void addWarningGroupControl(const DiagGroupID &groupID,
@@ -782,7 +782,7 @@ namespace swift {
     /// Configure the command-line warning group audit rules (`-Waudit`).
     /// Rules are applied in order; the last rule affecting a group wins.
     void setWarningGroupAuditRules(
-        const llvm::SmallVector<WarningGroupAuditRule, 4> &rules);
+        ArrayRef<WarningGroupAuditRule> rules);
 
     /// Enable or disable auditing for an individual warning group.
     void addWarningGroupAudit(const DiagGroupID &groupID, bool audited) {
@@ -826,6 +826,8 @@ namespace swift {
       std::swap(fatalErrorOccurred, other.fatalErrorOccurred);
       std::swap(anyErrorOccurred, other.anyErrorOccurred);
       std::swap(previousBehavior, other.previousBehavior);
+      std::swap(assertOnGroupIDs, other.assertOnGroupIDs);
+      std::swap(compilerIgnoredDiagnostics, other.compilerIgnoredDiagnostics);
     }
 
   private:
@@ -834,7 +836,7 @@ namespace swift {
     /// targets a group, or all groups for a rule that has no group.
     template <typename ValueType, typename ApplyFn>
     static void setWarningGroupRules(
-        const llvm::SmallVector<WarningGroupRule<ValueType>, 4> &rules,
+        ArrayRef<WarningGroupRule<ValueType>> rules,
         ApplyFn apply);
 
     // Make the state movable only
@@ -1061,7 +1063,7 @@ namespace swift {
     /// In case the vector contains rules affecting the same diagnostic ID
     /// the last rule wins.
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
+        ArrayRef<WarningGroupBehaviorRule> rules) {
       state.setWarningGroupControlRules(rules);
     }
 
@@ -1074,7 +1076,7 @@ namespace swift {
     /// (`-Waudit <group>`). Rules are applied in order; the last rule
     /// affecting a group wins.
     void setWarningGroupAuditRules(
-        const llvm::SmallVector<WarningGroupAuditRule, 4> &rules) {
+        ArrayRef<WarningGroupAuditRule> rules) {
       state.setWarningGroupAuditRules(rules);
     }
 
