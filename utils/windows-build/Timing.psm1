@@ -16,6 +16,7 @@ $Summary = $false
 $Trace = $false
 $BuildStartProcessorTimes = $null
 $ScriptName = $null
+$TimingDataExportPath = $null
 
 # Returns the time all processors have spent busy and idle since boot.
 function Get-ProcessorTimes {
@@ -139,9 +140,16 @@ function Write-Summary {
   $TrackedTime = [TimeSpan]::Zero
   $TrackedBusySeconds = 0
   $RootEntries = @($TimingData | Where-Object { -not $_.Parent })
-  foreach ($Entry in $RootEntries) {
-    $TrackedTime = $TrackedTime.Add($Entry."Elapsed Time")
-    $TrackedBusySeconds += $Entry.CPU * $Entry."Elapsed Time".TotalSeconds
+  # The steps can run at the same time, so count the time during which any of
+  # them runs.
+  $TrackedEnd = [TimeSpan]::Zero
+  foreach ($Entry in ($RootEntries | Sort-Object Start)) {
+    $End = $Entry.Start + $Entry."Elapsed Time"
+    if ($End -le $TrackedEnd) { continue }
+    $Start = if ($Entry.Start -gt $TrackedEnd) { $Entry.Start } else { $TrackedEnd }
+    $TrackedTime = $TrackedTime.Add($End - $Start)
+    $TrackedBusySeconds += $Entry.CPU * ($End - $Start).TotalSeconds
+    $TrackedEnd = $End
   }
 
   # Account for the time spent outside of any recorded build step.
@@ -182,8 +190,10 @@ function Write-Summary {
 
 # Writes the timing data in the Chrome Trace Event format, which can be loaded
 # in https://ui.perfetto.dev or chrome://tracing to view the build timeline.
-function Write-TimingTrace([string] $Path) {
-  $Events = foreach ($Entry in $TimingData) {
+# With -TrackPerStep, each top-level step shows in its own track, so that the
+# steps that run at the same time do not overlap.
+function Write-TimingTrace([string] $Path, [switch] $TrackPerStep) {
+  function Get-TraceEvents([PSCustomObject] $Entry, [int] $Track) {
     [ordered]@{
       name = $Entry."Build Step"
       cat = "$($Entry.Platform) $($Entry.Arch)"
@@ -192,13 +202,25 @@ function Write-TimingTrace([string] $Path) {
       ts = [long]($Entry.Start.Ticks / 10)
       dur = [long]($Entry."Elapsed Time".Ticks / 10)
       pid = 0
-      tid = 0
+      tid = $Track
       args = [ordered]@{
         Platform = $Entry.Platform
         Arch = $Entry.Arch
         CPU = [math]::Round($Entry.CPU, 2)
       }
     }
+    foreach ($Child in $Entry.Children) {
+      Get-TraceEvents $Child $Track
+    }
+  }
+
+  $Track = 0
+  $Events = foreach ($Entry in @($TimingData | Where-Object { -not $_.Parent } | Sort-Object Start)) {
+    if ($TrackPerStep) {
+      $Track += 1
+      [ordered]@{ name = "thread_name"; ph = "M"; pid = 0; tid = $Track; args = @{ name = $Entry."Build Step" } }
+    }
+    Get-TraceEvents $Entry $Track
   }
 
   $Metadata = @(
@@ -210,6 +232,106 @@ function Write-TimingTrace([string] $Path) {
   $Json = ConvertTo-Json -Depth 4 -InputObject ([ordered]@{ traceEvents = $Metadata + @($Events) + @($ExternalTraceEvents) })
   [IO.File]::WriteAllText($Path, $Json)
   Write-Host "Build timeline written to $Path" -ForegroundColor Cyan
+}
+
+# Writes the timing data for Import-TimingData.
+function Export-TimingData([string] $Path) {
+  function ConvertTo-TimingRecord([PSCustomObject] $Entry) {
+    [ordered]@{
+      Name = $Entry."Build Step"
+      Variant = $Entry.Variant
+      Platform = $Entry.Platform
+      Arch = $Entry.Arch
+      Start = $Entry.Start.Ticks
+      Elapsed = $Entry."Elapsed Time".Ticks
+      CPU = $Entry.CPU
+      Children = @(foreach ($Child in $Entry.Children) { ConvertTo-TimingRecord $Child })
+    }
+  }
+
+  $Steps = @(foreach ($Entry in $TimingData) {
+    if (-not $Entry.Parent) { ConvertTo-TimingRecord $Entry }
+  })
+  New-Item -ItemType Directory (Split-Path -Path $Path -Parent) -ErrorAction Ignore | Out-Null
+  $Json = ConvertTo-Json -Depth 100 -InputObject ([ordered]@{ Start = $BuildStartTime.Ticks; Steps = $Steps; Events = @($ExternalTraceEvents) })
+  [IO.File]::WriteAllText($Path, $Json)
+}
+
+# Adds the steps that a build script that ran in another process wrote with
+# Export-TimingData: under the step that runs, or with -Name, under a step of
+# that name, which ran from -Start to -End.
+function Import-TimingData {
+  param
+  (
+    [Parameter(Mandatory)]
+    [string] $Path,
+    [string] $Name = "",
+    [Hashtable] $Platform = $null,
+    [string] $Variant = "",
+    [DateTime] $Start = [DateTime]::MinValue,
+    [DateTime] $End = [DateTime]::MinValue
+  )
+
+  if (-not $RecordTimings) { return }
+  $Parent = $CurrentOperation
+  if ($Name) {
+    $Parent = Add-TimingData $Platform $Name -Variant $Variant
+    $Parent.Start = $Start.ToUniversalTime() - $BuildStartTime
+    $Parent."Elapsed Time" = $End - $Start
+  }
+  if (-not $Parent -or -not (Test-Path $Path)) { return }
+  $Data = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+  Remove-Item $Path
+  # The steps start relative to the start of the script.
+  $Offset = [TimeSpan]::FromTicks($Data.Start - $BuildStartTime.Ticks)
+
+  function Import-TimingRecord($Record, [PSCustomObject] $ParentEntry) {
+    $Entry = [PSCustomObject]@{
+      Arch = $Record.Arch
+      Platform = $Record.Platform
+      "Build Step" = $Record.Name
+      Variant = $Record.Variant
+      Start = $Offset + [TimeSpan]::FromTicks($Record.Start)
+      "Elapsed Time" = [TimeSpan]::FromTicks($Record.Elapsed)
+      CPU = $Record.CPU
+      Parent = $ParentEntry
+      Children = @()
+    }
+    $ParentEntry.Children += $Entry
+    $TimingData.Add($Entry)
+    foreach ($Child in $Record.Children) {
+      Import-TimingRecord $Child $Entry
+    }
+  }
+
+  foreach ($Record in $Data.Steps) {
+    Import-TimingRecord $Record $Parent
+  }
+
+  # The events of lit, also relative to the start of the script.
+  $OffsetUs = [long]($Offset.Ticks / 10)
+  foreach ($TraceEvent in @($Data.Events)) {
+    $ExternalTraceEvents.Add([ordered]@{
+      name = $TraceEvent.name
+      cat = $TraceEvent.cat
+      ph = $TraceEvent.ph
+      ts = $TraceEvent.ts + $OffsetUs
+      dur = $TraceEvent.dur
+      pid = $TraceEvent.pid
+      tid = $TraceEvent.tid
+    })
+  }
+
+  if ($Name) {
+    # The use of the processors during the steps of the script.
+    $Seconds = 0
+    $BusySeconds = 0
+    foreach ($Step in $Parent.Children) {
+      $Seconds += $Step."Elapsed Time".TotalSeconds
+      $BusySeconds += $Step.CPU * $Step."Elapsed Time".TotalSeconds
+    }
+    $Parent.CPU = if ($Seconds -gt 0) { $BusySeconds / $Seconds } else { 0 }
+  }
 }
 
 # lit makes the timestamps relative to the first test, so align each trace to end
@@ -266,8 +388,14 @@ function Invoke-WithLitTimeTraces([string] $Directory, [ScriptBlock] $ScriptBloc
 }
 
 # Prints the summary and writes the timeline to $TracePath, as requested from
-# Initialize-BuildTimings.
+# Initialize-BuildTimings, or writes the timings for the script that runs this one.
 function Write-BuildTimings([string] $TracePath) {
+  if ($TimingDataExportPath) {
+    if ($RecordTimings) {
+      Export-TimingData $TimingDataExportPath
+    }
+    return
+  }
   if ($Summary) {
     Write-Summary
   }
@@ -299,6 +427,11 @@ function Initialize-BuildTimings([switch] $Summary, [switch] $Trace) {
   $script:Trace = $Trace
   $script:BuildStartProcessorTimes = $null
   $script:ScriptName = [IO.Path]::GetFileName($MyInvocation.PSCommandPath)
+  # The scripts that run other build scripts make them write their timings to
+  # this path instead of printing them, so that the summary and the timeline
+  # cover the whole build.
+  $script:TimingDataExportPath = $env:SWIFT_BUILD_TIMINGS_PATH
+  Remove-Item env:SWIFT_BUILD_TIMINGS_PATH -ErrorAction Ignore
 
   if ($RecordTimings) {
     if (-not ('Win32.Kernel32' -as [type])) {
@@ -313,4 +446,4 @@ public static extern bool GetSystemTimes(out long lpIdleTime, out long lpKernelT
 
 Export-ModuleMember -Function `
   Initialize-BuildTimings, Measure-OperationTime, Write-Summary, Write-TimingTrace, Write-BuildTimings,
-  Invoke-WithLitTimeTraces
+  Import-TimingData, Invoke-WithLitTimeTraces
