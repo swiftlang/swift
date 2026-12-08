@@ -1,5 +1,5 @@
 // RUN: %target-typecheck-verify-swift -enable-experimental-feature SingleYieldFunctions -enable-experimental-feature Lifetimes
-// RUN: not %target-swift-frontend -typecheck %s -enable-experimental-feature Lifetimes -disable-experimental-parser-round-trip 2>&1 | %FileCheck %s --check-prefix=NOFLAG
+// RUN: not %target-swift-frontend -typecheck %s -enable-experimental-feature Lifetimes 2>&1 | %FileCheck %s --check-prefix=NOFLAG
 
 // REQUIRES: swift_feature_SingleYieldFunctions
 // REQUIRES: swift_feature_Lifetimes
