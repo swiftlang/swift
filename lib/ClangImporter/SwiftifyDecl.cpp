@@ -1321,6 +1321,16 @@ void ClangImporter::Implementation::swiftify(AbstractFunctionDecl *MappedDecl) {
          "protocols are not supported yet\n");
     return;
   }
+  // ObjC methods from categories and class extensions are imported into an
+  // extension that the importer synthesizes for the category and marks @objc
+  // (VisitObjCCategoryDecl). Thus, Swift would try to expose the wrapper to
+  // ObjC and fail, since its parameter types cannot be represented in
+  // Objective-C.
+  // FIXME: mark wrappers in such extensions @nonobjc instead of skipping them.
+  if (ClangObjCMethodDecl && isa<ExtensionDecl>(MappedDecl->getDeclContext())) {
+    DLOG("ObjC method in an extension; not supported yet\n");
+    return;
+  }
 
   MacroDecl *SwiftifyImportDecl = dyn_cast_or_null<MacroDecl>(getKnownSingleDecl(SwiftContext, "_SwiftifyImport"));
   if (!SwiftifyImportDecl) {
