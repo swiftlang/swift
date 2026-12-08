@@ -183,6 +183,12 @@ def verify_additional_file : Separate<["-"], "verify-additional-file">,
   HelpText<"Verify diagnostics in this file in addition to source files">;
 def verify_additional_prefix : Separate<["-"], "verify-additional-prefix">,
   HelpText<"Check for diagnostics with the prefix expected-<PREFIX> as well as expected-">;
+def verify_additional_prefix_if_feature
+  : Separate<["-"], "verify-additional-prefix-if-feature">,
+  MetaVarName<"<feature>:<on-prefix>:<off-prefix>">,
+  HelpText<"Like -verify-additional-prefix, with <on-prefix> if <feature> is "
+           "enabled for this invocation and <off-prefix> otherwise. Either "
+           "prefix may be empty">;
 def verify_apply_fixes : Flag<["-"], "verify-apply-fixes">,
   HelpText<"Like -verify, but updates the original source file">;
 def verify_ignore_unknown: Flag<["-"], "verify-ignore-unknown">,

@@ -2961,6 +2961,23 @@ static bool temporarilySuppressEmbeddedRestrictionDiagnostics(ArgList &args) {
   return false;
 }
 
+/// Add the prefixes of each -verify-additional-prefix-if-feature that apply
+/// now that the enabled features are known.
+static void resolveConditionalVerifierPrefixes(DiagnosticOptions &Opts,
+                                               const LangOptions &LangOpts) {
+  for (const auto &conditional : Opts.ConditionalDiagnosticVerifierPrefixes) {
+    auto feature = Feature::getUpcomingFeature(conditional.FeatureName);
+    if (!feature)
+      feature = Feature::getExperimentalFeature(conditional.FeatureName);
+    assert(feature && "feature name was checked when parsing the option");
+    const std::string &prefix = LangOpts.hasFeature(*feature)
+                                    ? conditional.OnPrefix
+                                    : conditional.OffPrefix;
+    if (!prefix.empty())
+      Opts.AdditionalDiagnosticVerifierPrefixes.push_back(prefix);
+  }
+}
+
 static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
                                 DiagnosticEngine &Diags) {
   // NOTE: This executes at the beginning of parsing the command line and cannot
@@ -2993,6 +3010,19 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
     Opts.AdditionalVerifierFiles.push_back(A->getValue());
   for (Arg *A : Args.filtered(OPT_verify_additional_prefix))
     Opts.AdditionalDiagnosticVerifierPrefixes.push_back(A->getValue());
+  for (Arg *A : Args.filtered(OPT_verify_additional_prefix_if_feature)) {
+    SmallVector<StringRef, 3> parts;
+    StringRef(A->getValue()).split(parts, ':');
+    if (parts.size() != 3 || parts[0].empty() ||
+        !(Feature::getUpcomingFeature(parts[0]) ||
+          Feature::getExperimentalFeature(parts[0]))) {
+      Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
+                     A->getAsString(Args), A->getValue());
+      return true;
+    }
+    Opts.ConditionalDiagnosticVerifierPrefixes.push_back(
+        {parts[0].str(), parts[1].str(), parts[2].str()});
+  }
 
   Opts.UseColor |=
       Args.hasFlag(OPT_color_diagnostics,
@@ -4807,6 +4837,7 @@ bool CompilerInvocation::parseArgs(
                     ModuleInterfaceOpts, FrontendOpts)) {
     return true;
   }
+  resolveConditionalVerifierPrefixes(DiagnosticOpts, LangOpts);
 
   if (ParseTypeCheckerArgs(TypeCheckerOpts, ParsedArgs, Diags, LangOpts, FrontendOpts)) {
     return true;

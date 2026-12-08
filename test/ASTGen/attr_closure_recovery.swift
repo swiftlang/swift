@@ -9,7 +9,6 @@
 // RUN:   -enable-experimental-feature ParserASTGen
 // RUN: %target-typecheck-verify-swift -parse-as-library \
 // RUN:   -disable-availability-checking \
-// RUN:   -verify-additional-prefix cxx- \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature RawLayout
 
@@ -33,17 +32,17 @@ struct SizeAndAlignment: ~Copyable {}
 
 @_rawLayout(bogus: 4)
 // expected-error@-1 {{expected 'size', 'like', or 'likeArrayOf' argument to '@_rawLayout'}}
-// expected-cxx-error@-2 {{expected declaration}}
+// expected-cparser-error@-2 {{expected declaration}}
 struct UnknownLabel: ~Copyable {}
 
 @_rawLayout(size: notALiteral, alignment: 4)
 // expected-error@-1 {{expected integer literal size in '@_rawLayout'}}
-// expected-cxx-error@-2 {{expected declaration}}
+// expected-cparser-error@-2 {{expected declaration}}
 struct NonLiteralSize: ~Copyable {}
 
 @_rawLayout(size: 4, alignment: notALiteral)
 // expected-error@-1 {{expected integer literal alignment in '@_rawLayout'}}
-// expected-cxx-error@-2 {{expected declaration}}
+// expected-cparser-error@-2 {{expected declaration}}
 struct NonLiteralAlignment: ~Copyable {}
 
 @_rawLayout(size: 4)

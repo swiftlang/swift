@@ -1,10 +1,7 @@
 // Statement and declaration forms that used to crash ASTGen.
 
-// RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix astgen- \
-// RUN:   -enable-experimental-feature ParserASTGen
-// RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix cxx-
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature ParserASTGen
+// RUN: %target-typecheck-verify-swift
 
 // REQUIRES: swift_swift_parser
 // REQUIRES: swift_feature_ParserASTGen
@@ -57,7 +54,7 @@ struct EmptyGenericParams< {}
 // expected-astgen-error@-1 {{expected '>' to end generic parameter clause}}
 // expected-astgen-note@-2 {{to match this opening '<'}}
 //
-// expected-cxx-error@-4 {{expected an identifier to name generic parameter}}
+// expected-cparser-error@-4 {{expected an identifier to name generic parameter}}
 
 // A 'deinit' outside a struct, enum, class, or @_objcImplementation extension.
 // ASTGen used to leave the decl valid, and Sema then dereferenced a null
@@ -72,7 +69,7 @@ prefix operator +++** : SomeGroup { }
 // expected-error@-1 {{only infix operators may declare a precedence}}
 // expected-astgen-error@-2 {{operator should not be declared with body}}
 //
-// expected-cxx-error@-4 {{operator should no longer be declared with body}}
+// expected-cparser-error@-4 {{operator should no longer be declared with body}}
 
 // A repeated precedence group attribute. ASTGen reported this through an ad-hoc
 // diagnostic whose precondition required both nodes to have the same syntax
@@ -109,8 +106,8 @@ struct MissingInitParens {
   //
   // expected-astgen-error@-3 {{expected ')' to end parameter clause}}
   //
-  // expected-cxx-error@-5 {{expected '(' for initializer parameters}}
-  // expected-cxx-error@-6 {{initializer requires a body}}
+  // expected-cparser-error@-5 {{expected '(' for initializer parameters}}
+  // expected-cparser-error@-6 {{initializer requires a body}}
 }
 
 struct MissingSubscriptParens {
@@ -125,7 +122,7 @@ struct MissingSubscriptParens {
     //
     // expected-astgen-error@-9 {{expected '->' and return type in subscript}}
     //
-    // expected-cxx-error@-11 {{expected '(' for subscript parameters}}
+    // expected-cparser-error@-11 {{expected '(' for subscript parameters}}
     get { 0 }
   }
 }
@@ -136,7 +133,7 @@ struct EmptySubscriptParams {
   subscript -> Int {
     // expected-astgen-error@-1 {{expected parameter clause in subscript}}
     //
-    // expected-cxx-error@-3 {{expected '(' for subscript parameters}}
+    // expected-cparser-error@-3 {{expected '(' for subscript parameters}}
     get { 0 }
   }
 }

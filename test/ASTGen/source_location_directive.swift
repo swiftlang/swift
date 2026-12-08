@@ -3,7 +3,7 @@
 
 // RUN: %target-typecheck-verify-swift -swift-version 5
 // RUN: %target-typecheck-verify-swift -swift-version 5 \
-// RUN:   -enable-experimental-feature ParserASTGen -verify-additional-prefix astgen-
+// RUN:   -enable-experimental-feature ParserASTGen
 
 // REQUIRES: swift_swift_parser
 // REQUIRES: swift_feature_ParserASTGen
