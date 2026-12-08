@@ -8723,7 +8723,12 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
       return nullptr;
 
     apply->setArgs(args);
-    cs.setType(apply, fnType->getResult());
+    // A call to a single-yield function has the yielded type.
+    Type resultTy = fnType->getResult();
+    if (fnType->isCoroutine()) {
+      resultTy = fnType->getSingleYield().getType();
+    }
+    cs.setType(apply, resultTy);
 
     // If this is a call to a distributed method thunk,
     // let's mark the call as implicitly throwing.

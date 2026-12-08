@@ -3650,6 +3650,11 @@ public:
   ArrayRef<Yield> getYields() const;
   unsigned getNumYields() const { return NumYields; }
 
+  Yield getSingleYield() const {
+    ASSERT(getNumYields() == 1);
+    return getYields()[0];
+  }
+
   GenericSignature getOptGenericSignature() const;
   
   bool hasClangTypeInfo() const {
