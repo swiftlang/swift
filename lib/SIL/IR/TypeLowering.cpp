@@ -4967,6 +4967,7 @@ TypeConverter::getForwardingSubstitutionsForLowering(SILDeclRef constant) {
 
 SILType TypeConverter::getSubstitutedStorageType(TypeExpansionContext context,
                                                  AbstractStorageDecl *value,
+                                                 SubstitutionMap subs,
                                                  Type lvalueType) {
   // The l-value type is the result of applying substitutions to
   // the type-of-reference.  Essentially, we want to apply those
@@ -4984,6 +4985,10 @@ SILType TypeConverter::getSubstitutedStorageType(TypeExpansionContext context,
     origType = origType.getReferenceStorageReferentType();
     substType = substType.getReferenceStorageReferent();
   }
+
+  // Matching a pack expansion against its expanded substituted elements
+  // requires substitutions.
+  origType = origType.withSubstitutions(subs);
 
   CanType substLoweredType = getLoweredRValueType(context, origType, substType);
 

@@ -4555,7 +4555,7 @@ struct MemberStorageAccessEmitter : AccessEmitter<Impl, StorageType> {
                           LValueTypeData typeData) {
     assert(!ActorIso);
     SILType varStorageType = SGF.SGM.Types.getSubstitutedStorageType(
-        SGF.getTypeExpansionContext(), Storage, FormalRValueType);
+        SGF.getTypeExpansionContext(), Storage, Subs, FormalRValueType);
 
     LV.add<AddressorComponent>(Storage, addressor, IsSuper, isDirect, Subs,
                                BaseFormalType, typeData, varStorageType,
@@ -4637,7 +4637,7 @@ void LValue::addMemberVarComponent(
 
       // Otherwise, it's a physical member.
       SILType varStorageType = SGF.SGM.Types.getSubstitutedStorageType(
-          SGF.getTypeExpansionContext(), Storage, FormalRValueType);
+          SGF.getTypeExpansionContext(), Storage, Subs, FormalRValueType);
 
       if (BaseFormalType->mayHaveSuperclass()) {
         LV.add<RefElementComponent>(Storage, Options, varStorageType,

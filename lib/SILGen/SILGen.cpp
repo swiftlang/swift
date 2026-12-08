@@ -2306,7 +2306,8 @@ SILGenModule::canStorageUseStoredKeyPathComponent(AbstractStorageDecl *decl,
               decl->getInnermostDeclContext()->getGenericEnvironmentOfContext())
       componentObjTy = genericEnv->mapTypeIntoEnvironment(componentObjTy);
     auto storageTy = M.Types.getSubstitutedStorageType(
-        TypeExpansionContext::minimal(), decl, componentObjTy);
+        TypeExpansionContext::minimal(), decl, SubstitutionMap(),
+        componentObjTy);
     auto opaqueTy = M.Types.getLoweredRValueType(
         TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(expansion),
         AbstractionPattern::getOpaque(), componentObjTy);
