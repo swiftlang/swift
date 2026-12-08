@@ -275,9 +275,6 @@ bb4:
   cond_br %1, bb1, bb2
 }
 
-// A killed variable of address-only type held in an alloc_box becomes an
-// address, which needs the deref that the box operand does not have.
-
 // CHECK-LABEL: sil @test_cond_br_join_address_only_box
 // CHECK:         debug_value undef : $*Any, let, name "boxed", expr op_deref
 // CHECK: } // end sil function 'test_cond_br_join_address_only_box'

@@ -673,16 +673,15 @@ SILBuilder::createKilledDebugValue(SILLocation Loc, SILDebugVariable Var,
   SILType type = Var.getFragmentType(F);
   ASSERT(type && "The fragments must match the variable type");
 
-  // Start from an address undef with an op_deref, which is valid for any type.
   DebugValueInst *debugValue = createDebugValue(
       Loc, SILUndef::get(F, type.getAddressType()), Var, wasMoved);
   if (!debugValue)
     return nullptr;
-  if (!debugValue->hasDeref())
-    debugValue->prependDeref(0);
   // Kill the operand, replacing the operand with an undef whose type category
   // (address or object) matches the vartype, and stripping the op_deref if
   // the type is an object.
+  if (!debugValue->hasDeref())
+    debugValue->prependDeref(0);
   debugValue->killOperand(0, type);
   return debugValue;
 }

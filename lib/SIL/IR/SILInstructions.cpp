@@ -711,10 +711,7 @@ void DebugValueInst::killOperand(unsigned operandIdx, SILType operandType) {
   if (!operandType)
     if (auto *abi = dyn_cast<AllocBoxInst>(operand)) {
       origType = abi->getAddressType().getObjectType();
-      // The box content is described through an implicit deref. Make it
-      // explicit; it is stripped below for loadable types.
-      if (!hasDeref())
-        prependDeref(operandIdx);
+      prependDeref(operandIdx);
     }
 
   bool addressOnly = !origType.isLoadableOrOpaque(*getFunction());
