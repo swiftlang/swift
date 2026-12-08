@@ -477,6 +477,8 @@ SILDeserializer::readNextRecord(SmallVectorImpl<uint64_t> &scratch) {
 SILLocation::FilenameAndLocation *
 SILDeserializer::decodeLoc(unsigned Line, unsigned Column,
                            IdentifierID FNameID) {
+  if (!Line && !Column && !FNameID)
+    return nullptr;
   return SILLocation::FilenameAndLocation::alloc(
       Line, Column, MF->getIdentifierText(FNameID), SILMod);
 }
@@ -552,11 +554,9 @@ SILDeserializer::readDebugScopes(SILFunction *F,
     PointerUnion<const SILDebugScope *, SILFunction *> Parent = nullptr;
     const SILDebugScope *InlinedCallSite = nullptr;
 
-    std::optional<SILLocation> Loc;
-    if (!Line && !Column && !FName)
-      Loc = SILLocation::invalid();
-    else
-      Loc = RegularLocation(decodeLoc(Line, Column, FName));
+    SILLocation Loc = SILLocation::invalid();
+    if (auto *FNameLoc = decodeLoc(Line, Column, FName))
+      Loc = RegularLocation(FNameLoc);
 
     if (isFuncParent) {
       Parent = getFuncForReference(MF->getIdentifierText(ParentID), true);
@@ -575,10 +575,10 @@ SILDeserializer::readDebugScopes(SILFunction *F,
 
     if (isFuncParent)
       Scope = new (SILMod) SILDebugScope(
-          Loc.value(), cast<SILFunction *>(Parent), nullptr, InlinedCallSite);
+          Loc, cast<SILFunction *>(Parent), nullptr, InlinedCallSite);
     else
       Scope = new (SILMod)
-          SILDebugScope(Loc.value(), nullptr,
+          SILDebugScope(Loc, nullptr,
                         cast<const SILDebugScope *>(Parent), InlinedCallSite);
 
     ParsedScopes.insert({ParsedScopes.size() + 1, Scope});
@@ -626,8 +626,11 @@ SILDeserializer::readDebugVariable(SILFunction *Fn, SILBuilder &Builder,
   }
 
   if (HasLoc) {
-    Loc = RegularLocation(
-        decodeLoc(ListOfValues[I], ListOfValues[I + 1], ListOfValues[I + 2]));
+    if (auto *FNameLoc = decodeLoc(ListOfValues[I], ListOfValues[I + 1],
+                                   ListOfValues[I + 2]))
+      Loc = RegularLocation(FNameLoc);
+    else
+      Loc = SILLocation::invalid();
     I += 3;
   }
 

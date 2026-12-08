@@ -191,7 +191,8 @@ namespace swift {
     llvm::Expected<unsigned> readNextRecord(SmallVectorImpl<uint64_t> &scratch);
     llvm::Expected<std::optional<SILLocation>>
     readLoc(unsigned kind, SmallVectorImpl<uint64_t> &scratch);
-    /// Decode a location written by SILSerializer::encodeLoc.
+    /// Decode a location written by SILSerializer::encodeLoc, or nullptr if
+    /// it is invalid.
     SILLocation::FilenameAndLocation *
     decodeLoc(unsigned Line, unsigned Column,
               serialization::IdentifierID FNameID);
