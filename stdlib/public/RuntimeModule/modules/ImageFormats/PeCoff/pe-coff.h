@@ -334,7 +334,7 @@ struct pe_windows_header32 {
 
   // Followed by:
   // pe_data_directory_entry DataDirectory[NumberOfRvaAndSizes];
-} pe_windows_header32;
+};
 
 struct pe_windows_header64 {
   uint64_t                 ImageBase;
