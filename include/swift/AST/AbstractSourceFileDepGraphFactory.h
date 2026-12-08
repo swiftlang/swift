@@ -124,6 +124,20 @@ protected:
   static std::optional<Fingerprint>
   getFingerprintIncludingHeader(const IterableDeclContext *idc);
 
+  /// The fingerprint of a type or an extension. A subclass can add to it.
+  virtual std::optional<Fingerprint>
+  getFingerprintOfContext(const IterableDeclContext *idc) {
+    return getFingerprintIncludingHeader(idc);
+  }
+
+  /// The fingerprint of the \c topLevel node of a declaration that isn't a
+  /// type or an extension, such as a function. None, unless a subclass
+  /// provides one.
+  virtual std::optional<Fingerprint>
+  getFingerprintOfValue(const ValueDecl *value) {
+    return std::nullopt;
+  }
+
 private:
   /// The fingerprints of the extensions in this graph, by extended type. An
   /// extension without a fingerprint is recorded as \c None.

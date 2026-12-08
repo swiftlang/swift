@@ -580,6 +580,44 @@ void FrontendSourceFileDepGraphFactory::addAllUsedDecls() {
 // MARK: ModuleDepGraphFactory
 //==============================================================================
 
+/// Combine \p base with the body fingerprints of the functions in \p decls
+/// whose bodies a client can inline, such as `@inlinable` ones, including the
+/// accessors of properties and subscripts. Returns \p base unchanged if there
+/// are none, or if such a body has no fingerprint.
+static std::optional<Fingerprint>
+combineInlinableBodies(std::optional<Fingerprint> base,
+                       ArrayRef<const Decl *> decls) {
+  SmallVector<const AbstractFunctionDecl *, 4> functions;
+  for (const auto *decl : decls) {
+    if (const auto *storage = dyn_cast<AbstractStorageDecl>(decl)) {
+      auto accessors = storage->getAllAccessors();
+      functions.append(accessors.begin(), accessors.end());
+    } else if (const auto *function = dyn_cast<AbstractFunctionDecl>(decl)) {
+      functions.push_back(function);
+    }
+  }
+
+  StableHasher hasher = StableHasher::defaultHasher();
+  if (base)
+    hasher.combine(*base);
+  bool combined = false;
+  for (const auto *function : functions) {
+    // An implicit body comes from declarations that the fingerprint already
+    // covers.
+    if (function->isImplicit() || !function->hasBody() ||
+        function->getResilienceExpansion() != ResilienceExpansion::Minimal)
+      continue;
+    auto body = function->getBodyFingerprint();
+    if (!body)
+      return base;
+    hasher.combine(*body);
+    combined = true;
+  }
+  if (!combined)
+    return base;
+  return Fingerprint{std::move(hasher)};
+}
+
 ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
                                              const ModuleDecl *Mod,
                                              bool emitDot)
@@ -587,6 +625,24 @@ ModuleDepGraphFactory::ModuleDepGraphFactory(llvm::vfs::OutputBackend &backend,
           Mod->getASTContext().hadError(), Mod->getNameStr(),
           Mod->getFingerprint(), emitDot, Mod->getASTContext().Diags, backend),
       Mod(Mod) {}
+
+std::optional<Fingerprint>
+ModuleDepGraphFactory::getFingerprintOfContext(const IterableDeclContext *idc) {
+  auto fingerprint =
+      AbstractSourceFileDepGraphFactory::getFingerprintOfContext(idc);
+  // A type's tokens don't cover the bodies of its methods, but a client in
+  // another module can inline some of them. A declaration from another module
+  // has no parsed members.
+  if (!fingerprint || !idc->getAsGenericContext()->getParentSourceFile())
+    return fingerprint;
+  return combineInlinableBodies(fingerprint, idc->getParsedMembers());
+}
+
+std::optional<Fingerprint>
+ModuleDepGraphFactory::getFingerprintOfValue(const ValueDecl *value) {
+  // A client in another module can inline the body of such a function.
+  return combineInlinableBodies(std::nullopt, {value});
+}
 
 void ModuleDepGraphFactory::addAllDefinedDecls() {
   // TODO: express the multiple provides and depends streams with variadic

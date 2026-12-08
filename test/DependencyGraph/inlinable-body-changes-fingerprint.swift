@@ -1,9 +1,7 @@
 // In the module graph, an edit to an `@inlinable` body must change the node
 // that clients use: the function's own node, or its type's node for a method,
-// also in an extension. Today a function has no fingerprint, and a type's
-// fingerprint doesn't cover method bodies. An edit to a body that isn't
-// `@inlinable` must change none of these.
-// XFAIL: *
+// also in an extension. An edit to a body that isn't `@inlinable` must change
+// none of these.
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
