@@ -1,7 +1,6 @@
 // Editing the body of an `@inlinable` initializer, `get`/`set` accessor, or
 // subscript must each recompile cross-module callers. Each construct lives on
 // its own struct so fixing one cannot mask the others (rdar://195094736).
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

@@ -1,8 +1,5 @@
 // Editing an `@inlinable` top-level function's body must recompile clients
-// that may have inlined it. Today the parser skips function bodies for every
-// fingerprint, so nothing in `A.swiftmodule` changes and `client-Use` skips
-// (rdar://195094736).
-// XFAIL: *
+// that may have inlined it (rdar://195094736).
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

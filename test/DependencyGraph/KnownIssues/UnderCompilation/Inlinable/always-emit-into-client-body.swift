@@ -1,8 +1,6 @@
 // Editing an `@_alwaysEmitIntoClient` function's body changes the body emitted
 // directly into cross-module callers even at `-Onone`, so `client-Use` must
-// recompile. Today `parseAbstractFunctionBody` skips the body and `client-Use`
-// skips (rdar://195094736).
-// XFAIL: *
+// recompile (rdar://195094736).
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

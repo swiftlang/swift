@@ -2,7 +2,6 @@
 // recompile clients that call it. `Extended` is separate from `S` so fixing
 // struct methods alone cannot mask extension methods via `nominal(S)`
 // (rdar://195094736).
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
