@@ -72,8 +72,7 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   // Mark the value with mark_unresolved_non_copyable_value so we can't escape
   // it.
   SILValue addr;
-  if (selfValue->getType().isObject() &&
-      !selfValue->getType().isAddressOnly(F)) {
+  if (selfValue->getType().isObject()) {
     addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
         selfDecl, addr,
@@ -82,11 +81,8 @@ SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
   } else {
     // An address-only self is passed @in, so the deinit owns its memory and
     // can use it in place, like any other consumed @in parameter.
-    addr = selfValue;
-    if (addr->getType().isObject())
-      addr = B.createValueToAddress(selfDecl, addr);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
-        selfDecl, addr,
+        selfDecl, selfValue,
         MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
   // drop_deinit invalidates any user-defined struct/enum deinit
