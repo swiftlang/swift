@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import AST
 import SIL
 
 /// A set of variables, indexed in the order of insertion.
@@ -20,6 +21,9 @@ struct TrackedVariables {
   /// Maps each variable to its index in the array.
   private var indices = [DebugVariableInstruction.DebugVariable: Int]()
 
+  /// The declarations of the variables. This avoids hashing the whole variable for each lookup, which is expensive.
+  private var varDecls = Set<VarDecl?>()
+
   var count: Int { debugVariables.count }
 
   /// Inserts the variable which `debugValue` describes, if it is not contained yet.
@@ -29,11 +33,15 @@ struct TrackedVariables {
     }
     indices[variable] = debugVariables.count
     debugVariables.append(variable)
+    varDecls.insert(debugValue.varDecl)
   }
 
   /// The index of the variable which `debugValue` describes, or nil if it is untracked.
   func index(ofVariableOf debugValue: DebugValueInst) -> Int? {
-    debugValue.debugVariable.flatMap { indices[$0] }
+    guard varDecls.contains(debugValue.varDecl) else {
+      return nil
+    }
+    return debugValue.debugVariable.flatMap { indices[$0] }
   }
 }
 
@@ -92,6 +100,10 @@ enum ReachingDebugValue {
 
 /// Customizes `ReachingDebugValues`.
 protocol ReachingDebugValuesClient {
+  /// True if `transfer` may change a state after `instruction`. `transfer` is only called for
+  /// these instructions.
+  func isTransferPoint(_ instruction: Instruction) -> Bool
+
   /// Updates `states`, the list of variable states, with the side effects of a non-debug instruction.
   ///
   /// This models the debug values which would be inserted after `instruction`. For example,
@@ -145,19 +157,28 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
   /// The instruction at which the analysis starts.
   private let begin: Instruction
 
-  /// The blocks of the region which are reachable from the function entry, in reverse post-order.
+  /// The blocks of the region, in reverse post-order.
   private let blocks: [BasicBlock]
+
+  /// The index of each block in `blocks`. The states of a block are at the same index.
+  private var positions = [BasicBlock: Int]()
 
   /// A map of the information for each `debug_value` instruction: its variable index in `TrackedVariables`,
   /// and its identifier, which allows grouping identical instructions.
   private var debugValueInfo = [DebugValueInst: (variableIndex: Int, id: DebugValueID)]()
 
-  /// A map of block, to the list of states for each variable at the beginning of this block
-  /// (using the index from TrackedVariables)
-  private var entryStates = [BasicBlock: [ReachingDebugValue]]()
+  /// For each block, the list of instructions which update or may update a tracked variable.
+  private var updatePoints = [[UpdatePoint]]()
 
-  /// A map of block, to the list of states for each variable at the end of this block
-  private var exitStates = [BasicBlock: [ReachingDebugValue]]()
+  /// For each block, the list of states for each variable at the beginning of this block.
+  /// The array is first indexed by the block index in `blocks`, then by the variable index in `variables`.
+  /// Nil if the block is not visited yet.
+  private var entryStates: [[ReachingDebugValue]?]
+
+  /// For each block, the list of states for each variable at the end of this block.
+  private var exitStates: [[ReachingDebugValue]?]
+
+  private let undescribedState: [ReachingDebugValue]
 
   /// `region` must contain the block of `begin`.
   init(of variables: TrackedVariables, in region: BasicBlockSet, startingAt begin: Instruction,
@@ -165,22 +186,25 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     self.variables = variables
     self.client = client
     self.begin = begin
-    self.blocks = begin.parentFunction.postOrderBlocks(context).reversed().filter { region.contains($0) }
-
-    // Any predecessor outside of the region is considered undescribed.
-    for block in blocks {
-      for predecessor in block.predecessors where !region.contains(predecessor) {
-        exitStates[predecessor] = undescribedState
-      }
+    let blocks = reversePostOrder(of: region, from: begin.parentBlock, context)
+    self.blocks = blocks
+    self.entryStates = Array(repeating: nil, count: blocks.count)
+    self.exitStates = Array(repeating: nil, count: blocks.count)
+    self.undescribedState = Array(repeating: .undescribed, count: variables.count)
+    for (position, block) in blocks.enumerated() {
+      positions[block] = position
     }
-    assignDebugValueIDs()
+    collectUpdatePoints()
     solve()
   }
 
   /// What describes each variable at the beginning of `block`, or at `begin` if it is in `block`.
   /// Nil if `block` is not in the region, or is unreachable.
   func reachingDebugValues(atBeginOf block: BasicBlock) -> [ReachingDebugValue]? {
-    entryStates[block]
+    guard let blockIndex = positions[block] else {
+      return nil
+    }
+    return entryStates[blockIndex]
   }
 
   /// What describes variable `index` at the end of each predecessor of `block` which is not
@@ -188,23 +212,23 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
   func incoming(ofVariable index: Int,
                 atBeginOf block: BasicBlock) -> [(predecessor: BasicBlock, reaching: ReachingDebugValue)] {
     // `compactMap` will only skip over unreachable predecessors.
-    block.predecessors.compactMap { pred in exitStates[pred].map { (predecessor: pred, reaching: $0[index]) } }
+    block.predecessors.compactMap { pred in exitState(of: pred).map { (predecessor: pred, reaching: $0[index]) } }
   }
 
-  /// Calls `body` with each instruction in the region, and what describes each variable before the
-  /// instruction.
+  /// Calls `body` with each transfer point of the client in the region, and what describes each
+  /// variable before the instruction.
   ///
   /// `body` must not change the blocks of the region.
-  func forEachInstruction(body: (Instruction, [ReachingDebugValue]) -> ()) {
-    for block in blocks {
-      if let entryState = entryStates[block] {
-        _ = walk(block: block, from: entryState, body: body)
+  func forEachTransferPoint(body: (Instruction, [ReachingDebugValue]) -> ()) {
+    for position in blocks.indices {
+      if let entryState = entryStates[position] {
+        _ = walk(updatePoints[position], from: entryState, body: body)
       }
     }
   }
 
-  /// Computes `debugValueInfo` for the debug values in `blocks`.
-  private mutating func assignDebugValueIDs() {
+  /// Computes `debugValueInfo` and `updatePoints` for `blocks`.
+  private mutating func collectUpdatePoints() {
     var assignedIDMap = [DebugValueIDKey: DebugValueID]()
     var numIDs = 0
     func newID() -> DebugValueID {
@@ -213,10 +237,16 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     }
 
     for block in blocks {
+      var blockUpdatePoints = [UpdatePoint]()
       for inst in instructions(of: block) {
+        guard let debugValue = inst as? DebugValueInst else {
+          if client.isTransferPoint(inst) {
+            blockUpdatePoints.append(.transferPoint(inst))
+          }
+          continue
+        }
         // Skip over untracked variables.
-        guard let debugValue = inst as? DebugValueInst,
-              let variableIndex = variables.index(ofVariableOf: debugValue) else {
+        guard let variableIndex = variables.index(ofVariableOf: debugValue) else {
           continue
         }
         let id: DebugValueID
@@ -234,18 +264,14 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
           id = newID()
         }
         debugValueInfo[debugValue] = (variableIndex, id)
+        blockUpdatePoints.append(.debugValue(debugValue, variableIndex: variableIndex))
       }
+      updatePoints.append(blockUpdatePoints)
     }
   }
 
   /// Computes `entryStates` and `exitStates` of `blocks`.
   private mutating func solve() {
-    // A map from BasicBlock to its position in `blocks`, i.e. its index in reverse post-order.
-    // It is also used as an index in `needsUpdate`.
-    var positions = [BasicBlock: Int]()
-    for (position, block) in blocks.enumerated() {
-      positions[block] = position
-    }
     // Visits the blocks in reverse post-order, and a block again when the exit state of a
     // predecessor changed. `needsUpdate[position]` is set for each successor when a predecessor is visited.
     // A change along a back edge needs another sweep.
@@ -253,24 +279,24 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     var needsAnotherSweep = true
     while needsAnotherSweep {
       needsAnotherSweep = false
-      for (position, block) in blocks.enumerated() where needsUpdate[position] {
+      for position in blocks.indices where needsUpdate[position] {
         needsUpdate[position] = false
-        guard let entryState = mergedEntryState(of: block) else {
+        guard let entryState = mergedEntryState(blockPosition: position) else {
           // `blocks` is in reverse post-order: apart from `begin`'s block, each block has a predecessor which
-          // was visited earlier in this sweep, or which is outside the region (whose state is set in init).
+          // was visited earlier in this sweep, or which is outside the region.
           fatalError("basic block must have a visited predecessor")
         }
         // If the entry state hasn't changed, skip the walk, as it would produce the same result.
-        if let previousEntryState = entryStates[block], areStatesIdentical(entryState, previousEntryState) {
+        if let previousEntryState = entryStates[position], areStatesIdentical(entryState, previousEntryState) {
           continue
         }
-        entryStates[block] = entryState
-        let exitState = walk(block: block, from: entryState) { _, _ in }
-        if let previousExitState = exitStates[block], areStatesIdentical(exitState, previousExitState) {
+        entryStates[position] = entryState
+        let exitState = walk(updatePoints[position], from: entryState) { _, _ in }
+        if let previousExitState = exitStates[position], areStatesIdentical(exitState, previousExitState) {
           continue
         }
-        exitStates[block] = exitState
-        for successor in block.successors {
+        exitStates[position] = exitState
+        for successor in blocks[position].successors {
           if let successorPosition = positions[successor] {
             needsUpdate[successorPosition] = true
             // A back edge: the successor was already visited in this sweep.
@@ -281,25 +307,39 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     }
   }
 
-  /// Merges the exit states of the visited predecessors of `block` with its previously computed entry state.
-  /// Returns nil if no predecessor has been visited yet.
-  private func mergedEntryState(of block: BasicBlock) -> [ReachingDebugValue]? {
+  /// The state at the end of `block`. Undescribed if `block` is outside of the region, nil if it is
+  /// not visited yet.
+  private func exitState(of block: BasicBlock) -> [ReachingDebugValue]? {
+    guard let position = positions[block] else {
+      return undescribedState
+    }
+    return exitStates[position]
+  }
+
+  /// Merges the exit states of the visited predecessors of the block at `position` in `blocks` with its
+  /// previously computed entry state. Returns nil if no predecessor has been visited yet.
+  private func mergedEntryState(blockPosition position: Int) -> [ReachingDebugValue]? {
+    let block = blocks[position]
     if block == begin.parentBlock {
       return undescribedState
     }
-    let predecessorStates = block.predecessors.compactMap { exitStates[$0] }
+    let predecessorStates = block.predecessors.compactMap { exitState(of: $0) }
     if predecessorStates.isEmpty {
       return nil
     }
-    let previous = entryStates[block]
+    let previous = entryStates[position]
+    // With one visited predecessor and no previous state, the entry state is just the predecessor's exit state.
+    if previous == nil && predecessorStates.count == 1 {
+      return predecessorStates[0]
+    }
     return (0..<variables.count).map { index in
-      merge(incoming: predecessorStates.map { $0[index] }, at: block, previous: previous?[index])
+      merge(incoming: predecessorStates.lazy.map { $0[index] }, at: block, previous: previous?[index])
     }
   }
 
   /// Merges the states for one variable fragment. `incoming` contains the state of the variable for each predecessor,
   /// and `previous` contains the previously computed state, if it has been computed.
-  private func merge(incoming: [ReachingDebugValue], at block: BasicBlock,
+  private func merge(incoming: some Collection<ReachingDebugValue>, at block: BasicBlock,
                      previous: ReachingDebugValue?) -> ReachingDebugValue {
     // A previously undescribed variable cannot become described.
     if case .undescribed? = previous {
@@ -309,40 +349,44 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     if incoming.contains(where: { areStatesEquivalent($0, .undescribed) }) {
       return .undescribed
     }
-    // Collect each incoming debug_value, deduplicating identical ones.
-    var debugValues = [DebugValueInst]()
-    var collectedIDs = Set<DebugValueID>()
-    for value in incoming {
-      for debugValue in value.debugValues where collectedIDs.insert(id(of: debugValue)).inserted {
-        debugValues.append(debugValue)
+    // Collects each incoming debug_value, deduplicating identical ones.
+    func collectDebugValues() -> [DebugValueInst] {
+      var debugValues = [DebugValueInst]()
+      var collectedIDs = Set<DebugValueID>()
+      for value in incoming {
+        for debugValue in value.debugValues where collectedIDs.insert(id(of: debugValue)).inserted {
+          debugValues.append(debugValue)
+        }
       }
+      return debugValues
     }
     // A join at this block stays a join, so that the dataflow terminates.
     if case .join(block, _)? = previous {
-      return .join(block, debugValues: debugValues)
+      return .join(block, debugValues: collectDebugValues())
     }
-    let first = incoming[0]
+    let first = incoming.first!
     // If the incoming states differ, there is a join at this block.
     if !incoming.allSatisfy({ areStatesEquivalent($0, first) }) {
-      return .join(block, debugValues: debugValues)
+      return .join(block, debugValues: collectDebugValues())
     }
     // `areStatesEquivalent` allows debugValues in a join to differ, unite them.
     if case .join(let joinBlock, _) = first {
-      return .join(joinBlock, debugValues: debugValues)
+      return .join(joinBlock, debugValues: collectDebugValues())
     }
     return first
   }
 
-  /// Walks the instructions of `block` in the region, updating the state, and returns the state at
-  /// its end. Calls `body` for each instruction, with the state before it.
-  private func walk(block: BasicBlock, from entryState: [ReachingDebugValue],
+  /// Applies the `updatePoints` of a block to its entry state, and returns the state at its end. Calls
+  /// `body` for each transfer point, with the state before it.
+  private func walk(_ updatePoints: [UpdatePoint], from entryState: [ReachingDebugValue],
                     body: (Instruction, [ReachingDebugValue]) -> ()) -> [ReachingDebugValue] {
     var state = entryState
-    for inst in instructions(of: block) {
-      body(inst, state)
-      if let debugValue = inst as? DebugValueInst, let info = debugValueInfo[debugValue] {
-        state[info.variableIndex] = .debugValue(debugValue)
-      } else {
+    for updatePoint in updatePoints {
+      switch updatePoint {
+      case .debugValue(let debugValue, let variableIndex):
+        state[variableIndex] = .debugValue(debugValue)
+      case .transferPoint(let inst):
+        body(inst, state)
         client.transfer(after: inst, states: &state)
       }
     }
@@ -352,10 +396,6 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
   /// The instructions of `block` in the region. Instructions before `begin` are not included.
   private func instructions(of block: BasicBlock) -> InstructionList {
     InstructionList(first: block == begin.parentBlock ? begin : block.instructions.first)
-  }
-
-  private var undescribedState: [ReachingDebugValue] {
-    [ReachingDebugValue](repeating: .undescribed, count: variables.count)
   }
 
   private func id(of debugValue: DebugValueInst) -> DebugValueID {
@@ -382,8 +422,9 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
     guard areStatesEquivalent(lhs, rhs) else {
       return false
     }
-    let lhsDebugValues = lhs.debugValues
-    let rhsDebugValues = rhs.debugValues
+    guard case .join(_, let lhsDebugValues) = lhs, case .join(_, let rhsDebugValues) = rhs else {
+      return true
+    }
     return lhsDebugValues.count == rhsDebugValues.count &&
            Set(lhsDebugValues.map { id(of: $0) }) == Set(rhsDebugValues.map { id(of: $0) })
   }
@@ -391,6 +432,44 @@ struct ReachingDebugValues<Client: ReachingDebugValuesClient> {
   private func areStatesIdentical(_ lhs: [ReachingDebugValue], _ rhs: [ReachingDebugValue]) -> Bool {
     zip(lhs, rhs).allSatisfy { areStatesIdentical($0, $1) }
   }
+}
+
+/// The blocks of `region` reachable from `entry` within the region, in reverse post-order.
+private func reversePostOrder(of region: BasicBlockSet, from entry: BasicBlock,
+                              _ context: some Context) -> [BasicBlock] {
+  // This copies PostOrderBlockIterator in PostOrderBlocks.swift, with an added filter to only
+  // include blocks in the region, starting at `entry` rather than the function's entry block.
+  var visited = BasicBlockSet(context)
+  defer { visited.deinitialize() }
+  var postOrder = [BasicBlock]()
+  // The current path of the depth-first walk, with the index of the next successor to visit.
+  var path = Stack<(block: BasicBlock, nextSuccessor: Int)>(context)
+  defer { path.deinitialize() }
+  visited.insert(entry)
+  path.push((entry, 0))
+  while let top = path.pop() {
+    let successors = top.block.successors
+    if top.nextSuccessor >= successors.count {
+      postOrder.append(top.block)
+      continue
+    }
+    path.push((top.block, top.nextSuccessor + 1))
+    let successor = successors[top.nextSuccessor]
+    if region.contains(successor) && visited.insert(successor) {
+      path.push((successor, 0))
+    }
+  }
+  postOrder.reverse()
+  return postOrder
+}
+
+/// An instruction which may change the state of a tracked variable.
+private enum UpdatePoint {
+  /// A debug value of a tracked variable.
+  case debugValue(DebugValueInst, variableIndex: Int)
+
+  /// A transfer point of the client.
+  case transferPoint(Instruction)
 }
 
 /// An identifier for a `debug_value` instruction. Identical debug values have the same identifier.
