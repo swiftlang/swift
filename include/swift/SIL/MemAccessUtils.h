@@ -1800,14 +1800,6 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
     return asImpl().visitArgumentAccess(
       cast<SILFunctionArgument>(sourceAddr));
 
-  // The address of an indirect argument that opaque values represent as an
-  // object.
-  case ValueKind::ValueToAddressInst:
-    if (auto *arg = dyn_cast<SILFunctionArgument>(
-            cast<ValueToAddressInst>(sourceAddr)->getOperand()))
-      return asImpl().visitArgumentAccess(arg);
-    break;
-
   // View the outer begin_access as a separate location because nested
   // accesses do not conflict with each other.
   case ValueKind::BeginAccessInst:
