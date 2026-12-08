@@ -145,7 +145,7 @@ func globalFuncDeprecatedAndAvailableOn51() -> Int { return 51 }
 @available(OSX, introduced: 51, deprecated: 52)
 func globalFuncAvailableOn51Deprecated52() -> Int { return 51 }
 
-@available(OSX, introduced: 51, obsoleted: 52) // expected-note {{'globalFuncAvailableOn51Obsoleted52()' was obsoleted in macOS 52}}
+@available(OSX, introduced: 51, obsoleted: 52) // expected-note 2 {{'globalFuncAvailableOn51Obsoleted52()' was obsoleted in macOS 52}}
 func globalFuncAvailableOn51Obsoleted52() -> Int { return 51 }
 
 @available(OSX, unavailable, introduced: 51) // expected-note 3 {{'globalFuncUnavailableAndIntroducedOn51()' has been explicitly marked unavailable here}}
@@ -787,6 +787,156 @@ func switchStatements(point: CompassPoint) {
     default:
       break
     }
+  }
+}
+
+@available(OSX, introduced: 51)
+enum LegacyCompassPoint {
+  case North
+
+  @available(OSX, deprecated)
+  case South
+
+  @available(OSX, deprecated)
+  case SouthWest
+
+  @available(OSX, obsoleted: 52)
+  case East
+}
+
+@available(OSX, introduced: 51)
+func switchStatementsDeprecated(point: LegacyCompassPoint) {
+  // Matching a deprecated element refines the body so that deprecated APIs can
+  // be used without a warning.
+  switch point {
+  case .South:
+    _ = globalFuncDeprecatedAndAvailableOn51()
+  case .SouthWest, .North:
+    _ = globalFuncDeprecatedAndAvailableOn51() // expected-warning {{'globalFuncDeprecatedAndAvailableOn51()' is deprecated in macOS}}
+  default:
+    _ = globalFuncDeprecatedAndAvailableOn51() // expected-warning {{'globalFuncDeprecatedAndAvailableOn51()' is deprecated in macOS}}
+  }
+}
+
+@available(OSX, introduced: 52)
+func switchStatementsObsoleted(point: LegacyCompassPoint) {
+  // Matching an obsoleted element refines the body so that obsoleted APIs can
+  // be used.
+  switch point {
+  case .East:
+    _ = globalFuncAvailableOn51Obsoleted52()
+  default:
+    _ = globalFuncAvailableOn51Obsoleted52() // expected-error {{'globalFuncAvailableOn51Obsoleted52()' is unavailable in macOS}}
+  }
+}
+
+@available(OSX, introduced: 51)
+func switchStatementsOptional(point: CompassPoint?) {
+  // Matching `.West` against an optional subject refines the body.
+  switch point {
+  case .North, .South, .East:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  case .West:
+    _ = globalFuncAvailableOn52()
+  case nil:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  default:
+    break
+  }
+
+  // Explicit `.some(...)` and `...?` patterns refine the body too.
+  switch point {
+  case .some(.West):
+    _ = globalFuncAvailableOn52()
+  case .NorthWest?:
+    _ = globalFuncAvailableOn52()
+  default:
+    break
+  }
+
+  // Items with differing availability, or that bind without matching an
+  // enum element, don't refine the body.
+  switch point {
+  case .some(.North), .some(.West):
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  case .NorthWest?, nil:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  case let p?:
+    _ = p
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  }
+}
+
+@available(OSX, introduced: 51)
+func switchStatementsDoubleOptional(point: CompassPoint??) {
+  switch point {
+  case .West:
+    _ = globalFuncAvailableOn52()
+  case .some(.some(.NorthWest)):
+    _ = globalFuncAvailableOn52()
+  case .North??:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  default:
+    break
+  }
+}
+
+@available(OSX, introduced: 51)
+func switchStatementsTuple(point1: CompassPoint, point2: CompassPoint?) {
+  // Every element of a tuple pattern must match, so each contributes.
+  switch (point1, point2) {
+  case (.West, _):
+    _ = globalFuncAvailableOn52()
+  case (.North, .NorthWest):
+    _ = globalFuncAvailableOn52()
+  case (.North, .West), (.NorthWest, nil):
+    _ = globalFuncAvailableOn52()
+  case (.North, .North), (.NorthWest, .North):
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  default:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  }
+}
+
+@available(OSX, introduced: 51)
+enum CompassPointWrapper {
+  case wrapped(CompassPoint)
+  case other
+}
+
+@available(OSX, introduced: 51)
+func switchStatementsPayloadAndCast(wrapper: CompassPointWrapper, any: Any) {
+  // Enum elements matched in a payload refine the body.
+  switch wrapper {
+  case .wrapped(.West):
+    _ = globalFuncAvailableOn52()
+  case .wrapped(let p):
+    _ = p
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  case .other:
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  }
+
+  // Matching an enum element through an implicit cast refines the body.
+  switch any {
+  case CompassPoint.West:
+    _ = globalFuncAvailableOn52()
+  case let p as CompassPoint:
+    _ = p
+    _ = globalFuncAvailableOn52() // expected-error {{'globalFuncAvailableOn52()' is only available in macOS 52 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+  default:
+    break
   }
 }
 

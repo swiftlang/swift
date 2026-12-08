@@ -797,7 +797,7 @@ enum E {
   case unavailableInDisabled
 }
 
-func testSwitch(e: E) { // expected-note 5 {{add '@available' attribute to enclosing global function}}
+func testSwitch(e: E) { // expected-note 4 {{add '@available' attribute to enclosing global function}}
   switch e {
   case .unrestricted:
     availableInDynamicDomain() // expected-error {{'availableInDynamicDomain()' is only available in DynamicDomain}}
@@ -828,11 +828,12 @@ func testSwitch(e: E) { // expected-note 5 {{add '@available' attribute to enclo
     break
   }
 
+  // Each element of a tuple pattern must match, so the enum element pattern
+  // refines the body.
   let x = 1
   switch (e, x) {
   case (.onlyInDynamic, 1):
-    availableInDynamicDomain() // expected-error {{'availableInDynamicDomain()' is only available in DynamicDomain}}
-      // expected-note@-1 {{add 'if #available' version check}}
+    availableInDynamicDomain()
   default:
     break
   }
@@ -857,6 +858,24 @@ func testSwitch(e: E) { // expected-note 5 {{add '@available' attribute to enclo
       // expected-note@-1 {{add 'if #available' version check}}
   default:
     break
+  }
+}
+
+// Refinement also applies when matching through an optional.
+func testSwitchOptional(e: E?) { // expected-note 2 {{add '@available' attribute to enclosing global function}}
+  switch e {
+  case .unrestricted:
+    availableInDynamicDomain() // expected-error {{'availableInDynamicDomain()' is only available in DynamicDomain}}
+      // expected-note@-1 {{add 'if #available' version check}}
+  case .onlyInDynamic:
+    availableInDynamicDomain()
+  case .some(.alsoInDynamic):
+    availableInDynamicDomain()
+  case .unavailableInDisabled?:
+    unavailableInDisabledDomain()
+  case nil:
+    availableInDynamicDomain() // expected-error {{'availableInDynamicDomain()' is only available in DynamicDomain}}
+      // expected-note@-1 {{add 'if #available' version check}}
   }
 }
 
