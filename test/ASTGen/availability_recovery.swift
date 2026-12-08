@@ -3,14 +3,12 @@
 // are checked against both parsers.
 
 // RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 \
-// RUN:   -verify-additional-prefix astgen- \
 // RUN:   -enable-experimental-feature ParserASTGen \
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-enabled-availability-domain EnabledDomain \
 // RUN:   -define-availability "_wildcardMacro:*" \
 // RUN:   -define-availability "_platformMacro 1.0:macOS 12.0"
 // RUN: %target-typecheck-verify-swift -target %target-cpu-apple-macosx13.0 \
-// RUN:   -verify-additional-prefix cxx- \
 // RUN:   -enable-experimental-feature CustomAvailability \
 // RUN:   -define-enabled-availability-domain EnabledDomain \
 // RUN:   -define-availability "_wildcardMacro:*" \
@@ -45,13 +43,13 @@ func versionedDomainMissingVersion() {
 @available(OSX 10.0, deprecated: 10.12)
 // expected-error@-1 {{'deprecated' can't be combined with shorthand specification 'OSX 10.0'}}
 // expected-note@-2 {{did you mean to specify an introduction version?}} {{15-15=, introduced:}}
-// expected-cxx-error@-3 {{expected declaration}}
+// expected-cparser-error@-3 {{expected declaration}}
 func shorthandThenLabeled() {}
 
 // A shorthand specification cannot follow the extended form.
 @available(EnabledDomain, macOS 10.10, *)
 // expected-error@-1 {{expected 'available' option such as 'unavailable', 'introduced', 'deprecated', 'obsoleted', 'message', or 'renamed'}}
-// expected-cxx-error@-2 {{expected declaration}}
+// expected-cparser-error@-2 {{expected declaration}}
 // expected-astgen-error@-3 {{expected 'available' option such as 'unavailable', 'introduced', 'deprecated', 'obsoleted', 'message', or 'renamed'}}
 func extendedThenShorthand() {}
 

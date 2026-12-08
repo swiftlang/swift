@@ -3,11 +3,9 @@
 // checked against both.
 
 // RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix astgen- \
 // RUN:   -enable-experimental-feature ParserASTGen \
 // RUN:   -enable-experimental-feature Lifetimes
 // RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix cxx- \
 // RUN:   -enable-experimental-feature Lifetimes
 
 // REQUIRES: swift_swift_parser
@@ -45,6 +43,6 @@ func plainTarget() {}
 func hasSymbolInExpressionPosition() {
   if #_hasSymbol(plainTarget) == false {}
   // expected-astgen-error@-1 {{#_hasSymbol may only be used as condition of an 'if', 'guard' or 'while' statement}}
-  // expected-cxx-error@-2 {{expected '{' after 'if' condition}}
-  // expected-cxx-warning@-3 {{global function 'plainTarget()' is not a weakly linked declaration}}
+  // expected-cparser-error@-2 {{expected '{' after 'if' condition}}
+  // expected-cparser-warning@-3 {{global function 'plainTarget()' is not a weakly linked declaration}}
 }

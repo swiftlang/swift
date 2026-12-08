@@ -1,10 +1,7 @@
 // Declaration-modifier forms that used to crash ASTGen.
 
-// RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix astgen- \
-// RUN:   -enable-experimental-feature ParserASTGen
-// RUN: %target-typecheck-verify-swift \
-// RUN:   -verify-additional-prefix cxx-
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature ParserASTGen
+// RUN: %target-typecheck-verify-swift
 
 // REQUIRES: swift_swift_parser
 // REQUIRES: swift_feature_ParserASTGen
@@ -40,15 +37,15 @@ nonisolated(something) func badNonisolatedArgument() async {}
 // expected-astgen-error@-1 {{expected identifier in modifier}}
 // expected-astgen-error@-2 {{unexpected code 'something' in modifier}}
 //
-// expected-cxx-error@-4 {{consecutive statements on a line must be separated by ';'}}
-// expected-cxx-error@-5 {{cannot find 'nonisolated' in scope}}
-// expected-cxx-error@-6 {{cannot find 'something' in scope}}
+// expected-cparser-error@-4 {{consecutive statements on a line must be separated by ';'}}
+// expected-cparser-error@-5 {{cannot find 'nonisolated' in scope}}
+// expected-cparser-error@-6 {{cannot find 'something' in scope}}
 
 // The only argument 'public' admits is '(set)'.
 public(get) var badAccessControlArgument = 1
 // expected-astgen-error@-1 {{expected 'set' in modifier}}
 //
-// expected-cxx-error@-3 {{expected 'set' as subject of 'public' modifier}}
+// expected-cparser-error@-3 {{expected 'set' as subject of 'public' modifier}}
 
 // Well-formed forms still work.
 nonisolated(unsafe) var globalCounter = 0
