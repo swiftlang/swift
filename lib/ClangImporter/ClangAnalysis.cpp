@@ -939,6 +939,8 @@ synthesizeForwardingRefCountMethod(clang::CXXRecordDecl *clangDecl,
     auto call =
         clangSema.BuildCallExpr(nullptr, fnExpr, clang::SourceLocation(),
                                 {argExpr}, clang::SourceLocation());
+    if (!call.isUsable())
+      return nullptr;
     method->setBody(clang::CompoundStmt::Create(
         clangCtx, {call.get()}, clang::FPOptionsOverride(), loc, loc));
   }
@@ -1078,15 +1080,9 @@ void importer::checkRetainReleaseFunctions(
   // Look through a cloned (inherited) member to the original base method,
   // without forcing any synthesis (getCalledBaseCxxMethod would call
   // getBody()).
-  auto baseClangFn = [&](ValueDecl *op, bool *cloned = nullptr) {
-    if (auto *original = Impl.getOriginalForClonedMember(op)) {
+  auto baseClangFn = [&](ValueDecl *op) {
+    if (auto *original = Impl.getOriginalForClonedMember(op))
       op = original;
-      if (cloned)
-        *cloned = true;
-    } else {
-      if (cloned)
-        *cloned = false;
-    }
     return dyn_cast_or_null<clang::FunctionDecl>(op->getClangDecl());
   };
 
@@ -1098,9 +1094,8 @@ void importer::checkRetainReleaseFunctions(
         baseClangFn(retainOp), baseClangFn(releaseOp), Impl);
   } else if (!baseCxxRecordDecl && retainOp && releaseOp) {
     // FRT annotation appears directly on clangDecl/cxxDecl.
-    bool retainCloned = false, releaseCloned = false;
-    retainFn = baseClangFn(retainOp, &retainCloned);
-    releaseFn = baseClangFn(releaseOp, &releaseCloned);
+    retainFn = baseClangFn(retainOp);
+    releaseFn = baseClangFn(releaseOp);
 
     // Operations that take a base of the FRT are only usable through the FRT's
     // definition, since converting to the base depends on its layout.
@@ -1114,31 +1109,32 @@ void importer::checkRetainReleaseFunctions(
       } else if (fn->getNumParams() == 1) {
         self = fn->getParamDecl(0)->getType()->getPointeeCXXRecordDecl();
       }
-      return !self ||
-             self->getCanonicalDecl() != cxxRecordDecl->getCanonicalDecl();
+      // An operation taking anything else is invalid and diagnosed elsewhere.
+      if (!self ||
+          self->getCanonicalDecl() == cxxRecordDecl->getCanonicalDecl())
+        return false;
+      auto *def = cxxRecordDecl->getDefinition();
+      return !def || def->isDerivedFrom(self);
     };
-    if (cxxRecordDecl && (takesBase(retainFn) || takesBase(releaseFn)) &&
-        !isReachable(cxxRecordDecl)) {
+    bool retainTakesBase = takesBase(retainFn);
+    bool releaseTakesBase = takesBase(releaseFn);
+    if ((retainTakesBase || releaseTakesBase) && !isReachable(cxxRecordDecl)) {
       markUnreachable();
       return;
     }
 
-    // Even if cxxDecl was itself directly annotated, its retain/release may
-    // still be inherited from some (reachable) base. If so, synthesize
-    // forwarding retain/release methods as well.
-    if (cxxRecordDecl && (retainCloned || releaseCloned) &&
-        isReachable(cxxRecordDecl)) {
-      auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
-      if (retainCloned) {
-        if (auto *retainThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
-          retainFn = retainThunk;
-      }
-      if (releaseCloned) {
-        if (auto *releaseThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
-          releaseFn = releaseThunk;
-      }
+    // Swift passes a pointer to the FRT, so wrap base operations inside
+    // forwarding methods on the FRT that convert `this` to the base.
+    auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
+    if (retainTakesBase) {
+      if (auto *retainThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
+        retainFn = retainThunk;
+    }
+    if (releaseTakesBase) {
+      if (auto *releaseThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
+        releaseFn = releaseThunk;
     }
   }
   Impl.setForeignReferenceTypeOperations(recordDecl, retainFn, releaseFn);

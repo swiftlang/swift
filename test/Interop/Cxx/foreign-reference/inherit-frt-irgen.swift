@@ -62,16 +62,17 @@ let _ = makeSingleImmortal_NoAttr_Immort()
 let _ = makeSingleImmortal_NoAttr_NoAttr()
 // CHECK: %[[SingleImmortal_NoAttr_NoAttr:.*]] = call ptr @_Z32makeSingleImmortal_NoAttr_NoAttrv()
 
-// BUG: this is probably miscompiling. We are not correctly accounting for struct layout.
+// These use a release operation that takes their base, so the call goes
+// through a forwarding method that performs the derived-to-base adjustment.
 let _ = makeOverloadShared_Shared()
 // CHECK: %[[OverloadShared_Shared:.*]] = call ptr @_Z25makeOverloadShared_Sharedv()
-// CHECK: call void @_Z26releaseOverloadShared_BaseP19OverloadShared_Base(ptr %[[OverloadShared_Shared]])
+// CHECK: call void @_ZN21OverloadShared_Shared57__synthesized_lifetimeAccessor_releaseOverloadShared_BaseEv(ptr %[[OverloadShared_Shared]])
 let _ = makeOverloadShared_Shared_Shared()
 // CHECK: %[[OverloadShared_Shared_Shared:.*]] = call ptr @_Z32makeOverloadShared_Shared_Sharedv()
-// CHECK: call void @_Z26releaseOverloadShared_BaseP19OverloadShared_Base(ptr %[[OverloadShared_Shared_Shared]])
+// CHECK: call void @_ZN28OverloadShared_Shared_Shared57__synthesized_lifetimeAccessor_releaseOverloadShared_BaseEv(ptr %[[OverloadShared_Shared_Shared]])
 let _ = makeOverloadShared_Shared_NoAttr()
 // CHECK: %[[OverloadShared_Shared_NoAttr:.*]] = call ptr @_Z32makeOverloadShared_Shared_NoAttrv()
-// CHECK: call void @_Z26releaseOverloadShared_BaseP19OverloadShared_Base(ptr %[[OverloadShared_Shared_NoAttr]])
+// CHECK: call void @_ZN28OverloadShared_Shared_NoAttr57__synthesized_lifetimeAccessor_releaseOverloadShared_BaseEv(ptr %[[OverloadShared_Shared_NoAttr]])
 
 let _ = makeOneShared_RU_Shared()
 // CHECK: %[[OneShared_RU_Shared:.*]] = call ptr @_Z23makeOneShared_RU_Sharedv()
@@ -104,10 +105,10 @@ let _ = makeTwoShared_Shared()
 // CHECK: call void @_Z23releaseTwoShared_SharedP16TwoShared_Shared(ptr %[[TwoShared_Shared]])
 let _ = makeTwoShared_Shared_UsingA()
 // CHECK: %[[TwoShared_Shared_UsingA:.*]] = call ptr @_Z27makeTwoShared_Shared_UsingAv()
-// CHECK: call void @_Z18releaseTwoShared_AP11TwoShared_A(ptr %[[TwoShared_Shared_UsingA]])
+// CHECK: call void @_ZN23TwoShared_Shared_UsingA49__synthesized_lifetimeAccessor_releaseTwoShared_AEv(ptr %[[TwoShared_Shared_UsingA]])
 let _ = makeTwoShared_Shared_UsingB()
 // CHECK: %[[TwoShared_Shared_UsingB:.*]] = call ptr @_Z27makeTwoShared_Shared_UsingBv()
-// CHECK: call void @_Z18releaseTwoShared_BP11TwoShared_B(ptr %[[TwoShared_Shared_UsingB]])
+// CHECK: call void @_ZN23TwoShared_Shared_UsingB49__synthesized_lifetimeAccessor_releaseTwoShared_BEv(ptr %[[TwoShared_Shared_UsingB]])
 
 // let _ = makeDiamondRef_NoAttr() // NOTE: this is not a valid FRT
 let _ = makeDiamondRef_Shared()
