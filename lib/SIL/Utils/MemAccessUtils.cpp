@@ -1947,12 +1947,6 @@ AccessPathDefUseTraversal::visitSingleValueUser(SingleValueInstruction *svi,
     pushUsers(svi, dfs);
     return IgnoredUse;
 
-  case SILInstructionKind::ValueToAddressInst:
-    if (dfs.isRef())
-      return LeafUse;
-    pushUsers(svi, dfs);
-    return IgnoredUse;
-
     // MARK: Access projections
 
   case SILInstructionKind::StructElementAddrInst:
