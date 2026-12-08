@@ -574,9 +574,12 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
       return true;
 
     // If we're not walking macro expansions, avoid walking into a body if it
-    // was expanded from a macro.
+    // was expanded from a macro. Same goes if we've been asked not to walk
+    // skipped bodies.
     auto SkipBody = !Walker.shouldWalkMacroArgumentsAndExpansion().second &&
                     AFD->isBodyMacroExpanded();
+    if (!Walker.shouldWalkIntoSkippedBodies() && AFD->isBodySkipped())
+      SkipBody = true;
 
     if (!SkipBody && AFD->getBody(/*canSynthesize=*/false)) {
       AbstractFunctionDecl::BodyKind PreservedKind = AFD->getBodyKind();

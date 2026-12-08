@@ -200,7 +200,7 @@
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         },
@@ -1115,7 +1115,7 @@
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         },
@@ -1178,7 +1178,7 @@
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         }

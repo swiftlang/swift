@@ -686,6 +686,12 @@ public:
   /// type-checked yet.
   virtual bool shouldWalkIntoUncheckedMacroDefinitions() { return false; }
 
+  /// Whether to walk into the body of an \c AbstractFunctionDecl that has been
+  /// marked as skipped for type-checking.
+  ///
+  /// TODO: Consider changing this to false by default.
+  virtual bool shouldWalkIntoSkippedBodies() const { return true; }
+
   /// Whether to walk the top-level auxiliary decls for a SourceFile, including
   /// peer and extension macro expansions. Note this does not control the
   /// walking of expansions for freestanding macros.
