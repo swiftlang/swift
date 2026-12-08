@@ -44,6 +44,10 @@ public struct Outer {
 
 public func use(_ o: Outer) {}
 
+// Skip the code before the metadata, so the CHECK-DAGs below don't have to
+// search through it.
+// CHECK: !llvm.dbg.cu =
+
 // CHECK-DAG: ![[A:[0-9]+]] = !DICompositeType(tag: DW_TAG_structure_type, name: "A",{{.*}} elements: ![[A_ELTS:[0-9]+]],{{.*}} identifier: "$s{{.*}}5OuterV1AVD"
 // CHECK-DAG: ![[A_ELTS]] = !{![[A_X:[0-9]+]], ![[A_Y:[0-9]+]]}
 // CHECK-DAG: ![[A_X]] = !DIDerivedType(tag: DW_TAG_member, name: "x", scope: ![[A]],{{.*}} baseType: ![[INT32:[0-9]+]], size: 32)
