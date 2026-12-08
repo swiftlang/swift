@@ -38,6 +38,7 @@
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
+#include "swift/Basic/Feature.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/ClangImporter/ClangModule.h"
@@ -2372,6 +2373,74 @@ applyImportTypeAttrs(ImportTypeAttrs attrs, Type type,
   return type;
 }
 
+/// Matches the bare Any wrapper (swift::_impl::SwiftExistentialType with no
+/// protocol tags), which maps to Swift's Any rather than an existential.
+/// Returns the null type when the record is anything else.
+static Type
+importBareAnyWrapperRecord(ClangImporter::Implementation &impl,
+                           clang::QualType clangTy, clang::SourceLocation loc) {
+  auto &ctx = impl.SwiftContext;
+  if (!ctx.LangOpts.hasFeature(Feature::CxxExistentialInterop))
+    return Type();
+  if (clangTy->isDependentType())
+    return Type();
+  auto *recordDecl = clangTy->getAsCXXRecordDecl();
+  if (!recordDecl || recordDecl->getName() != "SwiftExistentialType")
+    return Type();
+  // Naming the wrapper without instantiating it leaves the template
+  // pattern in place (which also claims to be complete, so the usual
+  // completion guards skip it). Complete it explicitly so the match
+  // below sees the real specialization. Strip references first:
+  // reference types are never incomplete, so completing them is a no-op.
+  if (!isa<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
+    clang::QualType objectTy = clangTy;
+    if (objectTy->isReferenceType() || objectTy->isPointerType())
+      objectTy = objectTy->getPointeeType();
+    if (loc.isValid())
+      (void)impl.getClangSema().isCompleteType(loc, objectTy);
+    recordDecl = clangTy->getAsCXXRecordDecl();
+    if (!recordDecl)
+      return Type();
+  }
+  auto *specDecl =
+      dyn_cast<clang::ClassTemplateSpecializationDecl>(recordDecl);
+  if (!specDecl)
+    return Type();
+  // The bare wrapper takes no tags. Clang may surface the empty pack as
+  // zero args or as a single empty pack argument; both mean untagged.
+  bool isBare = specDecl->getTemplateArgs().size() == 0;
+  if (!isBare && specDecl->getTemplateArgs().size() == 1) {
+    const auto &arg = specDecl->getTemplateArgs()[0];
+    isBare = arg.getKind() == clang::TemplateArgument::Pack &&
+             arg.getPackAsArray().empty();
+  }
+  if (!isBare)
+    return Type();
+  auto *templated = specDecl->getSpecializedTemplate()->getTemplatedDecl();
+  if (!templated || templated->getQualifiedNameAsString() !=
+                        "swift::_impl::SwiftExistentialType")
+    return Type();
+  // Any shares the C++ wrapper's layout exactly ({buffer, type}), so
+  // register the record for IRGen and let by-value transfer proceed.
+  auto clangRecordType = recordDecl->getASTContext().getTypeDeclType(
+      cast<clang::TypeDecl>(recordDecl));
+  ctx.registerClangTypeForIRGen(ctx.TheAnyType, clangRecordType);
+  return ctx.TheAnyType;
+}
+
+/// Build the Swift existential type for a protocol that was round-tripped
+/// through C++.
+static Type
+buildExistentialTypeForProtocol(ProtocolDecl *pd,
+                                const clang::CXXRecordDecl *recordDecl,
+                                ClangImporter::Implementation &impl) {
+  auto clangRecordType = recordDecl->getASTContext().getTypeDeclType(
+      cast<clang::TypeDecl>(recordDecl));
+  impl.SwiftContext.registerClangTypeForIRGen(
+      ExistentialType::get(pd->getDeclaredInterfaceType()), clangRecordType);
+  return ExistentialType::get(pd->getDeclaredInterfaceType());
+}
+
 ImportedType ClangImporter::Implementation::importFunctionReturnType(
     DeclContext *dc, const clang::FunctionDecl *clangDecl,
     bool allowNSUIntegerAsInt) {
@@ -2516,12 +2585,19 @@ ImportedType ClangImporter::Implementation::importFunctionReturnType(
 
   // Import the underlying result type.
   if (clangDecl) {
-    if (auto recordType = returnType->getAsCXXRecordDecl()) {
+    if (auto recordDecl = returnType->getAsCXXRecordDecl()) {
+      if (Type anyTy = importBareAnyWrapperRecord(*this, returnType,
+        clangDecl->getLocation()))
+        return ImportedType(anyTy, /*implicitlyUnwraps=*/false);
       if (auto *vd = evaluateOrDefault(
               SwiftContext.evaluator,
-              CxxRecordAsSwiftType({recordType, SwiftContext}), nullptr)) {
+              CxxRecordAsSwiftType({recordDecl, SwiftContext}), nullptr)) {
         if (auto *cd = dyn_cast<ClassDecl>(vd)) {
           Type t = ClassType::get(cd, Type(), SwiftContext);
+          return ImportedType(t, /*implicitlyUnwraps=*/false);
+        }
+        if (auto *pd = dyn_cast<ProtocolDecl>(vd)) {
+          Type t = buildExistentialTypeForProtocol(pd, recordDecl, *this);
           return ImportedType(t, /*implicitlyUnwraps=*/false);
         }
       }
@@ -2616,6 +2692,26 @@ ImportedType ClangImporter::Implementation::importFunctionParamsAndReturnType(
   };
 
   ImportedType importedType = importer::findOptionSetEnum(returnType, *this);
+
+  // Check if the return type is a Swift type round-tripped through C++.
+  if (!importedType) {
+    if (auto recordDecl = returnType->getAsCXXRecordDecl()) {
+      if (Type anyTy = importBareAnyWrapperRecord(*this, returnType,
+        clangDecl->getLocation())) {
+        importedType = {anyTy, false};
+      } else if (auto *vd = evaluateOrDefault(
+                     SwiftContext.evaluator,
+                     CxxRecordAsSwiftType({recordDecl, SwiftContext}),
+                     nullptr)) {
+        if (auto *cd = dyn_cast<ClassDecl>(vd)) {
+          importedType = {ClassType::get(cd, Type(), SwiftContext), false};
+        } else if (auto *pd = dyn_cast<ProtocolDecl>(vd)) {
+          importedType = {buildExistentialTypeForProtocol(pd, recordDecl, *this),
+                          false};
+        }
+      }
+    }
+  }
 
   if (auto templateType =
           dyn_cast<clang::TemplateTypeParmType>(returnType)) {
@@ -2870,13 +2966,19 @@ ClangImporter::Implementation::importParameterType(
   if (!swiftParamTy) {
     if (auto recordType = paramTy->getAsCXXRecordDecl()) {
 
-      if (auto *vd = evaluateOrDefault(
-              SwiftContext.evaluator,
-              CxxRecordAsSwiftType({recordType, SwiftContext}), nullptr)) {
+      if (Type anyTy = importBareAnyWrapperRecord(*this, paramTy,
+        param->getLocation())) {
+        swiftParamTy = anyTy;
+      } else if (auto *vd = evaluateOrDefault(
+                     SwiftContext.evaluator,
+                     CxxRecordAsSwiftType({recordType, SwiftContext}),
+                     nullptr)) {
 
         if (auto *cd = dyn_cast<ClassDecl>(vd)) {
 
           swiftParamTy = ClassType::get(cd, Type(), SwiftContext);
+        } else if (auto *pd = dyn_cast<ProtocolDecl>(vd)) {
+          swiftParamTy = buildExistentialTypeForProtocol(pd, recordType, *this);
         }
       }
     }
@@ -3553,7 +3655,14 @@ ImportedType ClangImporter::Implementation::importMethodParamsAndReturnType(
       nonOptionalTy = swiftResultTy;
 
     // Undo 'Any' bridging.
-    if (nonOptionalTy->isAny())
+    //
+    // Exception: the bare Any wrapper maps to Any directly, not through
+    // ObjC id bridging, so leave it alone.
+    bool isBareAnyWrapper =
+        !importBareAnyWrapperRecord(*this, clangDecl->getReturnType(),
+                                    clangDecl->getLocation())
+             .isNull();
+    if (nonOptionalTy->isAny() && !isBareAnyWrapper)
       nonOptionalTy = SwiftContext.getAnyObjectType();
 
     if (nonOptionalTy->isAnyClassReferenceType()) {
