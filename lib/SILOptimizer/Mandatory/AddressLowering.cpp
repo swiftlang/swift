@@ -466,42 +466,6 @@ static bool isStoreCopy(SILValue value) {
   return true;
 }
 
-/// Check if this is a copy that matches the following pattern:
-///   %source = <guaranteed ownership>
-///   %value = copy_value %source             // users: %mark
-///   %mark = mark_unresolved_noncopyable_value [no_consume_or_assign] %value
-///   where no users of %mark are copy_value instructions whose only use is a
-///   store.
-static bool isMarkUnresolvedCopy(SILValue value) {
-  auto *copyInst = dyn_cast<CopyValueInst>(value);
-  if (!copyInst)
-    return false;
-
-  if (!copyInst->hasOneUse())
-    return false;
-
-  auto *user = value->getSingleUse()->getUser();
-  auto *inst = dyn_cast<MarkUnresolvedNonCopyableValueInst>(user);
-  if (!inst)
-    return false;
-
-  auto source = copyInst->getOperand();
-  if (source->getOwnershipKind() != OwnershipKind::Guaranteed)
-    return false;
-  if (inst->getCheckKind() !=
-      MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign)
-    return false;
-  // isStoreCopy classifies a copy of the mark by the mark's liveness, which
-  // shrinks once visitCopyValueInst erases the mark's destroys.
-  for (auto *use : inst->getUses()) {
-    auto *copy = dyn_cast<CopyValueInst>(use->getUser());
-    if (copy && copy->hasOneUse() &&
-        isa<StoreInst>(copy->getSingleUse()->getUser()))
-      return false;
-  }
-  return true;
-}
-
 void ValueStorageMap::insertValue(SILValue value, SILValue storageAddress) {
   assert(!stableStorage && "cannot grow stable storage map");
 
@@ -763,8 +727,8 @@ protected:
 static void forwardArgAddressToAddressableBuffers(AddressLoweringState &pass,
                                                   SILValue argAddr) {
   // SILGen reaches the 'store_borrow' from the argument's load through a chain
-  // of ownership and move-only wrapper conversions that all forward the same
-  // value. Follow them from each load of the argument.
+  // of copies and moves that all forward the same value. Follow them from each
+  // load of the argument.
   SmallVector<StoreBorrowInst *, 2> storeBorrows;
   SmallVector<SILValue, 4> worklist;
   for (Operand *argUse : argAddr->getUses()) {
@@ -779,28 +743,13 @@ static void forwardArgAddressToAddressableBuffers(AddressLoweringState &pass,
       if (auto *sbi = dyn_cast<StoreBorrowInst>(user)) {
         if (use->get() == sbi->getSrc() && isa<AllocStackInst>(sbi->getDest()))
           storeBorrows.push_back(sbi);
-      } else if (isa<CopyValueInst>(user) || isa<MoveValueInst>(user) ||
-                 isa<MarkUnresolvedNonCopyableValueInst>(user) ||
-                 isa<CopyableToMoveOnlyWrapperValueInst>(user) ||
-                 isa<MoveOnlyWrapperToCopyableValueInst>(user)) {
+      } else if (isa<CopyValueInst>(user) || isa<MoveValueInst>(user)) {
         worklist.push_back(cast<SingleValueInstruction>(user));
       }
     }
   }
   for (auto *sbi : storeBorrows) {
     auto *allocInst = cast<AllocStackInst>(sbi->getDest());
-
-    // The buffer may hold the move-only wrapped form of the argument's type.
-    SILValue bufferAddr;
-    if (sbi->getType() == argAddr->getType()) {
-      bufferAddr = argAddr;
-    } else if (argAddr->getType().addingMoveOnlyWrapper() == sbi->getType()) {
-      auto builder = pass.getBuilder(sbi->getIterator());
-      bufferAddr = builder.createCopyableToMoveOnlyWrapperAddr(sbi->getLoc(),
-                                                               argAddr);
-    } else {
-      continue;
-    }
 
     SmallVector<EndBorrowInst *, 2> endBorrows;
     for (Operand *use : sbi->getUses()) {
@@ -810,7 +759,7 @@ static void forwardArgAddressToAddressableBuffers(AddressLoweringState &pass,
     for (auto *ebi : endBorrows) {
       pass.deleter.forceDelete(ebi);
     }
-    sbi->replaceAllUsesWith(bufferAddr);
+    sbi->replaceAllUsesWith(argAddr);
     pass.deleter.forceDelete(sbi);
 
     // The buffer is dead if nothing but its deallocations remain.
@@ -1211,15 +1160,10 @@ static Operand *getProjectedDefOperand(SILValue value) {
     return &cast<BeginBorrowInst>(value)->getOperandRef();
 
   case ValueKind::CopyValueInst:
-    if (isMarkUnresolvedCopy(value))
-      return &cast<CopyValueInst>(value)->getOperandRef();
     if (isStoreCopy(value))
       return &cast<CopyValueInst>(value)->getOperandRef();
 
     return nullptr;
-
-  case ValueKind::MarkUnresolvedNonCopyableValueInst:
-    return &cast<MarkUnresolvedNonCopyableValueInst>(value)->getOperandRef();
 
   case ValueKind::MarkDependenceInst:
     return &cast<MarkDependenceInst>(value)
@@ -1310,8 +1254,6 @@ static Operand *getReusedStorageOperand(SILValue value) {
   default:
     break;
 
-  case ValueKind::CopyableToMoveOnlyWrapperValueInst:
-  case ValueKind::MoveOnlyWrapperToCopyableValueInst:
   case ValueKind::OpenExistentialValueInst:
   case ValueKind::OpenExistentialBoxValueInst:
   case ValueKind::UncheckedEnumDataInst:
@@ -2024,9 +1966,6 @@ void OpaqueStorageAllocation::sinkProjections() {
     auto *inst = dyn_cast<SingleValueInstruction>(addr);
     if (!inst)
       continue;
-    // Sinking markers would risk separating them from initializations.
-    if (isa<MarkUnresolvedNonCopyableValueInst>(inst))
-      continue;
     auto sank = sinkToUses(inst, pass.domInfo);
     if (sank == SinkResult::NoUsers) {
       pass.deleter.forceDelete(inst);
@@ -2225,7 +2164,7 @@ SILValue AddressMaterialization::materializeDefProjection(SILValue origValue) {
     llvm_unreachable("Unexpected projection from def.");
 
   case ValueKind::CopyValueInst:
-    assert(isStoreCopy(origValue) || isMarkUnresolvedCopy(origValue));
+    assert(isStoreCopy(origValue));
     return pass.getMaterializedAddress(
         cast<CopyValueInst>(origValue)->getOperand());
 
@@ -2677,13 +2616,6 @@ getLoadFromStableAddress(SILValue argValue, SILInstruction *user,
   if (!isa<ApplyInst>(user) && !isa<TryApplyInst>(user))
     return nullptr;
 
-  // A move-only wrapped binding converts the loaded value back to its copyable
-  // type before the call.
-  if (auto *unwrap = dyn_cast<MoveOnlyWrapperToCopyableValueInst>(argValue)) {
-    if (!unwrap->hasGuaranteedInitialKind())
-      return nullptr;
-    argValue = unwrap->getOperand();
-  }
   SILValue addr;
   bool isTrivialLoad = false;
   if (auto *lbi = dyn_cast<LoadBorrowInst>(argValue)) {
@@ -2696,49 +2628,20 @@ getLoadFromStableAddress(SILValue argValue, SILInstruction *user,
   } else {
     return nullptr;
   }
-  SILValue root = addr;
-  while (true) {
-    if (auto *mark = dyn_cast<MarkUnresolvedNonCopyableValueInst>(root)) {
-      root = mark->getOperand();
-    } else if (auto *wrapper = dyn_cast<MoveOnlyWrapperToCopyableAddrInst>(root)) {
-      root = wrapper->getOperand();
-    } else if (auto *wrapper =
-                   dyn_cast<CopyableToMoveOnlyWrapperAddrInst>(root)) {
-      // SILGen wraps the address of a loadable argument for a no-implicit-copy
-      // parameter.
-      root = wrapper->getOperand();
-    } else {
-      break;
-    }
-  }
-  bool isStable = isa<StoreBorrowInst>(root);
-  if (auto *access = dyn_cast<BeginAccessInst>(root)) {
+  bool isStable = isa<StoreBorrowInst>(addr);
+  if (auto *access = dyn_cast<BeginAccessInst>(addr)) {
     isStable = access->getAccessKind() == SILAccessKind::Read;
   }
   // A guaranteed indirect argument is immutable and outlives the call. This is
   // the address that value_to_address of a loadable argument resolves to.
-  if (isa<SILFunctionArgument>(root))
-    isStable = llvm::is_contained(guaranteedIndirectArgs, root);
+  if (isa<SILFunctionArgument>(addr))
+    isStable = llvm::is_contained(guaranteedIndirectArgs, addr);
   if (!isStable)
     return nullptr;
   auto *load = cast<SingleValueInstruction>(argValue);
-  if (isTrivialLoad && !isRootScopeOpenBetween(load, user, root))
+  if (isTrivialLoad && !isRootScopeOpenBetween(load, user, addr))
     return nullptr;
   return load;
-}
-
-/// Return \p addr as the address of an argument of object type \p argTy, or an
-/// invalid value if the types are not related by a move-only wrapper.
-static SILValue getAddressForArgument(SILValue addr, SILType argTy,
-                                      SILBuilder &builder, SILLocation loc) {
-  SILType addrTy = argTy.getAddressType();
-  if (addr->getType() == addrTy)
-    return addr;
-  if (addr->getType().isMoveOnlyWrapped() &&
-      addr->getType().removingMoveOnlyWrapper() == addrTy) {
-    return builder.createMoveOnlyWrapperToCopyableAddr(loc, addr);
-  }
-  return SILValue();
 }
 
 /// A lifetime dependence on a value that was loaded from \p addr is a
@@ -2755,11 +2658,10 @@ static void redirectDependenceBases(SILValue value, SILValue addr) {
   }
 }
 
-/// Delete \p loadedValue, a load or a conversion of one that no longer feeds a
-/// call, unless it still has uses other than its own end_borrows.
+/// Delete \p load, which no longer feeds a call, unless it still has uses other
+/// than its own end_borrows.
 static void deleteDeadLoadedArgument(AddressLoweringState &pass,
-                                     SILValue loadedValue) {
-  auto *load = cast<SingleValueInstruction>(loadedValue);
+                                     SingleValueInstruction *load) {
   SmallVector<EndBorrowInst *, 2> endBorrows;
   for (Operand *use : load->getUses()) {
     auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser());
@@ -2805,16 +2707,11 @@ void CallArgRewriter::rewriteIndirectArgument(Operand *operand) {
   if (!apply.getCaptureConvention(*operand).isOwnedConventionInCaller()) {
     if (auto *load = getLoadFromStableAddress(argValue, apply.getInstruction(),
                                               pass.guaranteedIndirectArgs)) {
-      if (SILValue addr = getAddressForArgument(
-              load->getOperand(0), argValue->getType(), argBuilder, callLoc)) {
-        operand->set(addr);
-        redirectDependenceBases(argValue, addr);
-        redirectDependenceBases(load, addr);
-        deleteDeadLoadedArgument(pass, argValue);
-        if (argValue != SILValue(load))
-          deleteDeadLoadedArgument(pass, load);
-        return;
-      }
+      SILValue addr = load->getOperand(0);
+      operand->set(addr);
+      redirectDependenceBases(load, addr);
+      deleteDeadLoadedArgument(pass, load);
+      return;
     }
   }
   // Allocate temporary storage for a loadable operand.
@@ -4557,19 +4454,6 @@ protected:
 
   void visitBeginBorrowInst(BeginBorrowInst *borrow);
 
-  void visitCopyableToMoveOnlyWrapperValueInst(
-      CopyableToMoveOnlyWrapperValueInst *inst) {
-    assert(use == getReusedStorageOperand(inst));
-    assert(inst->getType().isAddressOnly(*pass.function));
-    SILValue srcVal = inst->getOperand();
-    SILValue srcAddr = pass.valueStorageMap.getStorage(srcVal).storageAddress;
-
-    auto destAddr =
-        builder.createCopyableToMoveOnlyWrapperAddr(inst->getLoc(), srcAddr);
-
-    markRewritten(inst, destAddr);
-  }
-
   void visitEndBorrowInst(EndBorrowInst *end) {}
 
   void visitEndLifetimeInst(EndLifetimeInst *end) {
@@ -4659,22 +4543,6 @@ protected:
 
   // Copy from an opaque source operand.
   void visitCopyValueInst(CopyValueInst *copyInst) {
-    // For the isMarkUnresolvedCopy pattern, the mark's destroy_value is the
-    // artificial cleanup of the +1 owned form. Now that the copy and mark
-    // both project onto the guaranteed source's storage, that destroy would
-    // lower to a destroy_addr of borrowed storage — illegal. Erase it.
-    if (isMarkUnresolvedCopy(copyInst)) {
-      auto *mark = cast<MarkUnresolvedNonCopyableValueInst>(
-          copyInst->getSingleUse()->getUser());
-      SmallVector<DestroyValueInst *, 4> destroys;
-      for (auto *use : mark->getConsumingUses()) {
-        if (auto *d = dyn_cast<DestroyValueInst>(use->getUser()))
-          destroys.push_back(d);
-      }
-      for (auto *d : destroys)
-        pass.deleter.forceDelete(d);
-    }
-
     SILValue srcVal = copyInst->getOperand();
     SILValue srcAddr = pass.valueStorageMap.getStorage(srcVal).storageAddress;
 
@@ -4741,16 +4609,6 @@ protected:
   // types.
   void visitOpenExistentialValueInst(OpenExistentialValueInst *openExistential);
 
-  void visitMarkUnresolvedNonCopyableValueInst(
-      MarkUnresolvedNonCopyableValueInst *inst) {
-    assert(use == getProjectedDefOperand(inst));
-
-    auto address = pass.valueStorageMap.getStorage(use->get()).storageAddress;
-    auto *replacement = builder.createMarkUnresolvedNonCopyableValueInst(
-        inst->getLoc(), address, inst->getCheckKind());
-    markRewritten(inst, replacement);
-  }
-
   void visitUncheckedOwnershipInst(UncheckedOwnershipInst *inst) {
     assert(use == getProjectedDefOperand(inst));
     markRewritten(inst,
@@ -4765,19 +4623,6 @@ protected:
   }
 
   void visitMoveValueInst(MoveValueInst *mvi);
-
-  void visitMoveOnlyWrapperToCopyableValueInst(
-      MoveOnlyWrapperToCopyableValueInst *inst) {
-    assert(use == getReusedStorageOperand(inst));
-    assert(inst->getType().isAddressOnly(*pass.function));
-    SILValue srcVal = inst->getOperand();
-    SILValue srcAddr = pass.valueStorageMap.getStorage(srcVal).storageAddress;
-
-    auto destAddr =
-        builder.createMoveOnlyWrapperToCopyableAddr(inst->getLoc(), srcAddr);
-
-    markRewritten(inst, destAddr);
-  }
 
   void visitReturnInst(ReturnInst *returnInst) {
     // Returns are rewritten for any function with indirect results after
@@ -5134,8 +4979,11 @@ protected:
   // Removed before this pass in the default pipeline.
   NO_OPAQUE_OPERAND(Assign)
   NO_OPAQUE_OPERAND(AssignOrInit)
+  NO_OPAQUE_OPERAND(CopyableToMoveOnlyWrapperValue)
   NO_OPAQUE_OPERAND(Diagnose)
   NO_OPAQUE_OPERAND(EndFormalScope)
+  NO_OPAQUE_OPERAND(MarkUnresolvedNonCopyableValue)
+  NO_OPAQUE_OPERAND(MoveOnlyWrapperToCopyableValue)
 
   // Can see an opaque operand, but has no rewrite yet. This lists known gaps
   // only: a new instruction needs a rewrite, or a NO_OPAQUE_OPERAND entry
@@ -6109,16 +5957,18 @@ protected:
   // Only marks guaranteed phis, which cannot be address-only.
   NO_OPAQUE_RESULT(BorrowedFrom)
 
+  // Removed before this pass in the default pipeline.
+  NO_OPAQUE_RESULT(CopyableToMoveOnlyWrapperValue)
+  NO_OPAQUE_RESULT(MarkUnresolvedNonCopyableValue)
+  NO_OPAQUE_RESULT(MoveOnlyWrapperToCopyableValue)
+
   // An address-only result implies an address-only operand.
   REWRITTEN_BY_USE(BeginBorrow)
   REWRITTEN_BY_USE(CopyValue)
-  REWRITTEN_BY_USE(CopyableToMoveOnlyWrapperValue)
   REWRITTEN_BY_USE(DestructureStruct)
   REWRITTEN_BY_USE(ExplicitCopyValue)
   REWRITTEN_BY_USE(MakeBorrow)
   REWRITTEN_BY_USE(MarkDependence)
-  REWRITTEN_BY_USE(MarkUnresolvedNonCopyableValue)
-  REWRITTEN_BY_USE(MoveOnlyWrapperToCopyableValue)
   REWRITTEN_BY_USE(MoveValue)
   REWRITTEN_BY_USE(OpenExistentialValue)
   REWRITTEN_BY_USE(StructExtract)
