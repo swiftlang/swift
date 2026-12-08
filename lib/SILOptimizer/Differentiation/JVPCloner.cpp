@@ -592,6 +592,8 @@ public:
 
     // Emit the JVP.
     SILValue jvpValue;
+    AutoDiffConfig jvpConfig(config);
+
     // If functionSource is a `@differentiable` function, just extract it.
     if (originalFnTy->isDifferentiable()) {
       auto paramIndices = originalFnTy->getDifferentiabilityParameterIndices();
@@ -612,6 +614,8 @@ public:
                 borrowedDiffFunc);
             jvpValue = builder.emitCopyValueOperation(loc, jvpValue);
           });
+      jvpConfig = AutoDiffConfig(
+          paramIndices, originalFnTy->getDifferentiabilityResultIndices());
     }
 
     // If JVP has not yet been found, emit an `differentiable_function`
@@ -752,26 +756,70 @@ public:
 
     // Add the differential function for when we create the struct we partially
     // apply to the differential we are generating.
-    auto differential = jvpDirectResults.back();
+    auto differentialResult = jvpDirectResults.back();
+    auto differentialResultFnType =
+        differentialResult->getType().castTo<SILFunctionType>();
+    auto differentialResultUnsubstFnType =
+        differentialResultFnType->getUnsubstitutedType(getModule());
+
+    if (differentialResultFnType != differentialResultUnsubstFnType) {
+      differentialResult = builder.createConvertFunction(
+          loc, differentialResult,
+          SILType::getPrimitiveObjectType(differentialResultUnsubstFnType));
+    }
+
     auto differentialType = differentialInfo.lookUpLinearMapType(ai);
-    auto originalDifferentialType =
-        getOpType(differential->getType()).getAs<SILFunctionType>();
     auto loweredDifferentialType =
         getOpType(getLoweredType(differentialType)).castTo<SILFunctionType>();
+    auto loweredDifferentialUnsubstType =
+        loweredDifferentialType->getUnsubstitutedType(getModule());
+
+    // See if JVP autodiff config is a superset of desired one. If yes, thunk
+    // differential via subset thunk.
+    if (!jvpConfig.parameterIndices->equals(config.parameterIndices) ||
+        !jvpConfig.resultIndices->equals(config.resultIndices)) {
+      SILOptFunctionBuilder fb(context.getTransform());
+      auto origCallee = getOpValue(ai->getCallee());
+      auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
+
+      assert(jvpConfig.parameterIndices->isSupersetOf(config.parameterIndices));
+
+      SILFunction *differentialThunk;
+      SubstitutionMap differentialThunkSubs;
+      std::tie(differentialThunk, differentialThunkSubs) =
+          getOrCreateSubsetParametersThunkForLinearMap(
+              fb, &builder.getFunction(), originalFnTy,
+              differentialResultUnsubstFnType, loweredDifferentialUnsubstType,
+              AutoDiffDerivativeFunctionKind::JVP, config, jvpConfig, context);
+
+      auto *differentialThunkFRI =
+          builder.createFunctionRef(loc, differentialThunk);
+      differentialResult = builder.createPartialApply(
+          loc, differentialThunkFRI, differentialThunkSubs,
+          {differentialResult}, ParameterConvention::Direct_Guaranteed);
+      if (loweredDifferentialType != loweredDifferentialUnsubstType) {
+        differentialResult = builder.createConvertFunction(
+            loc, differentialResult,
+            SILType::getPrimitiveObjectType(loweredDifferentialType));
+      }
+    }
+
     // If actual differential type does not match lowered differential type,
     // reabstract the differential using a thunk.
-    if (!loweredDifferentialType->isEqual(originalDifferentialType)) {
+    auto actualDifferentialType =
+        getOpType(differentialResult->getType()).getAs<SILFunctionType>();
+    if (!loweredDifferentialType->isEqual(actualDifferentialType)) {
       SILOptFunctionBuilder fb(context.getTransform());
-      differential = reabstractFunction(
-          builder, fb, loc, differential, loweredDifferentialType,
+      differentialResult = reabstractFunction(
+          builder, fb, loc, differentialResult, loweredDifferentialType,
           [this](SubstitutionMap subs) -> SubstitutionMap {
             return this->getOpSubstitutionMap(subs);
           });
     }
-    differentialValues[ai->getParent()].push_back(differential);
+    differentialValues[ai->getParent()].push_back(differentialResult);
 
     // Differential emission.
-    emitTangentForApplyInst(ai, config, originalDifferentialType);
+    emitTangentForApplyInst(ai, config, actualDifferentialType);
   }
 
   void visitReturnInst(ReturnInst *ri) {
@@ -1352,43 +1400,22 @@ public:
     // Get the tangent value of the original arguments.
     for (auto i : indices(origArgs)) {
       auto origArg = origArgs[i];
-      // If the argument is not active:
-      // - Skip the element, if it is not differentiable.
-      // - Otherwise, add a zero value to that location.
-      if (!activityInfo.isActive(origArg, getConfig())) {
-        auto origCalleeType = ai->getSubstCalleeType();
-        if (!origCalleeType->isDifferentiable())
-          continue;
-        auto actualOrigCalleeIndices =
-            origCalleeType->getDifferentiabilityParameterIndices();
-        if (actualOrigCalleeIndices->contains(i)) {
-          SILValue tanParam;
-          if (origArg->getType().isObject()) {
-            tanParam = emitZeroDirect(
-                getRemappedTangentType(origArg->getType()).getASTType(), loc);
-            diffArgs.push_back(tanParam);
-          } else {
-            tanParam = diffBuilder.createAllocStack(
-                loc, getRemappedTangentType(origArg->getType()));
-            emitZeroIndirect(
-                getRemappedTangentType(origArg->getType()).getASTType(),
-                tanParam, loc);
-          }
-        }
-      }
+      // If the argument is not active, skip it. The subset
+      // thunks deals with everything else.
+      if (!activityInfo.isActive(origArg, getConfig()))
+        continue;
+
       // Otherwise, if the argument is active, handle the argument normally by
       // getting its tangent value.
-      else {
-        SILValue tanParam;
-        if (origArg->getType().isObject()) {
-          tanParam = materializeTangent(getTangentValue(origArg), loc);
-        } else {
-          tanParam = getTangentBuffer(ai->getParent(), origArg);
-        }
-        diffArgs.push_back(tanParam);
-        if (errorOccurred)
-          return;
+      SILValue tanParam;
+      if (origArg->getType().isObject()) {
+        tanParam = materializeTangent(getTangentValue(origArg), loc);
+      } else {
+        tanParam = getTangentBuffer(ai->getParent(), origArg);
       }
+      diffArgs.push_back(tanParam);
+      if (errorOccurred)
+        return;
     }
 
     // If callee differential was reabstracted in JVP, reabstract the callee
