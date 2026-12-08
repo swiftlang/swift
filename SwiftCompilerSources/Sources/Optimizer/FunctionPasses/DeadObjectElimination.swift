@@ -737,13 +737,15 @@ private struct UseCollector : AddressDefUseWalker {
   /// Populates the region with the blocks in which the memory exists.
   /// Unlike `objectLiverange`, this includes dead-end blocks, whose stores must still be rewritten.
   private func computeMemoryRegion(_ region: inout BasicBlockSet) {
-    var worklist = [allocation.parentBlock]
+    var worklist = Stack<BasicBlock>(context)
+    defer { worklist.deinitialize() }
+    worklist.push(allocation.parentBlock)
     region.insert(allocation.parentBlock)
-    while let block = worklist.popLast() {
+    while let block = worklist.pop() {
       let endsLiverange = objectLiverange.inclusiveRangeContains(block) && !objectLiverange.contains(block)
       if !endsLiverange {
         for successor in block.successors where region.insert(successor) {
-          worklist.append(successor)
+          worklist.push(successor)
         }
       }
     }
@@ -1183,8 +1185,9 @@ private struct VariableUpdatesAtStores: ReachingDebugValuesClient {
   let debugValuesReadingMemory: DebugValuesReadingMemory
 
   /// Returns true if this instruction is a tracked store.
-  func isStore(_ instruction: Instruction) -> Bool {
-    storePaths[instruction] != nil
+  func isTransferPoint(_ instruction: Instruction) -> Bool {
+    // Skip hashing the instruction if it isn't a store, as this is called on every instruction in the region.
+    instruction.isStoreLike && storePaths[instruction] != nil
   }
 
   /// How the variable, which `reaching` describes before `store`, is described after it. Nil if the
@@ -1210,9 +1213,6 @@ private struct VariableUpdatesAtStores: ReachingDebugValuesClient {
   }
 
   func transfer(after instruction: Instruction, states: inout [ReachingDebugValue]) {
-    guard isStore(instruction) else {
-      return
-    }
     for index in states.indices {
       // If the variable is killed, its state is now undescribed.
       if case .kill? = update(after: instruction, of: states[index]) {
@@ -1338,10 +1338,7 @@ private struct DebugValueRewriter {
     // The updates are done after the analysis, as the instructions must not change while being visited.
     var updates = [(store: Instruction, insertionPoint: Instruction, variableIndex: Int,
                     update: VariableUpdatesAtStores.VariableUpdate)]()
-    reachingDebugValues.forEachInstruction { instruction, reaching in
-      guard updatesAtStores.isStore(instruction) else {
-        return
-      }
+    reachingDebugValues.forEachTransferPoint { instruction, reaching in
       for (variableIndex, variableReaching) in reaching.enumerated() {
         if let update = updatesAtStores.update(after: instruction, of: variableReaching) {
           // The SSA value placeholder will be inserted after the store, before the debug value clone.
@@ -1691,6 +1688,15 @@ extension BuiltinInst: StoreLikeInstruction {
   func materializeValue(_ context: FunctionPassContext) -> Value {
     let builder = Builder(before: self, context)
     return builder.createBuiltin(name: "zeroInitializer", type: valueType, arguments: [])
+  }
+}
+
+private extension Instruction {
+  /// Cheaper than `is StoreLikeInstruction`, which needs a runtime conformance lookup: fast casting
+  /// requires the protocol and the conforming classes to be in the same module. Must be true for
+  /// all instructions recorded as `.store` accesses.
+  var isStoreLike: Bool {
+    self is StoreInst || self is InjectEnumAddrInst || (self as? BuiltinInst)?.id == .ZeroInitializer
   }
 }
 
