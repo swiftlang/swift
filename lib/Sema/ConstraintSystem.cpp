@@ -1723,6 +1723,11 @@ struct TypeSimplifier : public TypeTransform<TypeSimplifier> {
       if (auto selfType = lookupBaseType->getAs<DynamicSelfType>())
         lookupBaseType = selfType->getSelfType();
 
+      // Don't look up the type witness until any pack expansions in the base
+      // are resolved, otherwise they would be substituted as scalars.
+      if (hasUnresolvedPackExpansionTypeVars(lookupBaseType))
+        return DependentMemberType::get(lookupBaseType, assocType);
+
       if (lookupBaseType->mayHaveMembers() ||
           lookupBaseType->is<PackType>()) {
         auto *proto = assocType->getProtocol();
