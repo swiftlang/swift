@@ -11647,23 +11647,61 @@ bool AbstractFunctionDecl::isBodySkipped() const {
                            IsFunctionBodySkippedRequest{this}, false);
 }
 
-/// Determines whether typechecking can be skipped for a function body. Bodies
-/// are skipped as a performance optimization when an
-/// `-experimental-skip-*-function-bodies` flag is specified and the body meets
-/// the criteria for skipping. If a body is skipped during typechecking, it is
-/// also skipped during SILGen. Some bodies cannot be skipped, even when they
-/// otherwise meet the criteria, because typechecking them has essential
-/// side-effects that are required for correctness of the AST.
-bool IsFunctionBodySkippedRequest::evaluate(
-    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
-  auto &Ctx = afd->getASTContext();
-  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
-  if (skippingMode == FunctionBodySkipping::None)
+static bool isInSecondaryFile(const AbstractFunctionDecl *AFD) {
+  auto *SF = AFD->getOutermostParentSourceFile();
+  if (!SF || SF->isPrimary())
     return false;
 
+  switch (SF->Kind) {
+  case SourceFileKind::Main:
+  case SourceFileKind::Library: {
+    auto *M = SF->getParentModule();
+    return M->isMainModule() && !M->getPrimarySourceFiles().empty();
+  }
+  case SourceFileKind::Interface:
+  case SourceFileKind::SIL:
+    // These are always effectively primary files.
+    return false;
+  case SourceFileKind::SyntheticMacro:
+  case SourceFileKind::MacroExpansion:
+  case SourceFileKind::DefaultArgument:
+    ABORT("Not outermost files");
+  }
+  llvm_unreachable("bad SourceFileKind");
+}
+
+/// Determines whether typechecking can be skipped for a function body. Bodies
+/// are generally skipped when:
+/// - They are in secondary source files.
+/// - When the `-experimental-skip-*-function-bodies` flag is specified and the
+///   body meets the criteria for skipping.
+///
+/// If a body is skipped during typechecking, it is also skipped during SILGen.
+/// Some bodies cannot be skipped, even when they otherwise meet the criteria,
+/// because typechecking them has essential side-effects that are required for
+/// correctness of the AST.
+bool IsFunctionBodySkippedRequest::evaluate(
+    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
   // Functions that have been synthesized for clang modules will be serialized
-  // because they have shared linkage.
+  // because they have shared linkage. Check this first since
+  // `isInSecondaryFile` assumes macros always have outermost files.
   if (isa<ClangModuleUnit>(afd->getDeclContext()->getModuleScopeContext()))
+    return false;
+
+  bool inSecondary = isInSecondaryFile(afd);
+  if (auto *fd = dyn_cast<FuncDecl>(afd)) {
+    // HACK: Top-level functions in script-mode files can capture top-level
+    // vars, so they need to be type-checked to get their captures correct. Once
+    // we fix top-level code to consistently treat top-level vars as local or
+    // global we can remove this.
+    if (fd->hasTopLevelLocalContextCaptures())
+      inSecondary = false;
+  }
+
+  auto &Ctx = afd->getASTContext();
+  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
+
+  if (skippingMode == FunctionBodySkipping::None && !inSecondary)
     return false;
 
   if (auto *accessor = dyn_cast<AccessorDecl>(afd)) {
@@ -11686,8 +11724,8 @@ bool IsFunctionBodySkippedRequest::evaluate(
         return false;
 
   // Skipping all bodies won't serialize anything, so we can skip everything
-  // else.
-  if (skippingMode == FunctionBodySkipping::All)
+  // else. Same goes for secondaries.
+  if (skippingMode == FunctionBodySkipping::All || inSecondary)
     return true;
 
   // If we want all types (for LLDB) then we can't skip functions with nested
