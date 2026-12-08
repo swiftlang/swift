@@ -110,40 +110,26 @@ void SILGenFunction::prepareCoroutineUnwindEpilog(CleanupLocation cleanupLoc) {
   CoroutineUnwindDest = JumpDest(unwindBB, getCleanupsDepth(), cleanupLoc);
 }
 
-/// View a given SILType as a type-tree under the operation of tupling and visit
-/// its nodes (tuple elements) in post-order.
-///
-/// For convenience, the index of the type in the flattened tuple is passed to
-/// the visitor.
-template <typename Visit>
-void visitTupleTypeTreeInPostOrder(SILType root, Visit visit) {
-  struct Node {
-    SILType ty;
-    unsigned index;
-  };
-  SmallVector<std::pair<Node, unsigned>, 32> stack;
-  auto tupleElementCount = [](SILType ty) -> unsigned {
-    if (auto tupleType = ty.getASTType()->getAs<TupleType>())
-      return tupleType->getNumElements();
-    return 0;
-  };
-  auto tupleElement = [](SILType ty, unsigned index) -> SILType {
-    return ty.getTupleElementType(index);
-  };
-  unsigned flattenedIndex = 0;
-  stack.push_back({{root, flattenedIndex}, 0});
-  while (!stack.empty()) {
-    while (stack.back().second != tupleElementCount(stack.back().first.ty)) {
-      auto index = stack.back().second;
-      stack.back().second++;
-      stack.push_back(
-          {{tupleElement(stack.back().first.ty, index), flattenedIndex}, 0});
-    }
-    auto node = stack.pop_back_val().first;
-    visit(node.ty, node.index);
-    if (!node.ty.getASTType()->template is<TupleType>())
-      flattenedIndex += 1;
+/// Given a list of direct results and a tuple type result value, reconstruct
+/// the tuple value by walking its type left -> to -> right, consuming one
+/// direct result per non-tuple type leaf. An empty tuple consumes none.
+static SILValue
+rebuildTupleFromDirectResults(SILGenFunction &SGF, SILLocation loc,
+                              SILType type, ArrayRef<SILValue> &directResults) {
+  if (!type.isTuple()) {
+    ASSERT(!directResults.empty() && "fewer direct results than tuple leaves");
+    auto leaf = directResults.front();
+    directResults = directResults.drop_front();
+    return leaf;
   }
+
+  SmallVector<SILValue, 4> elements;
+  for (unsigned i = 0, count = type.getNumTupleElements(); i < count; ++i) {
+    elements.push_back(rebuildTupleFromDirectResults(
+        SGF, loc, type.getTupleElementType(i), directResults));
+  }
+
+  return SGF.B.createTuple(loc, type, elements);
 }
 
 /// Given a list of direct results, form the direct result value.
@@ -153,40 +139,30 @@ void visitTupleTypeTreeInPostOrder(SILType root, Visit visit) {
 /// preserved.
 static SILValue buildReturnValue(SILGenFunction &SGF, SILLocation loc,
                                  ArrayRef<SILValue> directResults) {
-  if (directResults.size() == 1)
-    return directResults[0];
-
   auto fnConv = SGF.F.getConventions();
+
   if (!fnConv.useLoweredAddresses()) {
     // In opaque-values code, nested @out tuples are not flattened.  Reconstruct
     // nested tuples.
-    auto resultType = SGF.F.getLoweredType(SGF.F.mapTypeIntoEnvironment(
+    auto returnResultType = SGF.F.getLoweredType(SGF.F.mapTypeIntoEnvironment(
         fnConv.getSILResultType(SGF.getTypeExpansionContext())));
-    SmallVector<std::optional<SILValue>, 4> mutableDirectResult;
-    for (auto result : directResults) {
-      mutableDirectResult.push_back({result});
-    }
-    visitTupleTypeTreeInPostOrder(resultType, [&](SILType ty, unsigned index) {
-      if (auto tupleTy = ty.getASTType()->getAs<TupleType>()) {
-        SmallVector<SILValue, 4> elements;
-        unsigned offset = 0;
-        auto elementCount = tupleTy->getNumElements();
-        while (elements.size() < elementCount) {
-          if (mutableDirectResult[index + offset].has_value()) {
-            auto val = mutableDirectResult[index + offset].value();
-            elements.push_back(val);
-            mutableDirectResult[index + offset].reset();
-          }
-          ++offset;
-        }
-        assert(!mutableDirectResult[index].has_value());
-        auto tuple = SGF.B.createTuple(loc, ty, elements);
-        mutableDirectResult[index] = tuple;
-      }
-    });
-    assert(mutableDirectResult[0].has_value());
-    return mutableDirectResult[0].value();
+
+    // Exactly one direct result which is exactly the result type: there is
+    // nothing to rebuild.
+    if (directResults.size() == 1 &&
+        directResults[0]->getType().getObjectType() ==
+            returnResultType.getObjectType())
+      return directResults[0];
+
+    auto cursor = directResults;
+    auto result =
+        rebuildTupleFromDirectResults(SGF, loc, returnResultType, cursor);
+    ASSERT(cursor.empty());
+    return result;
   }
+
+  if (directResults.size() == 1)
+    return directResults[0];
 
   SmallVector<TupleTypeElt, 4> eltTypes;
   for (auto elt : directResults)
