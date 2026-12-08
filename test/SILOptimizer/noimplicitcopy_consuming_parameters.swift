@@ -1019,3 +1019,15 @@ extension AsyncSequence where Element: Sendable {
         }
     }
 }
+
+func consumeIsolatedAny(_ f: consuming @escaping @isolated(any) () -> Void) {}
+
+// Reading the isolation of a function borrows it, so the function can be
+// consumed afterward.
+func isolationOfConsumingFunction(
+  _ f: consuming @escaping @isolated(any) () -> Void
+) -> (any Actor)? {
+  let isolation = f.isolation
+  consumeIsolatedAny(f)
+  return isolation
+}

@@ -905,7 +905,10 @@ namespace {
                          ManagedValue base) && override {
       assert(base && "invalid value for element base");
       if (base.getType().isObject()) {
-        return SGF.B.createTupleExtract(loc, base, ElementIndex);
+        // Like a struct element, borrow the base for the formal access, which
+        // ends before the formal-access cleanup of an owned base destroys it.
+        return SGF.B.createTupleExtract(loc, base.formalAccessBorrow(SGF, loc),
+                                        ElementIndex);
       }
 
       // TODO: if the base is +1, break apart its cleanup.

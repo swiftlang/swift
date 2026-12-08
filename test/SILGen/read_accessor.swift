@@ -213,3 +213,22 @@ class OverridableReader : GettableTitle {
 // CHECK-LABEL: sil shared [ossa] @$s13read_accessor17OverridableReaderC5titleSSvg
 // CHECK:       class_method %0 : $OverridableReader, #OverridableReader.title!read
 // CHECK-LABEL: // end sil function '$s13read_accessor17OverridableReaderC5titleSSvg'
+
+//   Yielding an element of a tuple parameter borrows a copy of the tuple, and
+//   the copy outlives the borrow.
+struct TupleParameterSubscript {
+  subscript(pair: (String, Int)) -> String {
+    _read { yield pair.0 }
+  }
+}
+// CHECK-LABEL: sil hidden [ossa] @$s13read_accessor23TupleParameterSubscriptVyS2S_Sit_tcir
+// CHECK:         [[BORROW:%.*]] = begin_borrow [[PAIR:%[0-9]+]] : $(String, Int)
+// CHECK-NEXT:    [[ELT:%.*]] = tuple_extract [[BORROW]] : $(String, Int), 0
+// CHECK-NEXT:    yield [[ELT]] : $String, resume [[RESUME:bb[0-9]+]], unwind [[UNWIND:bb[0-9]+]]
+// CHECK:       [[RESUME]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[PAIR]]
+// CHECK:       [[UNWIND]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[PAIR]]
+// CHECK-LABEL: // end sil function '$s13read_accessor23TupleParameterSubscriptVyS2S_Sit_tcir'
