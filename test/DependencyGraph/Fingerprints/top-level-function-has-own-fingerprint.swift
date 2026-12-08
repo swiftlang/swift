@@ -2,7 +2,6 @@
 // declaration next to it must keep the fingerprint. A new result type must
 // change it.
 // rdar://188355949.
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
