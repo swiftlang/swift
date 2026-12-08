@@ -681,6 +681,26 @@ bb2:
   unwind
 }
 
+// An owned yield hands the value to the coroutine's caller. It isn't a branch
+// to a phi, so it has no forwarded value to visit.
+// CHECK-LABEL: sil [ossa] @yieldOwnedTest : $@yield_once_2 @convention(thin) (@owned KlassPair) -> @yields @owned KlassPair {
+// CHECK: bb0([[ARG:%.*]] : @owned $KlassPair):
+// CHECK-NEXT:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
+// CHECK-NEXT:   yield [[MARK]] : $KlassPair, resume bb1, unwind bb2
+// CHECK: } // end sil function 'yieldOwnedTest'
+sil [ossa] @yieldOwnedTest : $@yield_once_2 @convention(thin) (@owned KlassPair) -> @yields @owned KlassPair {
+bb0(%0 : @owned $KlassPair):
+  %1 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0 : $KlassPair
+  yield %1 : $KlassPair, resume bb1, unwind bb2
+
+bb1:
+  %2 = tuple ()
+  return %2 : $()
+
+bb2:
+  unwind
+}
+
 struct OptionalKlassPairContainer: ~Copyable {
   var pair: Optional<KlassPair>
 }
