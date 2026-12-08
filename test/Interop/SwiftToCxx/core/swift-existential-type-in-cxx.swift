@@ -62,8 +62,10 @@
 
 // CHECK: SwiftExistentialType<Tags...>::SwiftExistentialType(
 // CHECK:     SwiftExistentialType<Tags...> &&other) noexcept
-// CHECK: static_assert(ExistentialTagTraits<Tags...>::IsCopyable,
-// CHECK:   _getVWT()->initializeBufferWithCopyOfBuffer(
+// CHECK:   _type = other._type;
+// CHECK:   auto *vwt = _getVWT();
+// CHECK:   vwt->initializeWithTake(
+// CHECK:   other._type = nullptr;
 // CHECK: }
 
 // CHECK: SwiftExistentialType<Tags...>::operator=(
@@ -76,10 +78,11 @@
 
 // CHECK: SwiftExistentialType<Tags...>::operator=(
 // CHECK:     SwiftExistentialType<Tags...> &&other) noexcept {
-// CHECK: static_assert(ExistentialTagTraits<Tags...>::IsCopyable,
 // CHECK:     _destroyValue();
-// CHECK:     _getVWT()->initializeBufferWithCopyOfBuffer(
+// CHECK:     _type = other._type;
+// CHECK:     vwt->initializeWithTake(
 // CHECK:     Storage::operator=(other);
+// CHECK:     other._type = nullptr;
 // CHECK: }
 
 // CHECK: SwiftExistentialType<Tags...>::~SwiftExistentialType() noexcept {
@@ -97,17 +100,6 @@
 // CHECK:   auto *self = static_cast<const Derived *>(this);
 // CHECK:   result._type = self->_type;
 // CHECK:   self->_getVWT()->initializeBufferWithCopyOfBuffer(
-// CHECK: }
-
-// --- SwiftClassExistentialType conversion operator to Any ---
-
-// CHECK: SwiftClassExistentialType<Tags...>::operator SwiftExistentialType<>() const noexcept {
-// CHECK:   SwiftExistentialType<> result(
-// CHECK:       typename SwiftExistentialType<>::uninit_t{});
-// CHECK:   if (!_value)
-// CHECK:     _swift_stdlib_reportFatalError(
-// CHECK:   result._type = swift_getObjectType(
-// CHECK:   _retainClassValue(_value);
 // CHECK: }
 
 // CHECK: } // namespace _impl
