@@ -584,7 +584,7 @@ private:
         Args.push_back(c.c_str());
 
     auto base = createCompileJobBaseCacheKey(
-        CAS, Args, *instance.getSourceMgr().getFileSystem());
+        CAS, Args, instance.getSourceMgr().getFileSystem());
     if (!base) {
       instance.getDiags().diagnose(SourceLoc(), diag::error_cache_key_creation,
                                    moduleID.ModuleName,
