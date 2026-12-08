@@ -813,3 +813,628 @@ func testWithoutActuallyDeinitingClosureWithoutCaptures() {
 
 // CHECK-NEXT: without actually deiniting
 testWithoutActuallyDeinitingClosureWithoutCaptures()
+
+// An at-most-once closure that borrows a `borrowing` noncopyable parameter is
+// passed to a throwing function, which returns normally or throws after the
+// call.
+
+@inline(never)
+func callThenThrow(_ shouldThrow: Bool, _ fn: @callable(once) () -> Void) throws {
+  fn()
+  if shouldThrow { throw Failure() }
+}
+
+@inline(never)
+func testThrowingCalleeBorrowingParameter(
+  _ shouldThrow: Bool, _ v: borrowing BorrowableValue
+) {
+  do {
+    try callThenThrow(shouldThrow) { v.peek() }
+    print("returned")
+  } catch {
+    print("caught")
+  }
+}
+
+do {
+  let v = BorrowableValue("throwing callee")
+  testThrowingCalleeBorrowingParameter(false, v)
+  testThrowingCalleeBorrowingParameter(true, v)
+}
+// CHECK-NEXT: BorrowableValue(throwing callee) peek
+// CHECK-NEXT: returned
+// CHECK-NEXT: BorrowableValue(throwing callee) peek
+// CHECK-NEXT: caught
+// CHECK-NEXT: BorrowableValue(throwing callee) deinit
+
+// An inlined autoclosure that's called only on a path that ends in an
+// `unreachable`, and that captures an owned parameter.
+
+@inline(never)
+func report(_ message: String) -> Never {
+  fatalError(message)
+}
+
+@_transparent
+func check(_ condition: Bool, _ message: @autoclosure @callable(once) () -> String) {
+  if !condition {
+    report(message())
+  }
+}
+
+@inline(never)
+func testAutoclosureOnUnreachablePath(
+  _ condition: Bool, _ error: __owned any Error
+) {
+  check(condition, "unexpected error: \(String(reflecting: error))")
+  print("checked")
+}
+
+// CHECK-NEXT: checked
+testAutoclosureOnUnreachablePath(true, Failure())
+
+// An at-most-once closure that borrows a generic Copyable value borrows the
+// caller's copy, whether or not the closure is called.
+
+@inline(never)
+func showValue<T>(_ value: borrowing T) { print("showing \(value)") }
+
+@inline(never)
+func testGenericCopyableCapture<T>(_ call: Bool, _ make: () -> T) {
+  let value = make()
+  if call {
+    callIt { showValue(value) }
+  } else {
+    acceptsCalledAtMostOnce { showValue(value) }
+  }
+  print("after")
+}
+
+final class Named: CustomStringConvertible {
+  let name: String
+  init(_ name: String) { self.name = name }
+  deinit { print("Named(\(name)) deinit") }
+  var description: String { name }
+}
+
+testGenericCopyableCapture(true) { Named("generic called") }
+// CHECK-NEXT: showing generic called
+// CHECK-NEXT: after
+// CHECK-NEXT: Named(generic called) deinit
+testGenericCopyableCapture(false) { Named("generic never called") }
+// CHECK-NEXT: after
+// CHECK-NEXT: Named(generic never called) deinit
+
+// An at-most-once closure that's forwarded to a function that isn't
+// inlined on one path and dropped on the other.
+@inline(__always)
+func forwardOrDrop(_ forward: Bool, _ fn: @callable(once) () -> Void) {
+  if forward { specializedCalledAtMostOnce(fn) }
+}
+
+@inline(never)
+func testForwardOrDropCopyableCapture(_ forward: Bool, _ tag: String) {
+  let t = Tracker(tag)
+  forwardOrDrop(forward) { print("Tracker(\(t.tag)) used") }
+}
+
+// CHECK-NEXT: Tracker(forwarded) used
+// CHECK-NEXT: Tracker(forwarded) deinit
+testForwardOrDropCopyableCapture(true, "forwarded")
+// CHECK-NEXT: Tracker(dropped) deinit
+testForwardOrDropCopyableCapture(false, "dropped")
+
+@inline(never)
+func testForwardOrDropConsumedCapture(_ forward: Bool, _ tag: String) {
+  let r = Resource(tag)
+  forwardOrDrop(forward) { r.use() }
+}
+
+// CHECK-NEXT: Resource(forwarded) used
+// CHECK-NEXT: Resource(forwarded) deinit
+testForwardOrDropConsumedCapture(true, "forwarded")
+// CHECK-NEXT: Resource(dropped) deinit
+testForwardOrDropConsumedCapture(false, "dropped")
+
+// An at-most-once closure that consumes a noncopyable constant.
+struct Pair: ~Copyable {
+  var first: Int32
+  var second: Int32
+  deinit { print("Pair(\(first), \(second)) deinit") }
+}
+
+@inline(never)
+func consumePair(_ p: consuming Pair) { print("Pair(\(p.first), \(p.second)) consumed") }
+
+@inline(never)
+func testConstantNoncopyableCaptureCalled() {
+  let p = Pair(first: 1, second: 1)
+  specializedCalledAtMostOnce { consumePair(p) }
+}
+
+// CHECK-NEXT: Pair(1, 1) consumed
+// CHECK-NEXT: Pair(1, 1) deinit
+testConstantNoncopyableCaptureCalled()
+
+@inline(never)
+func dontCallEscaping(_ f: @escaping @callable(once) () -> Void) { /* never called */ }
+
+@inline(never)
+func testConstantNoncopyableEscapingCaptureNeverCalled() {
+  let p = Pair(first: 3, second: 3)
+  dontCallEscaping { consumePair(p) }
+}
+
+// CHECK-NEXT: Pair(3, 3) deinit
+testConstantNoncopyableEscapingCaptureNeverCalled()
+
+
+// A specialized at-most-once closure with borrowed Copyable and ~Copyable
+// captures.
+@inline(never)
+func testSpecializedBorrowedCaptures(_ t: Tracker, _ v: borrowing BorrowableValue) {
+  specializedCalledAtMostOnce {
+    print("Tracker(\(t.tag)) used")
+    v.peek()
+  }
+}
+
+// CHECK-NEXT: Tracker(borrowed captures) used
+// CHECK-NEXT: BorrowableValue(borrowed captures) peek
+// CHECK-NEXT: Tracker(borrowed captures) deinit
+// CHECK-NEXT: after borrowed captures
+// CHECK-NEXT: BorrowableValue(borrowed captures) deinit
+do {
+  let v = BorrowableValue("borrowed captures")
+  testSpecializedBorrowedCaptures(Tracker("borrowed captures"), v)
+  print("after borrowed captures")
+}
+
+// A specialized escaping at-most-once closure with a Copyable capture.
+@inline(never)
+func specializedCalledAtMostOnceEscaping(_ fn: @escaping @callable(once) () -> Void) {
+  fn()
+}
+
+@inline(never)
+func testSpecializedEscapingCapture(_ tag: String) {
+  let t = Tracker(tag)
+  specializedCalledAtMostOnceEscaping { print("Tracker(\(t.tag)) used") }
+}
+
+// CHECK-NEXT: Tracker(escaping) used
+// CHECK-NEXT: Tracker(escaping) deinit
+testSpecializedEscapingCapture("escaping")
+
+// An at-most-once closure that captures another closure, which is
+// specialized in a second round.
+@inline(never)
+func applyInt(_ f: (Int) -> Int, _ x: Int) -> Int { f(x) }
+
+@inline(never)
+func testSpecializedNestedClosureCapture(_ t: Tracker, _ y: Int) {
+  let inner: (Int) -> Int = { $0 + t.tag.count }
+  specializedCalledAtMostOnce { print("nested: \(applyInt(inner, y))") }
+}
+
+// CHECK-NEXT: nested: 7
+// CHECK-NEXT: Tracker(nested) deinit
+testSpecializedNestedClosureCapture(Tracker("nested"), 1)
+
+// The thunk that reabstracts `ifClass` captures a closure without a context.
+private func checkValue<T>(
+  _ value: Any,
+  ifClass: @callable(once) (AnyObject) -> T,
+  otherwise: @callable(once) () -> T
+) -> T {
+  if type(of: value) is AnyObject.Type {
+    return ifClass(value as AnyObject)
+  }
+  return otherwise()
+}
+
+@inline(never)
+func asObjectIdentifier(_ value: Any) -> ObjectIdentifier? {
+  return checkValue(value, ifClass: { ObjectIdentifier($0) }, otherwise: { nil })
+}
+
+// CHECK-NEXT: object identifier: true false
+do {
+  let t = Tracker("identified")
+  print("object identifier: \(asObjectIdentifier(t) == ObjectIdentifier(t)) \(asObjectIdentifier(1) != nil)")
+}
+// CHECK-NEXT: Tracker(identified) deinit
+
+// An inlined at-most-once closure that consumes a noncopyable capture and is
+// called on one path and dropped on the other. The path that drops the closure
+// destroys the capture.
+
+@inline(__always)
+func callIfInlined(_ flag: Bool, _ body: @callable(once) () -> Void) {
+  if flag { body() }
+}
+
+@inline(never)
+func useEmptyResource(_ r: consuming EmptyResource) { r.use() }
+
+@inline(never)
+func testCalledOrDropped(_ flag: Bool) {
+  let r = EmptyResource()
+  callIfInlined(flag) { useEmptyResource(r) }
+}
+
+// CHECK-NEXT: EmptyResource used
+// CHECK-NEXT: EmptyResource deinit
+testCalledOrDropped(true)
+// CHECK-NEXT: EmptyResource deinit
+testCalledOrDropped(false)
+
+// An at-most-once closure that consumes a noncopyable capture and is called on
+// one path and forwarded on the other, so the call can't take the capture from
+// the closure.
+
+@_optimize(none)
+func forwardAtMostOnceUnoptimized(_ body: @callable(once) () -> Void) { body() }
+
+@inline(__always)
+func callOrForwardAtMostOnce(_ direct: Bool, _ body: @callable(once) () -> Void) {
+  if direct { body() } else { forwardAtMostOnceUnoptimized(body) }
+}
+
+@inline(never)
+func testCallOrForwardConsumed(_ direct: Bool, _ tag: String) {
+  let r = Resource(tag)
+  callOrForwardAtMostOnce(direct) { useResource(r) }
+}
+
+// CHECK-NEXT: Resource(call or forward direct) used
+// CHECK-NEXT: Resource(call or forward direct) deinit
+testCallOrForwardConsumed(true, "call or forward direct")
+// CHECK-NEXT: Resource(call or forward forwarded) used
+// CHECK-NEXT: Resource(call or forward forwarded) deinit
+testCallOrForwardConsumed(false, "call or forward forwarded")
+
+// The same, except that the other path calls the closure through an inlined
+// generic function.
+
+@inline(__always)
+func runGenericInlined<R>(_ f: @callable(once) () -> R) -> R { f() }
+
+@inline(__always)
+func callDirectlyOrGenerically(_ direct: Bool, _ body: @callable(once) () -> Void) {
+  if direct { body() } else { runGenericInlined(body) }
+}
+
+@inline(never)
+func testCallDirectlyOrGenerically(_ direct: Bool, _ tag: String) {
+  let r = Resource(tag)
+  callDirectlyOrGenerically(direct) { useResource(r) }
+}
+
+// CHECK-NEXT: Resource(directly) used
+// CHECK-NEXT: Resource(directly) deinit
+testCallDirectlyOrGenerically(true, "directly")
+// CHECK-NEXT: Resource(generically) used
+// CHECK-NEXT: Resource(generically) deinit
+testCallDirectlyOrGenerically(false, "generically")
+
+// An escaping at-most-once closure that's called on one path and forwarded on
+// the other. Destroying it doesn't trap, so its call is combined while the
+// closure is kept for the other path.
+
+@inline(never)
+func forwardEscapingAtMostOnce(_ f: @escaping @callable(once) () -> Void) { f() }
+
+@inline(__always)
+func callOrForwardEscapingAtMostOnce(
+  _ direct: Bool, _ f: @escaping @callable(once) () -> Void
+) {
+  if direct { f() } else { forwardEscapingAtMostOnce(f) }
+}
+
+@inline(never)
+func testCallOrForwardEscapingAtMostOnce(_ direct: Bool, _ tag: String) {
+  let t = Tracker(tag)
+  callOrForwardEscapingAtMostOnce(direct) { print("using \(t.tag)") }
+}
+
+// CHECK-NEXT: using escaping direct
+// CHECK-NEXT: Tracker(escaping direct) deinit
+testCallOrForwardEscapingAtMostOnce(true, "escaping direct")
+// CHECK-NEXT: using escaping forwarded
+// CHECK-NEXT: Tracker(escaping forwarded) deinit
+testCallOrForwardEscapingAtMostOnce(false, "escaping forwarded")
+
+// An at-most-once closure forwarded to an inlined generic function that can
+// trap before it calls the closure.
+
+@inline(__always)
+func callCheckedAtMostOnce<R>(_ x: Int, _ body: @callable(once) (Int) -> R) -> R {
+  if x < 0 { fatalError() }
+  return body(x)
+}
+
+func forwardChecked(_ x: Int, _ body: @callable(once) (Int) -> Int) -> Int {
+  callCheckedAtMostOnce(x, body)
+}
+
+@inline(never)
+func testForwardingToTrappingFunction(_ x: Int, _ tag: String) -> Int {
+  let r = Resource(tag)
+  return forwardChecked(x) { useResource(r); return $0 + 1 }
+}
+
+// CHECK-NEXT: Resource(trapping) used
+// CHECK-NEXT: Resource(trapping) deinit
+// CHECK-NEXT: forwarding to trapping function: 42
+print("forwarding to trapping function: \(testForwardingToTrappingFunction(41, "trapping"))")
+
+// A closure without captures passed for an escaping at-most-once parameter of
+// an inlined function, which calls it directly.
+
+@inline(never)
+func answer() -> Int { 42 }
+
+@inline(never)
+func checkedAnswer(_ fail: Bool) throws -> Int {
+  if fail { throw Failure() }
+  return 42
+}
+
+@inline(__always)
+func callEscapingAtMostOnceInlined(
+  _ fn: @escaping @callable(once) () -> Int
+) -> Int {
+  fn()
+}
+
+@inline(__always)
+func tryEscapingAtMostOnceInlined(
+  _ fail: Bool, _ fn: @escaping @callable(once) (Bool) throws -> Int
+) throws -> Int {
+  try fn(fail)
+}
+
+@inline(never)
+func testCallEscapingCaptureless() -> Int {
+  callEscapingAtMostOnceInlined { answer() }
+}
+
+@inline(never)
+func testTryEscapingCaptureless(_ fail: Bool) {
+  do {
+    print("escaping captureless: \(try tryEscapingAtMostOnceInlined(fail) { try checkedAnswer($0) })")
+  } catch {
+    print("escaping captureless: caught")
+  }
+}
+
+// CHECK-NEXT: escaping captureless: 42
+print("escaping captureless: \(testCallEscapingCaptureless())")
+// CHECK-NEXT: escaping captureless: 42
+testTryEscapingCaptureless(false)
+// CHECK-NEXT: escaping captureless: caught
+testTryEscapingCaptureless(true)
+
+// At-most-once closures that are called by a transparent function.
+
+@_transparent
+func transparentCall(_ fn: @callable(once) () -> Void) {
+  fn()
+  print("called")
+}
+
+@inline(never)
+func sinkTracker(_ t: consuming Tracker) { print("Tracker(\(t.tag)) consumed") }
+
+// The closure consumes a copy of its Copyable capture and borrows its
+// noncopyable capture, so its context owns only the copy.
+@inline(never)
+func testTransparentCallConsumingCopyable(_ t: Tracker) {
+  let v = BorrowableValue(t.tag)
+  transparentCall {
+    v.peek()
+    sinkTracker(t)
+  }
+  print("Tracker(\(t.tag)) still alive")
+}
+
+// CHECK-NEXT: BorrowableValue(transparent copyable) peek
+// CHECK-NEXT: Tracker(transparent copyable) consumed
+// CHECK-NEXT: called
+// CHECK-NEXT: Tracker(transparent copyable) still alive
+// CHECK-NEXT: BorrowableValue(transparent copyable) deinit
+// CHECK-NEXT: Tracker(transparent copyable) deinit
+testTransparentCallConsumingCopyable(Tracker("transparent copyable"))
+
+@inline(never)
+func testTransparentCallConsumingNoncopyable(_ tag: String) {
+  let r = Resource(tag)
+  transparentCall { r.use() }
+}
+
+// CHECK-NEXT: Resource(transparent noncopyable) used
+// CHECK-NEXT: Resource(transparent noncopyable) deinit
+// CHECK-NEXT: called
+testTransparentCallConsumingNoncopyable("transparent noncopyable")
+
+// A non-throwing at-most-once closure passed to an inlined rethrowing function
+// from a function that can't throw, directly and after a conversion of a
+// local closure.
+
+@inline(__always)
+func rethrowingCallAtMostOnce(
+  _ fn: @callable(once) () throws -> Int
+) rethrows -> Int {
+  try fn()
+}
+
+@inline(never)
+func testRethrowingCapturing(_ tag: String) {
+  let t = Tracker(tag)
+  print("rethrowing: \(rethrowingCallAtMostOnce { t.tag.count })")
+}
+
+@inline(never)
+func testRethrowingConvertedCapturing(_ tag: String) {
+  let t = Tracker(tag)
+  let fn: @callable(once) () -> Int = { t.tag.count }
+  print("rethrowing converted: \(rethrowingCallAtMostOnce(fn))")
+}
+
+// CHECK-NEXT: rethrowing: 6
+// CHECK-NEXT: Tracker(direct) deinit
+testRethrowingCapturing("direct")
+// CHECK-NEXT: rethrowing converted: 9
+// CHECK-NEXT: Tracker(converted) deinit
+testRethrowingConvertedCapturing("converted")
+
+// At-most-once closures that capture generic noncopyable values and are
+// dropped by a transparent function. The generic test functions aren't
+// specialized, so the values stay address-only.
+
+@_semantics("optimize.sil.specialize.generic.never")
+@inline(never)
+func testTransparentDiscardGenericConsuming<T>(_ value: T) {
+  let r = GenericResource(value, "discarded consuming")
+  transparentDiscard { r.use() }
+  print("discarded")
+}
+
+// CHECK-NEXT: GenericResource(discarded consuming) deinit
+// CHECK-NEXT: discarded
+testTransparentDiscardGenericConsuming(1)
+
+@_semantics("optimize.sil.specialize.generic.never")
+@inline(never)
+func testTransparentDiscardGenericConsumingAndInout<T>(_ value: T) {
+  let consumed = GenericResource(value, "discarded consumed")
+  var mutated = GenericResource(value, "discarded inout")
+  transparentDiscard {
+    consumed.use()
+    mutated.mutate()
+  }
+  mutated.use()
+}
+
+// CHECK-NEXT: GenericResource(discarded consumed) deinit
+// CHECK-NEXT: GenericResource(discarded inout) used
+// CHECK-NEXT: GenericResource(discarded inout) deinit
+testTransparentDiscardGenericConsumingAndInout(1)
+
+// MandatoryInlining inlines the call of a transparent at-most-once
+// autoclosure and deletes the closure. The path that drops the closure
+// destroys its consumed capture instead.
+
+@inline(never)
+func testInlinedAutoclosureConsumedCapture(_ flag: Bool, _ tag: String) -> Bool {
+  let r = Resource(tag)
+  return transparentAnd(flag, consumeResource(r) > 0)
+}
+
+// CHECK-NEXT: Resource(inlined consumed called) deinit
+// CHECK-NEXT: true
+print(testInlinedAutoclosureConsumedCapture(true, "inlined consumed called"))
+// CHECK-NEXT: Resource(inlined consumed dropped) deinit
+// CHECK-NEXT: false
+print(testInlinedAutoclosureConsumedCapture(false, "inlined consumed dropped"))
+
+// With a call on each of two paths, the closure can't be deleted after
+// inlining one call, so neither call is inlined.
+
+@_transparent
+func transparentEvaluateOnEitherPath(
+  _ first: Bool, _ rhs: @autoclosure @callable(once) () -> Bool
+) -> Bool {
+  if first { return rhs() }
+  return !rhs()
+}
+
+@inline(never)
+func testInlinedAutoclosureOnEitherPath(_ first: Bool, _ tag: String) -> Bool {
+  let r = Resource(tag)
+  return transparentEvaluateOnEitherPath(first, consumeResource(r) > 0)
+}
+
+// CHECK-NEXT: Resource(inlined either first) deinit
+// CHECK-NEXT: true
+print(testInlinedAutoclosureOnEitherPath(true, "inlined either first"))
+// CHECK-NEXT: Resource(inlined either second) deinit
+// CHECK-NEXT: false
+print(testInlinedAutoclosureOnEitherPath(false, "inlined either second"))
+
+// The context of the inlined autoclosure owns a noncopyable address-only
+// capture.
+
+@inline(never)
+func useGenericResource<T>(_ r: consuming GenericResource<T>) -> Bool {
+  r.use()
+  return true
+}
+
+@inline(never)
+func testInlinedAutoclosureGenericCapture<T>(
+  _ flag: Bool, _ value: T, _ tag: String
+) -> Bool {
+  let r = GenericResource(value, tag)
+  return transparentAnd(flag, useGenericResource(r))
+}
+
+// CHECK-NEXT: GenericResource(inlined generic called) used
+// CHECK-NEXT: GenericResource(inlined generic called) deinit
+// CHECK-NEXT: true
+print(testInlinedAutoclosureGenericCapture(true, 1, "inlined generic called"))
+// CHECK-NEXT: GenericResource(inlined generic dropped) deinit
+// CHECK-NEXT: false
+print(testInlinedAutoclosureGenericCapture(false, 1, "inlined generic dropped"))
+
+// A `try_apply` that consumes an on-stack context, which is allocated before
+// another stack location that the call uses.
+
+@inline(never)
+func makeLiteral<T: ExpressibleByIntegerLiteral>() -> T { 0 }
+
+@inline(never)
+func callAtMostOnceThrowing<T>(
+  _ f: @callable(once) () -> Void, _ value: consuming T
+) throws {
+  f()
+}
+
+@inline(never)
+func printValue(_ x: Int) { print("value \(x)") }
+
+@inline(never)
+func testConsumedContextNestingThrowing<T: ExpressibleByIntegerLiteral>(
+  _ x: Int, _: T.Type
+) -> Int {
+  try! callAtMostOnceThrowing({ printValue(x) }, makeLiteral() as T)
+  return x
+}
+
+// CHECK-NEXT: value 3
+_ = testConsumedContextNestingThrowing(3, Int.self)
+
+// An at-most-once closure that's forwarded to a function that isn't inlined,
+// after a check that traps. ClosureSpecialization transfers the closure's
+// noncopyable capture to the specialized call, so the path that traps
+// destroys the capture instead of the closure.
+
+@inline(__always)
+func checkAndForward(_ fail: Bool, _ fn: @callable(once) () -> Void) {
+  if fail { fatalError("failed") }
+  specializedCalledAtMostOnce(fn)
+}
+
+@inline(never)
+func testCheckAndForward(_ fail: Bool, _ tag: String) {
+  let r = Resource(tag)
+  checkAndForward(fail) { r.use() }
+}
+
+// CHECK-NEXT: Resource(check and forward) used
+// CHECK-NEXT: Resource(check and forward) deinit
+testCheckAndForward(false, "check and forward")
+
+print("done")
+// CHECK-NEXT: done
