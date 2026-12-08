@@ -3735,8 +3735,17 @@ private:
 
     ArgumentList *nextArgs;
     if (nextFn && nextFn->getParameters()->size() == 1) {
-      auto isolationArg =
-          new (ctx) CurrentContextIsolationExpr(stmt->getForLoc(), Type());
+      // Debugger expressions do not resolve #isolation; see
+      // checkFunctionActorIsolation.
+      auto *func =
+          cast_or_null<AbstractFunctionDecl>(dc->getOutermostFunctionContext());
+      Expr *isolationArg;
+      if (func && func->getAttrs().hasAttribute<LLDBDebuggerFunctionAttr>())
+        isolationArg =
+            new (ctx) NilLiteralExpr(stmt->getForLoc(), /*implicit=*/true);
+      else
+        isolationArg =
+            new (ctx) CurrentContextIsolationExpr(stmt->getForLoc(), Type());
       nextArgs = ArgumentList::createImplicit(
           ctx, {Argument(SourceLoc(), ctx.Id_isolation, isolationArg)});
     } else {
