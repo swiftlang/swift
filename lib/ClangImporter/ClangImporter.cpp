@@ -2427,9 +2427,11 @@ static void publishBuiltPCH(clang::CompilerInstance &instance,
     return;
 
   // Making an explicit copy of the underlying memory mapped file so any
-  // modification to the PCH file on disk will not affect module cache.
-  auto copy = llvm::MemoryBuffer::getMemBufferCopy(
-      (*buffer)->getBuffer(), (*buffer)->getBufferIdentifier());
+  // modification to the PCH file on disk will not affect module cache. The
+  // in-memory module cache holds AST files extracted from their container.
+  auto copy = instance.getPCHContainerReader().ExtractPCH(
+      llvm::MemoryBuffer::getMemBufferCopy((*buffer)->getBuffer(),
+                                           (*buffer)->getBufferIdentifier()));
 
   instance.getModuleCache().getInMemoryModuleCache().addBuiltPCM(
       pchPath, std::move(copy), status->getSize(),
