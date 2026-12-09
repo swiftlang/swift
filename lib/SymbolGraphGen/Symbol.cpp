@@ -779,12 +779,55 @@ void getInheritedAvailabilities(const Decl *D,
   }
 }
 
+/// Infers visionOS availability for a declaration from its iOS availability,
+/// unless the declaration has explicit visionOS availability.
+void inferVisionOSAvailabilityFromIOS(
+    llvm::StringMap<Availability> &Availabilities, const ASTContext &Ctx) {
+  auto VisionOSDomain = AvailabilityDomain::forPlatform(PlatformKind::visionOS);
+  auto VisionOSDomainName = Availability::getDomainDescription(VisionOSDomain);
+  // Explicit visionOS availability
+  if (Availabilities.contains(VisionOSDomainName))
+    return;
+
+  auto IOSDomain = AvailabilityDomain::forPlatform(PlatformKind::iOS);
+  auto IOSAvailability =
+      Availabilities.find(Availability::getDomainDescription(IOSDomain));
+  // No iOS availability
+  if (IOSAvailability == Availabilities.end())
+    return;
+
+  auto remap =
+      [&](std::optional<llvm::VersionTuple> Version,
+          AvailabilityVersionKind Kind) -> std::optional<llvm::VersionTuple> {
+    if (!Version)
+      return std::nullopt;
+    return IOSDomain.getRemappedDomainAndRange(*Version, Kind, Ctx)
+        .getRange()
+        .getRawMinimumVersion();
+  };
+
+  Availability Inferred = IOSAvailability->getValue();
+  Inferred.Domain = VisionOSDomainName;
+  Inferred.Introduced =
+      remap(Inferred.Introduced, AvailabilityVersionKind::Introduced);
+  Inferred.Deprecated =
+      remap(Inferred.Deprecated, AvailabilityVersionKind::Deprecated);
+  Inferred.Obsoleted =
+      remap(Inferred.Obsoleted, AvailabilityVersionKind::Obsoleted);
+  Availabilities.insert({VisionOSDomainName, Inferred});
+}
+
 } // end anonymous namespace
 
 void Symbol::serializeAvailabilityMixin(llvm::json::OStream &OS) const {
   llvm::StringMap<Availability> Availabilities;
   getInheritedAvailabilities(D, Availabilities,
                              Graph->Walker.Options.ActivePlatform);
+
+  auto ActivePlatform = Graph->Walker.Options.ActivePlatform;
+  if (ActivePlatform == PlatformKind::visionOS ||
+      ActivePlatform == PlatformKind::visionOSApplicationExtension)
+    inferVisionOSAvailabilityFromIOS(Availabilities, D->getASTContext());
 
   // If we were asked to filter the availability platforms for the output graph,
   // perform that filtering here.
