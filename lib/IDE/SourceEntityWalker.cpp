@@ -514,9 +514,7 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
     if (!DSE->getBase()->walk(*this))
       return Action::Stop();
 
-    ValueDecl *SubscrD = nullptr;
-    if (DSE->hasDecl())
-      SubscrD = DSE->getDecl().getDecl();
+    ValueDecl *SubscrD = DSE->getMember().getDecl();
 
     ReferenceMetaData data(SemaReferenceKind::SubscriptRef, OpAccess,
                            DSE->isImplicit());

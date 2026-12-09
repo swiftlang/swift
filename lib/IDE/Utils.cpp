@@ -1068,14 +1068,23 @@ bool swift::ide::isDeclOverridable(ValueDecl *D) {
   return true;
 }
 
-/// Whether \p BaseTy is `AnyObject` or `AnyObject.Type`, possibly opened.
-static bool isAnyObjectBase(Type BaseTy) {
+/// Strips the base type of a member reference down to the type whose members
+/// are being looked up, looking through metatypes, `Self`, and opened
+/// existentials.
+static Type getReceiverInstanceType(Type BaseTy) {
   if (!BaseTy)
-    return false;
-  BaseTy = BaseTy->getWithoutSpecifierType()->getMetatypeInstanceType();
+    return Type();
+
+  BaseTy = BaseTy->getWithoutSpecifierType();
+  BaseTy = BaseTy->getMetatypeInstanceType();
+  if (auto SelfT = BaseTy->getAs<DynamicSelfType>())
+    BaseTy = SelfT->getSelfType();
+
+  // TODO: Handle generics and composed protocols
   if (auto OpenedTy = BaseTy->getAs<ExistentialArchetypeType>())
-    BaseTy = OpenedTy->getExistentialType()->getMetatypeInstanceType();
-  return BaseTy->isAnyObject();
+    BaseTy = OpenedTy->getExistentialType();
+
+  return BaseTy;
 }
 
 bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(Expr *)> getType) {
@@ -1097,8 +1106,10 @@ bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(
   // Members looked up on `AnyObject` or `AnyObject.Type` are always dispatched
   // dynamically, even if the declaration found by lookup is final or static:
   // it is only one of possibly many unrelated declarations with that selector.
-  if (isAnyObjectBase(getType(Base)))
-    return true;
+  if (auto ReceiverTy = getReceiverInstanceType(getType(Base))) {
+    if (ReceiverTy->isAnyObject())
+      return true;
+  }
 
   if (!isDeclOverridable(D))
     return false;
@@ -1117,20 +1128,9 @@ bool swift::ide::isDynamicRef(Expr *Base, ValueDecl *D, llvm::function_ref<Type(
 
 void swift::ide::getReceiverType(Expr *Base,
                                  SmallVectorImpl<NominalTypeDecl *> &Types) {
-  Type ReceiverTy = Base->getType();
+  Type ReceiverTy = getReceiverInstanceType(Base->getType());
   if (!ReceiverTy)
     return;
-
-  ReceiverTy = ReceiverTy->getWithoutSpecifierType();
-  ReceiverTy = ReceiverTy->getMetatypeInstanceType();
-  if (auto SelfT = ReceiverTy->getAs<DynamicSelfType>())
-    ReceiverTy = SelfT->getSelfType();
-
-  // TODO: Handle generics and composed protocols
-  if (auto OpenedTy = ReceiverTy->getAs<ExistentialArchetypeType>()) {
-    assert(OpenedTy->isRoot());
-    ReceiverTy = OpenedTy->getExistentialType();
-  }
 
   if (auto TyD = ReceiverTy->getAnyNominal()) {
     Types.push_back(TyD);
