@@ -3900,6 +3900,9 @@ namespace {
       // any of its members or cache the decl.
       auto *const declTy =
           Impl.getClangASTContext().getCanonicalTagType(decl).getTypePtr();
+
+      diagnoseCxxValueSemantics(declTy, Impl);
+
       auto valueSemanticsKind = getCxxValueSemanticsKind(declTy, Impl);
       if (valueSemanticsKind == CxxValueSemanticsKind::Unknown) {
 
