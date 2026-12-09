@@ -262,8 +262,10 @@ extension _SwiftStdlibVersion {
   public static var v6_4_0: Self { Self(_value: 0x060400) }
   @export(implementation)
   public static var v6_5_0: Self { Self(_value: 0x060500) }
+  @export(implementation)
+  public static var v6_6_0: Self { Self(_value: 0x060600) }
 
-  private static var _current: Self { .v6_5_0 }
+  private static var _current: Self { .v6_6_0 }
 
 #if hasFeature(Macros)
   @available(SwiftStdlib 5.7, *)
