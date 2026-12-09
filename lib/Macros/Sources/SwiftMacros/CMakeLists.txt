@@ -17,6 +17,7 @@ add_swift_macro_library(SwiftMacros
   SyntaxExtensions.swift
   TaskLocalMacro.swift
   SwiftifyImportMacro.swift
+  PimplMacro.swift
   TypeInfoParser.swift
   DerivedConformances/DeriveCaseIterable.swift
   DerivedConformances/DeriveRawRepresentable.swift

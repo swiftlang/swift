@@ -198,6 +198,7 @@
     "Optional.swift"
   ],
   "Pointer": [
+    "Pimpl.swift",
     "Pointer.swift",
     "SwiftifyImport.swift",
     "TemporaryAllocation.swift",
