@@ -385,6 +385,8 @@ void IRGenModule::emitClangModuleInitializers() {
     return;
 
   auto &clangContext = *const_cast<clang::ASTContext *>(ClangASTContext);
+  bool emitStrongExternal =
+      Context.LangOpts.hasFeature(Feature::EmitAllClangModuleInitializers);
 
   llvm::SmallPtrSet<clang::Module *, 16> visited;
 
@@ -405,8 +407,9 @@ void IRGenModule::emitClangModuleInitializers() {
       // need the symbol, not for their initializers. Emitting them would
       // duplicate the definition in the library that owns the header.
       if (auto *var = dyn_cast<clang::VarDecl>(init);
-          var && !clang::isDiscardableGVALinkage(
-                     clangContext.GetGVALinkageForVariable(var))) {
+          var && !emitStrongExternal &&
+          !clang::isDiscardableGVALinkage(
+              clangContext.GetGVALinkageForVariable(var))) {
         continue;
       }
 

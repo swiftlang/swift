@@ -3,12 +3,20 @@
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+
+// By default, Swift does not emit strongCounted, so lib.o must define it.
 // RUN: %target-clangxx -std=c++17 -c %t/lib.cpp -I %t/Inputs -o %t/lib.o
 // RUN: %target-build-swift %t/main.swift %t/lib.o -I %t/Inputs -cxx-interoperability-mode=default -o %t/main
 // RUN: %target-codesign %t/main
 // RUN: %target-run %t/main | %FileCheck %s
 
+// With EmitAllClangModuleInitializers, Swift emits strongCounted itself.
+// RUN: %target-build-swift %t/main.swift -I %t/Inputs -cxx-interoperability-mode=default -enable-experimental-feature EmitAllClangModuleInitializers -o %t/main-all
+// RUN: %target-codesign %t/main-all
+// RUN: %target-run %t/main-all | %FileCheck %s
+
 // REQUIRES: executable_test
+// REQUIRES: swift_feature_EmitAllClangModuleInitializers
 
 //--- Inputs/module.modulemap
 module StaticInit {
@@ -107,7 +115,7 @@ struct CountsInit {
   CountsInit() { ++strongInitCount; }
 };
 
-// Strong definition owned by lib.cpp. Swift must not emit another one.
+// Strong external definition.
 CountsInit strongCounted;
 
 inline int getStrongInitCount() { return strongInitCount; }
