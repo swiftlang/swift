@@ -1835,13 +1835,6 @@ extension ASTGenVisitor {
       self.diagnose(.postfixOperatorNameCannotStartWithUnwrap, at: node.name)
     }
 
-    // Designated types, `infix operator +++ : Group, Type`, are no longer
-    // accepted: the C++ parser stops at the comma.
-    if let comma = node.operatorPrecedenceAndTypes?.designatedTypes.first?.leadingComma {
-      self.diagnose(.statementSameLineWithoutSemi, at: comma)
-      self.diagnose(.expectedExpr, at: comma)
-    }
-
     // Only an infix operator may declare a precedence group. A prefix or postfix
     // operator decl carries no group at all, so passing one through would
     // violate an OperatorDecl invariant.
