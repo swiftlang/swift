@@ -1029,6 +1029,9 @@ private:
 
   NodePointer demangleBoundGenericArgs(NodePointer nominalType,
                                        unsigned depth) {
+    if (depth > OldDemangler::MaxDepth)
+      return nullptr;
+
     if (nominalType->getNumChildren() == 0)
       return nullptr;
 
