@@ -521,16 +521,13 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
       ASTContext &ctx = protocol->getASTContext();
 
       // FixedArray is Sendable, Copyable, or Escapable if its element type is.
-      // FIXME: If the type arguments contain type variables, this should set
-      // up a proper conditional conformance.
       if (auto bfa = dyn_cast<BuiltinFixedArrayType>(builtinType)) {
-        if (lookupConformance(bfa->getElementType(), protocol)) {
-          return ProtocolConformanceRef(
-            ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized,
-                                      ArrayRef<Requirement>()));
-        }
-        break;
+        Requirement condReq(RequirementKind::Conformance, bfa->getElementType(),
+                            protocol->getDeclaredInterfaceType());
+        return ProtocolConformanceRef(
+          ctx.getBuiltinConformance(type, protocol,
+                                    BuiltinConformanceKind::Synthesized,
+                                    condReq));
       }
 
       if (auto bba = dyn_cast<BuiltinBorrowType>(builtinType)) {
