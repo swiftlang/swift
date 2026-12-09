@@ -804,9 +804,8 @@ bool
 IsGetterMutatingRequest::evaluate(Evaluator &evaluator,
                                   AbstractStorageDecl *storage) const {
   // ABI decl inherits this from API.
-  auto abiRole = ABIRoleInfo(storage);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isGetterMutating();
+  if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
+    return api->isGetterMutating();
 
   auto storageDC = storage->getDeclContext();
   bool result = (!storage->isStatic() && storageDC->isTypeContext() &&
@@ -941,9 +940,8 @@ bool
 IsSetterMutatingRequest::evaluate(Evaluator &evaluator,
                                   AbstractStorageDecl *storage) const {
   // ABI decl inherits this from API.
-  auto abiRole = ABIRoleInfo(storage);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isSetterMutating();
+  if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
+    return api->isSetterMutating();
 
   // By default, the setter is mutating if we have an instance member of a
   // value type, but this can be overridden below.
@@ -1016,9 +1014,8 @@ IsSetterMutatingRequest::evaluate(Evaluator &evaluator,
 OpaqueReadOwnership
 OpaqueReadOwnershipRequest::evaluate(Evaluator &evaluator,
                                      AbstractStorageDecl *storage) const {
-  auto abiRole = ABIRoleInfo(storage);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getOpaqueReadOwnership();
+  if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
+    return api->getOpaqueReadOwnership();
 
   enum class DiagKind {
     BorrowedAttr,
@@ -4152,9 +4149,8 @@ static StorageImplInfo classifyWithHasStorageAttr(VarDecl *var) {
 bool HasStorageRequest::evaluate(Evaluator &evaluator,
                                  AbstractStorageDecl *storage) const {
   // ABI decl inherits this from API.
-  auto abiRole = ABIRoleInfo(storage);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->hasStorage();
+  if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
+    return api->hasStorage();
 
   // Parameters are always stored.
   if (isa<ParamDecl>(storage))
@@ -4246,8 +4242,7 @@ void HasStorageRequest::cacheResult(bool hasStorage) const {
     return;
   
   if (auto varDecl = dyn_cast<VarDecl>(decl)) {
-    auto abiRole = ABIRoleInfo(varDecl);
-    bool abiOnly = !abiRole.providesAPI() && abiRole.getCounterpart();
+    bool abiOnly = ABIRoleInfo(varDecl).getAPICounterpart() != nullptr;
 
     if (hasStorage && !abiOnly &&
           !varDecl->getAttrs().hasAttribute<HasStorageAttr>())
@@ -4259,9 +4254,8 @@ void HasStorageRequest::cacheResult(bool hasStorage) const {
 StorageImplInfo
 StorageImplInfoRequest::evaluate(Evaluator &evaluator,
                                  AbstractStorageDecl *storage) const {
-  auto abiRole = ABIRoleInfo(storage);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getImplInfo();
+  if (auto *api = ABIRoleInfo(storage).getAPICounterpart())
+    return api->getImplInfo();
 
   if (auto *param = dyn_cast<ParamDecl>(storage)) {
     return StorageImplInfo::getSimpleStored(

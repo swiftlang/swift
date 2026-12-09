@@ -572,10 +572,9 @@ static const Decl *relatedDeclForAvailabilityFixit(const Decl *D) {
     D = accessor->getStorage();
   }
 
-  auto abiRole = ABIRoleInfo(D);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
+  if (auto *api = ABIRoleInfo(D).getAPICounterpart()) {
     // ABI-only decls can't have @available attributes of their own.
-    D = abiRole.getCounterpart();
+    D = api;
   }
 
   return D->getAbstractSyntaxDeclForAttributes();

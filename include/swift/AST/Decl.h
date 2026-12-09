@@ -10928,6 +10928,16 @@ public:
     return dyn_cast_or_null<SpecificDecl>(getCounterpartUnchecked());
   }
 
+  /// If this decl is ABI-only (that is, the decl inside an `@abi` attribute),
+  /// returns the decl that provides its API. Otherwise, returns \c nullptr .
+  /// Also returns \c nullptr if the counterpart is missing or is a different
+  /// kind of decl.
+  SpecificDecl *getAPICounterpart() const {
+    if (providesAPI())
+      return nullptr;
+    return getCounterpart();
+  }
+
   ABIRole getRole() const {
     return ABIRole(ABIRole::Value(counterpartAndFlags.getInt()));
   }

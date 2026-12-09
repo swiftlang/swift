@@ -1120,9 +1120,8 @@ FeatureSet swift::getUniqueFeaturesUsed(Decl *decl) {
   Decl *enclosingDecl = decl;
   while (!features.empty()) {
     // If we were in an @abi attribute, collect from the API counterpart.
-    auto abiRole = ABIRoleInfo(enclosingDecl);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      enclosingDecl = abiRole.getCounterpart();
+    if (auto *api = ABIRoleInfo(enclosingDecl).getAPICounterpart())
+      enclosingDecl = api;
     // Find the next outermost enclosing declaration.
     else if (auto accessor = dyn_cast<AccessorDecl>(enclosingDecl))
       enclosingDecl = accessor->getStorage();

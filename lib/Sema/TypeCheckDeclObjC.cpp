@@ -737,10 +737,9 @@ bool swift::isRepresentableInLanguage(
     const AbstractFunctionDecl *AFD, ObjCReason Reason,
     std::optional<ForeignAsyncConvention> &asyncConvention,
     std::optional<ForeignErrorConvention> &errorConvention) {
-  auto abiRole = ABIRoleInfo(AFD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInLanguage(abiRole.getCounterpart(), Reason,
-                                     asyncConvention, errorConvention);
+  if (auto *api = ABIRoleInfo(AFD).getAPICounterpart())
+    return isRepresentableInLanguage(api, Reason, asyncConvention,
+                                     errorConvention);
 
   // Clear out the async and error conventions. They will be added later if
   // needed.
@@ -1278,9 +1277,8 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
   if (VD->isInvalid())
     return false;
 
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
   Type T = VD->getDeclContext()->mapTypeIntoEnvironment(VD->getInterfaceType());
   if (auto *RST = T->getAs<ReferenceStorageType>()) {
@@ -1340,9 +1338,8 @@ bool swift::isRepresentableInObjC(const VarDecl *VD, ObjCReason Reason) {
 
 bool swift::isRepresentableInObjC(const SubscriptDecl *SD, ObjCReason Reason) {
   // If you change this function, you must add or modify a test in PrintAsClang.
-  auto abiRole = ABIRoleInfo(SD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isRepresentableInObjC(abiRole.getCounterpart(), Reason);
+  if (auto *api = ABIRoleInfo(SD).getAPICounterpart())
+    return isRepresentableInObjC(api, Reason);
 
   ASTContext &ctx = SD->getASTContext();
   DiagnosticStateRAII diagState(ctx.Diags);
@@ -1971,9 +1968,8 @@ bool IsObjCRequest::evaluate(Evaluator &evaluator, ValueDecl *VD) const {
   DiagnosticStateRAII diagState(VD->getASTContext().Diags);
 
   // ABI-only decls inherit objc-ness from their API.
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isObjC();
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return api->isObjC();
 
   // Access notes may add attributes that affect this calculus.
   TypeChecker::applyAccessNote(VD);

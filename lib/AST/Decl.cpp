@@ -5243,9 +5243,8 @@ void ValueDecl::setIsObjC(bool value) {
 }
 
 Identifier ExtensionDecl::getObjCCategoryName() const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getObjCCategoryName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCCategoryName();
 
   // If there's an @objc attribute, it's authoritative. (ClangImporter
   // attaches one automatically.)
@@ -5507,9 +5506,8 @@ StringRef ValueDecl::getCDeclName() const {
       return importer::getCxxOperatorName(clangDecl->getOverloadedOperator());
   }
 
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getCDeclName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getCDeclName();
 
   // Handle explicit @c/@_cdecl and @cxx attributes. Both store an optional
   // explicit name and fall back to the base identifier when it is empty.
@@ -5572,9 +5570,8 @@ ValueDecl::getObjCRuntimeName(bool skipIsObjCResolution) const {
 
 std::optional<ObjCSelector>
 Decl::getExplicitObjCName(bool allowInvalid) const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getExplicitObjCName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getExplicitObjCName();
 
   auto objcAttr = getAttrs().getAttribute<ObjCAttr>(allowInvalid);
   if (objcAttr && !objcAttr->isNameImplicit())
@@ -5824,9 +5821,8 @@ bool ValueDecl::isUsableFromInline() const {
   assert(getFormalAccess() < AccessLevel::Public);
 
   // ABI decls share the access level of their API decl.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isUsableFromInline();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->isUsableFromInline();
 
   if (getAttrs().hasAttribute<UsableFromInlineAttr>() ||
       isAlwaysEmittedIntoClient() ||
@@ -6290,9 +6286,8 @@ static bool checkAccessUsingAccessScopes(const DeclContext *useDC,
 static bool
 isObjCMemberImplementation(const ValueDecl *VD,
                            llvm::function_ref<AccessLevel()> getAccessLevel) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isObjCMemberImplementation(abiRole.getCounterpart(), getAccessLevel);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isObjCMemberImplementation(api, getAccessLevel);
 
   if (auto ED = dyn_cast<ExtensionDecl>(VD->getDeclContext()))
     if (ED->isObjCImplementation() && !isa<TypeDecl>(VD)) {
@@ -7957,9 +7952,8 @@ static StringRef mangleObjCRuntimeName(const NominalTypeDecl *nominal,
 
 StringRef ClassDecl::getObjCRuntimeName(
                        llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is a Clang declaration, use it's runtime name.
   if (auto objcClass
@@ -8520,9 +8514,8 @@ ProtocolDecl::getPrimaryAssociatedTypes() const {
 
 StringRef ProtocolDecl::getObjCRuntimeName(
                           llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is an 'objc' attribute with a name, use that name.
   if (auto objc = getAttrs().getAttribute<ObjCAttr>()) {
@@ -9010,9 +9003,8 @@ getNameFromObjcAttribute(const ObjCAttr *attr, DeclName preferredName) {
 
 ObjCSelector
 AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCGetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCGetterSelector(preferredName);
 
   // If the getter has an @objc attribute with a name, use that.
   if (auto getter = getAccessor(AccessorKind::Get)) {
@@ -9044,9 +9036,8 @@ AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
 
 ObjCSelector
 AbstractStorageDecl::getObjCSetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSetterSelector(preferredName);
 
   // If the setter has an @objc attribute with a name, use that.
   auto setter = getAccessor(AccessorKind::Set);
@@ -10094,9 +10085,8 @@ Type VarDecl::getPropertyWrapperInitValueInterfaceType() const {
 }
 
 Identifier VarDecl::getObjCPropertyName() const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCPropertyName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCPropertyName();
 
   if (auto attr = getAttrs().getAttribute<ObjCAttr>()) {
     if (auto name = attr->getName())
@@ -11891,10 +11881,8 @@ AbstractFunctionDecl::getBodyFingerprintIncludingLocalTypeMembers() const {
 ObjCSelector
 AbstractFunctionDecl::getObjCSelector(DeclName preferredName,
                                       bool skipIsObjCResolution) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSelector(preferredName,
-                                                      skipIsObjCResolution);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSelector(preferredName, skipIsObjCResolution);
 
   // FIXME: Forces computation of the Objective-C selector.
   if (!skipIsObjCResolution)
@@ -13613,9 +13601,8 @@ bool ClassDecl::isNativeNSObjectSubclass() const {
   // @objc actors implicitly inherit from NSObject.
   if (isActor()) {
     DeclAttributes attrs = getAttrs();
-    auto abiRole = ABIRoleInfo(this);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      attrs = abiRole.getCounterpart()->getAttrs();
+    if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+      attrs = api->getAttrs();
 
     if (attrs.hasAttribute<ObjCAttr>()) {
       return true;
