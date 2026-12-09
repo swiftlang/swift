@@ -52,6 +52,10 @@ using CompilerArgInstanceCacheMap =
                                std::unique_ptr<SwiftDependencyScanningService>,
                                std::unique_ptr<ModuleDependenciesCache>>>;
 
+/// The hash identifying a serialized dependency scanner cache that \c instance
+/// can reuse.
+std::string getScannerContextHash(CompilerInstance &instance);
+
 // MARK: FrontendTool dependency scanner entry points
 /// Scans the dependencies of the main module of \c instance and writes out
 /// the resulting JSON according to the instance's output parameters.

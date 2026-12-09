@@ -319,7 +319,7 @@ DependencyScanningTool::getDependencies(ArrayRef<const char *> Command,
   // Local scan cache instance, wrapping the shared global cache.
   ModuleDependenciesCache cache(
       ScanInstance->getMainModule()->getNameStr().str(),
-      ScanInstance->getInvocation().getModuleScanningHash());
+      getScannerContextHash(*ScanInstance));
   // Execute the scanning action, retrieving the in-memory result
   auto DependenciesOrErr =
       performModuleScan(*ScanningService, cache, *QueryContext);
@@ -350,7 +350,7 @@ DependencyScanningTool::getImports(ArrayRef<const char *> Command,
   // Local scan cache instance, wrapping the shared global cache.
   ModuleDependenciesCache cache(
       ScanInstance->getMainModule()->getNameStr().str(),
-      ScanInstance->getInvocation().getModuleScanningHash());
+      getScannerContextHash(*ScanInstance));
   // Execute the pre-scanning action, retrieving the in-memory result
   auto DependenciesOrErr =
       performModulePrescan(*ScanningService, cache, *QueryContext);
