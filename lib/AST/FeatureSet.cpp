@@ -902,6 +902,7 @@ static bool usesFeatureReparenting(Decl *decl) {
 
 UNINTERESTING_FEATURE(StrictAccessControl)
 UNINTERESTING_FEATURE(BorrowingSequence)
+UNINTERESTING_FEATURE(ObjCAsyncBridgeImmediateTask)
 
 UNINTERESTING_FEATURE(DeriveConformancesViaMacros)
 
