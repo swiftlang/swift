@@ -34,7 +34,7 @@
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
-#include "swift/AST/TypeDifferenceVisitor.h"
+#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
@@ -95,36 +95,28 @@ using TrackingDIRefMap =
     llvm::DenseMap<const llvm::MDString *, llvm::TrackingMDNodeRef>;
 
 class EqualUpToClangTypes
-    : public CanTypeDifferenceVisitor<EqualUpToClangTypes> {
+    : public TypeMatcher<EqualUpToClangTypes> {
 public:
-  bool visitDifferentTypeStructure(CanType t1, CanType t2) {
-    if (auto f1 = dyn_cast<FunctionType>(t1)) {
-      // Scopes aren't mangled.
-      auto extInfo1 = f1->getExtInfo().withScopeSignature(ScopeSignature());
-      auto extInfo2 =
-          cast<FunctionType>(t2)->getExtInfo().withScopeSignature(
-              ScopeSignature());
-      return !extInfo1.isEqualTo(extInfo2, /*useClangTypes*/ false);
-    }
-    if (auto f1 = dyn_cast<SILFunctionType>(t1)) {
-      auto f2 = cast<SILFunctionType>(t2);
-      return !f1->getExtInfo().isEqualTo(f2->getExtInfo(),
-                                         /*useClangTypes*/ false);
-    }
-    return true;
+  bool areSILExtInfosEqual(SILFunctionType *firstFunc,
+                           SILFunctionType *secondFunc) const {
+    auto first = firstFunc->getExtInfo();
+    auto second = secondFunc->getExtInfo();
+
+    return first.isEqualTo(second, /*useClangTypes*/ false);
   }
-  bool check(Type t1, Type t2) {
-    return !visit(t1->getCanonicalType(), t2->getCanonicalType());
-  };
 };
 
 /// Accept types which don't round-trip correctly due to the type having a
 /// module ABI name be different from the module where the type lives it (via
 /// -module-abi-name).
 class EqualUpToABIModuleName
-    : public CanTypeDifferenceVisitor<EqualUpToABIModuleName> {
-  static bool sameMangledDecl(NominalTypeDecl *reconstructedDecl,
-                              NominalTypeDecl *originalDecl) {
+    : public TypeMatcher<EqualUpToABIModuleName> {
+public:
+  bool areSameNominalTypeDecl(NominalTypeDecl *reconstructedDecl,
+                              NominalTypeDecl *originalDecl) const {
+    if (reconstructedDecl == originalDecl)
+      return true;
+
     // Only accept types that come from two different modules, and that the
     // modules have different ABI names, and which mangle identically.
     auto *reconstructedModule = reconstructedDecl->getParentModule();
@@ -136,19 +128,6 @@ class EqualUpToABIModuleName
     return mangler.mangleNominalType(reconstructedDecl) ==
            mangler.mangleNominalType(originalDecl);
   }
-
-public:
-  bool visitNominalType(CanNominalType t1, CanNominalType t2) {
-    if (t1->getDecl() != t2->getDecl() &&
-        !sameMangledDecl(t1->getDecl(), t2->getDecl()))
-      return visitDifferentTypeStructure(t1, t2);
-    // FIXME: parent types
-    return visitComponentArray(t1, t2, t1.getGenericArgs(),
-                               t2.getGenericArgs());
-  }
-  bool check(Type t1, Type t2) {
-    return !visit(t1->getCanonicalType(), t2->getCanonicalType());
-  };
 };
 
 /// FIXME: This should be removed in favor of fixing ASTDemangler to wrap types in
@@ -1187,8 +1166,8 @@ private:
                  // FIXME: Some existential types are reconstructed without
                  // an explicit ExistentialType wrapping the constraint.
                  !equalWithoutExistentialTypes(Reconstructed, Ty) &&
-                 !EqualUpToClangTypes().check(Reconstructed, Ty) &&
-                 !EqualUpToABIModuleName().check(Reconstructed, Ty)) {
+                 !EqualUpToClangTypes().match(Reconstructed, Ty) &&
+                 !EqualUpToABIModuleName().match(Reconstructed, Ty)) {
         // [FIXME: Include-Clang-type-in-mangling] Remove second check
         ABORT([&](auto &out) {
           out << "Incorrect reconstructed type for " << SugaredName << "\n";
