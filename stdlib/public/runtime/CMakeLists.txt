@@ -152,9 +152,24 @@ endforeach()
 # in order to avoid a clash with the new Swift module.
 add_swift_target_library(swiftRuntimeCore OBJECT_LIBRARY
   ${swift_runtime_sources}
-  ${swift_runtime_objc_sources}
   ${swift_runtime_leaks_sources}
   ${swift_runtime_threading_sources}
+  C_COMPILE_FLAGS
+    ${swift_runtime_library_compile_flags}
+    ${swift_enable_backtracing}
+  LINK_FLAGS ${swift_runtime_linker_flags}
+  SWIFT_COMPILE_FLAGS ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
+  INSTALL_IN_COMPONENT never_install)
+
+# The "ObjC" parts of the runtime (SwiftObject.mm, SwiftValue.mm, ...) define
+# ObjC classes on Darwin (SwiftObject, __SwiftValue, __SwiftNativeNSError, ...)
+# and also provide the non-ObjC implementations of some runtime entry points on
+# other platforms.  They are kept separate from swiftRuntimeCore so that the
+# runtime unit tests on Darwin, which link swiftRuntimeCore directly *and* load
+# libswiftCore, don't end up with two copies of the classes registered with the
+# ObjC runtime.
+add_swift_target_library(swiftRuntimeCoreObjC OBJECT_LIBRARY
+  ${swift_runtime_objc_sources}
   C_COMPILE_FLAGS
     ${swift_runtime_library_compile_flags}
     ${swift_enable_backtracing}

@@ -55,6 +55,13 @@ using namespace swift::hashable_support;
 // NOTE: older runtimes called this _SwiftValue. The two must
 // coexist, so it was renamed. The old name must not be used in the new
 // runtime.
+#ifdef SWIFT_RUNTIME_TESTS_RENAME_OBJC_CLASSES
+// The runtime unit tests compile their own copy of this file; give the class a
+// different ObjC name so that it doesn't clash with the one in libswiftCore.
+// (We can't rename it with the preprocessor because the C++ name of the class
+// appears in function signatures that the rest of the runtime links against.)
+__attribute__((objc_runtime_name("__SwiftValueForTests")))
+#endif
 @interface __SwiftValue : NSObject <NSCopying>
 
 - (id)copyWithZone:(NSZone *)zone;

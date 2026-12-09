@@ -42,6 +42,8 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
   add_subdirectory(LongTests)
 
   set(PLATFORM_SOURCES)
+  set(RUNTIME_OBJC_TEST_SOURCES)
+  set(RUNTIME_OBJC_TEST_OBJECTS)
   set(PLATFORM_TARGET_LINK_LIBRARIES)
   if(SWIFT_HOST_VARIANT MATCHES "${SWIFT_DARWIN_VARIANTS}")
     find_library(FOUNDATION_LIBRARY Foundation)
@@ -49,6 +51,19 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
       weak.mm
       Refcounting.mm
       )
+
+    # The tests need the internal (non-exported) ObjC parts of the runtime, but
+    # these define ObjC classes that would clash with the ones in libswiftCore.
+    # So we compile our own copy of them, with the classes renamed.
+    set(RUNTIME_OBJC_TEST_SOURCES
+      ${SWIFT_SOURCE_DIR}/stdlib/public/runtime/ErrorObject.mm
+      ${SWIFT_SOURCE_DIR}/stdlib/public/runtime/SwiftObject.mm
+      ${SWIFT_SOURCE_DIR}/stdlib/public/runtime/SwiftValue.mm
+      ${SWIFT_SOURCE_DIR}/stdlib/public/runtime/ReflectionMirrorObjC.mm
+      ${SWIFT_SOURCE_DIR}/stdlib/public/runtime/ObjCRuntimeGetImageNameFromClass.mm)
+    set_source_files_properties(${RUNTIME_OBJC_TEST_SOURCES} PROPERTIES
+      COMPILE_DEFINITIONS
+        "SWIFT_RUNTIME_TESTS_RENAME_OBJC_CLASSES;SWIFT_TARGET_LIBRARY_NAME=swiftRuntimeCore;__SwiftNSErrorLayoutStandin=__SwiftNSErrorLayoutStandinForTests;__SwiftNativeNSError=__SwiftNativeNSErrorForTests")
     # We need to link swiftCore on Darwin because the runtime still relies on
     # some stdlib hooks to implement SwiftObject.
     list(APPEND PLATFORM_TARGET_LINK_LIBRARIES
@@ -103,6 +118,13 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
     Actor.cpp
     TaskStatus.cpp)
 
+  # On non-Darwin platforms there are no ObjC classes to clash, so just use the
+  # objects from the runtime build.
+  if(NOT RUNTIME_OBJC_TEST_SOURCES)
+    set(RUNTIME_OBJC_TEST_OBJECTS
+      $<TARGET_OBJECTS:swiftRuntimeCoreObjC${SWIFT_PRIMARY_VARIANT_SUFFIX}>)
+  endif()
+
   # The reusable LLVMSupport PCH is the host's, built without
   # SWIFT_INLINE_NAMESPACE, so its `::llvm` clashes with the runtime's own
   # namespaced copy this target uses (see SWIFT_INLINE_NAMESPACE=__runtime
@@ -127,11 +149,14 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
     StackAllocator.cpp
     TypeLayoutChecks.cpp
     ${PLATFORM_SOURCES}
+    ${RUNTIME_OBJC_TEST_SOURCES}
 
     # The runtime tests link to internal runtime symbols, which aren't exported
     # from the swiftCore dylib, so we need to link to both the runtime archive
-    # and the stdlib.
+    # and the stdlib.  The ObjC parts of the runtime (swiftRuntimeCoreObjC) are
+    # deliberately not included; see RUNTIME_OBJC_TEST_SOURCES above.
     $<TARGET_OBJECTS:swiftRuntimeCore${SWIFT_PRIMARY_VARIANT_SUFFIX}>
+    ${RUNTIME_OBJC_TEST_OBJECTS}
     $<TARGET_OBJECTS:swiftLLVMSupport${SWIFT_PRIMARY_VARIANT_SUFFIX}>
     $<TARGET_OBJECTS:swiftDemangling${SWIFT_PRIMARY_VARIANT_SUFFIX}>
     )
