@@ -9772,6 +9772,10 @@ ERROR(attr_abi_extra_attr,none,
 ERROR(attr_abi_forbidden_attr,none,
       "unused '%0' %select{attribute|modifier}1 in '@abi'",
       (StringRef, bool))
+GROUPED_WARNING(attr_abi_unused_attr_on_api,UnusedAttributeOutsideABI,none,
+                "%0 has no effect on a declaration with '@abi'; "
+                "%select{move it into '@abi'|remove it}1",
+                (DeclAttribute, /*abiHasAttr=*/bool))
 
 ERROR(attr_abi_mismatched_attr,none,
       "'%0' %select{attribute|modifier}1 in '@abi' should match '%2'",

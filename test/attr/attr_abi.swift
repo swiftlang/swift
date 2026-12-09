@@ -1187,16 +1187,19 @@ func preconcurrency2() {}
 @abi(func preconcurrency3())
 @preconcurrency func preconcurrency3() {}
 
-// @_preInverseGenerics -- allowed to vary
+// @_preInverseGenerics -- allowed to vary, but only affects the ABI decl
 struct PreInverseGenerics<T: ~Copyable> {
   @abi(@_preInverseGenerics func fn1(_: consuming T))
-  @_preInverseGenerics func fn1(_: consuming T) {}
+  @_preInverseGenerics func fn1(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; remove it}} {{3-24=}} {{documentation-file=unused-attribute-outside-abi}}
 
   @abi(@_preInverseGenerics func fn2(_: consuming T))
   func fn2(_: consuming T) {}
 
   @abi(func fn3(_: consuming T))
-  @_preInverseGenerics func fn3(_: consuming T) {}
+  @_preInverseGenerics func fn3(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
+
+  @abi(var var1: Int)
+  @_preInverseGenerics var var1: Int { 0 } // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
 }
 
 // 'nonisolated', 'isolated' arguments, global actors -- allowed to vary

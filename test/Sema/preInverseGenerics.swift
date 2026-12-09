@@ -34,3 +34,18 @@ func bad2() {}
 // positive protocol (not inverted)
 @_preInverseGenerics(except: Copyable) // expected-error {{'except' argument to '@_preInverseGenerics' must consist only of inverse constraints such as '~Copyable' or '~Escapable'}}
 func bad3() {}
+
+// On a decl with @abi, the attribute only has an effect on the ABI-only decl.
+struct ABIAttr<T: ~Copyable> {
+  @abi(func exceptOnAPI<U: ~Copyable & ~Escapable>(_ u: borrowing U))
+  @_preInverseGenerics(except: ~Copyable) // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-43=}} {{-1:8-8=@_preInverseGenerics(except: ~Copyable) }} {{documentation-file=unused-attribute-outside-abi}}
+  func exceptOnAPI<U: ~Copyable & ~Escapable>(_ u: borrowing U) {}
+
+  @abi(func aliasOnAPI())
+  @_preInverseGenericsExceptCopyable // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-38=}} {{-1:8-8=@_preInverseGenericsExceptCopyable }} {{documentation-file=unused-attribute-outside-abi}}
+  func aliasOnAPI() {}
+
+  @abi(@_preInverseGenerics(except: ~Copyable) func exceptOnBoth())
+  @_preInverseGenerics(except: ~Escapable) // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; remove it}} {{3-44=}} {{documentation-file=unused-attribute-outside-abi}}
+  func exceptOnBoth() {}
+}
