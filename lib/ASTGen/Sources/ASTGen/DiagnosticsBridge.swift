@@ -197,19 +197,22 @@ public func emitDiagnostic(
   let attachFixIt = domain == "SwiftParser" || domain == "SwiftLexer"
 
   // The C++ parser offers these as notes with a Fix-It, not as a Fix-It on the
-  // diagnostic. Their messages are the same text as the C++ notes.
-  let noteFixItMessages: Set<String> = [
-    "if this name is unavoidable, use backticks to escape it",
-    "join the identifiers together",
-    "join the identifiers together with camel-case",
+  // diagnostic. Each maps a Fix-It message to the text of the C++ note.
+  let noteFixItMessages: [String: String] = [
+    "if this name is unavoidable, use backticks to escape it":
+      "if this name is unavoidable, use backticks to escape it",
+    "join the identifiers together": "join the identifiers together",
+    "join the identifiers together with camel-case": "join the identifiers together with camel-case",
+    "insert 'do'": "did you mean to use a 'do' statement?",
   ]
   // Only for the diagnostics that have such a note in the C++ parser.
   let diagMessage = diagnostic.diagMessage.message
   let hasNoteForm =
     (diagMessage.hasPrefix("keyword '") && diagMessage.hasSuffix("cannot be used as an identifier here"))
     || diagMessage.hasPrefix("found an unexpected second identifier")
+    || diagMessage == "braces here form a trailing closure separated from its callee by multiple newlines"
   func isNoteFixIt(_ fixIt: FixIt) -> Bool {
-    attachFixIt && hasNoteForm && noteFixItMessages.contains(fixIt.message.message)
+    attachFixIt && hasNoteForm && noteFixItMessages[fixIt.message.message] != nil
   }
   emitDiagnosticParts(
     diagnosticEngine: diagnosticEngine,
@@ -228,7 +231,7 @@ public func emitDiagnostic(
     emitDiagnosticParts(
       diagnosticEngine: diagnosticEngine,
       sourceFileBuffer: sourceFileBuffer,
-      message: fixIt.message.message,
+      message: isNoteFixIt(fixIt) ? noteFixItMessages[fixIt.message.message]! : fixIt.message.message,
       severity: .note,
       position: diagnostic.position,
       offset: sourceFileBufferOffset,

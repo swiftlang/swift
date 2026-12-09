@@ -588,42 +588,6 @@ extension ASTGenVisitor {
     )
   }
 
-  /// Warn about a trailing closure that is separated from its callee by more
-  /// than one line, as `Parser::parseTrailingClosures` does.
-  private func diagnoseTrailingClosureAfterNewlines(_ node: FunctionCallExprSyntax) {
-    guard node.leftParen == nil, let closure = node.trailingClosure,
-      closure.leftBrace.presence == .present,
-      let calleeLast = node.calledExpression.lastToken(viewMode: .sourceAccurate)
-    else {
-      return
-    }
-    let start = calleeLast.positionAfterSkippingLeadingTrivia.utf8Offset
-    let end = closure.leftBrace.positionAfterSkippingLeadingTrivia.utf8Offset
-    guard start < end, end <= self.base.count else {
-      return
-    }
-    let newlines = self.base[start..<end].lazy.filter { $0 == UInt8(ascii: "\n") }.count
-    guard newlines > 1 else {
-      return
-    }
-    self.diagnose(.trailingClosureAfterNewlines, at: closure.leftBrace)
-    self.diagnose(.trailingClosureCalleeHere, at: node.calledExpression)
-
-    // A closure that uses only anonymous parameters would more likely be a
-    // `do` statement.
-    if closure.signature == nil, closure.tokens(viewMode: .sourceAccurate).contains(where: {
-      $0.rawTokenKind == .dollarIdentifier
-    }) {
-      self.diagnose(
-        .braceStmtSuggestDo,
-        at: closure.leftBrace,
-        fixIts: [
-          .init(replace: CharSourceRange(start: self.generateSourceLoc(closure.leftBrace), byteLength: 0), with: "do ")
-        ]
-      )
-    }
-  }
-
   func generate(functionCallExpr node: FunctionCallExprSyntax, postfixIfConfigBaseExpr: BridgedExpr? = nil) -> BridgedCallExpr {
     if !node.arguments.isEmpty || node.trailingClosure == nil {
       if node.leftParen == nil {
@@ -633,8 +597,6 @@ extension ASTGenVisitor {
         self.diagnose(.missingChildToken(parent: node, kindOfTokenMissing: .rightParen))
       }
     }
-
-    self.diagnoseTrailingClosureAfterNewlines(node)
 
     // A trailing closure that follows an already-parenthesized call, e.g.,
     // in a statement condition, is parsed as a call of the call. The C++
