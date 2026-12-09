@@ -2396,6 +2396,22 @@ ResolveMacroRequest::evaluate(Evaluator &evaluator,
   if (!macroExpansion->getMacroRef() && macroRef.getAttr())
     macroRef.getAttr()->setInvalid();
 
+  // The standard library's `@Pimpl` is experimental. Leaving the attribute
+  // unresolved keeps it from expanding.
+  if (auto *attr = macroRef.getAttr()) {
+    auto *macro =
+        dyn_cast_or_null<MacroDecl>(macroExpansion->getMacroRef().getDecl());
+    if (macro && macro->getModuleContext()->isStdlibModule() &&
+        macro->getBaseIdentifier().is("Pimpl") &&
+        !ctx.LangOpts.hasFeature(Feature::PimplMacro)) {
+      ctx.Diags.diagnose(attr->getLocation(),
+                         diag::attribute_requires_experimental_feature, attr,
+                         "PimplMacro");
+      attr->setInvalid();
+      return ConcreteDeclRef();
+    }
+  }
+
   // Macro expressions and declarations have their own stored macro
   // reference. If we got a reference, store it there, too.
   // FIXME: This duplication of state is really unfortunate.
