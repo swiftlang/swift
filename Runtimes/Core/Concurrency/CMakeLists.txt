@@ -40,6 +40,7 @@ add_library(swift_Concurrency
   AsyncSequence.swift
   AsyncStream.swift
   AsyncStreamBuffer.swift
+  AsyncStreamShims.swift
   AsyncThrowingCompactMapSequence.swift
   AsyncThrowingDropWhileSequence.swift
   AsyncThrowingFilterSequence.swift
