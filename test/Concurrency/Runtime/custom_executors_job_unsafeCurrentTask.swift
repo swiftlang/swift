@@ -81,9 +81,7 @@ actor Custom {
       }.value
     }
 
-    // Stdout is a pipe, so it is fully buffered; flush explicitly rather than
-    // relying on the exit-time flush, which may have lost all output once
-    // on Windows CI (rdar://194388797).
+    // Flush on Windows to ensure we don't miss messages
     fflush(stdout)
 
     // CHECK: ExecutorJob enqueue, task: true, name: Caplin
