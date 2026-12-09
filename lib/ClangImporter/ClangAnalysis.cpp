@@ -939,6 +939,8 @@ synthesizeForwardingRefCountMethod(clang::CXXRecordDecl *clangDecl,
     auto call =
         clangSema.BuildCallExpr(nullptr, fnExpr, clang::SourceLocation(),
                                 {argExpr}, clang::SourceLocation());
+    if (!call.isUsable())
+      return nullptr;
     method->setBody(clang::CompoundStmt::Create(
         clangCtx, {call.get()}, clang::FPOptionsOverride(), loc, loc));
   }
@@ -1046,10 +1048,7 @@ void importer::checkRetainReleaseFunctions(
         const_cast<clang::CXXRecordDecl *>(Decl));
   };
 
-  // An FRT by inheritance must have a reachable definition; check that here.
-  // (A directly-annotated FRT may be forward-declared.)
-  if (baseCxxRecordDecl &&
-      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+  auto markUnreachable = [&]() {
     Impl.markUnavailable(classDecl,
                          "foreign reference type '" +
                              classDecl->getNameStr().str() +
@@ -1057,6 +1056,13 @@ void importer::checkRetainReleaseFunctions(
     Impl.UnusableForeignTypes[classDecl] = UnusableForeignType(
         classDecl,
         UnusableForeignType::Reason::UnreachableForeignReferenceType);
+  };
+
+  // An FRT by inheritance must have a reachable definition; check that here.
+  // (A directly-annotated FRT may be forward-declared.)
+  if (baseCxxRecordDecl &&
+      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+    markUnreachable();
     return;
   }
 
@@ -1074,15 +1080,9 @@ void importer::checkRetainReleaseFunctions(
   // Look through a cloned (inherited) member to the original base method,
   // without forcing any synthesis (getCalledBaseCxxMethod would call
   // getBody()).
-  auto baseClangFn = [&](ValueDecl *op, bool *cloned = nullptr) {
-    if (auto *original = Impl.getOriginalForClonedMember(op)) {
+  auto baseClangFn = [&](ValueDecl *op) {
+    if (auto *original = Impl.getOriginalForClonedMember(op))
       op = original;
-      if (cloned)
-        *cloned = true;
-    } else {
-      if (cloned)
-        *cloned = false;
-    }
     return dyn_cast_or_null<clang::FunctionDecl>(op->getClangDecl());
   };
 
@@ -1094,26 +1094,47 @@ void importer::checkRetainReleaseFunctions(
         baseClangFn(retainOp), baseClangFn(releaseOp), Impl);
   } else if (!baseCxxRecordDecl && retainOp && releaseOp) {
     // FRT annotation appears directly on clangDecl/cxxDecl.
-    bool retainCloned = false, releaseCloned = false;
-    retainFn = baseClangFn(retainOp, &retainCloned);
-    releaseFn = baseClangFn(releaseOp, &releaseCloned);
+    retainFn = baseClangFn(retainOp);
+    releaseFn = baseClangFn(releaseOp);
 
-    // Even if cxxDecl was itself directly annotated, its retain/release may
-    // still be inherited from some (reachable) base. If so, synthesize
-    // forwarding retain/release methods as well.
-    if (cxxRecordDecl && (retainCloned || releaseCloned) &&
-        isReachable(cxxRecordDecl)) {
-      auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
-      if (retainCloned) {
-        if (auto *retainThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
-          retainFn = retainThunk;
+    // Operations that take a base of the FRT are only usable through the FRT's
+    // definition, since converting to the base depends on its layout.
+    auto takesBase = [&](const clang::FunctionDecl *fn) {
+      if (!cxxRecordDecl || !fn)
+        return false;
+
+      const clang::CXXRecordDecl *self = nullptr;
+      if (auto *method = dyn_cast<clang::CXXMethodDecl>(fn)) {
+        self = method->getParent();
+      } else if (fn->getNumParams() == 1) {
+        self = fn->getParamDecl(0)->getType()->getPointeeCXXRecordDecl();
       }
-      if (releaseCloned) {
-        if (auto *releaseThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
-          releaseFn = releaseThunk;
-      }
+      // An operation taking anything else is invalid and diagnosed elsewhere.
+      if (!self ||
+          self->getCanonicalDecl() == cxxRecordDecl->getCanonicalDecl())
+        return false;
+      auto *def = cxxRecordDecl->getDefinition();
+      return !def || def->isDerivedFrom(self);
+    };
+    bool retainTakesBase = takesBase(retainFn);
+    bool releaseTakesBase = takesBase(releaseFn);
+    if ((retainTakesBase || releaseTakesBase) && !isReachable(cxxRecordDecl)) {
+      markUnreachable();
+      return;
+    }
+
+    // Swift passes a pointer to the FRT, so wrap base operations inside
+    // forwarding methods on the FRT that convert `this` to the base.
+    auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
+    if (retainTakesBase) {
+      if (auto *retainThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
+        retainFn = retainThunk;
+    }
+    if (releaseTakesBase) {
+      if (auto *releaseThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
+        releaseFn = releaseThunk;
     }
   }
   Impl.setForeignReferenceTypeOperations(recordDecl, retainFn, releaseFn);
