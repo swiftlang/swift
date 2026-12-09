@@ -3157,9 +3157,12 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
   if (auto *access = dyn_cast<BeginAccessInst>(op->getUser())) {
     switch (access->getAccessKind()) {
     // Treat an opaque read access as a borrow liveness use for the duration
-    // of the access.
-    case SILAccessKind::Read: {
-      LLVM_DEBUG(llvm::dbgs() << "begin_access [read]\n");
+    // of the access. An opaque modify access modifies the value in place and
+    // leaves it initialized, so it's a liveness use for the duration of the
+    // access as well.
+    case SILAccessKind::Read:
+    case SILAccessKind::Modify: {
+      LLVM_DEBUG(llvm::dbgs() << "opaque begin_access\n");
 
       SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
       TypeTreeLeafTypeRange::get(op, getRootAddress(), leafRanges);
@@ -3177,7 +3180,6 @@ bool GatherUsesVisitor::visitUse(Operand *op) {
     case SILAccessKind::Deinit:
       llvm_unreachable("should have been handled by `memInstMustConsume`");
     case SILAccessKind::Init:
-    case SILAccessKind::Modify:
       llvm_unreachable("should look through these kinds of accesses currently");
     }
   }
