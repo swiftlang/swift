@@ -8502,7 +8502,15 @@ Type swift::adjustVarTypeForConcurrency(
     isLValue = true;
   }
 
-  type = type->stripConcurrency(/*recurse=*/false, /*dropGlobalActor=*/true);
+  // Compatibility is modeled in the type itself: preserve the declared
+  // type unchanged and record lenient checking with the preconcurrency
+  // bit instead of stripping concurrency attributes.
+  if (Type objTy = type->getOptionalObjectType()) {
+    if (auto fnTy = objTy->getAs<AnyFunctionType>())
+      type = OptionalType::get(fnTy->withPreconcurrency(true));
+  } else if (auto fnTy = type->getAs<AnyFunctionType>()) {
+    type = fnTy->withPreconcurrency(true);
+  }
 
   if (isLValue)
     type = LValueType::get(type);
@@ -8536,7 +8544,10 @@ static AnyFunctionType *applyUnsafeConcurrencyToFunctionType(
   auto paramDecls = decl->getParameterList();
   assert(typeParams.size() == paramDecls->size());
   bool knownUnsafeParams = func && hasKnownUnsafeSendableFunctionParams(func);
-  bool stripConcurrency =
+  // Compatibility treatment is modeled in the type itself: when set, the
+  // declared concurrency attributes are preserved and the preconcurrency
+  // bit (applied below) records lenient checking instead of stripping.
+  bool preconcurrencyCompat =
       decl->preconcurrency() && !inConcurrencyContext;
   for (unsigned index : indices(typeParams)) {
     auto param = typeParams[index];
@@ -8552,9 +8563,13 @@ static AnyFunctionType *applyUnsafeConcurrencyToFunctionType(
     if (addSendable || addMainActor) {
       newParamType = applyUnsafeConcurrencyToParameterType(
         param.getPlainType(), addSendable, addMainActor);
-    } else if (stripConcurrency && numApplies == 0) {
-      newParamType = param.getPlainType()->stripConcurrency(
-          /*recurse=*/false, /*dropGlobalActor=*/numApplies == 0);
+    } else if (preconcurrencyCompat && numApplies == 0) {
+      // Keep the declared parameter type unchanged; compatibility is
+      // recorded by the preconcurrency type bit applied below.
+      if (!newTypeParams.empty())
+        newTypeParams.push_back(param);
+
+      continue;
     }
 
     if (!newParamType || newParamType->isEqual(param.getPlainType())) {
@@ -8575,25 +8590,38 @@ static AnyFunctionType *applyUnsafeConcurrencyToFunctionType(
     newTypeParams.push_back(param.withType(newParamType));
   }
 
-  // Compute the new result type.
+  // Compute the new result type. Under compatibility modeling the declared
+  // result type is preserved; the preconcurrency bit applied below records
+  // the lenient treatment.
   Type newResultType = fnType->getResult();
-  if (stripConcurrency) {
-    newResultType = newResultType->stripConcurrency(
-        /*recurse=*/false, /*dropGlobalActor=*/true);
 
-    if (!newResultType->isEqual(fnType->getResult()) && newTypeParams.empty()) {
-      newTypeParams.append(typeParams.begin(), typeParams.end());
-    }
-  }
-
-  // If we didn't change any parameters, we're done.
+  // If we didn't change any parameters, keep the original inner type
+  // (marked below when compatibility applies).
   if (newTypeParams.empty() && newResultType->isEqual(fnType->getResult())) {
-    return outerFnType ? outerFnType : fnType;
+    if (!preconcurrencyCompat)
+      return outerFnType ? outerFnType : fnType;
+
+    AnyFunctionType *markedInner = fnType->withPreconcurrency(true);
+    if (!outerFnType)
+      return markedInner;
+
+    if (auto genericFnType = dyn_cast<GenericFunctionType>(outerFnType)) {
+      return GenericFunctionType::get(
+          genericFnType->getGenericSignature(), outerFnType->getParams(),
+          outerFnType->getYields(), Type(markedInner),
+          outerFnType->getExtInfo());
+    }
+
+    return FunctionType::get(outerFnType->getParams(),
+                             outerFnType->getYields(), Type(markedInner),
+                             outerFnType->getExtInfo());
   }
 
   // Rebuild the (inner) function type.
   fnType = FunctionType::get(newTypeParams, /* yields */ {}, newResultType,
                              fnType->getExtInfo());
+  if (preconcurrencyCompat)
+    fnType = cast<FunctionType>(fnType->withPreconcurrency(true));
 
   if (!outerFnType)
     return fnType;
