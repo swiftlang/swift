@@ -92,6 +92,7 @@ getDisjointAccessLocation(AccessStorageWithBase storageAndBase) {
   case AccessStorage::Stack:
   case AccessStorage::Tail:
   case AccessStorage::Argument:
+  case AccessStorage::ValueToAddress:
   case AccessStorage::Yield:
   case AccessStorage::BorrowMutateAccessor:
   case AccessStorage::Unidentified:

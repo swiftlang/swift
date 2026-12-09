@@ -2120,6 +2120,13 @@ static MoveConstraint getMoveConstraint(SILValue addr) {
     return MoveConstraint::forGuaranteed(
         arg->getArgumentConvention().isGuaranteedConventionInCaller());
   }
+  case AccessRepresentation::Kind::ValueToAddress: {
+    auto *arg = dyn_cast<SILFunctionArgument>(base.getStorageValue());
+    if (!arg)
+      return MoveConstraint::Illegal;
+    return MoveConstraint::forGuaranteed(
+        arg->getArgumentConvention().isGuaranteedConventionInCaller());
+  }
   case AccessRepresentation::Kind::Yield: {
     auto baseAddr = base.getBaseAddress();
     auto *bai = cast<BeginApplyInst>(

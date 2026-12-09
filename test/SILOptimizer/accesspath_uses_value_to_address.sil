@@ -1,0 +1,88 @@
+// RUN: %target-sil-opt %s -enable-sil-opaque-values -access-storage-dump -enable-access-storage-dump-uses -o /dev/null | %FileCheck %s
+// RUN: %target-sil-opt %s -enable-sil-opaque-values -access-path-verification -o /dev/null
+
+sil_stage raw
+
+import Builtin
+
+struct S<T> {
+  var t: T
+  var i: Builtin.Int64
+}
+
+sil @useObject : $@convention(thin) <T> (@in_guaranteed S<T>) -> ()
+
+// The argument's object uses are not uses of its storage.
+//
+// CHECK-LABEL: @argumentObjectAndAddressUses
+// CHECK:       ###For MemOp:   [[LOAD1:%[0-9]+]] = load [trivial] {{%[0-9]+}} : $*Builtin.Int64
+// CHECK:       Base: {{%[0-9]+}} = value_to_address %0
+// CHECK-NEXT:  Storage: ValueToAddress %0 = argument of bb0 : $S<T>
+// CHECK-NEXT:  Path: (#1)
+// CHECK-NEXT:  Exact Uses {
+// CHECK-NEXT:    [[LOAD1]] = load [trivial]
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:    [[LOAD2:%[0-9]+]] = load [trivial]
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:  }
+// CHECK:       Overlapping Uses {
+// CHECK-NEXT:    [[LOAD1]] = load [trivial]
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:    [[LOAD2]] = load [trivial]
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:  }
+sil [ossa] @argumentObjectAndAddressUses : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>):
+  %1 = function_ref @useObject : $@convention(thin) <τ_0_0> (@in_guaranteed S<τ_0_0>) -> ()
+  %2 = apply %1<T>(%0) : $@convention(thin) <τ_0_0> (@in_guaranteed S<τ_0_0>) -> ()
+  %3 = copy_value %0 : $S<T>
+  destroy_value %3 : $S<T>
+  %5 = value_to_address %0 : $S<T>
+  %6 = struct_element_addr %5 : $*S<T>, #S.i
+  %7 = load [trivial] %6 : $*Builtin.Int64
+  %8 = value_to_address %0 : $S<T>
+  %9 = struct_element_addr %8 : $*S<T>, #S.i
+  %10 = load [trivial] %9 : $*Builtin.Int64
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// A nested borrow has the storage of the borrowed value, and a variable has its own.
+//
+// CHECK-LABEL: @borrowedObjectUses
+// CHECK:       ###For MemOp:   %4 = load [trivial] %3
+// CHECK:       Base: %2 = value_to_address %1
+// CHECK-NEXT:  Storage: ValueToAddress %0 = argument of bb0 : $S<T>
+// CHECK-NEXT:  Path: (#1)
+// CHECK-NEXT:  Exact Uses {
+// CHECK-NEXT:    %4 = load [trivial] %3
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:    %8 = load [trivial] %7
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:  }
+// CHECK:       ###For MemOp:   %12 = load [trivial] %11
+// CHECK:       Base: %10 = value_to_address %9
+// CHECK-NEXT:  Storage: ValueToAddress %9 = begin_borrow [var_decl] %0
+// CHECK-NEXT:  Path: (#1)
+// CHECK-NEXT:  Exact Uses {
+// CHECK-NEXT:    %12 = load [trivial] %11
+// CHECK-NEXT:    Path: (#1)
+// CHECK-NEXT:  }
+sil [ossa] @borrowedObjectUses : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>):
+  %1 = begin_borrow %0 : $S<T>
+  %2 = value_to_address %1 : $S<T>
+  %3 = struct_element_addr %2 : $*S<T>, #S.i
+  %4 = load [trivial] %3 : $*Builtin.Int64
+  end_borrow %1 : $S<T>
+  %6 = value_to_address %0 : $S<T>
+  %7 = struct_element_addr %6 : $*S<T>, #S.i
+  %8 = load [trivial] %7 : $*Builtin.Int64
+  %9 = begin_borrow [var_decl] %0 : $S<T>
+  %10 = value_to_address %9 : $S<T>
+  %11 = struct_element_addr %10 : $*S<T>, #S.i
+  %12 = load [trivial] %11 : $*Builtin.Int64
+  end_borrow %9 : $S<T>
+  %14 = tuple ()
+  return %14 : $()
+}
