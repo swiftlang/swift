@@ -645,8 +645,8 @@ class ASTExtInfoBuilder {
   // and NumMaskBits must be updated, and they must match.
   //
   // clang-format off
-  //   |representation|noEscape|concurrent|async|throws|isolation|differentiability| SendingResult |inout_result|execution_semantics| coroutine |
-  //   |    0 .. 3    |    4   |    5     |  6  |   7  | 8 .. 10 |     11 .. 13    |         14    |     15     |      16 .. 17     |    18     |
+  //   |representation|noEscape|concurrent|async|throws|isolation|differentiability| SendingResult |inout_result|execution_semantics| coroutine | preconcurrency |
+  //   |    0 .. 3    |    4   |    5     |  6  |   7  | 8 .. 10 |     11 .. 13    |         14    |     15     |      16 .. 17     |    18     |       19       |
   // clang-format on
   //
   enum : unsigned {
@@ -664,7 +664,8 @@ class ASTExtInfoBuilder {
     ExecutionSemanticsMaskOffset = 16,
     ExecutionSemanticsMask = 0x3 << ExecutionSemanticsMaskOffset,
     CoroutineMask = 1 << 18,
-    NumMaskBits = 19
+    PreconcurrencyMask = 1 << 19,
+    NumMaskBits = 20
   };
 
   static_assert(FunctionTypeIsolation::Mask == 0x7, "update mask manually");
@@ -809,6 +810,17 @@ public:
   }
 
   constexpr bool isCoroutine() const { return bits & CoroutineMask; }
+
+  /// Whether this function type carries a `@preconcurrency` compatibility
+  /// treatment. Unlike `@Sendable` or isolation, this bit never affects
+  /// calling convention, ABI, or mangling: it records that the declaration
+  /// this type was computed from predates concurrency, so that
+  /// ActorIsolationChecker and SILGen can interpret the retained
+  /// concurrency attributes leniently instead of requiring a stripped
+  /// adjusted type plus conversion nodes.
+  constexpr bool isPreconcurrency() const {
+    return bits & PreconcurrencyMask;
+  }
 
   constexpr DifferentiabilityKind getDifferentiabilityKind() const {
     return DifferentiabilityKind((bits & DifferentiabilityMask) >>
@@ -967,6 +979,15 @@ public:
   ASTExtInfoBuilder withCoroutine(bool coroutine = true) const {
     return ASTExtInfoBuilder(
         coroutine ? (bits | CoroutineMask) : (bits & ~CoroutineMask),
+        clangTypeInfo, globalActor, thrownError, typeDependencies,
+        lifetimeDependencies, scopeSignature);
+  }
+
+  [[nodiscard]]
+  ASTExtInfoBuilder withPreconcurrency(bool preconcurrency = true) const {
+    return ASTExtInfoBuilder(
+        preconcurrency ? (bits | PreconcurrencyMask)
+                       : (bits & ~PreconcurrencyMask),
         clangTypeInfo, globalActor, thrownError, typeDependencies,
         lifetimeDependencies, scopeSignature);
   }
@@ -1131,6 +1152,10 @@ public:
 
   constexpr bool isCoroutine() const { return builder.isCoroutine(); }
 
+  constexpr bool isPreconcurrency() const {
+    return builder.isPreconcurrency();
+  }
+
   constexpr bool hasSendingResult() const { return builder.hasSendingResult(); }
 
   constexpr DifferentiabilityKind getDifferentiabilityKind() const {
@@ -1242,6 +1267,14 @@ public:
   [[nodiscard]]
   ASTExtInfo withCoroutine(bool coroutine = true) const {
     return builder.withCoroutine(coroutine).build();
+  }
+
+  /// Helper method for changing only the preconcurrency field.
+  ///
+  /// Prefer using \c ASTExtInfoBuilder::withPreconcurrency for chaining.
+  [[nodiscard]]
+  ASTExtInfo withPreconcurrency(bool preconcurrency = true) const {
+    return builder.withPreconcurrency(preconcurrency).build();
   }
 
   /// Helper method for changing only the async field.

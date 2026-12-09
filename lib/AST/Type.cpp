@@ -5364,6 +5364,11 @@ AnyFunctionType *AnyFunctionType::withExecutionSemantics(
   return withExtInfo(info);
 }
 
+AnyFunctionType *AnyFunctionType::withPreconcurrency(bool newValue) const {
+  auto info = getExtInfo().intoBuilder().withPreconcurrency(newValue).build();
+  return withExtInfo(info);
+}
+
 AnyFunctionType *AnyFunctionType::getWithoutYields() const {
   auto resultType = getResult();
   auto noCoroExtInfo = getExtInfo().intoBuilder()
