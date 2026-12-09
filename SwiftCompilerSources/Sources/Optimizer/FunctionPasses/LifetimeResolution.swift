@@ -781,23 +781,57 @@ private struct MultiDefResolver {
                                 _ controlVar: ControlVariable, from address: Value? = nil) {
     let address = address ?? root.address
     log("destroying available elements before \(inst)")
-
-    for leaf in current.indices where needsDestroy(leaf) {
-      if current[leaf] == .no {
-        continue
+    
+    let indicesNeedingDestroy = Set(current.indices.lazy.filter { needsDestroy($0) })
+    
+    // We want to handle a node as a whole value with a single `destroy_addr`
+    // when it is statically all-available. But if any part of it is partially
+    // available, we need to handle each bitmap node individually.
+    enum AvailabilityGrouping: Equatable {
+      case yes
+      case no
+      case partial(Int)
+    }
+    func availabilityGrouping(for leaf: Int) -> AvailabilityGrouping {
+      switch current[leaf] {
+      case .yes: .yes
+      case .no: .no
+      case .partial: .partial(leaf)
+      default: fatalError("impossible availability state")
       }
-
-      if current[leaf] == .yes {
+    }
+    
+    func destroy(element: FieldIndexTrie.Element, _ builder: Builder) {
+      switch element {
+      case .address(let address):
+        builder.createDestroyAddr(address: address)
+      
+      case .deinit(of: let destroyed):
+        // It is an error to leave a value with a `deinit` partially consumed
+        // at the point we would try to destroy it. Raise a diagnostic, and
+        // leave a placeholder `destroy_addr` on the aggregate.
+        builder.createDiagnose(operand: destroyed, kind: .partiallyInitializedDeinit)
+        
+        builder.createDestroyAddr(address: destroyed)
+      }
+    }
+    
+    // Exclude the root because an uninitialized class instance in an `init`
+    // must be elementwise-destroyed even if all of the ivars are covered.
+    space.fields.forEachCoveringSubtree(of: indicesNeedingDestroy, groupedBy: availabilityGrouping(for:), excludingRoot: true) { path, availability in
+      switch availability {
+      case .no:
+        return
+        
+      case .yes:
         let builder = Builder(before: inst, context)
-        space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
-        continue
+        space.fields.withElementAddress(forPath: path, from: address, builder) { destroy(element: $0, builder) }
+      
+      case .partial(let leaf):
+        let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
+        let builder = Builder(before: initialized, location: inst.location, context)
+        space.withElementAddress(forIndex: leaf, from: address, builder) { destroy(element: $0, builder) }
       }
-
-      assert(current[leaf] == .partial)
-
-      let (initialized, _) = context.splitIntoDiamond(before: inst, on: controlVar.test(leaf, before: inst))
-      let builder = Builder(before: initialized, location: inst.location, context)
-      space.withElementAddress(forIndex: leaf, from: address, builder) { builder.createDestroyAddr(address: $0) }
     }
   }
 
@@ -976,6 +1010,18 @@ private struct MultiDefResolver {
       // Only an unrecognized builtin aborts the classification.
       if classifyAddress(operand: address) == .abortWalk {
         addLiveness(address)
+      }
+      return .continueWalk
+    }
+    
+    mutating func dropDeinitUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+      if let _ = address.value.type.nominal?.valueTypeDestructor {
+        // Deinit is represented as the last element of the aggregate in the
+        // state index space. `drop_deinit` notionally destroys this element,
+        // leaving the rest of the structure so that it can be picked apart
+        // elementwise.
+        let deinitElt = space.instanceRange.last!
+        addUse(.destroy(address), deinitElt..<deinitElt+1)
       }
       return .continueWalk
     }
@@ -1234,7 +1280,7 @@ private struct MultiDefResolver {
   ///     Yes   No
   ///        \ /
   ///      Unknown
-  struct Availability: OptionSet, CustomStringConvertible {
+  struct Availability: Equatable, OptionSet, CustomStringConvertible {
     let rawValue: UInt8
 
     static let yes = Availability(rawValue: 1 << 0)  // 0b01 : definitely initialized
