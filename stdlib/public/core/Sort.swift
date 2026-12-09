@@ -261,75 +261,8 @@ extension MutableCollection where Self: RandomAccessCollection {
   }
 }
 
-extension MutableCollection where Self: BidirectionalCollection {
-  /// Sorts `self[range]` according to `areInIncreasingOrder`. Stable.
-  ///
-  /// - Precondition: `sortedEnd != range.lowerBound`
-  /// - Precondition: `elements[..<sortedEnd]` are already in order.
-  @inlinable
-  internal mutating func _insertionSort(
-    within range: Range<Index>,
-    sortedEnd: Index,
-    by areInIncreasingOrder: (Element, Element) throws -> Bool
-  ) rethrows {
-    var sortedEnd = sortedEnd
-    
-    // Continue sorting until the sorted elements cover the whole sequence.
-    while sortedEnd != range.upperBound {
-      var i = sortedEnd
-      // Look backwards for `self[i]`'s position in the sorted sequence,
-      // moving each element forward to make room.
-      repeat {
-        let j = index(before: i)
-        
-        // If `self[i]` doesn't belong before `self[j]`, we've found
-        // its position.
-        if try !areInIncreasingOrder(self[i], self[j]) {
-          break
-        }
-        
-        swapAt(i, j)
-        i = j
-      } while i != range.lowerBound
-      
-      formIndex(after: &sortedEnd)
-    }
-  }
-  
-  /// Sorts `self[range]` according to `areInIncreasingOrder`. Stable.
-  @inlinable
-  public // @testable
-  mutating func _insertionSort(
-    within range: Range<Index>,
-    by areInIncreasingOrder: (Element, Element) throws -> Bool
-  ) rethrows {
-    if range.isEmpty {
-      return
-    }
-    
-    // One element is trivially already-sorted, so the actual sort can
-    // start on the second element.
-    let sortedEnd = index(after: range.lowerBound)
-    try _insertionSort(
-      within: range, sortedEnd: sortedEnd, by: areInIncreasingOrder)
-  }
-  
-  /// Reverses the elements in the given range.
-  @inlinable
-  internal mutating func _reverse(
-    within range: Range<Index>
-  ) {
-    var f = range.lowerBound
-    var l = range.upperBound
-    while f < l {
-      formIndex(before: &l)
-      swapAt(f, l)
-      formIndex(after: &f)
-    }
-  }
-}
+// MARK: - Sort implementation
 
-// FIXME(ABI): unused return value
 /// Merges the elements in the ranges `lo..<mid` and `mid..<hi` using `buffer`
 /// as out-of-place storage. Stable.
 ///
@@ -473,100 +406,119 @@ internal func _minimumMergeRunLength(_ c: Int) -> Int {
   return c >> offset + (c & mask == 0 ? 0 : 1)
 }
 
-/// Returns the end of the next in-order run along with a Boolean value
-/// indicating whether the elements in `start..<end` are in descending order.
-///
-/// - Precondition: `start < elements.endIndex`
-@inlinable
-internal func _findNextRun<C: RandomAccessCollection>(
-  in elements: C,
-  from start: C.Index,
-  by areInIncreasingOrder: (C.Element, C.Element) throws -> Bool
-) rethrows -> (end: C.Index, descending: Bool) {
-  _internalInvariant(start < elements.endIndex)
-
-  var previous = start
-  var current = elements.index(after: start)
-  guard current < elements.endIndex else {
-    // This is a one-element run, so treating it as ascending saves a
-    // meaningless call to `reverse()`.
-    return (current, false)
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableSpan {
+  /// Sorts `self[range]` according to `areInIncreasingOrder`. Stable.
+  ///
+  /// - Precondition: `sortedEnd != range.lowerBound`
+  /// - Precondition: `elements[..<sortedEnd]` are already in order.
+  @inlinable
+  internal mutating func _insertionSort(
+    within range: Range<Int>,
+    sortedEnd: Int,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows {
+    var sortedEnd = sortedEnd
+    
+    // Continue sorting until the sorted elements cover the whole sequence.
+    while sortedEnd != range.upperBound {
+      var i = sortedEnd
+      // Look backwards for `self[i]`'s position in the sorted sequence,
+      // moving each element forward to make room.
+      repeat {
+        let j = i &- 1
+        
+        // If `self[i]` doesn't belong before `self[j]`, we've found
+        // its position.
+        if try unsafe !areInIncreasingOrder(
+          self[unchecked: i], self[unchecked: j]
+        ) {
+          break
+        }
+        
+        unsafe swapAt(unchecked: i, unchecked: j)
+        i = j
+      } while i != range.lowerBound
+      
+      sortedEnd &+= 1
+    }
+  }
+  
+  /// Sorts `self[range]` according to `areInIncreasingOrder`. Stable.
+  @inlinable
+  internal mutating func _insertionSort(
+    within range: Range<Int>,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows {
+    if range.isEmpty {
+      return
+    }
+    
+    // One element is trivially already-sorted, so the actual sort can
+    // start on the second element.
+    let sortedEnd = range.lowerBound &+ 1
+    try _insertionSort(
+      within: range, sortedEnd: sortedEnd, by: areInIncreasingOrder)
+  }
+  
+  /// Reverses the elements in the given range.
+  @inlinable
+  internal mutating func _reverse(
+    within range: Range<Int>
+  ) {
+    var f = range.lowerBound
+    var l = range.upperBound
+    while f < l {
+      l &-= 1
+      unsafe swapAt(unchecked: f, unchecked: l)
+      f &+= 1
+    }
   }
 
-  // Check whether the run beginning at `start` is ascending or descending.
-  // An ascending run can include consecutive equal elements, but because a
-  // descending run will be reversed, it must be strictly descending.
-  let isDescending =
-    try areInIncreasingOrder(elements[current], elements[previous])
-  
-  // Advance `current` until there's a break in the ascending / descending
-  // pattern.
-  repeat {
-    previous = current
-    elements.formIndex(after: &current)
-  } while try current < elements.endIndex &&
-    isDescending == areInIncreasingOrder(elements[current], elements[previous])
-    
-  return(current, isDescending)
-}
-
-extension UnsafeMutableBufferPointer {
-  // FIXME(ABI): unused return value
   /// Merges the elements at `runs[i]` and `runs[i - 1]`, using `buffer` as
   /// out-of-place storage.
-  ///
-  /// The unused return value is legacy ABI. It was originally added as a
-  /// workaround for a compiler bug (now fixed). See
-  /// https://github.com/apple/swift/issues/57100 (rdar://45044610).
   ///
   /// - Precondition: `runs.count > 1` and `i > 0`
   /// - Precondition: `buffer` must have at least
   ///   `min(runs[i].count, runs[i - 1].count)` uninitialized elements.
-  @discardableResult
   @inlinable
   internal mutating func _mergeRuns(
-    _ runs: inout [Range<Index>],
+    _ runs: inout [Range<Int>],
     at i: Int,
     buffer: UnsafeMutablePointer<Element>,
     by areInIncreasingOrder: (Element, Element) throws -> Bool
-  ) rethrows -> Bool {
+  ) rethrows {
     _internalInvariant(runs[i - 1].upperBound == runs[i].lowerBound)
     let low = runs[i - 1].lowerBound
     let middle = runs[i].lowerBound
     let high = runs[i].upperBound
     
-    try unsafe _merge(
-      low: baseAddress! + low,
-      mid: baseAddress! + middle,
-      high: baseAddress! + high,
-      buffer: buffer,
-      by: areInIncreasingOrder)
+    _ = try withUnsafeMutableBufferPointer { storage in
+      try unsafe _merge(
+        low: storage.baseAddress! + low,
+        mid: storage.baseAddress! + middle,
+        high: storage.baseAddress! + high,
+        buffer: buffer,
+        by: areInIncreasingOrder)
+    }
     
     runs[i - 1] = low..<high
     runs.remove(at: i)
-
-    return true
   }
 
-  // FIXME(ABI): unused return value
   /// Merges upper elements of `runs` until the required invariants are
   /// satisfied.
-  ///
-  /// The unused return value is legacy ABI. It was originally added as a
-  /// workaround for a compiler bug (now fixed). See
-  /// https://github.com/apple/swift/issues/57100 (rdar://45044610).
   ///
   /// - Precondition: `buffer` must have at least
   ///   `min(runs[i].count, runs[i - 1].count)` uninitialized elements.
   /// - Precondition: The ranges in `runs` must be consecutive, such that for
   ///   any i, `runs[i].upperBound == runs[i + 1].lowerBound`.
-  @discardableResult
   @inlinable
   internal mutating func _mergeTopRuns(
-    _ runs: inout [Range<Index>],
+    _ runs: inout [Range<Int>],
     buffer: UnsafeMutablePointer<Element>,
     by areInIncreasingOrder: (Element, Element) throws -> Bool
-  ) rethrows -> Bool {
+  ) rethrows {
     // The invariants for the `runs` array are:
     // (a) - for all i in 2..<runs.count:
     //         - runs[i - 2].count > runs[i - 1].count + runs[i].count
@@ -623,34 +575,24 @@ extension UnsafeMutableBufferPointer {
       try unsafe _mergeRuns(
         &runs, at: lastIndex, buffer: buffer, by: areInIncreasingOrder)
     }
-
-    return true
   }
 
-  // FIXME(ABI): unused return value
   /// Merges elements of `runs` until only one run remains.
-  ///
-  /// The unused return value is legacy ABI. It was originally added as a
-  /// workaround for a compiler bug (now fixed). See
-  /// https://github.com/apple/swift/issues/57100 (rdar://45044610).
   ///
   /// - Precondition: `buffer` must have at least
   ///   `min(runs[i].count, runs[i - 1].count)` uninitialized elements.
   /// - Precondition: The ranges in `runs` must be consecutive, such that for
   ///   any i, `runs[i].upperBound == runs[i + 1].lowerBound`.
-  @discardableResult
   @inlinable
   internal mutating func _finalizeRuns(
-    _ runs: inout [Range<Index>],
+    _ runs: inout [Range<Int>],
     buffer: UnsafeMutablePointer<Element>,
     by areInIncreasingOrder: (Element, Element) throws -> Bool
-  ) rethrows -> Bool {
+  ) rethrows {
     while runs.count > 1 {
       try unsafe _mergeRuns(
         &runs, at: runs.count - 1, buffer: buffer, by: areInIncreasingOrder)
     }
-
-    return true
   }
   
   /// Sorts the elements of this buffer according to `areInIncreasingOrder`,
@@ -659,13 +601,12 @@ extension UnsafeMutableBufferPointer {
   /// The adaptive algorithm used is Timsort, modified to perform a straight
   /// merge of the elements using a temporary buffer.
   @inlinable
-  public mutating func _stableSortImpl(
+  internal mutating func _stableSortImpl(
     by areInIncreasingOrder: (Element, Element) throws -> Bool
   ) rethrows {
     let minimumRunLength = _minimumMergeRunLength(count)
     if count <= minimumRunLength {
-      try unsafe _insertionSort(
-        within: startIndex..<endIndex, by: areInIncreasingOrder)
+      try _insertionSort(within: 0..<count, by: areInIncreasingOrder)
       return
     }
 
@@ -677,22 +618,22 @@ extension UnsafeMutableBufferPointer {
     // closure, since the buffer is guaranteed to be uninitialized at exit.
     _ = try unsafe Array<Element>(unsafeUninitializedCapacity: count / 2) {
       buffer, _ in
-      var runs: [Range<Index>] = []
+      var runs: [Range<Int>] = []
       
-      var start = startIndex
-      while start < endIndex {
+      var start = 0
+      while start < count {
         // Find the next consecutive run, reversing it if necessary.
-        var (end, descending) =
-          unsafe try _findNextRun(in: self, from: start, by: areInIncreasingOrder)
+        var (end, descending) = try span._findNextRun(
+          from: start, by: areInIncreasingOrder)
         if descending {
-          unsafe _reverse(within: start..<end)
+          _reverse(within: start..<end)
         }
         
         // If the current run is shorter than the minimum length, use the
         // insertion sort to extend it.
-        if end < endIndex && end - start < minimumRunLength {
-          let newEnd = Swift.min(endIndex, start + minimumRunLength)
-          try unsafe _insertionSort(
+        if end < count && end - start < minimumRunLength {
+          let newEnd = Swift.min(count, start + minimumRunLength)
+          try _insertionSort(
             within: start..<newEnd, sortedEnd: end, by: areInIncreasingOrder)
           end = newEnd
         }
@@ -709,5 +650,234 @@ extension UnsafeMutableBufferPointer {
         &runs, buffer: buffer.baseAddress!, by: areInIncreasingOrder)
       _internalInvariant(runs.count == 1, "Didn't complete final merge")
     }
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span {
+  /// Returns the end of the next in-order run along with a Boolean value
+  /// indicating whether the elements in `start..<end` are in descending order.
+  ///
+  /// - Precondition: `start < count`
+  @inlinable
+  internal func _findNextRun(
+    from start: Int,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows -> (end: Int, descending: Bool) {
+    _internalInvariant(start < self.count)
+
+    var previous = start
+    var current = start &+ 1
+    guard current < self.count else {
+      // This is a one-element run, so treating it as ascending saves a
+      // meaningless call to `reverse()`.
+      return (current, false)
+    }
+
+    // Check whether the run beginning at `start` is ascending or descending.
+    // An ascending run can include consecutive equal elements, but because a
+    // descending run will be reversed, it must be strictly descending.
+    let isDescending = try unsafe areInIncreasingOrder(
+      self[unchecked: current], self[unchecked: previous])
+    
+    // Advance `current` until there's a break in the ascending / descending
+    // pattern.
+    repeat {
+      previous = current
+      current &+= 1
+    } while try unsafe current < self.count &&
+      isDescending == areInIncreasingOrder(
+        self[unchecked: current], self[unchecked: previous])
+      
+    return(current, isDescending)
+  }
+}
+
+// MARK: Historically public API
+
+extension MutableCollection where Self: BidirectionalCollection {
+  // `_insertionSort(within:by:)` was public/@testable in the initial
+  // ABI-stable release, so it has been available to stdlib clients
+  // despite being underscored and needs to remain fully functional.
+  
+  /// Sorts `self[range]` according to `areInIncreasingOrder`. Stable.
+  @inlinable
+  public // @testable
+  mutating func _insertionSort(
+    within range: Range<Index>,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows {
+    if range.isEmpty {
+      return
+    }
+    
+    // One element is trivially already-sorted, so the actual sort can
+    // start on the second element.
+    var sortedEnd = index(after: range.lowerBound)
+    
+    // Continue sorting until the sorted elements cover the whole sequence.
+    while sortedEnd != range.upperBound {
+      var i = sortedEnd
+      // Look backwards for `self[i]`'s position in the sorted sequence,
+      // moving each element forward to make room.
+      repeat {
+        let j = index(before: i)
+        
+        // If `self[i]` doesn't belong before `self[j]`, we've found
+        // its position.
+        if try !areInIncreasingOrder(self[i], self[j]) {
+          break
+        }
+        
+        swapAt(i, j)
+        i = j
+      } while i != range.lowerBound
+      
+      formIndex(after: &sortedEnd)
+    }
+  }
+}
+
+// MARK: Vestigial ABI placeholders
+
+// The following APIs are the @inlinable components of the previous,
+// UnsafeMutableBufferPointer-based implementation. While they need to
+// be preserved in the ABI, their only possible callers are inlined
+// versions of the sort in existing binaries, which means we know that
+// even the `MutableCollection` methods were being called on a UMBP.
+//
+// All of them now forward unconditionally to the `Span`/`MutableSpan`
+// versions above.
+//
+// For the methods in this section that return `Bool`, the unused return
+// value is legacy ABI. It was originally added as a workaround for a
+// compiler bug (now fixed), and is locked as part of the stable ABI.
+// See https://github.com/apple/swift/issues/57100 (rdar://45044610).
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableCollection where Self: BidirectionalCollection {
+  /// ABI-preserving MutableCollection version of
+  /// `_insertionSort(within:sortedEnd:by:)`.
+  @inlinable
+  internal mutating func _insertionSort(
+    within range: Range<Index>,
+    sortedEnd: Index,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows {
+    let lowerBound = distance(from: startIndex, to: range.lowerBound)
+    let upperBound = distance(from: startIndex, to: range.upperBound)
+    let sortedEndOffset = distance(from: startIndex, to: sortedEnd)
+    let didSort: Void? = try withContiguousMutableStorageIfAvailable { buffer in
+      var elements = unsafe MutableSpan(_unsafeElements: buffer)
+      try elements._insertionSort(
+        within: lowerBound..<upperBound,
+        sortedEnd: sortedEndOffset,
+        by: areInIncreasingOrder)
+    }
+    _precondition(
+      didSort != nil, "Collection must have contiguous mutable storage")
+  }
+
+  /// ABI-preserving MutableCollection version of `_reverse(within:)`.
+  @inlinable
+  internal mutating func _reverse(
+    within range: Range<Index>
+  ) {
+    let lowerBound = distance(from: startIndex, to: range.lowerBound)
+    let upperBound = distance(from: startIndex, to: range.upperBound)
+    let didReverse: Void? = withContiguousMutableStorageIfAvailable { buffer in
+      var elements = unsafe MutableSpan(_unsafeElements: buffer)
+      elements._reverse(within: lowerBound..<upperBound)
+    }
+    _precondition(
+      didReverse != nil, "Collection must have contiguous mutable storage")
+  }
+}
+
+/// ABI-preserving RandomAccessCollection version of `_findNextRun`.
+@available(SwiftCompatibilitySpan 5.0, *)
+@inlinable
+internal func _findNextRun<C: RandomAccessCollection>(
+  in elements: C,
+  from start: C.Index,
+  by areInIncreasingOrder: (C.Element, C.Element) throws -> Bool
+) rethrows -> (end: C.Index, descending: Bool) {
+  let startOffset = elements.distance(from: elements.startIndex, to: start)
+  let result: (end: Int, descending: Bool)? =
+    try elements.withContiguousStorageIfAvailable { buffer in
+      try unsafe Span(_unsafeElements: buffer)._findNextRun(
+        from: startOffset,
+        by: areInIncreasingOrder)
+    }
+  _precondition(
+    result != nil, "Collection must have contiguous storage")
+  return (
+    elements.index(elements.startIndex, offsetBy: result!.end),
+    result!.descending)
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension UnsafeMutableBufferPointer {
+  /// ABI-preserving UMBP version of `_mergeRuns`.
+  @discardableResult
+  @inlinable
+  internal mutating func _mergeRuns(
+    _ runs: inout [Range<Index>],
+    at i: Int,
+    buffer: UnsafeMutablePointer<Element>,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows -> Bool {
+    var elements = unsafe MutableSpan(_unsafeElements: self)
+    try unsafe elements._mergeRuns(
+      &runs,
+      at: i,
+      buffer: buffer,
+      by: areInIncreasingOrder)
+    return true
+  }
+
+  /// ABI-preserving UMBP version of `_mergeTopRuns`.
+  @discardableResult
+  @inlinable
+  internal mutating func _mergeTopRuns(
+    _ runs: inout [Range<Index>],
+    buffer: UnsafeMutablePointer<Element>,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows -> Bool {
+    var elements = unsafe MutableSpan(_unsafeElements: self)
+    try unsafe elements._mergeTopRuns(
+      &runs,
+      buffer: buffer,
+      by: areInIncreasingOrder)
+    return true
+  }
+
+  /// ABI-preserving UMBP version of `_finalizeRuns`.
+  @discardableResult
+  @inlinable
+  internal mutating func _finalizeRuns(
+    _ runs: inout [Range<Index>],
+    buffer: UnsafeMutablePointer<Element>,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows -> Bool {
+    var elements = unsafe MutableSpan(_unsafeElements: self)
+    try unsafe elements._finalizeRuns(
+      &runs,
+      buffer: buffer,
+      by: areInIncreasingOrder)
+    return true
+  }
+
+  /// ABI-preserving UMBP version of `_stableSortImpl`.
+  @inlinable
+  public mutating func _stableSortImpl(
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows {
+    var elements = unsafe MutableSpan(_unsafeElements: self)
+    if count <= _minimumMergeRunLength(count) {
+      try elements._insertionSort(within: 0..<count, by: areInIncreasingOrder)
+      return
+    }
+    try elements._stableSortImpl(by: areInIncreasingOrder)
   }
 }
