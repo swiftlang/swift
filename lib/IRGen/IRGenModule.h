@@ -1287,6 +1287,9 @@ public:
       CStringSectionType sectionType = CStringSectionType::Default,
       bool willBeRelativelyAddressed = false);
   llvm::Constant *getAddrOfGlobalUTF16String(StringRef utf8);
+  /// The \c #fileID string of the file of this module whose \c #filePath
+  /// string is \p filePath.
+  std::string getFileIDString(StringRef filePath);
   llvm::Constant *
   getAddrOfGlobalIdentifierString(StringRef utf8,
                                   bool willBeRelativelyAddressed = false);
@@ -1451,6 +1454,10 @@ private:
   llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>> FieldNames;
   llvm::StringMap<llvm::Constant*> ObjCSelectorRefs;
   llvm::StringMap<llvm::Constant*> ObjCMethodNames;
+  /// The \c #fileID strings of this module's files by their \c #filePath
+  /// strings, computed when first needed.
+  std::optional<llvm::StringMap<std::pair<std::string, /*isWinner=*/bool>>>
+      FileIDsByFilePath;
 
   std::unique_ptr<ConstantIntegerLiteralMap> ConstantIntegerLiterals;
 
