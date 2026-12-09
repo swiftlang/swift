@@ -590,6 +590,11 @@ enum AddressOwnershipLiveRange : CustomStringConvertible {
       default:
         return nil
       }
+    case .valueToAddress(let vta):
+      if let arg = vta.operand.value as? FunctionArgument, arg.convention.isGuaranteed {
+        return .liveOut(arg)
+      }
+      return computeValueLiveRange(of: vta.operand.value, context)
     case .storeBorrow(let sb):
       return computeValueLiveRange(of: sb.source, context)
     case .pointer, .borrowMutateAccessor, .index, .unidentified:

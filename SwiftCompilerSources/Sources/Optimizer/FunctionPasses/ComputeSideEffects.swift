@@ -494,6 +494,12 @@ private struct CollectedEffects {
           // The `value` is an address projection of an indirect argument.
           argumentEffects[arg.index].merge(effects, with: accessPath.projectionPath)
           return
+        case .valueToAddress(let vta):
+          if let arg = vta.storageValue as? FunctionArgument {
+            argumentEffects[arg.index].merge(effects, with: accessPath.projectionPath)
+            return
+          }
+          fallthrough
         default:
           // Handle address `value`s which are are field projections from class references in direct arguments.
           if !findRoots.visitAccessStorageRoots(of: accessPath) {

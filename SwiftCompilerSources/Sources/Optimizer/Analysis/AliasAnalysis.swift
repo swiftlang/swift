@@ -82,6 +82,8 @@ struct AddressWithAccessPath {
     switch accessPath.base {
     case .argument(let arg):
       return arg.convention == .indirectInGuaranteed
+    case .valueToAddress(let vta):
+      return (vta.storageValue as? FunctionArgument)?.convention == .indirectInGuaranteed
     default:
       return false
     }
@@ -513,7 +515,7 @@ struct AliasAnalysis {
     case .stack, .global, .argument, .storeBorrow:
       // Those access bases cannot be interior pointers of a borrowed value
       return .noEffects
-    case .pointer, .borrowMutateAccessor, .index, .unidentified, .yield:
+    case .pointer, .borrowMutateAccessor, .valueToAddress, .index, .unidentified, .yield:
       // We don't know anything about this address -> get the conservative effects
       return defaultEffects(of: endBorrow, on: memLoc)
     case .box, .class, .tail:
