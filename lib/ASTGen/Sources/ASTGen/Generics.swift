@@ -142,7 +142,9 @@ extension ASTGenVisitor {
     // Attributes are parsed here and diagnosed by the type checker if they do
     // not apply.
     var attrs = BridgedDeclAttributes()
-    self.generateDeclAttributes(attributeList: node.attributes) { attrs.add($0) }
+    if self.generateDeclAttributes(attributeList: node.attributes, handler: { attrs.add($0) }) {
+      decl.asDecl.setInvalid()
+    }
     decl.asDecl.attachParsedAttrs(attrs)
     return decl
   }

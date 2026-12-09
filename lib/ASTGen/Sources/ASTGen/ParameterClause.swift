@@ -197,8 +197,9 @@ extension ASTGenVisitor {
     var attrs = BridgedDeclAttributes()
 
     // Attributes.
+    var hasRejectedAttribute = false
     if let attributes = node.optionalAttributes {
-      self.generateDeclAttributes(attributeList: attributes) { attr in
+      hasRejectedAttribute = self.generateDeclAttributes(attributeList: attributes) { attr in
         attrs.add(attr)
       }
     }
@@ -353,6 +354,9 @@ extension ASTGenVisitor {
     )
     if let type {
       param.setTypeRepr(type)
+    }
+    if hasRejectedAttribute {
+      param.asDecl.setInvalid()
     }
     param.asDecl.attachParsedAttrs(attrs)
     return param

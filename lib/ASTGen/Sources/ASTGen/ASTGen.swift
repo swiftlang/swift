@@ -41,34 +41,6 @@ struct ASTGenVisitor {
   /// see `withTopLevelCodeSuppressed(_:)`.
   @Boxed private(set) var suppressTopLevelCode: Bool = false
 
-  /// The exposure kinds of the `@_expose` attributes seen so far in the
-  /// attribute list being generated, to diagnose duplicates.
-  @Boxed var seenExposureKinds: [UInt8] = []
-
-  /// The kinds of the `@_extern` attributes seen so far in the attribute list
-  /// being generated, to diagnose duplicates.
-  @Boxed var seenExternKinds: [UInt8] = []
-
-  /// The `#if` blocks already checked for clauses following `#else`.
-  @Boxed var diagnosedIfConfigs: Set<SyntaxIdentifier> = []
-
-  /// Set when an availability specification list was diagnosed and had a
-  /// specification dropped, so the condition is marked invalid.
-  @Boxed var availabilitySpecListIsInvalid: Bool = false
-
-  /// Set when a pattern binding was diagnosed as malformed while its entries
-  /// were generated, so the declaration is marked invalid.
-  @Boxed var patternBindingIsInvalid: Bool = false
-
-  /// Whether the accessors being generated belong to a declaration that was
-  /// already diagnosed as invalid, so they are marked invalid too.
-  @Boxed var accessorsAreInvalid: Bool = false
-
-  /// Set when the declaration attribute being generated was rejected after a
-  /// diagnostic: the C++ parser gives up on the declaration then, so later
-  /// checks must not report on it.
-  @Boxed var rejectedDeclAttribute: Bool = false
-
   let ctx: BridgedASTContext
 
   let configuredRegions: ConfiguredRegions
