@@ -6350,11 +6350,12 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
   }
 
   // Create the thunk.
+  auto thunkKind = reorderSelf ? IsThunk : IsReabstractionThunk;
   auto loc = F.getLocation();
   SILGenFunctionBuilder fb(SGM);
   auto *thunk = fb.getOrCreateSharedFunction(
     loc, name, thunkDeclType, F.getActorIsolation(), IsBare, IsTransparent, IsSerialized,
-      ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
+      ProfileCounter(), thunkKind, IsNotDynamic, IsNotDistributed,
       IsNotRuntimeAccessible);
 
   // Partially-apply the thunk to `linearMap` and return the thunked value.
