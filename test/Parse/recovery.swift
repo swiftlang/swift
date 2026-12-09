@@ -130,12 +130,12 @@ func missingControllingExprInWhile() {
 func missingControllingExprInRepeatWhile() {
   repeat {
   } while // expected-error {{missing condition in 'while' statement}}
-  { // expected-cparser-error{{closure expression is unused}} expected-astgen-error {{function produces expected type 'Bool'; did you mean to call it with '()'?}} expected-cparser-note {{did you mean to use a 'do' statement?}} {{3-3=do }}
-    missingControllingExprInRepeatWhile(); // expected-astgen-error {{cannot convert value of type '()' to closure result type 'Bool'}}
+  { // expected-error{{closure expression is unused}} expected-note {{did you mean to use a 'do' statement?}} {{3-3=do }}
+    missingControllingExprInRepeatWhile();
   }
 
   repeat {
-  } while { true }() // expected-error{{missing condition in 'while' statement}} expected-cparser-error{{consecutive statements on a line must be separated by ';'}} {{10-10=;}} expected-cparser-warning {{result of call to closure returning 'Bool' is unused}}
+  } while { true }() // expected-error{{missing condition in 'while' statement}} expected-cparser-error{{consecutive statements on a line must be separated by ';'}} {{10-10=;}} expected-warning {{result of call to closure returning 'Bool' is unused}}
 }
 
 // https://github.com/apple/swift/issues/42787
