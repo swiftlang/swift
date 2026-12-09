@@ -372,9 +372,8 @@ namespace {
       unsigned Line, Column;
       IdentifierID FNameID;
     };
-    /// Encode \p Loc's position, or std::nullopt if it has none.
-    std::optional<EncodedLoc> encodeLoc(SILLocation Loc,
-                                        const SourceManager &SM);
+    /// Encode \p Loc's position.
+    EncodedLoc encodeLoc(SILLocation Loc, const SourceManager &SM);
     /// Write a SIL_DEBUG_VALUE record: \p ListOfValues followed by \p Var.
     void writeDebugVariable(const SILInstruction &SI,
                             std::optional<SILDebugVariable> Var,
@@ -3604,6 +3603,11 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
   const void *OpaquePtr = Loc.isFilenameAndLocation()
                               ? Loc.getFilenameAndLocation()
                               : Loc.getSourceLoc().getOpaquePointerValue();
+  if (!OpaquePtr) {
+    // Emit an empty source loc reference.
+    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
+    return;
+  }
   if (SourceLocMap.find(OpaquePtr) != SourceLocMap.end()) {
     SourceLocRefLayout::emitRecord(Out, ScratchRecord,
                                    SILAbbrCodes[SourceLocRefLayout::Code],
@@ -3612,20 +3616,14 @@ void SILSerializer::writeSourceLoc(SILLocation Loc, const SourceManager &SM) {
   }
 
   auto Encoded = encodeLoc(Loc, SM);
-  if (!Encoded) {
-    //emit empty source loc
-    SourceLocRefLayout::emitRecord(Out, ScratchRecord, SILAbbrCodes[SourceLocRefLayout::Code], 0, 0, (unsigned)0);
-    return;
-  }
-
   SourceLocMap.insert({OpaquePtr, SourceLocMap.size() + 1});
   SourceLocLayout::emitRecord(Out, ScratchRecord,
                               SILAbbrCodes[SourceLocLayout::Code],
-                              Encoded->Line, Encoded->Column, Encoded->FNameID,
+                              Encoded.Line, Encoded.Column, Encoded.FNameID,
                               LocationKind, (unsigned)Loc.isImplicit());
 }
 
-std::optional<SILSerializer::EncodedLoc>
+SILSerializer::EncodedLoc
 SILSerializer::encodeLoc(SILLocation Loc, const SourceManager &SM) {
   SourceLoc SLoc = Loc.getSourceLoc();
   if (SLoc.isValid()) {
@@ -3640,7 +3638,7 @@ SILSerializer::encodeLoc(SILLocation Loc, const SourceManager &SM) {
     return EncodedLoc{FNameLoc->line, FNameLoc->column,
                       S.addUniquedStringRef(FNameLoc->filename)};
   }
-  return std::nullopt;
+  return EncodedLoc{0, 0, 0};
 }
 
 void SILSerializer::writeApplyArgLocs(ApplySite AS, const SourceManager &SM) {
@@ -3706,12 +3704,11 @@ void SILSerializer::writeDebugVariable(const SILInstruction &SI,
     }
 
     if (DebugVar->Loc) {
-      if (auto Encoded = encodeLoc(*DebugVar->Loc, SM)) {
-        attrs |= 1 << 7;
-        ListOfValues.push_back(Encoded->Line);
-        ListOfValues.push_back(Encoded->Column);
-        ListOfValues.push_back(Encoded->FNameID);
-      }
+      auto Encoded = encodeLoc(*DebugVar->Loc, SM);
+      attrs |= 1 << 7;
+      ListOfValues.push_back(Encoded.Line);
+      ListOfValues.push_back(Encoded.Column);
+      ListOfValues.push_back(Encoded.FNameID);
     }
 
     for (auto &Expr : DebugVar->DIExpr.elements()) {
@@ -3795,15 +3792,11 @@ void SILSerializer::writeDebugScopes(const SILDebugScope *Scope,
     InlinedID = DebugScopeMap[Inlined];
   }
 
-  ValueID Line = 0;
-  ValueID Column = 0;
-  ValueID FNameID = 0;
   // TODO: we can emit SourceLocRef here
-  if (auto Encoded = encodeLoc(Scope->getLoc(), SM)) {
-    Line = Encoded->Line;
-    Column = Encoded->Column;
-    FNameID = Encoded->FNameID;
-  }
+  auto Encoded = encodeLoc(Scope->getLoc(), SM);
+  ValueID Line = Encoded.Line;
+  ValueID Column = Encoded.Column;
+  ValueID FNameID = Encoded.FNameID;
 
   DebugScopeMap.insert({Scope, DebugScopeMap.size() + 1});
 
