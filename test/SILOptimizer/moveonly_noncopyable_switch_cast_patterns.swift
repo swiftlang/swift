@@ -73,3 +73,16 @@ func useAfterSwitch(_ box: consuming any P & ~Copyable) -> Int {
   _ = box // expected-note {{consumed again here}}
   return r
 }
+
+enum Choice: ~Copyable { case none, some(Int) }
+
+// The type test borrows the subject before the switch over the enum cases
+// borrows it again. Only the switch's borrow continues into the enum cases.
+func castBeforeEnumCases(_ c: consuming Choice) -> Int {
+  switch consume c {
+  case is any P: return -1
+  // expected-warning @-1 {{cast from 'Choice' to unrelated type 'any P' always fails}}
+  case .none: return 0
+  case .some(let x): return x
+  }
+}
