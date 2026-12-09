@@ -39,7 +39,8 @@
 /Runtimes/*/cmake/modules/ExperimentalFeatures.cmake @tshortli @etcwilde @compnerd @edymtt @justice-adams-apple
 
 # SwiftCompilerSources
-/SwiftCompilerSources                     @eeckstein @Snowy1803 @augusto2112
+/SwiftCompilerSources                                   @eeckstein @Snowy1803 @augusto2112
+/SwiftCompilerSources/Sources/Optimizer/**/*Pack*.swift @eeckstein @Snowy1803 @augusto2112 @aidan-hall
 
 # apinotes
 # TODO: /apinotes
