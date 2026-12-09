@@ -7821,6 +7821,20 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
 
   ASTContext &ctx = func->getASTContext();
 
+  // This runs inside ObjCInterfaceAndImplementationRequest(func). Reading a
+  // deserialized `func`'s location from its .swiftsourceinfo would cause a
+  // request cycle (#95237):
+  //
+  //   ObjCInterfaceAndImplementationRequest(func)
+  //   -> lookupRelatedFuncs(func)
+  //   -> func->getLoc(), which looks `func` up in the .swiftsourceinfo by USR
+  //   -> func's USR, which for an `@implementation` function comes from
+  //      getImplementedObjCDecl()
+  //   -> ObjCInterfaceAndImplementationRequest(func)
+  //
+  // The lookups below don't need a location in another module's sources.
+  SourceLoc loc = func->getLoc(/*SerializedOK=*/false);
+
   // Also look up the C++ name if it differs from the Swift one, or, for a free
   // operator, its Swift spelling.
   DeclName foreignName;
@@ -7840,7 +7854,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                          NLFlags::IgnoreMissingImports};
     auto doLookup = [&](DeclName name) {
       SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), func->getLoc(),
+      ty->lookupQualified({ty}, DeclNameRef(name), loc,
                           (NLFlags::QualifiedDefault) | options, found);
       for (ValueDecl *vd : found) {
         // Qualified lookup matches members by base name only, so a compound
@@ -7889,8 +7903,8 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
         UnqualifiedLookupFlags::IgnoreAccessControl;
     auto doLookup = [&](DeclName name) {
       UnqualifiedLookupDescriptor descriptor(
-          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(),
-          func->getLoc(), options);
+          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(), loc,
+          options);
       auto lookup = evaluateOrDefault(ctx.evaluator,
                                       UnqualifiedLookupRequest{descriptor}, {});
       for (const auto &result : lookup) {
@@ -8014,9 +8028,19 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (!resultFunc)
       continue;
 
-    // Remap _SwiftifyImport wrapper back to clang import
-    if (safeImplEnabled && resultFunc->isInMacroExpansionFromClangHeader() &&
-        resultFunc->getLoc().isValid()) {
+    // Remap _SwiftifyImport wrapper back to clang import.
+    //
+    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
+    // cycle. For a result loaded from a `.swiftmodule`, it might read the
+    // location from a `.swiftsourceinfo` file, which can cause the cycle
+    // described in lookupRelatedFuncs (#95237). The guard checks for a location
+    // without reading the `.swiftsourceinfo`, so it skips such results. That's
+    // fine: each compilation generates its own Swiftify wrappers for the C
+    // declarations it imports, so a result loaded from a .swiftmodule is never
+    // a wrapper.
+    if (safeImplEnabled &&
+        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
+        resultFunc->isInMacroExpansionFromClangHeader()) {
       const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
           ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
       if (GSI && GSI->macroName == "_SwiftifyImport") {
