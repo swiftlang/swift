@@ -8,7 +8,7 @@ struct Zip<each S: Seq>: Seq {
 }
 struct Test<each S: Seq> {
   func test() {
-    // expected-error@+1:46{{pack expansion requires that 'Zip<repeat each S>.Elt' (aka 'repeat each S.Elt') and 'each S' have the same shape}}
     let x: some Seq<(repeat (each S).Elt)> = Zip<repeat each S>()
+    _ = x
   }
 }
