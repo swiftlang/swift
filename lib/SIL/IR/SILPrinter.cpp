@@ -3015,6 +3015,9 @@ public:
     case DiagnoseKind::MissingSuperInit:
       *this << "[missing_super_init] ";
       break;
+    case DiagnoseKind::PartiallyInitializedDeinit:
+      *this << "[partially_initialized_deinit] ";
+      break;
     }
     *this << getIDAndType(I->getOperand());
   }

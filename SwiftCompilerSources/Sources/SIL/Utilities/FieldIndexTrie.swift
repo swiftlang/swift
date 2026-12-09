@@ -171,6 +171,13 @@ public struct FieldIndexTrie: CustomStringConvertible {
         childKind = .structField
         children.append(build(field, in: function, cursor: &cursor))
       }
+      
+      if type.nominal!.valueTypeDestructor != nil {
+        // Add a field representing the destructor.
+        childKind = .structField
+        children.append(Node(type: type, range: cursor..<cursor+1, childKind: nil, children: []))
+        cursor += 1
+      }
     }
 
     if type.isTuple {
@@ -206,30 +213,92 @@ public struct FieldIndexTrie: CustomStringConvertible {
   public func leafType(_ leaf: Int) -> Type {
     (pathToLeaf(leaf).last?.node.type ?? root.type).objectType
   }
+  
+  /// Helper function used in the different variations of `withElementAddress(...)`
+  /// to advance the projection based on field kind and index.
+  private func traversePathComponent(kind: FieldKind, fieldIndex: Int, base: Value, element: inout Element, borrow: inout Value?, _ builder: Builder) {
+    // We should not try to traverse further from a non-address element.
+    guard let address = element.elementAddress else {
+      fatalError("traversing a path after encountering a non-address element")
+    }
+    switch kind {
+    case .structField:
+      // A struct with a deinit is modeled with an additional field index
+      // to model the presence of the deinit. This isn't a real independent
+      // stored property of the aggregate, though, so we use a different enum
+      // case to signal it ought to be handled differently.
+      if fieldIndex == address.type.nominal!.storedProperties.count {
+        element = .deinit(of: address)
+      } else {
+        element = .address(builder.createStructElementAddr(structAddress: address, fieldIndex: fieldIndex))
+      }
+    case .tupleField:
+      element = .address(builder.createTupleElementAddr(tupleAddress: address, elementIndex: fieldIndex))
+    case .classField:
+      assert(address == base, "only the root of a trie is a class instance")
+      let instance: Value = base.type.isAddress ? builder.createLoadBorrow(fromAddress: base)
+                                                : builder.createBeginBorrow(of: base)
+      borrow = instance
+      element = .address(builder.createRefElementAddr(classReference: instance, fieldIndex: fieldIndex))
+    default:
+      fatalError("unexpected projection kind \(kind)")
+    }
+  }
+  
+  /// A handle to an element projected using the `withElementAddress` methods.
+  public enum Element {
+    /// The address of a physically-stored element.
+    case address(Value)
+    /// The `deinit` of a noncopyable type, which is modeled as an independently-consumable element.
+    /// The deinit itself does not have an independent address, but the
+    /// `Value` payload references the entire aggregate that would be
+    /// destroyed by the execution of the deinit.
+    case `deinit`(of: Value)
+    
+    public var elementAddress: Value? {
+      switch self {
+      case .address(let address):
+        return address
+      case .deinit:
+        return nil
+      }
+    }
+  }
 
+  /// Emits the projections from `base` down to the field for `path`, and passes its address to `body`.
+  /// The `base` is an address of this trie's type, or for a class instance, either the reference or
+  /// an address holding it. Any borrow scope needed for the projection ends after `body`.
+  /// Emits the projections from `base` down to the field for `leaf`, and passes its address to `body`.
+  public func withElementAddress(forPath path: Path, from base: Value, _ builder: Builder, _ body: (Element) -> ()) {
+    var element = Element.address(base)
+    var borrow: Value? = nil
+    var subpath = path
+    
+    while !subpath.isEmpty {
+      let (kind, fieldIndex, nextPath) = subpath.pop()
+      subpath = nextPath
+      traversePathComponent(kind: kind, fieldIndex: fieldIndex, base: base, element: &element, borrow: &borrow, builder)
+    }
+    
+    body(element)
+    
+    if let borrow {
+      builder.createEndBorrow(of: borrow)
+    }
+  }
+  
   /// Emits the projections from `base` down to the field for `leaf`, and passes its address to `body`.
   /// The `base` is an address of this trie's type, or for a class instance, either the reference or
   /// an address holding it. Any borrow scope needed for the projection ends after `body`.
-  public func withElementAddress(forLeaf leaf: Int, from base: Value, _ builder: Builder, _ body: (Value) -> ()) {
-    var address = base
+  public func withElementAddress(forLeaf leaf: Int, from base: Value, _ builder: Builder, _ body: (Element) -> ()) {
+    var element = Element.address(base)
     var borrow: Value? = nil
     for (kind, fieldIndex, _) in pathToLeaf(leaf) {
-      switch kind {
-      case .structField:
-        address = builder.createStructElementAddr(structAddress: address, fieldIndex: fieldIndex)
-      case .tupleField:
-        address = builder.createTupleElementAddr(tupleAddress: address, elementIndex: fieldIndex)
-      case .classField:
-        assert(address == base, "only the root of a trie is a class instance")
-        let instance: Value = base.type.isAddress ? builder.createLoadBorrow(fromAddress: base)
-                                                  : builder.createBeginBorrow(of: base)
-        borrow = instance
-        address = builder.createRefElementAddr(classReference: instance, fieldIndex: fieldIndex)
-      default:
-        fatalError("unexpected projection kind \(kind)")
-      }
+      traversePathComponent(kind: kind, fieldIndex: fieldIndex, base: base, element: &element, borrow: &borrow, builder)
     }
-    body(address)
+    
+    body(element)
+    
     if let borrow {
       builder.createEndBorrow(of: borrow)
     }
@@ -260,12 +329,31 @@ public struct FieldIndexTrie: CustomStringConvertible {
   /// Visits the largest subtrees whose leaves are all within `leaves`, in leaf order, passing the
   /// path from the root to each subtree. Together, the visited subtrees cover exactly `leaves`.
   /// With `excludingRoot`, a fully covered root is visited as its children instead.
-  public func forEachCoveringSubtree(of leaves: Set<Int>, excludingRoot: Bool = false, _ body: (Path) -> Void) {
+  /// With `groupedBy`, all of the leaves of a subtree must return the same
+  /// value for the given function in order for the subtree path to be visited.
+  public func forEachCoveringSubtree<G: Equatable>(of leaves: Set<Int>, groupedBy: (Int) -> G, excludingRoot: Bool = false, _ body: (Path, G) -> Void) {
     // Paths are built leaf-to-root, so record each step and assemble the path once a subtree is found.
     var steps: [(kind: FieldKind, index: Int)] = []
+    
+    func group(for range: IndexRange) -> G? {
+      var rest = range
+      guard let group = rest.popFirst().map(groupedBy) else {
+        return nil
+      }
+      
+      if rest.allSatisfy({ groupedBy($0) == group }) {
+        return group
+      } else {
+        return nil
+      }
+    }
+    
     func visit(_ node: Node) {
-      if !node.range.isEmpty && node.range.allSatisfy(leaves.contains) && !(excludingRoot && node === root && node.childKind != nil) {
-        body(steps.reversed().reduce(Path()) { $0.push($1.kind, index: $1.index) })
+      if !node.range.isEmpty,
+         node.range.allSatisfy(leaves.contains),
+         let group = group(for: node.range),
+         !(excludingRoot && node === root && node.childKind != nil) {
+        body(steps.reversed().reduce(Path()) { $0.push($1.kind, index: $1.index) }, group)
         return
       }
       guard let childKind = node.childKind else { return }
@@ -276,6 +364,13 @@ public struct FieldIndexTrie: CustomStringConvertible {
       }
     }
     visit(root)
+  }
+  
+ /// Visits the largest subtrees whose leaves are all within `leaves`, in leaf order, passing the
+  /// path from the root to each subtree. Together, the visited subtrees cover exactly `leaves`.
+  /// With `excludingRoot`, a fully covered root is visited as its children instead.
+  public func forEachCoveringSubtree(of leaves: Set<Int>,  excludingRoot: Bool = false, _ body: (Path) -> Void) {
+    forEachCoveringSubtree(of: leaves, groupedBy: { _ in true }, excludingRoot: excludingRoot, { path, _ in body(path) })
   }
 
   /// Visits every node in the trie, passing its leaf range and a human-readable path string.

@@ -131,10 +131,10 @@ struct StateIndexSpace: CustomStringConvertible {
 
   /// Emits the projections from the root's `base` address down to the part of the storage at `index`, and passes
   /// its address to `body`. See FieldIndexTrie.withElementAddress.
-  func withElementAddress(forIndex index: Int, from base: Value, _ builder: Builder, _ body: (Value) -> ()) {
+  func withElementAddress(forIndex index: Int, from base: Value, _ builder: Builder, _ body: (FieldIndexTrie.Element) -> ()) {
     precondition(hasAddress(index), "element \(element(at: index)) has no address")
     if index == referenceIndex {
-      body(base)
+      body(.address(base))
       return
     }
     fields.withElementAddress(forLeaf: index, from: base, builder, body)
@@ -726,6 +726,11 @@ enum LifetimeResolutionMarker {
   /// `diagnose [unpermitted_copy] %x`, right after the `load`, `copy_value`, or `copy_addr` that copies: the copy
   /// is not permitted, e.g. a consume demoted because the value is used afterwards.
   case unpermittedCopy(DiagnoseInst)
+  
+  /// `diagnose [partially_initialized_deinit] %x`: a noncopyable value with an
+  /// active `deinit` was left partially initialized at the end of its lifetime
+  /// when its `deinit` would run.
+  case partiallyInitializedDeinit(DiagnoseInst)
 
   init?(_ inst: Instruction) {
     switch inst {
@@ -734,6 +739,7 @@ enum LifetimeResolutionMarker {
       case .unpermittedCopy: self = .unpermittedCopy(diagnose)
       case .letReinit: self = .letReinit(diagnose)
       case .missingSuperInit: self = .missingSuperInit(diagnose)
+      case .partiallyInitializedDeinit: self = .partiallyInitializedDeinit(diagnose)
       case .invalid: return nil
       }
     case let assign as AssignInst where assign.assignOwnership == .initialize && assign.source is Undef:
@@ -747,7 +753,7 @@ enum LifetimeResolutionMarker {
   /// initialization.
   var diagnose: DiagnoseInst? {
     switch self {
-    case .letReinit(let diagnose), .missingSuperInit(let diagnose), .unpermittedCopy(let diagnose): diagnose
+    case .letReinit(let diagnose), .missingSuperInit(let diagnose), .unpermittedCopy(let diagnose), .partiallyInitializedDeinit(let diagnose): diagnose
     case .useBeforeInit: nil
     }
   }
@@ -755,7 +761,8 @@ enum LifetimeResolutionMarker {
   static func markUsesBeforeInit(of leaves: [Int], in root: ResolvableRoot, _ context: some MutatingContext) {
     let builder = Builder(after: root.markerInsertionPoint, context)
     for leaf in leaves {
-      root.space.withElementAddress(forIndex: leaf, from: root.address, builder) { address in
+      root.space.withElementAddress(forIndex: leaf, from: root.address, builder) { element in
+        let address = element.elementAddress!
         let undef = Undef.get(type: address.type.objectType, context)
         builder.createAssign(source: undef, destination: address, ownership: .initialize)
       }
