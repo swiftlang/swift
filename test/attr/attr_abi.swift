@@ -1,6 +1,7 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -enable-experimental-feature CoroutineAccessors -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
 
 // REQUIRES: swift_feature_AddressableParameters
+// REQUIRES: swift_feature_CoroutineAccessors
 // REQUIRES: swift_feature_Extern
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_NoImplicitCopy
@@ -2307,3 +2308,30 @@ func originallyAnySendable() -> sending Any { fatalError() }
 
 @abi(nonisolated func explicitIsolationChanged() -> @Sendable () -> Void)
 @MainActor func explicitIsolationChanged() -> sending () -> Void { fatalError() }
+
+struct NonGetSetAccessors {
+  var storage = 0
+
+  @abi(var yielding: Int)
+  var yielding2: Int {
+    yielding borrow { yield storage }
+    yielding mutate { yield &storage }
+  }
+
+  @abi(var borrowMutate: Int)
+  var borrowMutate2: Int {
+    borrow { return storage }
+    mutate { return &storage }
+  }
+
+  @abi(var didSet: Int)
+  var didSet2: Int = 0 {
+    didSet {}
+  }
+
+  @abi(subscript(modify _: Int) -> Int)
+  subscript(modify2 _: Int) -> Int {
+    get { storage }
+    _modify { yield &storage }
+  }
+}

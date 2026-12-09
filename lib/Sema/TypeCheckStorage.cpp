@@ -803,6 +803,11 @@ directAccessorKindForReadImpl(ReadImplKind reader) {
 bool
 IsGetterMutatingRequest::evaluate(Evaluator &evaluator,
                                   AbstractStorageDecl *storage) const {
+  // ABI decl inherits this from API.
+  auto abiRole = ABIRoleInfo(storage);
+  if (!abiRole.providesAPI() && abiRole.getCounterpart())
+    return abiRole.getCounterpart()->isGetterMutating();
+
   auto storageDC = storage->getDeclContext();
   bool result = (!storage->isStatic() && storageDC->isTypeContext() &&
                  storageDC->hasValueSemantics());
@@ -935,6 +940,11 @@ static void diagnoseReadWriteMutatingnessMismatch(
 bool
 IsSetterMutatingRequest::evaluate(Evaluator &evaluator,
                                   AbstractStorageDecl *storage) const {
+  // ABI decl inherits this from API.
+  auto abiRole = ABIRoleInfo(storage);
+  if (!abiRole.providesAPI() && abiRole.getCounterpart())
+    return abiRole.getCounterpart()->isSetterMutating();
+
   // By default, the setter is mutating if we have an instance member of a
   // value type, but this can be overridden below.
   auto storageDC = storage->getDeclContext();
@@ -2491,6 +2501,11 @@ synthesizeAccessorBody(AbstractFunctionDecl *fn, void *) {
 
   if (ctx.Stats)
     ++ctx.Stats->getFrontendCounters().NumAccessorBodiesSynthesized;
+
+  // ABI-only storage has no parsed accessors to forward to and is never
+  // emitted, so its accessors don't need real bodies.
+  if (!ABIRoleInfo(accessor->getStorage()).providesAPI())
+    return synthesizeInvalidAccessor(accessor, ctx);
 
   switch (accessor->getAccessorKind()) {
   case AccessorKind::Get:
