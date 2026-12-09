@@ -76,31 +76,13 @@ extension ContinuousClock {
 
   /// The minimum non-zero resolution between any two calls to `now`.
   public var minimumResolution: Swift.Duration {
-    var seconds = Int64(0)
-    var nanoseconds = Int64(0)
-#if $Embedded
-    unsafe _platformContinuousResolution(&seconds, &nanoseconds)
-#else
-    unsafe _getClockRes(
-      seconds: &seconds,
-      nanoseconds: &nanoseconds,
-      clock: _ClockID.continuous.rawValue)
-#endif
+    let (seconds, nanoseconds) = PlatformClock.continuousResolution
     return Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
   }
 
   /// The current continuous instant.
   public static var now: ContinuousClock.Instant {
-    var seconds = Int64(0)
-    var nanoseconds = Int64(0)
-#if $Embedded
-    unsafe _platformContinuousTime(&seconds, &nanoseconds)
-#else
-    unsafe _getTime(
-      seconds: &seconds,
-      nanoseconds: &nanoseconds,
-      clock: _ClockID.continuous.rawValue)
-#endif
+    let (seconds, nanoseconds) = PlatformClock.continuousTime
     return Instant(
       _value: Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
     )
