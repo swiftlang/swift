@@ -15,13 +15,7 @@
 
 import Synchronization
 
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Android)
-import Android
-#elseif canImport(CRT)
+#if os(Windows)
 import CRT
 #endif
 
@@ -82,7 +76,9 @@ actor Custom {
     }
 
     // Flush on Windows to ensure we don't miss messages
+    #if os(Windows)
     fflush(stdout)
+    #endif
 
     // CHECK: ExecutorJob enqueue, task: true, name: Caplin
     // CHECK-NEXT: same task: true
