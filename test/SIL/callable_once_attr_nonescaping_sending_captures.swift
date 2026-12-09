@@ -216,10 +216,48 @@ func sendAndCheck(_ ns: sending NS) -> Bool { true }
 
 func testLocalSentByAutoclosure() {
   let ns = NS()
-  // FIXME: The captures of an autoclosure aren't inferred to be `sending`, so
-  // it can't send them, just like a regular autoclosure (rdar://193244820).
+  checkAtMostOnce(sendAndCheck(ns)) // Ok
+}
+
+func testLocalUsedAfterSentByAutoclosure() {
+  let ns = NS()
   checkAtMostOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testParameterSentByAutoclosure(_ ns: NS) {
+  checkAtMostOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a nonisolated closure. nonisolated uses in closure may race against code in the current isolation context}}
+}
+
+func checkWithoutOnce(_ condition: @autoclosure () -> Bool) { _ = condition() }
+
+func testLocalSentByAutoclosureWithoutOnce() {
+  let ns = NS()
+  checkWithoutOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
   // expected-note@-1 {{'ns' is passed as a 'sending' parameter; Uses in callee may race with code in the current isolation context}}
+}
+
+// FIXME: The captures of an isolated autoclosure aren't inferred to be
+// `sending`, because an isolated closure that sends a capture which shares its
+// isolation isn't diagnosed (rdar://194590724).
+@MainActor func testLocalSentByMainActorAutoclosure() {
+  let ns = NS()
+  checkAtMostOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+  useValue(ns)
+}
+
+actor AutoclosureActor {
+  var field = NS()
+  var flag = true
+
+  func testFieldSentByActorIsolatedAutoclosure() {
+    let ns = field
+    checkAtMostOnce(sendAndCheck(ns) && flag) // expected-error {{sending 'ns' risks causing data races}}
+    // expected-note@-1 {{'self'-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later 'self'-isolated uses}}
+  }
 }
 
 extension NS {
