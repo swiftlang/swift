@@ -10,13 +10,6 @@
 // Match the swift-5.9 target triple above.
 // REQUIRES: stdlib_5_9_runtime
 
-// Storing a pack-expansion tuple property hits an unrelated pre-existing SILGen
-// assertion under SIL opaque values (TupleInitialization::copyOrInitValueInto);
-// the metadata-completion bug this test guards is in IRGen and is exercised by
-// every other configuration.
-// XFAIL: swift_test_mode_optimize_none_with_opaque_values
-
-
 // Instantiating metadata for a variadic-generic struct that has a resilient
 // stored property laid out *before* a tuple built from the pack used to crash:
 // the resilient field's metadata accessor binds the metadata pack into the
