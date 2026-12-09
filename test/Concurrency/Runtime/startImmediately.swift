@@ -2,6 +2,9 @@
 // RUN: %target-build-swift -plugin-path %swift-plugin-dir -Xfrontend -disable-availability-checking %s %import-libdispatch -swift-version 6 -o %t/a.out
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out | %FileCheck %s --dump-input=always
+// RUN: %if swift_feature_OnceFunctions %{ %target-build-swift -plugin-path %swift-plugin-dir -Xfrontend -disable-availability-checking %s %import-libdispatch -swift-version 6 -enable-experimental-feature OnceFunctions -D ONCE -o %t/a.once.out %}
+// RUN: %if swift_feature_OnceFunctions %{ %target-codesign %t/a.once.out %}
+// RUN: %if swift_feature_OnceFunctions %{ %target-run %t/a.once.out | %FileCheck %s --check-prefixes=CHECK,ONCE --dump-input=always %}
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -558,5 +561,79 @@ func call_taskImmediate_taskExecutor(taskExecutor: NaiveQueueExecutor) async {
 // FIXME: rdar://155596073 task executors can be somewhat racy it seems and not always hop as we'd want them to
 // await call_taskImmediate_taskExecutor(
 //  taskExecutor: NaiveQueueExecutor(queue: DispatchQueue(label: "my-queue")))
+
+#if ONCE
+struct OnceToken: ~Copyable {
+  let id: Int
+
+  consuming func finish() {
+    print("finish token \(id)")
+  }
+
+  deinit {
+    print("deinit token \(id)")
+  }
+}
+
+func onceOperations() async {
+  print("once: Task.immediate")
+  let token1 = OnceToken(id: 1)
+  await Task.immediate { token1.finish() }.value
+  // ONCE: once: Task.immediate
+  // ONCE-NEXT: finish token 1
+  // ONCE-NEXT: deinit token 1
+
+  print("once: Task.immediateDetached")
+  let token2 = OnceToken(id: 2)
+  await Task.immediateDetached { token2.finish() }.value
+  // ONCE: once: Task.immediateDetached
+  // ONCE-NEXT: finish token 2
+  // ONCE-NEXT: deinit token 2
+
+  print("once: withTaskGroup")
+  await withTaskGroup(of: Void.self) { group in
+    let token3 = OnceToken(id: 3)
+    group.addImmediateTask { token3.finish() }
+    let token4 = OnceToken(id: 4)
+    let added = group.addImmediateTaskUnlessCancelled { token4.finish() }
+    print("added: \(added)")
+    await group.waitForAll()
+  }
+  // ONCE: once: withTaskGroup
+  // ONCE-DAG: finish token 3
+  // ONCE-DAG: deinit token 3
+  // ONCE-DAG: finish token 4
+  // ONCE-DAG: deinit token 4
+  // ONCE-DAG: added: true
+
+  print("once: withDiscardingTaskGroup")
+  await withDiscardingTaskGroup { group in
+    let token5 = OnceToken(id: 5)
+    group.addImmediateTask { token5.finish() }
+    let token6 = OnceToken(id: 6)
+    group.addImmediateTaskUnlessCancelled { token6.finish() }
+  }
+  // ONCE: once: withDiscardingTaskGroup
+  // ONCE-DAG: finish token 5
+  // ONCE-DAG: deinit token 5
+  // ONCE-DAG: finish token 6
+  // ONCE-DAG: deinit token 6
+
+  // The operation of a cancelled group is dropped, which destroys what it
+  // captured exactly once, without running it.
+  print("once: cancelled group")
+  await withTaskGroup(of: Void.self) { group in
+    group.cancelAll()
+    let token7 = OnceToken(id: 7)
+    let added = group.addImmediateTaskUnlessCancelled { token7.finish() }
+    print("added: \(added)")
+  }
+  // ONCE: once: cancelled group
+  // ONCE-NEXT: deinit token 7
+  // ONCE-NEXT: added: false
+}
+
+await onceOperations()
+#endif // ONCE
 
 print("DONE!") // CHECK: DONE!

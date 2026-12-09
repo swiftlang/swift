@@ -201,9 +201,25 @@ import Swift
 % else:
 %   TASK_CREATE_FN = 'Builtin.createTask'
 % end
+% TASK_CREATE_ONCE_FN = 'Builtin.createOnceDiscardingTask' if IS_DISCARDING else 'Builtin.createOnceTask'
 
 % if IFDEF:
 #if ${IFDEF}
+% end
+
+% # With OnceFunctions the operation is an `@once` function, so that it can consume what it captures.
+% # The `...UnlessCancelled` methods take a `@callable(once)` function instead, since they drop the
+% # operation when the group is cancelled, which an exactly-once function can't do.
+% for ONCE in [True, False]:
+% ONCE_ATTR = ('@callable(once) ' if IS_ADD_UNLESS_CANCELLED else '@once ') if ONCE else ''
+%
+% def adjust_params_for_once(params):
+%   return [p.replace("@isolated(any) () async", "@isolated(any) " + ONCE_ATTR + "() async") for p in params]
+%
+% if ONCE:
+#if $OnceFunctions && $BuiltinCreateOnceTask
+% else:
+#else // $OnceFunctions && $BuiltinCreateOnceTask
 % end
 
 % if HAS_TASK_EXECUTOR:
@@ -250,7 +266,7 @@ extension ${TYPE} {
   @export(implementation)
   ${"\n  ".join(ALL_AVAILABILITY)}
   public mutating func ${METHOD_NAME}( // ${TYPE}/${METHOD_NAME}
-    ${",\n    ".join(adjust_params_for_group_kind(PARAMS))}
+    ${",\n    ".join(adjust_params_for_once(adjust_params_for_group_kind(PARAMS)))}
   ) ${ARROW_RETURN_TYPE}{
     % if IS_IMPL_UNAVAILABLE:
     fatalError("Unavailable in task-to-thread concurrency model")
@@ -286,8 +302,59 @@ extension ${TYPE} {
       isSynchronousStart: false
     )
 
+% if ONCE:
+    // The operation is noncopyable, so borrow it to read its isolation
+    let builtinSerialExecutor =
+      _${"atMostOnce" if IS_ADD_UNLESS_CANCELLED else "once"}${"Void" if IS_DISCARDING else ""}${"Throwing" if IS_THROWING else ""}OperationSerialExecutor(operation)
+
+    // SwiftStdlib 6.1, availability macros can't be used in an
+    // `@export(implementation)` function.
+    // Embedded has no back-deployment and no `_stdlib_isOSVersionAtLeast`, so
+    // it always takes the `@once` builtin path.
+#if $Embedded
+    do {
+#else
+    if #available(macOS 15.4, iOS 18.4, watchOS 11.4, tvOS 18.4, visionOS 2.4, *) {
+#endif
+%   if HAS_TASK_NAME:
+      // The runtime copies the task name, so it only has to stay valid for the
+      // duration of the call that consumes the operation
+      let taskNameBytes = name?.utf8CString
+      let taskName = taskNameBytes?.withUnsafeBufferPointer {
+        $0.baseAddress!._rawValue
+      }
+%   end
+      // There's no need to store the task, as it was added to the group itself
+      _ = ${TASK_CREATE_ONCE_FN}(
+        flags: flags,
+        initialSerialExecutor: builtinSerialExecutor,
+        taskGroup: _group,
+%   if HAS_TASK_EXECUTOR:
+        initialTaskExecutorConsuming: taskExecutor,
+%   end
+%   if HAS_TASK_NAME:
+        taskName: taskName,
+%   end
+        operation: operation) // ${TYPE}/${METHOD_NAME}
+%   if HAS_TASK_NAME:
+      _fixLifetime(taskNameBytes)
+%   end
+%   if IS_ADD_UNLESS_CANCELLED:
+      return true // task successfully enqueued
+%   end
+#if $Embedded
+    }
+#else
+    } else {
+    // Older runtimes would release the context of a task that consumes its
+    // function once more after it ran, so create the task with an ordinary
+    // function that calls the operation ${"at most " if IS_ADD_UNLESS_CANCELLED else ""}once. The task still starts on the
+    // executor of the original operation's isolation.
+    let operation = _${"atMostOnce" if IS_ADD_UNLESS_CANCELLED else "once"}OperationForOlderRuntimes(operation)
+% else:
     let builtinSerialExecutor =
       unsafe Builtin.extractFunctionIsolation(operation)?.unownedExecutor.executor
+% end # ONCE
 
     var task: Builtin.NativeObject?
 
@@ -352,10 +419,17 @@ extension ${TYPE} {
     % if IS_ADD_UNLESS_CANCELLED:
     return true // task successfully enqueued
     % end
+% if ONCE:
+    } // #available SwiftStdlib 6.1
+#endif // $Embedded
+% end
     % end # !IS_IMPL_UNAVAILABLE
   }
 
 }
+
+% end # for ONCE
+#endif // $OnceFunctions && $BuiltinCreateOnceTask
 % if IFDEF:
 #endif
 % end

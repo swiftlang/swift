@@ -2987,17 +2987,31 @@ public:
               "discarding and have no result type");
       require(!hasSyncOperation || !fnType->hasErrorResult(),
               "the synchronous operation of a createAsyncTask cannot throw");
+      // The operation is either an ordinary function that the runtime
+      // releases after running it (guaranteed), or a function with execution
+      // semantics (`@once` or `@callable(once)`) which is consumed by calling
+      // it (owned), see Task_IsTaskFunctionConsumed.
       auto expectedExtInfo =
           SILExtInfoBuilder()
               .withAsync(!hasSyncOperation)
               .withSendable(!haveSending)
+              .withExecutionSemantics(fnType->getExecutionSemantics())
               .build();
       require(fnType->getExtInfo().isEqualTo(expectedExtInfo, /*clang types*/true),
               "function argument to createAsyncTask has incorrect ext info");
-      // FIXME: it'd be better if we took a consuming closure here
-      require(fnType->getCalleeConvention() ==
-                ParameterConvention::Direct_Guaranteed,
-              "function argument to createAsyncTask has wrong callee convention");
+      if (fnType->hasCalledAtMostOnceSemantics()) {
+        require(!hasSyncOperation,
+                "a once function argument to createAsyncTask must be async");
+        require(fnType->getCalleeConvention() ==
+                  ParameterConvention::Direct_Owned,
+                "once function argument to createAsyncTask has wrong callee "
+                "convention");
+      } else {
+        require(fnType->getCalleeConvention() ==
+                  ParameterConvention::Direct_Guaranteed,
+                "function argument to createAsyncTask has wrong callee "
+                "convention");
+      }
       require(fnType->getNumParameters() == 0,
               "function argument to createAsyncTask cannot take an argument");
       require(fnType->getNumYields() == 0,

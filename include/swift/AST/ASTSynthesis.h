@@ -561,6 +561,7 @@ template <class S> struct ThrowsSynthesizer { S sub; };
 template <class S> struct AsyncSynthesizer { S sub; };
 template <class S> struct NoescapeSynthesizer { S sub; };
 template <class S> struct SendableModSynthesizer { S sub; };
+template <class S> struct OnceSynthesizer { S sub; };
 template <class S>
 constexpr ThrowsSynthesizer<S> _throws(S sub) { return {sub}; }
 template <class S>
@@ -569,6 +570,8 @@ template <class S>
 constexpr NoescapeSynthesizer<S> _noescape(S sub) { return {sub}; }
 template <class S>
 constexpr SendableModSynthesizer<S> _sendable(S sub) { return {sub}; }
+template <class S>
+constexpr OnceSynthesizer<S> _once(S sub) { return {sub}; }
 
 inline ASTExtInfo synthesizeExtInfo(SynthesisContext &SC,
                                     RepresentationSynthesizer kind) {
@@ -599,6 +602,12 @@ template <class S>
 ASTExtInfo synthesizeExtInfo(SynthesisContext &SC,
                              const SendableModSynthesizer<S> &s) {
   return synthesizeExtInfo(SC, s.sub).withSendable();
+}
+template <class S>
+ASTExtInfo synthesizeExtInfo(SynthesisContext &SC,
+                             const OnceSynthesizer<S> &s) {
+  return synthesizeExtInfo(SC, s.sub)
+      .withExecutionSemantics(ExecutionSemantics::Once);
 }
 
 /// Synthesize a function type.

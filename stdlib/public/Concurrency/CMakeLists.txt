@@ -87,6 +87,17 @@ list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature"
 list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "Extern")
 list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "BackDeployFrozenValueTypes")
 
+# The task creation APIs adopt `@once` closures when the compiler accepts the
+# experimental OnceFunctions feature, which only compilers built with
+# assertions do for now. Without it the sources fall back to ordinary closures
+# (see `#if $OnceFunctions` in the Task*.swift.gyb files).
+option(SWIFT_STDLIB_ENABLE_ONCE_FUNCTIONS
+  "Enable the OnceFunctions experimental feature to adopt @once closures in the Concurrency library"
+  "${LLVM_ENABLE_ASSERTIONS}")
+if(SWIFT_STDLIB_ENABLE_ONCE_FUNCTIONS)
+  list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "OnceFunctions")
+endif()
+
 if(SWIFT_STDLIB_ENABLE_LAZY_LINK)
   list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-DSWIFT_STDLIB_ENABLE_LAZY_LINK")
 endif()

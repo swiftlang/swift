@@ -729,6 +729,9 @@ EXPERIMENTAL_FEATURE(ScopeRestrictions, false)
 /// Builtins for relaxed floating-point operations.
 LANGUAGE_FEATURE(BuiltinRelaxedFP, 0, "Support for Builtin.F[Add,Sub,Mul]Relaxed")
 
+/// Builtins for creating tasks whose operation is a `@once` function.
+LANGUAGE_FEATURE(BuiltinCreateOnceTask, 0, "Builtin.createOnceTask and Builtin.createOnceDiscardingTask")
+
 /// Enable usage of `Cell`, `MutableCell`, and `ConstCell` from the standard
 /// library.
 EXPERIMENTAL_FEATURE(Cells, true)

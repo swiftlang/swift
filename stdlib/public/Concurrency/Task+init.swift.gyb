@@ -167,6 +167,8 @@ def adjust_params_for_kind(params):
     np = p
     if not IS_THROWING:
       np = np.replace("throws", "")
+    if ONCE:
+      np = np.replace(" () async", " @once () async")
     res.append(np)
   return res
 
@@ -190,6 +192,18 @@ else:
 % if not IS_TOP_LEVEL_FUNC:
 extension Task where Failure == ${FAILURE_TYPE} {
 % end
+
+% # With OnceFunctions the operation is an `@once` function, so that it can consume what it captures.
+% # The deprecated legacy APIs keep their ordinary closures.
+% ONCE_VARIANTS = [False] if IS_DEPRECATED else [True, False]
+% for ONCE in ONCE_VARIANTS:
+% if not IS_DEPRECATED:
+% if ONCE:
+#if $OnceFunctions && $BuiltinCreateOnceTask
+% else:
+#else // $OnceFunctions && $BuiltinCreateOnceTask
+% end
+% end # not IS_DEPRECATED
 
 % # --------------------------------------------------------------------------------------------------------------------
 #if SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
@@ -222,7 +236,11 @@ extension Task where Failure == ${FAILURE_TYPE} {
       isDiscardingTask: false,
       isSynchronousStart: false)
 
+    % if ONCE:
+    let task = Builtin.createOnceTask(flags: flags, operation: operation).0
+    % else:
     let (task, _) = Builtin.createAsyncTask(flags, operation)
+    % end
 
     % if IS_INIT:
     self._task = task
@@ -305,10 +323,50 @@ extension Task where Failure == ${FAILURE_TYPE} {
       isDiscardingTask: false,
       isSynchronousStart: false)
 
-% if HAS_ISOLATED_ANY:
+% if ONCE:
+%   if HAS_ISOLATED_ANY:
+    // An `@once` operation is noncopyable, so borrow it to read its isolation
+    let builtinSerialExecutor =
+      _once${"Throwing" if IS_THROWING else ""}OperationSerialExecutor(operation)
+%   end # HAS_ISOLATED_ANY
+
+    // SwiftStdlib 6.1, availability macros can't be used in an
+    // `@export(implementation)` function
+    if #available(macOS 15.4, iOS 18.4, watchOS 11.4, tvOS 18.4, visionOS 2.4, *) {
+      // The runtime copies the task name, so it only has to stay valid for the
+      // duration of the call that consumes the operation
+      let taskNameBytes = name?.utf8CString
+      let taskName = taskNameBytes?.withUnsafeBufferPointer {
+        $0.baseAddress!._rawValue
+      }
+      let task = Builtin.createOnceTask(
+        flags: flags,
+%   if HAS_ISOLATED_ANY:
+        initialSerialExecutor: builtinSerialExecutor,
+%   end
+%   if HAS_TASK_EXECUTOR:
+        initialTaskExecutorConsuming: taskExecutor,
+%   end
+        taskName: taskName,
+        operation: operation).0 // Task ${METHOD_VARIANT}
+      _fixLifetime(taskNameBytes)
+%   if IS_INIT:
+      self._task = task
+%   else:
+      return Task(task)
+%   end
+    } else {
+    // Older runtimes would release the context of a task that consumes its
+    // function once more after it ran, so create the task with an ordinary
+    // function that calls the operation once. The task still starts on the
+    // executor of the original operation's isolation.
+    let operation = _onceOperationForOlderRuntimes(operation)
+% else:
+%   if HAS_ISOLATED_ANY:
     let builtinSerialExecutor =
       unsafe Builtin.extractFunctionIsolation(operation)?.unownedExecutor.executor
-% end # HAS_ISOLATED_ANY
+%   end # HAS_ISOLATED_ANY
+% end # ONCE
 
     var task: Builtin.NativeObject?
 % if HAS_TASK_NAME:
@@ -404,9 +462,17 @@ extension Task where Failure == ${FAILURE_TYPE} {
 % else:
     return Task(task!)
 % end
+% if ONCE:
+    } // #available SwiftStdlib 6.1
+% end
   }
 
-#endif
+#endif // SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
+% end # for ONCE
+% if not IS_DEPRECATED:
+#endif // $OnceFunctions && $BuiltinCreateOnceTask
+% end
 
 % if not IS_TOP_LEVEL_FUNC:
 } // extension Task ...

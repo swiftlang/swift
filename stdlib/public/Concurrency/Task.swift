@@ -634,6 +634,161 @@ struct JobFlags {
   }
 }
 
+#if $OnceFunctions && $BuiltinCreateOnceTask
+// ==== Isolation of @once operations ----------------------------------------
+
+// The isolation of an `@isolated(any)` `@once` operation is read by borrowing
+// it, which doesn't call it or consume it, before the task that runs it is
+// created.
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _onceOperationSerialExecutor<Success>(
+  _ operation: borrowing @escaping @isolated(any) @once () async -> Success
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _onceThrowingOperationSerialExecutor<Success>(
+  _ operation: borrowing @escaping @isolated(any) @once () async throws -> Success
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+// The same for operations that are called at most once, such as those of the
+// `...UnlessCancelled` task group APIs, which drop the operation if the group
+// doesn't accept more tasks.
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _atMostOnceOperationSerialExecutor<Success>(
+  _ operation: borrowing @escaping @isolated(any) @callable(once) () async -> Success
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _atMostOnceThrowingOperationSerialExecutor<Success>(
+  _ operation: borrowing @escaping @isolated(any) @callable(once) () async throws -> Success
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+// Discarding task groups use a concrete `Void` result, which can't be borrowed
+// through the generic variant without reabstracting the noncopyable operation.
+// These come in the same four flavors as the generic ones above.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _onceVoidOperationSerialExecutor(
+  _ operation: borrowing @escaping @isolated(any) @once () async -> Void
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _onceVoidThrowingOperationSerialExecutor(
+  _ operation: borrowing @escaping @isolated(any) @once () async throws -> Void
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _atMostOnceVoidOperationSerialExecutor(
+  _ operation: borrowing @escaping @isolated(any) @callable(once) () async -> Void
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _atMostOnceVoidThrowingOperationSerialExecutor(
+  _ operation: borrowing @escaping @isolated(any) @callable(once) () async throws -> Void
+) -> Builtin.Executor? {
+  unsafe operation.isolation?.unownedExecutor.executor
+}
+
+// ==== Running @once operations on older runtimes ---------------------------
+
+// Runtimes older than Swift 6.1 ignore the flag that tells them a task consumes
+// its function, so they would release its context once more after it ran. The
+// task creation APIs that are emitted into clients which run on such runtimes
+// wrap the `@once` operation in an ordinary function that calls it exactly once
+// and create the task with that instead.
+//
+// The operation is kept in a box of a concrete function type, rather than in a
+// new type, so the wrapper doesn't need any type or metadata that is missing
+// from older runtimes.
+
+/// Moves the operation out of `slot`, which can't be called afterwards.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+@_transparent
+internal func _takeOnceOperation<Success>(
+  _ slot: inout @callable(once) () async throws -> Success
+) -> @callable(once) () async throws -> Success {
+  let operation = consume slot
+  // This doesn't switch to the generic executor, which would add a hop to the
+  // code of every client that creates a task, for something that never runs
+  @_unsafeInheritExecutor
+  func _unsafeInheritExecutor_taken() async throws -> Success {
+    fatalError("A task operation must run only once")
+  }
+  slot = _unsafeInheritExecutor_taken
+  return operation
+}
+
+/// Wraps an `@once` task operation in an ordinary function that calls it once,
+/// so a task can be created with it on a runtime that doesn't support tasks
+/// that consume their function.
+///
+/// The wrapper inherits the executor that the task starts on, which is decided
+/// by the isolation of the original operation, rather than switching to the
+/// generic executor first, so the operation starts like it does when it is
+/// passed to the task directly.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _onceOperationForOlderRuntimes<Success>(
+  _ operation: consuming sending @escaping @once () async throws -> Success
+) -> () async throws -> Success {
+  return withoutActuallyDeiniting(operation) { operation in
+    var slot: @callable(once) () async throws -> Success = operation
+    @_unsafeInheritExecutor
+    func _unsafeInheritExecutor_runOnceOperation() async throws -> Success {
+      try await _takeOnceOperation(&slot)()
+    }
+    return _unsafeInheritExecutor_runOnceOperation
+  }
+}
+
+/// The `...UnlessCancelled` flavor of `_onceOperationForOlderRuntimes`.
+///
+/// Those APIs take a `@callable(once)` operation rather than a `@once` one,
+/// because they drop the operation, without calling it, when the group doesn't
+/// accept the task. A `@callable(once)` function can be destroyed without being
+/// called, so unlike for `@once` there is no need for `withoutActuallyDeiniting`
+/// to keep the operation from being destroyed: if it is never run, destroying
+/// the wrapper (and with it the slot that holds the operation) destroys the
+/// operation exactly once, and if it is run, `_takeOnceOperation` moves it out
+/// of the slot first.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _atMostOnceOperationForOlderRuntimes<Success>(
+  _ operation: consuming sending @escaping @callable(once) () async throws -> Success
+) -> () async throws -> Success {
+  var slot: @callable(once) () async throws -> Success = operation
+  @_unsafeInheritExecutor
+  func _unsafeInheritExecutor_runAtMostOnceOperation() async throws -> Success {
+    try await _takeOnceOperation(&slot)()
+  }
+  return _unsafeInheritExecutor_runAtMostOnceOperation
+}
+#endif // $OnceFunctions && $BuiltinCreateOnceTask
+
 // ==== Task Creation Flags --------------------------------------------------
 
 /// Form task creation flags for use with the createAsyncTask builtins.

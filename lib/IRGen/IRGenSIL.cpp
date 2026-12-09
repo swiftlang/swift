@@ -4117,6 +4117,15 @@ static void emitBuiltinCreateAsyncTask(IRGenSILFunction &IGF,
   auto taskName = IGF.getLoweredOptionalExplosion(i->getOperand(5));
   Explosion taskFunction = IGF.getLoweredExplosion(i->getOperand(6));
 
+  // A function that is consumed by calling it (`@once`, `@callable(once)`)
+  // releases its own context, so tell the runtime not to.
+  if (i->getOperand(6)->getType().isCallConsuming()) {
+    auto consumedFlag = llvm::ConstantInt::get(
+        flags->getType(),
+        uint64_t(1) << unsigned(TaskCreateFlags::Task_IsTaskFunctionConsumed));
+    flags = IGF.Builder.CreateOr(flags, consumedFlag);
+  }
+
   auto taskAndContext =
     emitTaskCreate(IGF, flags, serialExecutor, taskGroup,
                    taskExecutorUnowned, taskExecutorOwned,
