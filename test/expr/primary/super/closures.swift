@@ -7,6 +7,10 @@ class Base {
 }
 
 class Derived : Base {
+  lazy var lazyCaptureWeak: Int = { [weak self] () -> Int in // expected-note * {{'self' explicitly captured here}}
+    super.foo // expected-error {{using 'super' in a closure where 'self' is explicitly captured is not yet supported}}
+  }()
+
   func captureWeak() {
     let g = { [weak self] () -> Void in // expected-note * {{'self' explicitly captured here}}
       super.foo() // expected-error {{using 'super' in a closure where 'self' is explicitly captured is not yet supported}}
