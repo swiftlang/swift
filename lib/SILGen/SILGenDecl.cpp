@@ -58,7 +58,8 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
                                         unsigned componentIndex,
                                         CleanupHandle componentCleanup,
                                         Initialization *expansionInit,
-                                        bool isInit) {
+                                        bool isInit,
+                                        bool copyFromBorrow = false) {
   auto expansionTy = tupleAddr->getType().getTupleElementType(componentIndex);
   assert(expansionTy.is<PackExpansionType>());
 
@@ -84,6 +85,14 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
       // Project the current tuple element.
       auto eltAddr =
         SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, eltTy);
+
+      if (copyFromBorrow) {
+        auto eltCopy = SGF.B.createLoadCopy(
+            loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+        eltInit->copyOrInitValueInto(SGF, loc, eltCopy, /*isInit=*/true);
+        eltInit->finishInitialization(SGF);
+        return;
+      }
 
       SILValue elt = eltAddr;
       if (!eltTy.isAddressOnly(SGF.F)) {
@@ -144,6 +153,36 @@ void TupleInitialization::copyOrInitValueInto(SILGenFunction &SGF,
   // all cleanups are setup on all tuple elements before a potential
   // early exit.
   SmallVector<ManagedValue, 8> destructuredValues;
+
+  // With opaque values, a tuple containing a pack expansion is an object, but
+  // SILGen projects pack elements only from an address. Copy them out of the
+  // tuple's own storage and leave the tuple to its cleanup.
+  // FIXME: Project them with tuple_pack_extract, and drop copyFromBorrow, once
+  // packs are opaque values.
+  if (value.getType().isObject() && containsPackExpansion) {
+    SILValue tupleBuf = SGF.emitTemporaryAllocation(loc, value.getType());
+    SILValue tupleAddr =
+        SGF.emitManagedStoreBorrow(loc, value.getValue(), tupleBuf).getValue();
+    for (auto i : range(sourceType->getNumElements())) {
+      SILType fieldTy = tupleAddr->getType().getTupleElementType(i);
+      if (fieldTy.is<PackExpansionType>()) {
+        copyOrInitPackExpansionInto(SGF, loc, tupleAddr, formalPackType, i,
+                                    CleanupHandle::invalid(),
+                                    SubInitializations[i].get(), isInit,
+                                    /*copyFromBorrow=*/true);
+        continue;
+      }
+      auto packIndex = SGF.B.createScalarPackIndex(loc, i, formalPackType);
+      SILValue eltAddr =
+          SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, fieldTy);
+      auto eltCopy = SGF.B.createLoadCopy(
+          loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+      SubInitializations[i]->copyOrInitValueInto(SGF, loc, eltCopy,
+                                                 /*isInit=*/true);
+      SubInitializations[i]->finishInitialization(SGF);
+    }
+    return;
+  }
 
   // In the object case, destructure the tuple.
   if (value.getType().isObject()) {
