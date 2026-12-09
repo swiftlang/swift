@@ -31,28 +31,45 @@ func spanElement(_ s: Span<Int>) -> Int {
 
 struct Element: Equatable { var name: String }
 
-// A non-trivial loadable element cannot be borrowed in place: the returned
-// address points into the temporary that self was materialized into for the
-// call, which is torn down as soon as the call returns. The value is copied out
-// of the address instead, and the copy is borrowed for uses that expect the
-// result's guaranteed ownership.
+// A non-trivial loadable element is borrowed in place, and SILGen's end_borrow
+// of the result ends that borrow. The returned address points into the
+// temporary that self was materialized into for the call, so that temporary is
+// torn down after the borrow ends instead of right after the call.
 func compareNontrivialElement(_ a: InlineArray<2, Element>) -> Bool {
   a[0] == Element(name: "string")
 }
 
-// The address reached `struct_extract`, which forwards guaranteed ownership and
-// so cannot take the owned copy directly.
+// The address reached `struct_extract`, which forwards the borrow.
 func nontrivialElementProperty(_ a: InlineArray<2, Element>) -> String {
   a[0].name
 }
 
 // Same, with the InlineArray in a local: self is materialized into a
-// store_borrow temporary whose dealloc_stack directly follows the call, so the
-// reload has to be emitted ahead of it.
+// store_borrow temporary whose dealloc_stack would directly follow the call, so
+// it is moved after the borrow ends.
 func compareLocalNontrivialElement() -> Bool {
   let e = Element(name: "string")
   let a: InlineArray<2, Element> = [e, e]
   return a[0] == e
+}
+
+struct NC: ~Copyable {
+  var x: Int
+}
+
+// A noncopyable element is borrowed in place like any other, and could not be
+// copied out of the address anyway. The Span is passed as a value, so no
+// temporary is involved.
+func spanNoncopyableElement(_ s: borrowing Span<NC>) -> Int {
+  s[0].x
+}
+
+// Same, but self is materialized into a store_borrow temporary that the
+// borrowed element points into. The temporary has to outlive the borrow of the
+// element, so it is torn down after the borrow ends instead of right after the
+// call.
+func inlineArrayNoncopyableElement(_ a: borrowing InlineArray<1, NC>) -> Int {
+  a[0].x
 }
 
 // An address-only element takes the other path: its result *is* mapped into the

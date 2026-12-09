@@ -583,16 +583,17 @@ bb0(%0 : @guaranteed $LoadableNontrivial):
 
 sil @f069_borrow_accessor_nontrivial : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
 
-// Like f067, but the @guaranteed_address result is *non-trivial* loadable. The
-// returned address can point into a temporary that the call tears down as soon
-// as it returns, so the value is copied out of it rather than borrowed in place.
-// A lone copy of the result is served by that reload directly.
+// Like f067, but the @guaranteed_address result is *non-trivial* loadable. It is
+// borrowed in place from the returned address, and the end_borrow that ends the
+// result's scope ends that borrow.
 // CHECK-LABEL: sil [ossa] @f069_call_borrow_nontrivial : $@convention(thin) <T> (@inout Box<T>) -> @owned LoadableNontrivial {
 // CHECK: bb0(%0 : $*Box<T>):
 // CHECK:   [[FN:%.*]] = function_ref @f069_borrow_accessor_nontrivial
 // CHECK:   [[ADR:%.*]] = apply [[FN]]<T>(%0) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address LoadableNontrivial
-// CHECK:   [[VAL:%.*]] = load [copy] [[ADR]] : $*LoadableNontrivial
-// CHECK:   return [[VAL]] : $LoadableNontrivial
+// CHECK:   [[BORROW:%.*]] = load_borrow [[ADR]] : $*LoadableNontrivial
+// CHECK:   [[COPY:%.*]] = copy_value [[BORROW]] : $LoadableNontrivial
+// CHECK:   end_borrow [[BORROW]] : $LoadableNontrivial
+// CHECK:   return [[COPY]] : $LoadableNontrivial
 // CHECK-LABEL: } // end sil function 'f069_call_borrow_nontrivial'
 sil [ossa] @f069_call_borrow_nontrivial : $@convention(thin) <T> (@inout Box<T>) -> @owned LoadableNontrivial {
 bb0(%0 : $*Box<T>):
@@ -600,23 +601,21 @@ bb0(%0 : $*Box<T>):
   %2 = load_borrow %0 : $*Box<T>
   %3 = apply %1<T>(%2) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
   %4 = copy_value %3 : $LoadableNontrivial
+  end_borrow %3 : $LoadableNontrivial
   end_borrow %2 : $Box<T>
   return %4 : $LoadableNontrivial
 }
 
-// struct_extract forwards guaranteed ownership, so it cannot take the owned
-// copy directly: the copy is borrowed for as long as the result's uses need it,
-// then destroyed.
+// struct_extract forwards the guaranteed borrow, so it reads the field straight
+// out of the borrowed value.
 // CHECK-LABEL: sil [ossa] @f069_call_borrow_nontrivial_extract : $@convention(thin) <T> (@inout Box<T>) -> @owned Klass {
 // CHECK: bb0(%0 : $*Box<T>):
 // CHECK:   [[FN:%.*]] = function_ref @f069_borrow_accessor_nontrivial
 // CHECK:   [[ADR:%.*]] = apply [[FN]]<T>(%0) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address LoadableNontrivial
-// CHECK:   [[VAL:%.*]] = load [copy] [[ADR]] : $*LoadableNontrivial
-// CHECK:   [[BORROW:%.*]] = begin_borrow [[VAL]] : $LoadableNontrivial
+// CHECK:   [[BORROW:%.*]] = load_borrow [[ADR]] : $*LoadableNontrivial
 // CHECK:   [[FIELD:%.*]] = struct_extract [[BORROW]] : $LoadableNontrivial, #LoadableNontrivial.x
 // CHECK:   [[COPY:%.*]] = copy_value [[FIELD]] : $Klass
 // CHECK:   end_borrow [[BORROW]] : $LoadableNontrivial
-// CHECK:   destroy_value [[VAL]] : $LoadableNontrivial
 // CHECK:   return [[COPY]] : $Klass
 // CHECK-LABEL: } // end sil function 'f069_call_borrow_nontrivial_extract'
 sil [ossa] @f069_call_borrow_nontrivial_extract : $@convention(thin) <T> (@inout Box<T>) -> @owned Klass {
@@ -626,6 +625,7 @@ bb0(%0 : $*Box<T>):
   %3 = apply %1<T>(%2) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
   %4 = struct_extract %3 : $LoadableNontrivial, #LoadableNontrivial.x
   %5 = copy_value %4 : $Klass
+  end_borrow %3 : $LoadableNontrivial
   end_borrow %2 : $Box<T>
   return %5 : $Klass
 }
