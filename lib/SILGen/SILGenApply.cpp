@@ -5598,6 +5598,8 @@ private:
 
   RValue applyNormalCall(SGFContext C);
 
+  RValue applySingleYieldCall();
+
   RValue applyFirstLevelCallee(SGFContext C);
 };
 
@@ -5920,7 +5922,49 @@ RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
     return applyEnumElementConstructor(C);
   }
 
+  if (auto *fn = callee.getMethodName().getFuncDecl()) {
+    if (fn->isSingleYieldFunction()) {
+      return applySingleYieldCall();
+    }
+  }
+
   return applyNormalCall(C);
+}
+
+RValue CallEmission::applySingleYieldCall() {
+  auto loc = callSite->Loc;
+
+  // The yield is in the type of the function that `self` is applied to.
+  auto origFormalType = callee.getOrigFormalType();
+  auto substFormalType = callee.getSubstFormalType();
+  if (selfArg) {
+    origFormalType = origFormalType.getFunctionResultType();
+    substFormalType = cast<FunctionType>(substFormalType.getResult());
+  }
+  auto origYieldType = origFormalType.getFunctionYieldType(0);
+  auto substYieldType = substFormalType.getYields()[0].getType();
+
+  SmallVector<ManagedValue, 1> yields;
+  auto endApply = applyCoroutine(yields);
+  ASSERT(yields.size() == 1);
+  ManagedValue value = yields[0];
+
+  bool isOwned = value.hasCleanup();
+  if (value.getType().isAddress()) {
+    // A value yielded at an address is in the coroutine's storage, so take an
+    // owned value out and copy any other before the coroutine resumes.
+    auto &lowering = SGF.getTypeLowering(value.getType());
+    SILValue address = isOwned ? value.forward(SGF) : value.getValue();
+    value = SGF.emitLoad(loc, address, lowering, SGFContext(),
+                         isOwned ? IsTake : IsNotTake);
+  } else if (!isOwned) {
+    // A non-owned value cannot outlive the coroutine, so copy it.
+    value = value.copy(SGF, loc);
+  }
+  value = SGF.emitOrigToSubstValue(loc, value, origYieldType, substYieldType);
+
+  SGF.Cleanups.popAndEmitCleanup(endApply, CleanupLocation(loc), NotForUnwind);
+  return RValue(SGF, loc, substYieldType, value);
 }
 
 RValue CallEmission::applyNormalCall(SGFContext C) {
