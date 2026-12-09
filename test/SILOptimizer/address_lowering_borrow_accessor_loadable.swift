@@ -55,6 +55,24 @@ func compareLocalNontrivialElement() -> Bool {
   return a[0] == e
 }
 
+struct NC: ~Copyable {
+  var x: Int
+}
+
+// A noncopyable element cannot be copied out of the address, so it is borrowed
+// in place. The Span is passed as a value, so no temporary is involved.
+func spanNoncopyableElement(_ s: borrowing Span<NC>) -> Int {
+  s[0].x
+}
+
+// Same, but self is materialized into a store_borrow temporary that the
+// borrowed element points into. The temporary has to outlive the borrow of the
+// element, so it is torn down after the borrow ends instead of right after the
+// call.
+func inlineArrayNoncopyableElement(_ a: borrowing InlineArray<1, NC>) -> Int {
+  a[0].x
+}
+
 // An address-only element takes the other path: its result *is* mapped into the
 // valueStorageMap and rewritten by the DefRewriter. Kept here so both paths stay
 // covered by one test.
