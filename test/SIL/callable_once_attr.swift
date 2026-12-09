@@ -329,29 +329,144 @@ do {
   }
 }
 
-// FIXME: [called-once] Passing an `inout` value of at-most-once function type
-// to a generic `inout T` parameter is rejected, eventhough nothing consumes it.
+// Passing an `inout` value of at-most-once function type to a generic
+// `inout T` parameter reabstracts the function in place. That doesn't consume
+// it, wherever it's stored.
 func genericInout<T: ~Copyable>(_ x: inout T) {}
 func genericInoutOptional<T: ~Copyable>(_ x: inout T?) {}
+func genericInoutThrowing<T: ~Copyable>(_ x: inout T) throws {}
 
-func testGenericInout(_ f: inout @callable(once) () -> Void) { // expected-error {{'f' used after consume}}
-  genericInout(&f) // expected-note {{consumed here}} expected-note {{used here}}
+func testGenericInout(_ f: inout @callable(once) () -> Void) {
+  genericInout(&f)
 }
 
-func testGenericInoutOptional(_ f: inout (@callable(once) () -> Void)?) { // expected-error {{'f' used after consume}}
-  genericInoutOptional(&f) // expected-note {{consumed here}} expected-note {{used here}}
+func testGenericInoutOptional(_ f: inout (@callable(once) () -> Void)?) {
+  genericInoutOptional(&f)
 }
 
-func testOptionalTake(_ f: inout (@callable(once) () -> Void)?) { // expected-error {{'f' used after consume}}
-  _ = f.take() // expected-note {{consumed here}} expected-note {{used here}}
+func testGenericInoutThrowing(_ f: inout @callable(once) () -> Void) throws {
+  try genericInoutThrowing(&f)
+}
+
+func testOptionalTake(_ f: inout (@callable(once) () -> Void)?) {
+  _ = f.take()
+}
+
+func testOptionalTakeFromLocal() {
+  var f: (@callable(once) () -> Void)? = {}
+  if let g = f.take() {
+    g()
+  }
+}
+
+func testOptionalTakeFromEscapingCapture() -> () -> Void {
+  var f: (@callable(once) () -> Void)? = {}
+  return {
+    if let g = f.take() {
+      g()
+    }
+  }
+}
+
+var globalClosure: (@callable(once) () -> Void)?
+
+func testOptionalTakeFromGlobal() {
+  _ = globalClosure.take()
 }
 
 final class ClosureHolder {
   var f: (@callable(once) () -> Void)?
 
   func take() {
-    _ = f.take() // expected-error {{cannot consume non-'Copyable' stored property 'self.f' of a class}}
+    _ = f.take()
   }
+
+  func exchange(_ other: inout (@callable(once) () -> Void)?) {
+    swap(&f, &other)
+  }
+
+  func passThrowing() throws {
+    try genericInoutThrowing(&f)
+  }
+}
+
+struct ClosureField: ~Copyable {
+  var f: (@callable(once) () -> Void)?
+
+  mutating func take() {
+    _ = f.take()
+  }
+}
+
+struct ClosureFieldWithDeinit: ~Copyable {
+  var f: (@callable(once) () -> Void)?
+
+  mutating func take() {
+    _ = f.take()
+  }
+
+  deinit {}
+}
+
+func testOptionalTakeFromField(_ c: inout ClosureField) {
+  _ = c.f.take()
+}
+
+// The function still has to be there to be passed `inout`.
+func testGenericInoutAfterCall(_ f: inout @callable(once) () -> Void) { // expected-error {{'f' used after consume}}
+  f() // expected-note {{called here; calling a '@callable(once)' function consumes it}}
+  genericInout(&f) // expected-note {{used here}}
+}
+
+func testCallAfterGenericInout(_ f: inout @callable(once) () -> Void) {
+  genericInout(&f)
+  f()
+  f = {}
+}
+
+// A function that's stored at the most general abstraction level is
+// reabstracted the other way to be passed to a concrete `inout` parameter.
+struct GenericField<T: ~Copyable>: ~Copyable {
+  var value: T
+}
+
+func concreteInout(_ f: inout @callable(once) () -> Void) {}
+
+func testConcreteInoutOfGenericField(
+  _ s: inout GenericField<@callable(once) () -> Void>
+) {
+  concreteInout(&s.value)
+  genericInout(&s.value)
+}
+
+// A function that isn't optional can't be called while it's in a global or in
+// an escaping capture, but it can still be passed `inout`.
+var globalFunction: @callable(once) () -> Void = {}
+
+func testGenericInoutOfGlobal() {
+  genericInout(&globalFunction)
+}
+
+func testGenericInoutOfEscapingCapture() -> () -> Void {
+  var f: @callable(once) () -> Void = {}
+  return { genericInout(&f) }
+}
+
+func testGenericInoutOfNonEscapingCapture() {
+  var f: @callable(once) () -> Void = {}
+  run { genericInout(&f) }
+  f()
+}
+
+// The function isn't moved back into its storage on a path that never returns.
+func genericInoutNever<T: ~Copyable>(_ x: inout T) -> Never { fatalError() }
+
+func testGenericInoutNever(_ f: inout @callable(once) () -> Void) -> Never {
+  genericInoutNever(&f) // expected-warning {{will never be executed}} expected-note {{a call to a never-returning function}}
+}
+
+func testGenericInoutNever(_ holder: ClosureHolder) -> Never {
+  genericInoutNever(&holder.f) // expected-warning {{will never be executed}} expected-note {{a call to a never-returning function}}
 }
 
 // MARK: - rethrows

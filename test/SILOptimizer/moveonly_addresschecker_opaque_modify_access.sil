@@ -1,0 +1,121 @@
+// RUN: %target-sil-opt -sil-print-types -module-name moveonly -sil-move-only-address-checker -move-only-address-checker-disable-lifetime-extension=true -enable-sil-verify-all %s | %FileCheck %s
+
+// An opaque modify access modifies a value in place. SILGen uses one to move a
+// value out of its storage and back in order to modify it in another
+// representation. The access isn't a consumption of the value, even though the
+// storage is uninitialized in between, and the value is in use until the access
+// ends.
+//
+// Lifetimes aren't extended here, so that a destroy shows where liveness ends.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+struct NC : ~Copyable {}
+
+struct Pair : ~Copyable {
+  @_hasStorage var first: NC { get set }
+  @_hasStorage var second: NC { get set }
+}
+
+class Holder {
+  @_hasStorage var value: NC { get set }
+}
+
+sil @modify : $@convention(thin) (@inout NC) -> ()
+
+// Storage that can't be consumed.
+//
+// CHECK-LABEL: sil [ossa] @opaque_modify_class_property : {{.*}} {
+// CHECK:         [[ACCESS:%[^,]+]] = begin_access [modify] [dynamic] {{%[^,]+}} : $*NC
+// CHECK:         [[OPAQUE:%[^,]+]] = begin_access [modify] [static] [no_nested_conflict] [[ACCESS]] : $*NC
+// CHECK:         load [take] [[OPAQUE]] : $*NC
+// CHECK:         store {{%[^,]+}} to [init] [[OPAQUE]] : $*NC
+// CHECK-NEXT:    end_access [[OPAQUE]] : $*NC
+// CHECK-NEXT:    end_access [[ACCESS]] : $*NC
+// CHECK-NOT:     destroy_addr
+// CHECK-LABEL: } // end sil function 'opaque_modify_class_property'
+sil [ossa] @opaque_modify_class_property : $@convention(thin) (@guaranteed Holder) -> () {
+bb0(%0 : @guaranteed $Holder):
+  %1 = ref_element_addr %0 : $Holder, #Holder.value
+  %2 = begin_access [modify] [dynamic] %1 : $*NC
+  %3 = mark_unresolved_non_copyable_value [assignable_but_not_consumable] %2 : $*NC
+  %4 = begin_access [modify] [static] [no_nested_conflict] %3 : $*NC
+  %5 = alloc_stack $NC
+  %6 = load [take] %4 : $*NC
+  store %6 to [init] %5 : $*NC
+  %8 = function_ref @modify : $@convention(thin) (@inout NC) -> ()
+  %9 = apply %8(%5) : $@convention(thin) (@inout NC) -> ()
+  %10 = load [take] %5 : $*NC
+  store %10 to [init] %4 : $*NC
+  end_access %4 : $*NC
+  end_access %2 : $*NC
+  dealloc_stack %5 : $*NC
+  %15 = tuple ()
+  return %15 : $()
+}
+
+// Part of a value, which can't be reinitialized on its own.
+//
+// CHECK-LABEL: sil [ossa] @opaque_modify_field : {{.*}} {
+// CHECK:         [[FIELD:%[^,]+]] = struct_element_addr {{%[^,]+}} : $*Pair, #Pair.first
+// CHECK:         [[OPAQUE:%[^,]+]] = begin_access [modify] [static] [no_nested_conflict] [[FIELD]] : $*NC
+// CHECK:         load [take] [[OPAQUE]] : $*NC
+// CHECK:         store {{%[^,]+}} to [init] [[OPAQUE]] : $*NC
+// CHECK-NEXT:    end_access [[OPAQUE]] : $*NC
+// CHECK-NOT:     destroy_addr
+// CHECK-LABEL: } // end sil function 'opaque_modify_field'
+sil [ossa] @opaque_modify_field : $@convention(thin) (@inout Pair) -> () {
+bb0(%0 : $*Pair):
+  %1 = mark_unresolved_non_copyable_value [consumable_and_assignable] %0 : $*Pair
+  %2 = begin_access [modify] [static] %1 : $*Pair
+  %3 = struct_element_addr %2 : $*Pair, #Pair.first
+  %4 = begin_access [modify] [static] [no_nested_conflict] %3 : $*NC
+  %5 = alloc_stack $NC
+  %6 = load [take] %4 : $*NC
+  store %6 to [init] %5 : $*NC
+  %8 = function_ref @modify : $@convention(thin) (@inout NC) -> ()
+  %9 = apply %8(%5) : $@convention(thin) (@inout NC) -> ()
+  %10 = load [take] %5 : $*NC
+  store %10 to [init] %4 : $*NC
+  end_access %4 : $*NC
+  end_access %2 : $*Pair
+  dealloc_stack %5 : $*NC
+  %15 = tuple ()
+  return %15 : $()
+}
+
+// The last use of a value. The value is destroyed once the access ends, not
+// while it's moved out of its storage.
+//
+// CHECK-LABEL: sil [ossa] @opaque_modify_last_use : {{.*}} {
+// CHECK:         [[STACK:%[^,]+]] = alloc_stack $NC
+// CHECK:         [[OPAQUE:%[^,]+]] = begin_access [modify] [static] [no_nested_conflict] [[STACK]] : $*NC
+// CHECK-NOT:     destroy_addr
+// CHECK:         store {{%[^,]+}} to [init] [[OPAQUE]] : $*NC
+// CHECK-NEXT:    end_access [[OPAQUE]] : $*NC
+// CHECK-NEXT:    destroy_addr [[STACK]] : $*NC
+// CHECK-NOT:     destroy_addr
+// CHECK-LABEL: } // end sil function 'opaque_modify_last_use'
+sil [ossa] @opaque_modify_last_use : $@convention(thin) (@owned NC) -> () {
+bb0(%0 : @owned $NC):
+  %1 = alloc_stack $NC
+  %2 = mark_unresolved_non_copyable_value [consumable_and_assignable] %1 : $*NC
+  store %0 to [init] %2 : $*NC
+  %4 = begin_access [modify] [static] [no_nested_conflict] %2 : $*NC
+  %5 = alloc_stack $NC
+  %6 = load [take] %4 : $*NC
+  store %6 to [init] %5 : $*NC
+  %8 = function_ref @modify : $@convention(thin) (@inout NC) -> ()
+  %9 = apply %8(%5) : $@convention(thin) (@inout NC) -> ()
+  %10 = load [take] %5 : $*NC
+  store %10 to [init] %4 : $*NC
+  end_access %4 : $*NC
+  dealloc_stack %5 : $*NC
+  destroy_addr %2 : $*NC
+  dealloc_stack %1 : $*NC
+  %17 = tuple ()
+  return %17 : $()
+}

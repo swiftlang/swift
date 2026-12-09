@@ -226,3 +226,44 @@ func testNonEscapingConstCapture(_ body: @callable(once) () -> Void) {
   let copy = body
   runAtMostOnce { copy() }
 }
+
+func genericInout<T: ~Copyable>(_ x: inout T) {}
+
+final class ClosureHolder {
+  var f: (@callable(once) () -> Void)?
+}
+
+// A stored noncopyable function that's passed `inout` to a generic function is
+// reabstracted in place. It's moved out of its storage, and the reabstracted
+// result is moved back in when the generic function returns, within an opaque
+// access that the move checker treats as a modification of the storage.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr21testReabstractedInoutyyAA13ClosureHolderCF : $@convention(thin) (@guaranteed ClosureHolder) -> () {
+// CHECK:  [[ACCESS:%.*]] = begin_access [modify] [dynamic] {{%.*}} : $*Optional<@callable(once) @callee_owned () -> ()>
+// CHECK:  [[STORAGE:%.*]] = mark_unresolved_non_copyable_value [assignable_but_not_consumable] [[ACCESS]]
+// CHECK:  [[OPAQUE:%.*]] = begin_access [modify] [static] [no_nested_conflict] [[STORAGE]]
+// CHECK:  [[TEMP:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] {{%.*}} : $*Optional<@callable(once) @callee_owned @substituted <τ_0_0> () -> @out τ_0_0 for <()>>
+// CHECK:  [[FN:%.*]] = load [take] [[OPAQUE]]
+// CHECK:  switch_enum [[FN]]
+// CHECK:  store {{%.*}} to [init] [[TEMP]]
+// CHECK:  apply {{%.*}}<Optional<@callable(once) () -> ()>>([[TEMP]])
+// CHECK:  [[RESULT:%.*]] = load [take] [[TEMP]]
+// CHECK:  switch_enum [[RESULT]]
+// CHECK:  store {{%.*}} to [init] [[OPAQUE]]
+// CHECK-NEXT:  end_access [[OPAQUE]]
+// CHECK-NEXT:  end_access [[ACCESS]]
+// CHECK: } // end sil function '$s18callable_once_attr21testReabstractedInoutyyAA13ClosureHolderCF'
+func testReabstractedInout(_ holder: ClosureHolder) {
+  genericInout(&holder.f)
+}
+
+// A copyable function is still copied out of its storage and assigned over.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr29testReabstractedCopyableInoutyyyyczF : $@convention(thin) (@inout @callee_guaranteed () -> ()) -> () {
+// CHECK:  [[ACCESS:%.*]] = begin_access [modify] [unknown] %0
+// CHECK-NOT: begin_access
+// CHECK:  load [copy] [[ACCESS]]
+// CHECK:  assign {{%.*}} to [[ACCESS]]
+// CHECK-NEXT:  end_access [[ACCESS]]
+// CHECK: } // end sil function '$s18callable_once_attr29testReabstractedCopyableInoutyyyyczF'
+func testReabstractedCopyableInout(_ f: inout () -> Void) {
+  genericInout(&f)
+}
