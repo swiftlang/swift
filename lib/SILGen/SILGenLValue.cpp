@@ -1569,13 +1569,33 @@ static bool areCertainlyEqualArgumentLists(const ArgumentList *l1,
   return true;
 }
 
+static bool takesBaseByValue(AbstractStorageDecl *storage,
+                             AccessStrategy strategy) {
+  if (!strategy.hasAccessor())
+    return false;
+  auto *accessor = storage->getAccessor(strategy.getAccessor());
+  if (!accessor || accessor->isStatic())
+    return false;
+  switch (accessor->getSelfAccessKind()) {
+  case SelfAccessKind::Consuming:
+  case SelfAccessKind::LegacyConsuming:
+    return true;
+  case SelfAccessKind::Mutating:
+  case SelfAccessKind::Borrowing:
+  case SelfAccessKind::NonMutating:
+    return false;
+  }
+  llvm_unreachable("bad self-access kind");
+}
+
 static LValueOptions getBaseOptions(LValueOptions options,
                                     AccessStrategy strategy,
-                                    bool tryAddressable) {
+                                    bool tryAddressable, bool byValue) {
   return (strategy.getKind() == AccessStrategy::Storage
             ? options.forProjectedBaseLValue()
             : options.forComputedBaseLValue())
-    .withAddressable(tryAddressable);
+    .withAddressable(tryAddressable)
+    .withBaseTakenByValue(byValue);
 }
 
 static ArgumentSource emitBaseValueForAccessor(SILGenFunction &SGF,
@@ -3430,7 +3450,8 @@ public:
         e->getBase(),
         getBaseAccessKind(SGF.SGM, storage, accessKind, strategy, baseFormalType,
                           /*for borrow*/ true),
-        getBaseOptions(options, strategy, addressable));
+        getBaseOptions(options, strategy, addressable,
+                       takesBaseByValue(storage, strategy)));
   }
 
   LValue visitSubscriptExpr(SubscriptExpr *e, SGFAccessKind accessKind,
@@ -3578,11 +3599,8 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     }
   }
 
-  // An owned read takes the optional's noncopyable payload by value.
-  bool isOwnedRead = accessKind == SGFAccessKind::OwnedAddressRead
-                     || accessKind == SGFAccessKind::OwnedObjectRead;
   bool takesPayloadByValue =
-      isOwnedRead && e->getType()->isNoncopyable()
+      options.TakesBaseByValue
       && isa<BindOptionalExpr>(e->getSemanticsProvidingExpr());
 
   // If the component wants an addressable base, see whether we can provide
@@ -3590,7 +3608,8 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
   if (options.TryAddressable && !takesPayloadByValue) {
     auto ownership = mapAddressableValueOwnership(accessKind);
     if (auto addressable
-          = SGF.tryEmitAddressableParameterAsAddress(e, ownership)) {
+          = SGF.tryEmitAddressableParameterAsAddress(
+              e, ownership, options.TakesBaseByValue)) {
       LValue lv;
       auto typeData = LValueTypeData{
         accessKind,
@@ -4637,7 +4656,8 @@ LValue SILGenLValue::visitMemberRefExpr(MemberRefExpr *e,
                        getBaseAccessKind(SGF.SGM, var, accessKind, strategy,
                                          baseTy,
                                          /* for borrow */ false),
-                       getBaseOptions(options, strategy, addressable),
+                       getBaseOptions(options, strategy, addressable,
+                                      takesBaseByValue(var, strategy)),
                        orig);
   assert(lv.isValid());
 
@@ -4866,7 +4886,8 @@ LValue SILGenLValue::visitSubscriptExpr(SubscriptExpr *e,
                        getBaseAccessKind(SGF.SGM, decl, accessKind, strategy,
                                          baseTy,
                                          /*for borrow*/ false),
-                       getBaseOptions(options, strategy, addressable),
+                       getBaseOptions(options, strategy, addressable,
+                                      takesBaseByValue(decl, strategy)),
                        orig);
   assert(lv.isValid());
 

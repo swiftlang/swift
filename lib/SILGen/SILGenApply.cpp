@@ -2551,7 +2551,8 @@ static bool hasStrongReferenceChain(Expr *expr) {
 
 ManagedValue
 SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
-                                                     ValueOwnership ownership) {
+                                                     ValueOwnership ownership,
+                                                     bool takesByValue) {
   if (!arg.isExpr()) {
     return ManagedValue();
   }
@@ -2589,8 +2590,11 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
   // Borrow the base of an optional chain in place, and branch out of the chain
   // when the optional is nil.
   if (auto *bind = dyn_cast<BindOptionalExpr>(expr)) {
+    if (takesByValue && !bind->getType()->isNoncopyable()) {
+      return notAddressable();
+    }
     auto optAddr = tryEmitAddressableParameterAsAddress(
-        ArgumentSource(bind->getSubExpr()), ownership);
+        ArgumentSource(bind->getSubExpr()), ownership, takesByValue);
     if (!optAddr) {
       return notAddressable();
     }
@@ -2731,7 +2735,7 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     // of the base, if it has one. Try to get the stable address for the
     // base.
     auto baseAddr = tryEmitAddressableParameterAsAddress(
-      ArgumentSource(lookupExpr->getBase()), ownership);
+      ArgumentSource(lookupExpr->getBase()), ownership, takesByValue);
 
     if (!baseAddr) {
       return notAddressable();
@@ -2773,7 +2777,7 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
         : ValueOwnership::Shared;
       
       base = tryEmitAddressableParameterAsAddress(
-        ArgumentSource(lookupExpr->getBase()), baseOwnership);
+        ArgumentSource(lookupExpr->getBase()), baseOwnership, false);
     }
     
     // Otherwise, project the base as an lvalue.

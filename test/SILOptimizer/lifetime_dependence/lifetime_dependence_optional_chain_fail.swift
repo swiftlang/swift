@@ -41,6 +41,26 @@ struct ConsumingBase: ~Copyable {
 }
 
 @_addressableForDependencies
+struct ConsumingCopyableBase {
+  var id: String
+
+  var consumedView: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+
+  subscript(i: Int) -> View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+}
+
+struct ConsumingCopyableHolder {
+  var base: ConsumingCopyableBase?
+  var field: ConsumingCopyableBase
+}
+
+@_addressableForDependencies
 struct TrivialBase {
   var x: Int
 
@@ -301,7 +321,22 @@ func trivialLetEscapesNonOptional(_ c: Bool) {
   f(v) // expected-note {{this use of the lifetime-dependent value is out of scope}}
 }
 
-// A consuming accessor can't take the payload of a borrowed optional.
 func consumingGetterBorrowing(_ b: borrowing ConsumingBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
   f(b?.consumedView) // expected-note {{consumed here}}
+}
+
+func consumingGetterBorrowingCopyable(_ b: borrowing ConsumingCopyableBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
+  f(b?.consumedView) // expected-note {{consumed here}}
+}
+
+func consumingSubscriptBorrowingCopyable(_ b: borrowing ConsumingCopyableBase?) { // expected-error {{'b' is borrowed and cannot be consumed}}
+  f(b?[0]) // expected-note {{consumed here}}
+}
+
+func consumingFieldBorrowingCopyable(_ h: borrowing ConsumingCopyableHolder?) { // expected-error {{'h' is borrowed and cannot be consumed}}
+  f(h?.field.consumedView) // expected-note {{consumed here}}
+}
+
+func consumingTwoLevelBorrowingCopyable(_ h: borrowing ConsumingCopyableHolder?) { // expected-error {{'h' is borrowed and cannot be consumed}}
+  f(h?.base?.consumedView) // expected-note {{consumed here}}
 }

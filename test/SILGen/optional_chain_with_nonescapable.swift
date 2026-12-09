@@ -49,6 +49,16 @@ struct Consuming: ~Copyable {
   }
 }
 
+@_addressableForDependencies
+struct CopyableConsuming {
+  var token: Token
+
+  var view: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+}
+
 // A base with no addressable storage.
 struct NoAddr {
   var n: Int32
@@ -209,5 +219,21 @@ func unownedBase(_ r: Ref) {
 // CHECK-LABEL: } // end sil function '$s4test15consumingGetter{{.*}}'
 func consumingGetter() {
   let b: Consuming? = Consuming(token: Token())
+  f(b?.view)
+}
+
+// The copy of a `borrowing` optional's wrapped value is visible to the move
+// checker.
+//
+// CHECK-LABEL: sil hidden [ossa] @$s4test23consumingGetterCopyable{{.*}} : $@convention(thin) (@guaranteed Optional<CopyableConsuming>) -> () {
+// CHECK-NOT:     unchecked_inplace_enum_data_addr
+// CHECK:         [[MARKED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign]
+// CHECK:         [[BORROW:%.*]] = begin_borrow [[MARKED]]
+// CHECK:         [[COPY:%.*]] = copy_value [[BORROW]]
+// CHECK:         [[PAYLOAD:%.*]] = moveonlywrapper_to_copyable [owned] [[COPY]]
+// CHECK:         switch_enum [[PAYLOAD]]
+// CHECK:         apply {{%.*}}({{%.*}}) : $@convention(method) (@owned CopyableConsuming) -> @lifetime(immortal) @owned View
+// CHECK-LABEL: } // end sil function '$s4test23consumingGetterCopyable{{.*}}'
+func consumingGetterCopyable(_ b: borrowing CopyableConsuming?) {
   f(b?.view)
 }

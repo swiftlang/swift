@@ -26,6 +26,9 @@
 struct View: ~Escapable {
   var p: Int
 
+  @_lifetime(immortal)
+  init() { p = 0 }
+
   @_lifetime(borrow base)
   init(_ base: borrowing Base) { p = 0 }
 
@@ -179,6 +182,39 @@ final class ClassLetHolder {
 
 struct ClassLetWrapper {
   var holder: ClassLetHolder
+}
+
+@_addressableForDependencies
+struct ConsumingBase {
+  var id: String
+
+  var consumedView: View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+
+  subscript(i: Int) -> View {
+    @_lifetime(immortal)
+    consuming get { View() }
+  }
+}
+
+struct ConsumingHolder {
+  var field: ConsumingBase
+}
+
+struct ConsumingNoncopyableHolder: ~Copyable {
+  var field: ConsumingBase
+}
+
+@_addressableForDependencies
+@unsafe
+struct AddressorHolder {
+  var storage: UnsafeMutablePointer<ConsumingBase>
+
+  var element: ConsumingBase {
+    unsafeAddress { unsafe UnsafePointer(storage) }
+  }
 }
 
 func f(_ s: View?) {}
@@ -633,4 +669,38 @@ func consumeAfterChainLocal() {
   _ = b?.view.isEmpty
   _ = consume b
   b = nil
+}
+
+func consumingGetterConsuming(_ b: consuming ConsumingBase?) {
+  f(b?.consumedView)
+}
+
+func consumingGetterInout(_ b: inout ConsumingBase?) {
+  f(b?.consumedView)
+}
+
+func consumingGetterPlain(_ b: ConsumingBase?) {
+  f(b?.consumedView)
+}
+
+func consumingGetterLocal() {
+  let b: ConsumingBase? = ConsumingBase(id: "")
+  f(b?.consumedView)
+}
+
+func consumingSubscriptConsuming(_ b: consuming ConsumingBase?) {
+  f(b?[0])
+}
+
+func consumingFieldConsuming(_ h: consuming ConsumingHolder?) {
+  f(h?.field.consumedView)
+}
+
+func consumingFieldBorrowingNoncopyable(_ h: borrowing ConsumingNoncopyableHolder?) {
+  f(h?.field.consumedView)
+}
+
+// A consuming accessor copies the value an addressor returns for a borrowed base.
+func consumingThroughAddressor(_ h: borrowing AddressorHolder?) {
+  f(unsafe h?.element.consumedView)
 }
