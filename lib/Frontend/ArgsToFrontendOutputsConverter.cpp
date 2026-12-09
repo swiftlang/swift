@@ -378,6 +378,8 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
       options::OPT_emit_reference_dependencies_path);
   auto serializedDiagnostics = getSupplementaryFilenamesFromArguments(
       options::OPT_serialize_diagnostics_path);
+  auto sarifDiagnostics = getSupplementaryFilenamesFromArguments(
+      options::OPT_serialize_diagnostics_sarif_path);
   auto loadedModuleTrace = getSupplementaryFilenamesFromArguments(
       options::OPT_emit_loaded_module_trace_path);
   auto TBD = getSupplementaryFilenamesFromArguments(options::OPT_emit_tbd_path);
@@ -406,8 +408,8 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
       getSupplementaryFilenamesFromArguments(options::OPT_ir_output_path);
   if (!clangHeaderOutput || !moduleOutput || !moduleDocOutput ||
       !dependenciesFile || !referenceDependenciesFile ||
-      !serializedDiagnostics || !loadedModuleTrace || !TBD ||
-      !moduleInterfaceOutput || !privateModuleInterfaceOutput ||
+      !serializedDiagnostics || !sarifDiagnostics || !loadedModuleTrace ||
+      !TBD || !moduleInterfaceOutput || !privateModuleInterfaceOutput ||
       !packageModuleInterfaceOutput || !moduleSourceInfoOutput ||
       !moduleSummaryOutput || !abiDescriptorOutput ||
       !moduleSemanticInfoOutput || !optRecordOutput || !silOutput ||
@@ -457,7 +459,7 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
     sop.DependenciesFilePath = (*dependenciesFile)[moduleIndex];
     sop.ReferenceDependenciesFilePath = (*referenceDependenciesFile)[moduleIndex];
     sop.LLVMBitcodeDiagnosticsPath = (*serializedDiagnostics)[moduleIndex];
-    sop.SARIFDiagnosticsPath = (*serializedDiagnostics)[moduleIndex];
+    sop.SARIFDiagnosticsPath = (*sarifDiagnostics)[moduleIndex];
     sop.LoadedModuleTracePath = (*loadedModuleTrace)[moduleIndex];
     sop.TBDPath = (*TBD)[moduleIndex];
     sop.ModuleInterfaceOutputPath = (*moduleInterfaceOutput)[moduleIndex];
@@ -576,14 +578,6 @@ static bool shouldEmitFineModuleTrace(FrontendOptions::ActionType action) {
   llvm_unreachable("covered switch");
 }
 
-/// Whether diagnostics are serialized as SARIF rather than in the binary
-/// format, as requested by -serialize-diagnostics=<format>.
-static bool serializesDiagnosticsAsSARIF(const llvm::opt::ArgList &Args) {
-  const llvm::opt::Arg *A =
-      Args.getLastArg(options::OPT_serialize_diagnostics_EQ);
-  return A && StringRef(A->getValue()) == "sarif";
-}
-
 std::optional<SupplementaryOutputPaths>
 SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
     StringRef outputFile, const SupplementaryOutputPaths &pathsFromArguments,
@@ -610,26 +604,15 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
       file_types::TY_ConstValues, "",
       defaultSupplementaryOutputPathExcludingExtension);
 
-  // Diagnostics are serialized in one format per invocation, so only the
-  // requested format contributes a path. The other is left empty, so that it
-  // is not reported as an output of the compilation.
-  const bool serializeAsSARIF = serializesDiagnosticsAsSARIF(Args);
+  auto serializedDiagnosticsPath = determineSupplementaryOutputFilename(
+      OPT_serialize_diagnostics, pathsFromArguments.LLVMBitcodeDiagnosticsPath,
+      file_types::TY_SerializedDiagnostics, "",
+      defaultSupplementaryOutputPathExcludingExtension);
 
-  auto serializedDiagnosticsPath =
-      serializeAsSARIF ? std::string()
-                       : determineSupplementaryOutputFilename(
-                             OPT_serialize_diagnostics,
-                             pathsFromArguments.LLVMBitcodeDiagnosticsPath,
-                             file_types::TY_SerializedDiagnostics, "",
-                             defaultSupplementaryOutputPathExcludingExtension);
-
-  auto sarifDiagnosticsPath =
-      serializeAsSARIF ? determineSupplementaryOutputFilename(
-                             OPT_serialize_diagnostics,
-                             pathsFromArguments.SARIFDiagnosticsPath,
-                             file_types::TY_SARIFDiagnostics, "",
-                             defaultSupplementaryOutputPathExcludingExtension)
-                       : std::string();
+  auto sarifDiagnosticsPath = determineSupplementaryOutputFilename(
+      OPT_serialize_diagnostics_sarif, pathsFromArguments.SARIFDiagnosticsPath,
+      file_types::TY_SARIFDiagnostics, "",
+      defaultSupplementaryOutputPathExcludingExtension);
 
   // There is no non-path form of -emit-fixits-path
   auto fixItsOutputPath = pathsFromArguments.FixItsOutputPath;
@@ -777,9 +760,6 @@ SupplementaryOutputPathsComputer::determineSupplementaryOutputFilename(
     if (emitOpt == options::OPT_save_optimization_record &&
         Args.hasArg(options::OPT_save_optimization_record_EQ))
       return true;
-    if (emitOpt == options::OPT_serialize_diagnostics &&
-        Args.hasArg(options::OPT_serialize_diagnostics_EQ))
-      return true;
     return false;
   };
 
@@ -863,6 +843,7 @@ SupplementaryOutputPathsComputer::readSupplementaryOutputFileMap() const {
           options::OPT_emit_dependencies_path,
           options::OPT_emit_reference_dependencies_path,
           options::OPT_serialize_diagnostics_path,
+          options::OPT_serialize_diagnostics_sarif_path,
           options::OPT_emit_loaded_module_trace_path,
           options::OPT_emit_module_interface_path,
           options::OPT_emit_private_module_interface_path,
