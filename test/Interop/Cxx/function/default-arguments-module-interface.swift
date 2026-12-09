@@ -38,6 +38,36 @@
 // CHECK:   func isZero(_ v: CInt = cxxDefaultArg) -> CBool
 // CHECK: }
 
+// CHECK: class FRTWithVirtualMethodWithDefaultArg {
+// CHECK:   func sum(_ a: CInt, _ b: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func getValue(_ a: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func getStr(_ s: UnsafePointer<CChar>! = cxxDefaultArg) -> UnsafePointer<CChar>!
+// CHECK:   func overridden(_ a: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func nonVirtualSum(_ a: CInt, _ b: CInt = cxxDefaultArg) -> CInt
+// CHECK: }
+
+// CHECK: class DerivedFromFRTWithVirtualMethodWithDefaultArg {
+// CHECK:   func overridden(_ a: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func sum(_ a: CInt, _ b: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func getValue(_ a: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func getStr(_ s: UnsafePointer<CChar>! = cxxDefaultArg) -> UnsafePointer<CChar>!
+// CHECK:   func nonVirtualSum(_ a: CInt, _ b: CInt = cxxDefaultArg) -> CInt
+// CHECK: }
+
+// CHECK: class TemplatedFRTWithVirtualMethodWithDefaultArg<CInt> {
+// CHECK:   func dependent(_ v: CInt = cxxDefaultArg) -> CInt
+// CHECK:   func nonDependent(_ v: CInt = cxxDefaultArg) -> CInt
+// CHECK: }
+
+// CHECK: class DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong {
+// CHECK:   func dependent(_ v: CLong = cxxDefaultArg) -> CInt
+// CHECK:   func nonDependent(_ v: CInt = cxxDefaultArg) -> CInt
+// CHECK: }
+
+// CHECK: class TemplatedFRTWithVirtualMethodWithInvalidDefaultArg<NotConstructibleFromInt> {
+// CHECK:   func invalidDefault(_ v: NotConstructibleFromInt) -> CInt
+// CHECK: }
+
 // CHECK: struct HasStaticMethodWithDefaultArg {
 // CHECK:   static func isNonZero(_ v: CInt = cxxDefaultArg) -> CBool
 // CHECK:   static func isNonZeroCounter(_ v: CInt = cxxDefaultArg) -> CBool
