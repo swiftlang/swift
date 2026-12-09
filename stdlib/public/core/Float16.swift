@@ -434,7 +434,13 @@ extension Float16: BinaryFloatingPoint {
     case .toNearestOrAwayFromZero:
       _value = Builtin.int_round_FPIEEE16(_value)
     case .toNearestOrEven:
+      #if arch(arm64) || arch(arm64_32) || arch(wasm32) || arch(wasm64)
+      _value = Builtin.int_roundeven_FPIEEE16(_value)
+      #else
+      // Fall back to rint where LLVM may lower roundeven to a C23 libm call
+      // that is not universally available.
       _value = Builtin.int_rint_FPIEEE16(_value)
+      #endif
     case .towardZero:
       _value = Builtin.int_trunc_FPIEEE16(_value)
     case .awayFromZero:

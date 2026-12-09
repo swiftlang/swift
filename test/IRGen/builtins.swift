@@ -423,6 +423,20 @@ func fneg_test(_ half: Builtin.FPIEEE16,
           Builtin.fneg_FPIEEE64(double))
 }
 
+// CHECK-LABEL: define {{.*}}roundeven_test
+func roundeven_test(
+  _ half: Builtin.FPIEEE16,
+  _ single: Builtin.FPIEEE32,
+  _ double: Builtin.FPIEEE64
+) -> (Builtin.FPIEEE16, Builtin.FPIEEE32, Builtin.FPIEEE64) {
+  // CHECK: call half @llvm.roundeven.f16(
+  // CHECK: call float @llvm.roundeven.f32(
+  // CHECK: call double @llvm.roundeven.f64(
+  return (Builtin.int_roundeven_FPIEEE16(half),
+          Builtin.int_roundeven_FPIEEE32(single),
+          Builtin.int_roundeven_FPIEEE64(double))
+}
+
 // The call to the builtins should get removed before we reach IRGen.
 func testStaticReport(_ b: Bool, ptr: Builtin.RawPointer) -> () {
   Builtin.staticReport(b, b, ptr);

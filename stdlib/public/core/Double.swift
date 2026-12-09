@@ -415,7 +415,13 @@ extension Double: BinaryFloatingPoint {
     case .toNearestOrAwayFromZero:
       _value = Builtin.int_round_FPIEEE64(_value)
     case .toNearestOrEven:
+      #if arch(arm64) || arch(arm64_32) || arch(wasm32) || arch(wasm64) || (os(macOS) && arch(x86_64))
+      _value = Builtin.int_roundeven_FPIEEE64(_value)
+      #else
+      // Fall back to rint where LLVM may lower roundeven to a C23 libm call
+      // that is not universally available.
       _value = Builtin.int_rint_FPIEEE64(_value)
+      #endif
     case .towardZero:
       _value = Builtin.int_trunc_FPIEEE64(_value)
     case .awayFromZero:
