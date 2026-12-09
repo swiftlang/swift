@@ -569,8 +569,10 @@ BitMask RecordTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const
     // First pointer in a Class Existential is the class pointer
     // itself, which can be tagged or have other mysteries on 64-bit, so
     // it exposes no spare bits from the first word there...
+    // Without Objective-C interop the reference is always native, and IRGen
+    // gives it the same spare bits as any other heap object pointer.
     auto pointerBytes = TC.targetPointerSize();
-    if (pointerBytes == 8) {
+    if (pointerBytes == 8 && TC.getBuilder().targetHasObjCInterop()) {
       auto zeroPointerSizedMask = BitMask::zeroMask(pointerBytes);
       mask.andMask(zeroPointerSizedMask, 0);
     }
