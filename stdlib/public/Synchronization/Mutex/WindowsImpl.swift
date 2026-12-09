@@ -28,6 +28,7 @@ internal func AcquireSRWLockExclusive(_: UnsafeMutablePointer<SRWLock>)
 @_extern(c, "ReleaseSRWLockExclusive")
 internal func ReleaseSRWLockExclusive(_: UnsafeMutablePointer<SRWLock>)
 
+@usableFromInline
 @_extern(c, "TryAcquireSRWLockExclusive")
 internal func TryAcquireSRWLockExclusive(
   _: UnsafeMutablePointer<SRWLock>
