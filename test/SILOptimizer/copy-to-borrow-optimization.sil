@@ -6082,6 +6082,38 @@ bb3:
   return %r
 }
 
+struct NCWithObject: ~Copyable {
+  var obj: Builtin.NativeObject
+}
+
+sil @consume_nc_with_object : $@convention(thin) (@owned NCWithObject) -> ()
+
+// A copyable value which is forwarded into a non-copyable struct cannot be copied at the consuming use.
+// CHECK-LABEL: sil [ossa] @dont_copy_non_copyable_forwarded_value_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $Builtin.NativeObject):
+// CHECK-NEXT:    copy_value %0
+// CHECK-NOT:     copy_value
+// CHECK:       } // end sil function 'dont_copy_non_copyable_forwarded_value_at_consuming_use'
+sil [ossa] @dont_copy_non_copyable_forwarded_value_at_consuming_use : $@convention(thin) (@guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : @guaranteed $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = struct $NCWithObject (%1)
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %6 = function_ref @consume_nc_with_object : $@convention(thin) (@owned NCWithObject) -> ()
+  %7 = apply %6(%2) : $@convention(thin) (@owned NCWithObject) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
 // CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_value_with_consuming_use :
 // CHECK:       bb0(%0 : @owned $NativeObjectPair):
 // CHECK-NEXT:    copy_value %0

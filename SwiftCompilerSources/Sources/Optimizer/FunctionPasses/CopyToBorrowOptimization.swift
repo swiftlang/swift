@@ -857,7 +857,11 @@ private struct Uses {
           assert(use == store.sourceOperand)
           forwardingUses.append(use)
         default:
-          if !allowConsumingUses || isEnclosingValueOfOtherPhi(use) {
+          if !allowConsumingUses || isEnclosingValueOfOtherPhi(use) ||
+             // A copyable value can be forwarded into a non-copyable aggregate, e.g. a `struct`.
+             // Such a forwarded value cannot be copied at the consuming use.
+             use.value.type.isMoveOnly
+          {
             return false
           }
           consumingUses.append(use)
