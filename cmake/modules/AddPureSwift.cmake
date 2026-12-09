@@ -29,13 +29,18 @@ endfunction()
 # which they are defined.
 macro(_swift_syntax_workaround_stale_outputs)
   if(NOT CMAKE_Swift_COMPILATION_MODE_DEFAULT)
-    # Always write the object files.
-    string(APPEND CMAKE_Swift_FLAGS " -Xfrontend -disable-incremental-llvm-codegen")
-    # Touch the swiftmodule.
+    # Touch both the swiftmodule and the object files. A cached compile job
+    # only replays outputs whose content changed, and incremental LLVM codegen
+    # skips an object file whose IR did not change. The link rule has no
+    # placeholder for the object files, so the script finds them in
+    # <OBJECT_DIR>.
+    set(_touch_objects
+      "\"${CMAKE_COMMAND}\" -DOBJECT_DIR=<OBJECT_DIR> -P \"${SWIFT_SOURCE_DIR}/cmake/modules/TouchSwiftObjectFiles.cmake\"")
     list(APPEND CMAKE_Swift_CREATE_SHARED_LIBRARY
-      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
+      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>" "${_touch_objects}")
     list(APPEND CMAKE_Swift_CREATE_STATIC_LIBRARY
-      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
+      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>" "${_touch_objects}")
+    unset(_touch_objects)
   endif()
 endmacro()
 
