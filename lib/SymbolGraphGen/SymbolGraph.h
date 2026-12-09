@@ -235,6 +235,10 @@ struct SymbolGraph {
   /// the platform is marked '*').
   bool isUnconditionallyUnavailableOnAllPlatforms(const Decl *D) const;
 
+  /// Returns `true` if the declaration has an availability attribute that
+  /// marks it as obsoleted in every supported Swift language mode.
+  bool isObsoletedInAllSupportedLanguageModes(const Decl *D) const;
+
   /// Returns `true` if the declaration should be included as a node
   /// in the graph.
   ///
