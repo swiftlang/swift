@@ -3094,6 +3094,17 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
       }
       break;
     }
+    case OPT_Waudit:
+    case OPT_Wno_audit: {
+      auto groupID = getDiagGroupIDByName(arg->getValue());
+      if (groupID && *groupID != DiagGroupID::no_group) {
+        Opts.WarningGroupAuditRules.emplace_back(
+            arg->getOption().matches(OPT_Waudit), *groupID);
+      } else {
+        Opts.UnknownWarningGroups.push_back(arg->getValue());
+      }
+      break;
+    }
     default:
       llvm_unreachable("unhandled warning as error option");
     };
@@ -3186,6 +3197,7 @@ static void configureDiagnosticEngine(
     Diagnostics.setSuppressRemarks(true);
   }
   Diagnostics.setWarningGroupControlRules(Options.WarningGroupControlRules);
+  Diagnostics.setWarningGroupAuditRules(Options.WarningGroupAuditRules);
   Diagnostics.setPrintDiagnosticNamesMode(Options.PrintDiagnosticNames);
 
   std::string docsPath = Options.DiagnosticDocumentationPath;
