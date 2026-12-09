@@ -398,6 +398,8 @@ extension LifetimeDependence.Scope {
       } else {
         self = .unknown(accessBase.address ?? address)
       }
+    case let .valueToAddress(vta):
+      self.init(base: vta.operand.value, context)
     case let .argument(arg):
       if arg.convention.isIndirectIn {
         if arg.convention.isGuaranteed {
@@ -1219,7 +1221,7 @@ extension LifetimeDependenceDefUseWalker {
       if let selfAddress = apply.selfAddressOfBorrowMutateAccessorAddressResult {
         return visitStoredUses(of: operand, into: selfAddress)
       }
-    case .global, .class, .tail, .storeBorrow, .index, .unidentified:
+    case .global, .class, .tail, .storeBorrow, .valueToAddress, .index, .unidentified:
       // An address produced by .storeBorrow should never be stored into.
       //
       // TODO: allow storing an immortal value into a global.
@@ -1645,6 +1647,8 @@ extension LifetimeDependenceUseDefAddressWalker {
       if arg.convention.isExclusiveIndirect {
         return addressIntroducer(arg, access: access)
       }
+    case let .valueToAddress(vta):
+      return walkUp(newLifetime: vta.operand.value)
     case let .yield(yieldedAddress):
       // Ignore access scopes for @in or @in_guaranteed yields when all scopes are reads.
       let apply = yieldedAddress.definingInstruction as! FullApplySite

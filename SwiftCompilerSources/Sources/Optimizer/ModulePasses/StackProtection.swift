@@ -459,8 +459,13 @@ private extension AccessBase {
         return .objectIfStackPromoted(rea.instance)
       case .tail(let rta):
         return .objectIfStackPromoted(rta.instance)
-      case .argument(let arg):
-        return .decidedInCaller(arg)
+      case .argument:
+        return .decidedInCaller(functionArgument!)
+      case .valueToAddress:
+        if let arg = functionArgument {
+          return .decidedInCaller(arg)
+        }
+        return .unknown
       case .yield, .pointer, .borrowMutateAccessor:
         return .unknown
       case .index, .unidentified:

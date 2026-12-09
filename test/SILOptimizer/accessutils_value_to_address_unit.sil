@@ -9,50 +9,141 @@ struct S<T> {
   var i: Builtin.Int64
 }
 
-// CHECK-LABEL: begin running test 1 of 2 on argumentField: get_access_base
+sil @_isDistinct : $@convention(thin) <T1, T2> (@inout T1, @inout T2) -> ()
+sil @_isNotDistinct : $@convention(thin) <T1, T2> (@inout T1, @inout T2) -> ()
+
+// CHECK-LABEL: begin running test 1 of 3 on argumentField: get_access_base
 // CHECK:       Address: [[FIELD:%[^ ]+]] = struct_element_addr
 // CHECK:       Base: [[VTA:%[^ ]+]] = value_to_address %0
-// CHECK-LABEL: end running test 1 of 2 on argumentField: get_access_base
-// CHECK-LABEL: begin running test 2 of 2 on argumentField: compute_access_storage
+// CHECK-LABEL: end running test 1 of 3 on argumentField: get_access_base
+// CHECK-LABEL: begin running test 2 of 3 on argumentField: compute_access_storage
 // CHECK:       ValueToAddress %0 = argument of bb0
-// CHECK-LABEL: end running test 2 of 2 on argumentField: compute_access_storage
+// CHECK-LABEL: end running test 2 of 3 on argumentField: compute_access_storage
+// CHECK-LABEL: begin running test 3 of 3 on argumentField: swift_get_access_base
+// CHECK:       Base: valueToAddress - {{.*}} = value_to_address %0
+// CHECK-LABEL: end running test 3 of 3 on argumentField: swift_get_access_base
 sil [ossa] @argumentField : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
 bb0(%0 : @guaranteed $S<T>):
   %1 = value_to_address %0 : $S<T>
   %2 = struct_element_addr %1 : $*S<T>, #S.i
   specify_test "get_access_base %2"
   specify_test "compute_access_storage %2"
+  specify_test "swift_get_access_base %2"
   %3 = load [trivial] %2 : $*Builtin.Int64
   %4 = tuple ()
   return %4 : $()
 }
 
-// CHECK-LABEL: begin running test 1 of 1 on localVariable: compute_access_storage
+// CHECK-LABEL: Accesses for separateValueToAddressOfArgument
+// CHECK:       Value: {{.*}} = struct_element_addr [[VTA1:%[^ ]+]] : $*S<T>, #S.i
+// CHECK-NEXT:    Scope: base
+// CHECK-NEXT:    Base: valueToAddress - [[VTA1]] = value_to_address %0
+// CHECK-NEXT:    Path: "s1"
+// CHECK:       Value: {{.*}} = struct_element_addr [[VTA2:%[^ ]+]] : $*S<T>, #S.i
+// CHECK-NEXT:    Scope: base
+// CHECK-NEXT:    Base: valueToAddress - [[VTA2]] = value_to_address %0
+// CHECK-NEXT:    Path: "s1"
+// CHECK-LABEL: End accesses for separateValueToAddressOfArgument
+sil [ossa] @separateValueToAddressOfArgument : $@convention(thin) <T> (@in_guaranteed S<T>, @in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>, %1 : @guaranteed $S<T>):
+  specify_test "access_path"
+  %isDistinct = function_ref @_isDistinct : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %isNotDistinct = function_ref @_isNotDistinct : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %2 = value_to_address %0 : $S<T>
+  %3 = struct_element_addr %2 : $*S<T>, #S.i
+  %4 = load [trivial] %3 : $*Builtin.Int64
+  %5 = value_to_address %0 : $S<T>
+  %6 = struct_element_addr %5 : $*S<T>, #S.i
+  %7 = load [trivial] %6 : $*Builtin.Int64
+  %8 = apply %isNotDistinct<S<T>, S<T>>(%2, %5) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %9 = value_to_address %1 : $S<T>
+  %10 = apply %isDistinct<S<T>, S<T>>(%2, %9) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %11 = alloc_stack $S<T>
+  %12 = apply %isDistinct<S<T>, S<T>>(%2, %11) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  dealloc_stack %11 : $*S<T>
+  %13 = tuple ()
+  return %13 : $()
+}
+
+// CHECK-LABEL: begin running test 1 of 2 on localVariable: compute_access_storage
 // CHECK:       ValueToAddress %1 = begin_borrow [var_decl] %0
-// CHECK-LABEL: end running test 1 of 1 on localVariable: compute_access_storage
+// CHECK-LABEL: end running test 1 of 2 on localVariable: compute_access_storage
+// CHECK-LABEL: begin running test 2 of 2 on localVariable: swift_get_access_base
+// CHECK:       Base: valueToAddress - %2 = value_to_address %1
+// CHECK-LABEL: end running test 2 of 2 on localVariable: swift_get_access_base
 sil [ossa] @localVariable : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
 bb0(%0 : @guaranteed $S<T>):
   %1 = begin_borrow [var_decl] %0 : $S<T>
   %2 = value_to_address %1 : $S<T>
   %3 = struct_element_addr %2 : $*S<T>, #S.i
   specify_test "compute_access_storage %3"
+  specify_test "swift_get_access_base %3"
   %4 = load [trivial] %3 : $*Builtin.Int64
   end_borrow %1 : $S<T>
   %5 = tuple ()
   return %5 : $()
 }
 
-// CHECK-LABEL: begin running test 1 of 1 on nestedBorrowOfArgument: compute_access_storage
+// CHECK-LABEL: begin running test 1 of 2 on nestedBorrowOfArgument: compute_access_storage
 // CHECK:       ValueToAddress %0 = argument of bb0
-// CHECK-LABEL: end running test 1 of 1 on nestedBorrowOfArgument: compute_access_storage
+// CHECK-LABEL: end running test 1 of 2 on nestedBorrowOfArgument: compute_access_storage
+// CHECK-LABEL: Accesses for nestedBorrowOfArgument
+// CHECK:       Value: {{.*}} = struct_element_addr [[VTA:%[^ ]+]] : $*S<T>, #S.i
+// CHECK-NEXT:    Scope: base
+// CHECK-NEXT:    Base: valueToAddress - [[VTA]] = value_to_address %{{[0-9]+}}
+// CHECK-NEXT:    Path: "s1"
+// CHECK-LABEL: End accesses for nestedBorrowOfArgument
 sil [ossa] @nestedBorrowOfArgument : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
 bb0(%0 : @guaranteed $S<T>):
   specify_test "compute_access_storage %3"
+  specify_test "access_path"
+  %isDistinct = function_ref @_isDistinct : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %isNotDistinct = function_ref @_isNotDistinct : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
   %1 = begin_borrow %0 : $S<T>
   %2 = value_to_address %1 : $S<T>
   %3 = struct_element_addr %2 : $*S<T>, #S.i
   %4 = load [trivial] %3 : $*Builtin.Int64
+  %5 = value_to_address %0 : $S<T>
+  %6 = apply %isNotDistinct<S<T>, S<T>>(%2, %5) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %7 = alloc_stack $S<T>
+  %8 = apply %isDistinct<S<T>, S<T>>(%2, %7) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  dealloc_stack %7 : $*S<T>
   end_borrow %1 : $S<T>
-  %5 = tuple ()
-  return %5 : $()
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: Accesses for variables
+// CHECK:       Value: {{.*}} = struct_element_addr [[VTA1:%[^ ]+]] : $*S<T>, #S.i
+// CHECK-NEXT:    Scope: base
+// CHECK-NEXT:    Base: valueToAddress - [[VTA1]] = value_to_address %{{[0-9]+}}
+// CHECK-NEXT:    Path: "s1"
+// CHECK:       Value: {{.*}} = struct_element_addr [[VTA2:%[^ ]+]] : $*S<T>, #S.i
+// CHECK-NEXT:    Scope: base
+// CHECK-NEXT:    Base: valueToAddress - [[VTA2]] = value_to_address %{{[0-9]+}}
+// CHECK-NEXT:    Path: "s1"
+// CHECK-LABEL: End accesses for variables
+sil [ossa] @variables : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>):
+  specify_test "access_path"
+  %isNotDistinct = function_ref @_isNotDistinct : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %1 = begin_borrow [var_decl] %0 : $S<T>
+  %2 = value_to_address %1 : $S<T>
+  %3 = struct_element_addr %2 : $*S<T>, #S.i
+  %4 = load [trivial] %3 : $*Builtin.Int64
+  %5 = copy_value %0 : $S<T>
+  %6 = move_value [var_decl] %5 : $S<T>
+  %7 = value_to_address %6 : $S<T>
+  %8 = struct_element_addr %7 : $*S<T>, #S.i
+  %9 = load [trivial] %8 : $*Builtin.Int64
+  %10 = value_to_address %0 : $S<T>
+  %11 = apply %isNotDistinct<S<T>, S<T>>(%2, %10) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %12 = apply %isNotDistinct<S<T>, S<T>>(%2, %7) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  %13 = alloc_stack $S<T>
+  %14 = apply %isNotDistinct<S<T>, S<T>>(%7, %13) : $@convention(thin) <τ_0_0, τ_0_1> (@inout τ_0_0, @inout τ_0_1) -> ()
+  dealloc_stack %13 : $*S<T>
+  destroy_value %6 : $S<T>
+  end_borrow %1 : $S<T>
+  %15 = tuple ()
+  return %15 : $()
 }
