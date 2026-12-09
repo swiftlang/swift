@@ -185,35 +185,19 @@ public func emitDiagnostic(
   diagnosticSeverity: DiagnosticSeverity,
   messageSuffix: String? = nil
 ) {
-  // SwiftParser diagnostics: attach the Fix-It to the diagnostic itself, as the
-  // C++ parser does, rather than emitting it as a separate note. SwiftParser
-  // can offer several alternative Fix-Its for one diagnostic (e.g. "insert
-  // newline" or "insert ';'"); they cannot all be applied together, so only the
-  // first is attached.
+  // SwiftParser diagnostics: attach a Fix-It to the diagnostic itself, as the
+  // C++ parser does, rather than emitting it as a separate note. When
+  // SwiftParser offers several Fix-Its for one diagnostic, they are
+  // alternatives (e.g. "join the identifiers together" or "join the
+  // identifiers together with camel-case") that cannot all be applied, so each
+  // becomes a note carrying its Fix-It, as the C++ parser reports alternatives.
   //
   // Other sources, such as SwiftIfConfig, have no C++-parser counterpart that
   // attaches the Fix-It; the C++ side reports those as notes, so keep that.
   let domain = diagnostic.diagnosticID.domain
-  let attachFixIt = domain == "SwiftParser" || domain == "SwiftLexer"
-
-  // The C++ parser offers these as notes with a Fix-It, not as a Fix-It on the
-  // diagnostic. Each maps a Fix-It message to the text of the C++ note.
-  let noteFixItMessages: [String: String] = [
-    "if this name is unavoidable, use backticks to escape it":
-      "if this name is unavoidable, use backticks to escape it",
-    "join the identifiers together": "join the identifiers together",
-    "join the identifiers together with camel-case": "join the identifiers together with camel-case",
-    "insert 'do'": "did you mean to use a 'do' statement?",
-  ]
-  // Only for the diagnostics that have such a note in the C++ parser.
-  let diagMessage = diagnostic.diagMessage.message
-  let hasNoteForm =
-    (diagMessage.hasPrefix("keyword '") && diagMessage.hasSuffix("cannot be used as an identifier here"))
-    || diagMessage.hasPrefix("found an unexpected second identifier")
-    || diagMessage == "braces here form a trailing closure separated from its callee by multiple newlines"
-  func isNoteFixIt(_ fixIt: FixIt) -> Bool {
-    attachFixIt && hasNoteForm && noteFixItMessages[fixIt.message.message] != nil
-  }
+  let isParserDiagnostic = domain == "SwiftParser" || domain == "SwiftLexer"
+  let fixItsAreAlternatives = isParserDiagnostic && diagnostic.fixIts.count > 1
+  let attachFixIt = isParserDiagnostic && !fixItsAreAlternatives
   emitDiagnosticParts(
     diagnosticEngine: diagnosticEngine,
     sourceFileBuffer: sourceFileBuffer,
@@ -222,22 +206,24 @@ public func emitDiagnostic(
     position: diagnostic.position,
     offset: sourceFileBufferOffset,
     highlights: diagnostic.highlights,
-    edits: attachFixIt ? (diagnostic.fixIts.first(where: { !isNoteFixIt($0) })?.edits ?? []) : [],
+    edits: attachFixIt ? (diagnostic.fixIts.first?.edits ?? []) : [],
     trimEverything: ["replace non-breaking space with ' '", "insert 'if'"].contains(diagnostic.fixIts.first?.message.message ?? "")
   )
 
-  for fixIt in diagnostic.fixIts where !attachFixIt || isNoteFixIt(fixIt) {
-    // FIXME: Ths assumes the fixIt is on the same tree/buffer, which is not guaranteed.
-    emitDiagnosticParts(
-      diagnosticEngine: diagnosticEngine,
-      sourceFileBuffer: sourceFileBuffer,
-      message: isNoteFixIt(fixIt) ? noteFixItMessages[fixIt.message.message]! : fixIt.message.message,
-      severity: .note,
-      position: diagnostic.position,
-      offset: sourceFileBufferOffset,
-      edits: fixIt.edits,
-      canonicalizeEdits: isNoteFixIt(fixIt)
-    )
+  if !attachFixIt {
+    for fixIt in diagnostic.fixIts {
+      // FIXME: Ths assumes the fixIt is on the same tree/buffer, which is not guaranteed.
+      emitDiagnosticParts(
+        diagnosticEngine: diagnosticEngine,
+        sourceFileBuffer: sourceFileBuffer,
+        message: fixIt.message.message,
+        severity: .note,
+        position: diagnostic.position,
+        offset: sourceFileBufferOffset,
+        edits: fixIt.edits,
+        canonicalizeEdits: fixItsAreAlternatives
+      )
+    }
   }
 
   // Emit any notes as follow-ons.

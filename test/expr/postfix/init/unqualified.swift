@@ -112,7 +112,7 @@ struct AaronStruct {
     // expected-error@+3 {{initializers may only be declared within a type}}
     // expected-cparser-error@+2 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@+2 {{consecutive statements on a line must be separated by newline or ';'}}
     // expected-error@+1 {{non-void function should return a value}}
-    return init()
+    return init() // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   }
 }
 

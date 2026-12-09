@@ -17,12 +17,12 @@
 
 #error(test 123) // expected-error {{expected string literal in #error directive}}{{8-8="}}{{16-16="}} expected-astgen-error {{unexpected code '123' in macro expansion}}
 
-#error test 123 // expected-error {{expected string literal in #error directive}}{{8-8=("}}{{16-16=")}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{cannot find 'test' in scope}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{integer literal is unused}}
+#error test 123 // expected-error {{expected string literal in #error directive}}{{8-8=("}}{{16-16=")}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{cannot find 'test' in scope}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{integer literal is unused}} expected-astgen-note 2 {{insert newline}} expected-astgen-note 2 {{insert ';'}}
 
-#error "no parentheses error" // expected-error {{#error directive requires parentheses}}{{8-8=(}}{{30-30=)}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}}
-#warning "no parentheses warning" // expected-error {{#warning directive requires parentheses}}{{10-10=(}}{{34-34=)}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}}
+#error "no parentheses error" // expected-error {{#error directive requires parentheses}}{{8-8=(}}{{30-30=)}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+#warning "no parentheses warning" // expected-error {{#warning directive requires parentheses}}{{10-10=(}}{{34-34=)}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 
-#error "left parentheses error") // expected-error {{expected '(' in #error directive}}{{8-8=(}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{unexpected code ')' in source file}}
+#error "left parentheses error") // expected-error {{expected '(' in #error directive}}{{8-8=(}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{string literal is unused}} expected-astgen-error {{unexpected code ')' in source file}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 #warning("right parentheses warning" // expected-error {{expected ')' in #warning directive}}{{37-37=)}}
 
 // swift-syntax continues the unclosed '#warning(' above onto this line, so it
@@ -30,8 +30,8 @@
 #error("interp\("olation")") // expected-cparser-error {{string interpolation is not allowed in #error directive}} expected-astgen-error {{unexpected code}}
 #warning("interp\("olation")") // expected-error {{string interpolation is not allowed in #warning directive}}
 
-#error("extra tokens") var i = 0 // expected-error {{extra tokens following #error directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
-#warning("extra tokens") var j = 0 // expected-error {{extra tokens following #warning directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
+#error("extra tokens") var i = 0 // expected-error {{extra tokens following #error directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+#warning("extra tokens") var j = 0 // expected-error {{extra tokens following #warning directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 
 class RegularClass {
   #error("errors can be nested in classes") // expected-error {{errors can be nested in classes}}

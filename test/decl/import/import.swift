@@ -34,7 +34,7 @@ func f1(_ a: Swift.Int) -> Swift.Void { print(a) }
 import func Swift.print
 
 // rdar://14418336
-#import something_nonexistent
+#import something_nonexistent // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 // expected-error@-1 {{no macro named 'import'}}
 // expected-error@-2 {{consecutive statements on a line}} 
 // expected-error@-3 {{cannot find 'something_nonexistent' in scope}}

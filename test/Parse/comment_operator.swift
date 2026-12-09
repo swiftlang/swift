@@ -16,12 +16,12 @@ _ = 1 +/*hi*/2
 // These are wrapped in functions to allow the parser to recover before the next test case.
 func test1() { _ = foo/* */?.description }    // expected-cparser-error {{expected ':' after '? ...' in ternary expression}} expected-astgen-error {{expected ':' and expression after '? ...' in ternary expression}}
 func test2() { _ = foo/* */! }                // expected-error {{expected expression after operator}}
-func test3() { _ = 1/**/+2 }                  // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{result of operator '+' is unused}}
-func test4() { _ = 1+/**/2 }                  // expected-error {{'+' is not a postfix unary operator}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{integer literal is unused}}
+func test3() { _ = 1/**/+2 }                  // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{result of operator '+' is unused}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+func test4() { _ = 1+/**/2 }                  // expected-error {{'+' is not a postfix unary operator}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{integer literal is unused}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 
 // Continue to be errors
 func test5() { _ = !/* */foo }                // expected-error {{unary operator cannot be separated from its operand}}
-func test6() { _ = 1+/* */2 }                 // expected-error {{'+' is not a postfix unary operator}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{integer literal is unused}}
+func test6() { _ = 1+/* */2 }                 // expected-error {{'+' is not a postfix unary operator}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-warning {{integer literal is unused}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 
 // Continue to work
 _ = foo!// this is dangerous

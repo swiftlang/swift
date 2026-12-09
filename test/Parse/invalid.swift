@@ -38,7 +38,7 @@ func testNotCoveredCase(x: Int) {
     let y = "foo" // expected-error {{all statements inside a switch must be covered by a 'case' or 'default'}}
     switch y {
       case "bar":
-        blah blah // ignored // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
+        blah blah // ignored // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
     }
   case "baz": // expected-error {{expression pattern of type 'String' cannot match values of type 'Int'}}
     break
@@ -91,17 +91,17 @@ func f5_43591(inout i: inout Int) {} // expected-cparser-error {{parameter may h
 
 func repeat() {}
 // expected-error @-1 {{keyword 'repeat' cannot be used as an identifier here}}
-// expected-note @-2 {{if this name is unavoidable, use backticks to escape it}} {{6-12=`repeat`}}
+// expected-cparser-note @-2 {{if this name is unavoidable, use backticks to escape it}} {{6-12=`repeat`}}
 
 let for = 2
 // expected-error @-1 {{keyword 'for' cannot be used as an identifier here}}
-// expected-note @-2 {{if this name is unavoidable, use backticks to escape it}} {{5-8=`for`}}
+// expected-cparser-note @-2 {{if this name is unavoidable, use backticks to escape it}} {{5-8=`for`}}
 
 func dog cow() {} // expected-cparser-error {{found an unexpected second identifier in function declaration; is there an accidental break?}} expected-astgen-error {{found an unexpected second identifier in function; is there an accidental break?}}
 // expected-note @-1 {{join the identifiers together}} {{6-13=dogcow}}
 // expected-note @-2 {{join the identifiers together with camel-case}} {{6-13=dogCow}}
 func cat Mouse() {} // expected-cparser-error {{found an unexpected second identifier in function declaration; is there an accidental break?}} expected-astgen-error {{found an unexpected second identifier in function; is there an accidental break?}}
-// expected-note @-1 {{join the identifiers together}} {{6-15=catMouse}}
+// expected-cparser-note @-1 {{join the identifiers together}} {{6-15=catMouse}}
 func friend ship<T>(x: T) {} // expected-cparser-error {{found an unexpected second identifier in function declaration; is there an accidental break?}} expected-astgen-error {{found an unexpected second identifier in function; is there an accidental break?}} expected-astgen-error {{cannot find type 'T' in scope}}
 // expected-note @-1 {{join the identifiers together}} {{6-17=friendship}}
 // expected-note @-2 {{join the identifiers together with camel-case}} {{6-17=friendShip}}

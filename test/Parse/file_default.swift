@@ -13,7 +13,7 @@ default @diagnose(StrictMemorySafety, as: error)
 
 default @diagnose(StrictMemorySafety, as: warning); default @diagnose(StrictMemorySafety, as: error)
 
-default @diagnose(StrictMemorySafety, as: error) func frog() {}
+default @diagnose(StrictMemorySafety, as: error) func frog() {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 // expected-cparser-error@-1:49 {{consecutive statements on a line must be separated by ';'}}{{49-49=;}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
 
 default func bizarre() {} // expected-astgen-error {{expected identifier in file-level default}}
@@ -111,11 +111,11 @@ struct S {
     default: nonisolated // expected-error@:5 {{'default' label can only appear inside a 'switch' statement}}
   }
 
-  default @MainActor func lion() {}
+  default @MainActor func lion() {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-error@-1:3 {{declaration is only valid at file scope}}
   // expected-cparser-error@-2:21 {{consecutive declarations on a line must be separated by ';'}}{{21-21=;}} expected-astgen-error@-2 {{consecutive declarations on a line must be separated by newline or ';'}}
 
-  default nonisolated subscript(a: Int) -> Bool { false }
+  default nonisolated subscript(a: Int) -> Bool { false } // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-error@-1:3 {{declaration is only valid at file scope}}
   // expected-cparser-error@-2:22 {{consecutive declarations on a line must be separated by ';'}}{{22-22=;}} expected-astgen-error@-2 {{consecutive declarations on a line must be separated by newline or ';'}}
 

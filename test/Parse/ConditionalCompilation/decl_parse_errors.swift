@@ -23,7 +23,7 @@ var val2: Int = 0
 // expected-cparser-error@+5 {{expected declaration}}
 // expected-error@+4 {{#line directive was renamed to #sourceLocation}}
 // expected-astgen-error@+2 {{parameterless closing #sourceLocation() directive without prior opening #sourceLocation(file:,line:) directive}}
-// expected-astgen-error@+2 2 {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning@+2 {{#line literal is unused}} expected-astgen-warning@+2 {{integer literal is unused}} expected-astgen-warning@+2 {{string literal is unused}}
+// expected-astgen-error@+2 2 {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning@+2 {{#line literal is unused}} expected-astgen-warning@+2 {{integer literal is unused}} expected-astgen-warning@+2 {{string literal is unused}} expected-astgen-note@+2 2 {{insert newline}} expected-astgen-note@+2 2 {{insert ';'}}
 lazy
 #line 12 "test.swift"
 var val3: Int = 0;

@@ -3,7 +3,7 @@
 func discard<T>(_ t: T) {}
 
 func a() {
-  discard case // expected-cparser-error {{'case' label can only appear inside a 'switch' statement}} expected-astgen-error {{'case' can only appear inside a 'switch' statement or 'enum' declaration}}
+  discard case // expected-cparser-error {{'case' label can only appear inside a 'switch' statement}} expected-astgen-error {{'case' can only appear inside a 'switch' statement or 'enum' declaration}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
 }
 
@@ -22,7 +22,7 @@ func c() {
 }
 
 func c() {
-  let _ = discard self // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
+  let _ = discard self // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 func c() {
@@ -34,7 +34,7 @@ func c() {
 }
 
 func c() {
-  _forget self  // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
+  _forget self  // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 func c() {
@@ -55,7 +55,7 @@ func c() {
 }
 
 func c() {
-  discard discard self // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}}
+  discard discard self // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 class discard {

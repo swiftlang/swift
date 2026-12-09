@@ -23,14 +23,14 @@ postfix operator ++*+* : A { }
 postfix operator ++**+ : A
 // expected-cparser-error@-1 {{only infix operators may declare a precedence}} {{24-27=}} expected-astgen-error@-1 {{only infix operators may declare a precedence}}
 
-operator ++*** : A
+operator ++*** : A // expected-astgen-note {{insert 'prefix'}} expected-astgen-note {{insert 'infix'}} expected-astgen-note {{insert 'postfix'}}
 // expected-error@-1 {{operator must be declared as 'prefix', 'postfix', or 'infix'}}
 
-operator +*+++ { }
+operator +*+++ { } // expected-astgen-note {{insert 'prefix'}} expected-astgen-note {{insert 'infix'}} expected-astgen-note {{insert 'postfix'}}
 // expected-error@-1 {{operator must be declared as 'prefix', 'postfix', or 'infix'}}
 // expected-cparser-error@-2 {{operator should no longer be declared with body}} {{15-19=}} expected-astgen-error@-2 {{operator should not be declared with body}}
 
-operator +*++* : A { }
+operator +*++* : A { } // expected-astgen-note {{insert 'prefix'}} expected-astgen-note {{insert 'infix'}} expected-astgen-note {{insert 'postfix'}}
 // expected-error@-1 {{operator must be declared as 'prefix', 'postfix', or 'infix'}}
 // expected-cparser-error@-2 {{operator should no longer be declared with body}} {{19-23=}} expected-astgen-error@-2 {{operator should not be declared with body}}
 

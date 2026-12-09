@@ -5,14 +5,14 @@
 func throwsError() throws -> Int { 0 }
 
 func test1() -> Int {
-  return do { 5 }
+  return do { 5 } // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{non-void function should return a value}}
   // expected-warning@-3 {{integer literal is unused}}
 }
 
 func test2() -> Int {
-  return do { try throwsError() } catch { 0 }
+  return do { try throwsError() } catch { 0 } // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{non-void function should return a value}}
   // expected-warning@-3 {{integer literal is unused}}

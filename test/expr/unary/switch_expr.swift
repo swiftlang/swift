@@ -652,7 +652,7 @@ do {
 
 // We don't allow postfix parsing.
 do {
-  let _ = switch Bool.random() { case true: [1] case false: [1, 2] }.count
+  let _ = switch Bool.random() { case true: [1] case false: [1, 2] }.count // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{reference to member 'count' cannot be resolved without a contextual type}}
 
@@ -680,7 +680,7 @@ do {
 do {
   func fn(_ x: Int...) {}
 
-  let _ = switch Bool.random() { case true: fn case false: fn }(1, 2, 3)
+  let _ = switch Bool.random() { case true: fn case false: fn }(1, 2, 3) // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '(Int, Int, Int)' is unused}}
 
@@ -688,7 +688,7 @@ do {
   // expected-error@-1 {{'switch' may only be used as expression in return, throw, or as the source of an assignment}}
 }
 func takesSubscript(_ x: HasSubscript) {
-  let _ = switch Bool.random() { case true: x case false: x }[1, 2, 3]
+  let _ = switch Bool.random() { case true: x case false: x }[1, 2, 3] // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '[Int]' is unused}}
 
