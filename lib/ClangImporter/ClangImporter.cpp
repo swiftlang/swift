@@ -726,18 +726,7 @@ void importer::getNormalInvocationArguments(
   // The resource directory's parent module map declares the modules the
   // standard library depends on (SwiftShims, SwiftPlatform, ...). Clang
   // normally discovers it through the `-isystem <resource-dir>` above, but
-  // not when the client passes `-Xcc -fno-implicit-module-maps`; name it
-  // explicitly in that case so those modules can still be found.
-  //
-  // Don't do this unconditionally: a client may name a different copy of
-  // these module maps with its own `-fmodule-map-file` (e.g., the Swift
-  // runtime build does), and two explicitly-loaded definitions of the same
-  // module are a redefinition error.
-  //
-  // Explicit module builds also pass `-Xcc -fno-implicit-module-maps`, but
-  // there Clang modules come from prebuilt PCMs and the dependency scanner
-  // (which doesn't disable implicit Clang modules) has already found the
-  // module maps, so skip those too.
+  // not when the client disables implicit modules/module map loading.
   if (!ctx.CASOpts.HasImmutableFileSystem &&
       !importerOpts.DirectClangCC1ModuleBuild &&
       !importerOpts.DisableImplicitClangModules &&
