@@ -594,3 +594,9 @@ struct TrivialSelfTest {
 }
 
 func consumeTrivialSelfTest(_ x: consuming TrivialSelfTest) {}
+
+func isolationOfBorrowedFunction(
+  _ f: borrowing @escaping @isolated(any) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}

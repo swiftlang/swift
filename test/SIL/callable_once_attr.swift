@@ -1,7 +1,7 @@
 // RUN: %target-swift-frontend %s \
 // RUN: -emit-sil -target %target-swift-5.1-abi-triple \
 // RUN: -enable-experimental-feature OnceFunctions \
-// RUN: -verify
+// RUN: -sil-verify-all -verify
 
 // REQUIRES: swift_feature_OnceFunctions
 
@@ -439,6 +439,69 @@ func borrowedQueries(
 ) -> (any Actor)? {
   _ = type(of: f)
   return f.isolation
+}
+
+func consumeIsolated(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) {}
+func consumeIsolatedAsync(
+  _ f: consuming @escaping @isolated(any) @callable(once) () async -> Void
+) {}
+
+// Reading the isolation of a function borrows it, so the function can be
+// consumed afterward.
+func isolationThenConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  let isolation = f.isolation
+  consumeIsolated(f)
+  return isolation
+}
+
+func isolationOfLetThenConsumed(
+  _ f: @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  let g = f
+  let isolation = g.isolation
+  consumeIsolated(g)
+  return isolation
+}
+
+func isolationOfLetConsumedWhileIsolationIsBound(
+  _ f: @escaping @isolated(any) @callable(once) () -> Void
+) {
+  let g = f
+  if let isolation = g.isolation {
+    consumeIsolated(g)
+    _ = isolation
+  }
+}
+
+func isolationOfNonescaping(
+  _ f: @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
+func isolationOfOwned(
+  _ f: __owned @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
+func isolationOfAsyncThenConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () async -> Void
+) -> (any Actor)? {
+  let isolation = f.isolation
+  consumeIsolatedAsync(f)
+  return isolation
+}
+
+func isolationAfterConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void // expected-error {{'f' used after consume}}
+) -> (any Actor)? {
+  consumeIsolated(f) // expected-note {{consumed here}}
+  return f.isolation // expected-note {{used here}}
 }
 
 func borrowedCalled(_ f: borrowing @callable(once) (Int) -> Int) -> Int {
