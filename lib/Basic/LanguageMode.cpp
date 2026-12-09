@@ -51,4 +51,19 @@ std::string LanguageMode::versionString() const {
   llvm_unreachable("covered switch");
 }
 
+version::Version LanguageMode::effectiveLanguageVersion() const {
+  switch (mode) {
+#define MAJOR_LANGUAGE_MODE(NAME, MAJOR)                                       \
+  case AnyLanguageMode::NAME:                                                  \
+    return *version::Version{MAJOR}.getEffectiveLanguageVersion();
+#define LANGUAGE_MODE(NAME, MAJOR, MINOR)                                      \
+  case AnyLanguageMode::NAME:                                                  \
+    return *version::Version{MAJOR, MINOR}.getEffectiveLanguageVersion();
+#include "swift/Basic/LanguageModes.def"
+  case AnyLanguageMode::future:
+    return version::Version{version::Version::getFutureMajorLanguageVersion()};
+  }
+  llvm_unreachable("covered switch");
+}
+
 void LanguageMode::dump() const { llvm::errs() << versionString(); }
