@@ -1727,6 +1727,7 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
   auto actualDiagClient = std::make_unique<ClangDiagnosticConsumer>(
       importer->Impl, instance.getDiagnosticOpts(),
       importerOpts.DumpClangDiagnostics);
+  importer->Impl.DiagClient = actualDiagClient.get();
   instance.createVirtualFileSystem(std::move(vfs), actualDiagClient.get());
   instance.createFileManager();
   instance.createDiagnostics(actualDiagClient.release());
@@ -2398,7 +2399,12 @@ ClangImporter::cloneCompilerInstanceForPrecompiling() {
   clonedInstance->setVirtualFileSystem(
       Impl.Instance->getVirtualFileSystemPtr());
   clonedInstance->setFileManager(Impl.Instance->getFileManagerPtr());
-  clonedInstance->createDiagnostics(&Impl.Instance->getDiagnosticClient(),
+  // Share the Swift diagnostic consumer itself, not the original instance's
+  // client: the latter may be a ChainedDiagnosticConsumer wrapping additional
+  // outputs (e.g. -serialize-diagnostics) that are tied to the original
+  // instance and must not see this clone's source files.
+  assert(Impl.DiagClient && "Clang diagnostic consumer not set up");
+  clonedInstance->createDiagnostics(Impl.DiagClient,
                                     /*ShouldOwnClient=*/false);
   clonedInstance->createSourceManager();
   clonedInstance->setTarget(&Impl.Instance->getTarget());
@@ -2738,8 +2744,8 @@ ModuleDecl *ClangImporter::Implementation::loadModuleClang(
   }
 
   auto &diagEngine = Instance->getDiagnostics();
-  auto &rawDiagClient = *diagEngine.getClient();
-  auto &diagClient = static_cast<ClangDiagnosticConsumer &>(rawDiagClient);
+  assert(DiagClient && "Clang diagnostic consumer not set up");
+  auto &diagClient = *DiagClient;
 
   auto loadModule = [&](clang::ModuleIdPath path,
                         clang::Module::NameVisibilityKind visibility)
