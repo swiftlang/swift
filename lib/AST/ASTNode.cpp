@@ -187,3 +187,19 @@ SourceRange swift::getUnexpandedMacroRange(const SourceManager &SM,
   }
   return outerRange;
 }
+
+SourceLoc swift::getLocInOutermostSourceFile(const SourceManager &SM,
+                                             SourceLoc loc) {
+  auto outermostLoc = loc;
+  auto bufferID = SM.findBufferContainingLoc(outermostLoc);
+
+  // Walk up the macro expansion buffer tree to the outermost
+  // source file.
+  while (auto generated = SM.getGeneratedSourceInfo(bufferID)) {
+    auto node = ASTNode::getFromOpaqueValue(generated->astNode);
+    outermostLoc = node.getStartLoc();
+    bufferID = SM.findBufferContainingLoc(outermostLoc);
+  }
+
+  return outermostLoc;
+}
