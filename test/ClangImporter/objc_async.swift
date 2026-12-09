@@ -87,7 +87,7 @@ func testSlowServerSynchronous(slowServer: SlowServer) {
     onlyOnMainActor() // okay because parameter is @MainActor
   }
 
-  let _: Int = slowServer.overridableButRunsOnMainThread // expected-error{{cannot convert value of type '(((String) -> Void)?) -> Void' to specified type 'Int'}}
+  let _: Int = slowServer.overridableButRunsOnMainThread // expected-error{{cannot convert value of type '((@MainActor @Sendable (String) -> Void)?) -> Void' to specified type 'Int'}}
 }
 
 @available(SwiftStdlib 5.5, *)

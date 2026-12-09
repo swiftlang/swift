@@ -1407,6 +1407,14 @@ public:
   /// Whether this type differs from \p other only in what
   /// `stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)` removes.
   bool differsOnlyInConcurrency(Type other);
+  /// Erase the `@preconcurrency` compatibility treatment
+  /// from all function-type ExtInfos.
+  ///
+  /// Unlike \c stripConcurrency, all other attributes (including `@Sendable`
+  /// and isolation) are preserved. Used to recognize when an adjusted
+  /// declaration-reference type differs from the original only by the
+  /// compatibility treatment, in which case no conversion is needed.
+  Type stripPreconcurrencyBit(bool recurse = true);
 
   /// Whether this is the AnyObject type.
   bool isAnyObject();
