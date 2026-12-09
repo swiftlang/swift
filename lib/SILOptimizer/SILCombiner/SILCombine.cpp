@@ -260,7 +260,11 @@ bool SILCombiner::trySinkOwnedForwardingInst(SingleValueInstruction *svi) {
     auto *sviUse = *svi->use_begin();
     auto *sviUser = sviUse->getUser();
 
-    if (auto *dvi = dyn_cast<DestroyValueInst>(sviUser)) {
+    // Destroying the operand instead of the forwarded value is only correct
+    // if destroying the forwarded value doesn't do more than destroying the
+    // operand. This is not the case for a struct/enum with a deinit.
+    auto *dvi = dyn_cast<DestroyValueInst>(sviUser);
+    if (dvi && !svi->getType().isValueTypeWithDeinit()) {
       dvi->setOperand(svi->getOperand(0));
       Worklist.add(dvi);
       continue;
