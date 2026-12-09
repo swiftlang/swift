@@ -81,9 +81,6 @@ extension ASTGenVisitor {
   /// Nothing can follow `#else`; the C++ parser complains at each clause that
   /// does.
   func diagnoseClausesAfterElse(in node: IfConfigDeclSyntax) {
-    guard self.diagnosedIfConfigs.insert(node.id).inserted else {
-      return
-    }
     var sawElse = false
     for clause in node.clauses {
       if sawElse {

@@ -23,6 +23,27 @@ extension ASTGenVisitor {
     var attributes: BridgedDeclAttributes
     var staticSpelling: BridgedStaticSpelling
     var staticLoc: SourceLoc
+    /// Whether an attribute was diagnosed and rejected in a way that makes the
+    /// declaration invalid; see `attachParsedAttrs(_:to:)`.
+    var hasRejectedAttribute: Bool
+  }
+
+  /// What an attribute list has seen so far, to diagnose attributes that may
+  /// appear only once per kind.
+  struct DeclAttributeListState {
+    /// The exposure kinds of the `@_expose` attributes seen so far.
+    var seenExposureKinds: [UInt8] = []
+    /// The kinds of the `@_extern` attributes seen so far.
+    var seenExternKinds: [UInt8] = []
+  }
+
+  /// Attach `attrs` to `decl`, marking `decl` invalid if one of the attributes
+  /// was rejected.
+  func attachParsedAttrs(_ attrs: DeclAttributesResult, to decl: BridgedDecl) {
+    if attrs.hasRejectedAttribute {
+      decl.setInvalid()
+    }
+    decl.attachParsedAttrs(attrs.attributes)
   }
 
   /// Generate the attributes and modifiers of `node`.
@@ -88,7 +109,7 @@ extension ASTGenVisitor {
     }
 
     // '@' attributes.
-    self.generateDeclAttributes(attributeList: node.attributes, handler: addAttribute(_:))
+    let hasRejectedAttribute = self.generateDeclAttributes(attributeList: node.attributes, handler: addAttribute(_:))
 
     var sawStatic = false
     func genStatic(node: DeclModifierSyntax, spelling: BridgedStaticSpelling) {
@@ -265,20 +286,18 @@ extension ASTGenVisitor {
     return DeclAttributesResult(
       attributes: attrs,
       staticSpelling: staticSpelling,
-      staticLoc: staticLoc
+      staticLoc: staticLoc,
+      hasRejectedAttribute: hasRejectedAttribute
     )
   }
 
-  func generateDeclAttributes(attributeList node: AttributeListSyntax, handler: (BridgedDeclAttribute) -> Void) {
-    let outerExposureKinds = self.seenExposureKinds
-    self.seenExposureKinds = []
-    let outerExternKinds = self.seenExternKinds
-    self.seenExternKinds = []
-    defer {
-      self.seenExposureKinds = outerExposureKinds
-      self.seenExternKinds = outerExternKinds
-    }
-
+  /// Generate the attributes in `node`, passing them to `handler`.
+  ///
+  /// Returns `true` if an attribute was rejected in a way that makes the
+  /// declaration invalid; see `generateDeclAttribute(attribute:state:handler:)`.
+  func generateDeclAttributes(attributeList node: AttributeListSyntax, handler: (BridgedDeclAttribute) -> Void) -> Bool {
+    var state = DeclAttributeListState()
+    var hasRejectedAttribute = false
     visitIfConfigElements(node, of: AttributeSyntax.self) { element in
       switch element {
       case .ifConfigDecl(let ifConfigDecl):
@@ -287,18 +306,31 @@ extension ASTGenVisitor {
         return .underlying(attribute)
       }
     } body: { attribute in
-      self.generateDeclAttribute(attribute: attribute, handler: handler)
+      if self.generateDeclAttribute(attribute: attribute, state: &state, handler: handler) {
+        hasRejectedAttribute = true
+      }
     }
+    return hasRejectedAttribute
   }
 }
 
 // MARK: - Decl attributes
 extension ASTGenVisitor {
-  func generateDeclAttribute(attribute node: AttributeSyntax, handler: (BridgedDeclAttribute) -> Void) {
-    func handle(_ attr: BridgedDeclAttribute?) {
+  /// Generate the declaration attribute `node`, passing what it produces to
+  /// `handler`. `state` tracks the attributes seen so far in the same list.
+  ///
+  /// Returns `true` if the attribute was diagnosed and rejected in a way that
+  /// makes the declaration it is attached to invalid, so that later checks do
+  /// not report on that declaration.
+  func generateDeclAttribute(
+    attribute node: AttributeSyntax,
+    state: inout DeclAttributeListState,
+    handler: (BridgedDeclAttribute) -> Void) -> Bool {
+    func handle(_ attr: BridgedDeclAttribute?) -> Bool {
       if let attr {
         handler(attr)
       }
+      return false
     }
 
     if let identTy = node.attributeName.as(IdentifierTypeSyntax.self) {
@@ -331,14 +363,14 @@ extension ASTGenVisitor {
       if attrKind != nil, !self.ctx.langOpts.hasFeature(.TrailingComma), !node.hasError {
         if let trailingComma = node.arguments?.as(LabeledExprListSyntax.self)?.last?.trailingComma {
           self.diagnose(.attrExpectedRparen(String(syntaxText: attrName), false), at: trailingComma)
-          return
+          return false
         }
         if let trailingComma = node.arguments?.as(AvailabilityArgumentListSyntax.self)?.last?.trailingComma {
           self.diagnose(
             .availQueryExpectedPlatformName,
             at: trailingComma.nextToken(viewMode: .sourceAccurate).map(Syntax.init) ?? Syntax(trailingComma)
           )
-          return
+          return false
         }
       }
 
@@ -350,9 +382,11 @@ extension ASTGenVisitor {
       case .AllowFeatureSuppression:
         return handle(self.generateAllowFeatureSuppressionAttr(attribute: node, attrName: attrName)?.asDeclAttribute)
       case .Available:
-        return self.generateAvailableAttr(attribute: node, attrName: attrName).forEach { handle($0.asDeclAttribute) }
+        self.generateAvailableAttr(attribute: node, attrName: attrName).forEach { _ = handle($0.asDeclAttribute) }
+        return false
       case .BackDeployed:
-        return self.generateBackDeployedAttr(attribute: node).forEach { handle($0.asDeclAttribute) }
+        self.generateBackDeployedAttr(attribute: node).forEach { _ = handle($0.asDeclAttribute) }
+        return false
       case .CDecl:
         if attrName.first == UInt8(ascii: "_") { self.diagnoseNonLocalAttribute(node, attrName: attrName) }
         return handle(self.generateCDeclAttr(attribute: node)?.asDeclAttribute)
@@ -377,15 +411,19 @@ extension ASTGenVisitor {
         return handle(self.generateExportAttr(attribute: node)?.asDeclAttribute)
       case .Expose:
         self.diagnoseNonLocalAttribute(node, attrName: attrName)
-        return handle(self.generateExposeAttr(attribute: node)?.asDeclAttribute)
+        return handle(self.generateExposeAttr(attribute: node, seenKinds: &state.seenExposureKinds)?.asDeclAttribute)
       case .Extern:
-        return handle(self.generateExternAttr(attribute: node)?.asDeclAttribute)
+        return handle(self.generateExternAttr(attribute: node, seenKinds: &state.seenExternKinds)?.asDeclAttribute)
       case .Implements:
         return handle(self.generateImplementsAttr(attribute: node)?.asDeclAttribute)
       case .Inline:
         return handle(self.generateInlineAttr(attribute: node)?.asDeclAttribute)
       case .Lifetime:
-        return handle(self.generateLifetimeAttr(attribute: node)?.asDeclAttribute)
+        guard let attr = self.generateLifetimeAttr(attribute: node) else {
+          // The C++ parser gives up on the declaration.
+          return true
+        }
+        return handle(attr.asDeclAttribute)
       case .MacroRole:
         return handle(self.generateMacroRoleAttr(attribute: node, attrName: attrName)?.asDeclAttribute)
       case .NonSendable:
@@ -401,7 +439,8 @@ extension ASTGenVisitor {
       case .Optimize:
         return handle(self.generateOptimizeAttr(attribute: node)?.asDeclAttribute)
       case .OriginallyDefinedIn:
-        return self.generateOriginallyDefinedInAttr(attribute: node).forEach { handle($0.asDeclAttribute) }
+        self.generateOriginallyDefinedInAttr(attribute: node).forEach { _ = handle($0.asDeclAttribute) }
+        return false
       case .PreInverseGenerics:
         return handle(self.generatePreInverseGenericsAttr(attribute: node)?.asDeclAttribute)
       case .PrivateImport:
@@ -463,7 +502,8 @@ extension ASTGenVisitor {
       // severity matches the C++ parser's.
       case nil where attrName == "availability":
         self.diagnoseRenamedAttribute(node, to: "available")
-        return self.generateAvailableAttr(attribute: node, attrName: attrName).forEach { handle($0.asDeclAttribute) }
+        self.generateAvailableAttr(attribute: node, attrName: attrName).forEach { _ = handle($0.asDeclAttribute) }
+        return false
       case nil where attrName == "_functionBuilder":
         self.diagnoseRenamedAttribute(node, to: "resultBuilder", warning: true)
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .ResultBuilder))
@@ -526,7 +566,7 @@ extension ASTGenVisitor {
           at: node.atSign,
           fixIts: [self.tidyRemovalFixIt(node)]
         )
-        return
+        return false
       case nil where attrName == "warn_unused_result":
         // The behavior is now the default, so drop the attribute, with its
         // arguments if it has any.
@@ -535,7 +575,7 @@ extension ASTGenVisitor {
           at: node.atSign,
           fixIts: [self.tidyRemovalFixIt(node)]
         )
-        return
+        return false
 
       // Simple attributes.
       case .AddressableSelf,
@@ -681,7 +721,7 @@ extension ASTGenVisitor {
       case .none:
         // '@_accessorBlock' is a parser only disambiguation marker, ignore.
         if attrName == "_accessorBlock" {
-          return
+          return false
         }
 
         // The C++ parser diagnoses a type attribute and `@unknown` on a
@@ -689,11 +729,11 @@ extension ASTGenVisitor {
         if node.attributeName.as(IdentifierTypeSyntax.self)?.moduleSelector == nil {
           if BridgedOptionalTypeAttrKind(from: attrName.bridged).hasValue {
             self.diagnose(.typeAttributeAppliedToDecl, at: node.attributeName)
-            return
+            return false
           }
           if attrName == "unknown" {
             self.diagnose(.unknownAttrName("unknown"), at: node.attributeName)
-            return
+            return false
           }
         }
 
@@ -1687,7 +1727,10 @@ extension ASTGenVisitor {
   ///   @_expose(Cxx, "cxx_name")
   ///   @_expose(Wasm, "wasm_name")
   ///   ```
-  func generateExposeAttr(attribute node: AttributeSyntax) -> BridgedExposeAttr? {
+  ///
+  /// `seenKinds` holds the exposure kinds of the `@_expose` attributes already
+  /// in the attribute list, to diagnose duplicates.
+  func generateExposeAttr(attribute node: AttributeSyntax, seenKinds: inout [UInt8]) -> BridgedExposeAttr? {
     // FIXME: SwiftParser should parse the argument as LabeledExprListArguments
     return self.generateWithLabeledExprListArguments(attribute: node) { args in
       // Exposure kind: 'Cxx', '!Cxx' or 'wasm'.
@@ -1716,10 +1759,10 @@ extension ASTGenVisitor {
 
       // A declaration cannot have two '@_expose' attributes with the same
       // exposure kind.
-      if self.seenExposureKinds.contains(kind.rawValue) {
+      if seenKinds.contains(kind.rawValue) {
         self.diagnose(.duplicateAttribute(false), at: node.attributeName)
       }
-      self.seenExposureKinds.append(kind.rawValue)
+      seenKinds.append(kind.rawValue)
 
       // Name.
       let name: BridgedStringRef?
@@ -1748,7 +1791,10 @@ extension ASTGenVisitor {
   ///   @_extern(c, "c_name")
   ///   @_extern(wasm, module: "x", name: "y")
   ///   ```
-  func generateExternAttr(attribute node: AttributeSyntax) -> BridgedExternAttr? {
+  ///
+  /// `seenKinds` holds the kinds of the `@_extern` attributes already in the
+  /// attribute list, to diagnose duplicates.
+  func generateExternAttr(attribute node: AttributeSyntax, seenKinds: inout [UInt8]) -> BridgedExternAttr? {
     guard let arguments = node.arguments?.as(LabeledExprListSyntax.self) else {
       self.diagnoseExpectedAttributeArguments(node)
       return nil
@@ -1832,11 +1878,11 @@ extension ASTGenVisitor {
 
     // A declaration cannot have two '@_extern' attributes of the same kind.
     if !discard {
-      if self.seenExternKinds.contains(kind.rawValue) {
+      if seenKinds.contains(kind.rawValue) {
         self.diagnose(.duplicateAttribute(false), at: node.attributeName)
         discard = true
       }
-      self.seenExternKinds.append(kind.rawValue)
+      seenKinds.append(kind.rawValue)
     }
     if discard {
       return nil
@@ -2143,7 +2189,6 @@ extension ASTGenVisitor {
     // attribute spelling does.
     guard let entry = self.generateLifetimeEntry(attribute: node, allowIndices: false) else {
       // TODO: Diagnose?
-      self.rejectedDeclAttribute = true
       return nil
     }
 

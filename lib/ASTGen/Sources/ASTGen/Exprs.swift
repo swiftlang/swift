@@ -245,8 +245,9 @@ extension ASTGenVisitor {
   func generate(closureSignature node: ClosureSignatureSyntax) -> GeneratedClosureSignature {
     var result = GeneratedClosureSignature()
 
-    // Attributes.
-    self.generateDeclAttributes(attributeList: node.attributes) { attr in
+    // Attributes. A closure is an expression, so there is no declaration for a
+    // rejected attribute to make invalid; the attribute is just dropped.
+    _ = self.generateDeclAttributes(attributeList: node.attributes) { attr in
       result.attributes.add(attr)
     }
 

@@ -144,7 +144,7 @@ extension ASTGenVisitor {
       underlyingType: self.generate(type: node.initializer.value),
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
     return decl
   }
 
@@ -165,7 +165,7 @@ extension ASTGenVisitor {
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause),
       braceRange: self.generateMemberBraceRange(node.memberBlock)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.asNominalTypeDecl.setParsedMembers($0, fingerprint: $1)
@@ -191,7 +191,7 @@ extension ASTGenVisitor {
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause),
       braceRange: self.generateMemberBraceRange(node.memberBlock)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.setParsedMembers($0, fingerprint: $1)
@@ -218,7 +218,7 @@ extension ASTGenVisitor {
       braceRange: self.generateMemberBraceRange(node.memberBlock),
       isActor: false
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.setParsedMembers($0, fingerprint: $1)
@@ -245,7 +245,7 @@ extension ASTGenVisitor {
       braceRange: self.generateMemberBraceRange(node.memberBlock),
       isActor: true
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.setParsedMembers($0, fingerprint: $1)
@@ -276,7 +276,7 @@ extension ASTGenVisitor {
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause),
       braceRange: self.generateMemberBraceRange(node.memberBlock)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.setParsedMembers($0, fingerprint: $1)
@@ -318,7 +318,7 @@ extension ASTGenVisitor {
       defaultType: self.generate(type: node.initializer?.value),
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
     return decl
   }
 }
@@ -340,7 +340,7 @@ extension ASTGenVisitor {
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause),
       braceRange: self.generateMemberBraceRange(node.memberBlock)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
       decl.setParsedMembers($0, fingerprint: $1)
@@ -472,7 +472,7 @@ extension ASTGenVisitor {
       guard let elemDecl = self.generate(enumCaseElement: elem) else {
         return nil
       }
-      elemDecl.asDecl.attachParsedAttrs(attrs.attributes)
+      self.attachParsedAttrs(attrs, to: elemDecl.asDecl)
       return elemDecl
     }
     // A case with no usable element, e.g. `case 0:`, has been diagnosed; the C++
@@ -549,7 +549,7 @@ extension ASTGenVisitor {
     var attrs = BridgedDeclAttributes()
 
     // '@' attributes.
-    self.generateDeclAttributes(attributeList: node.attributes) { attr in
+    let hasRejectedAttribute = self.generateDeclAttributes(attributeList: node.attributes) { attr in
       attrs.add(attr)
     }
 
@@ -617,6 +617,9 @@ extension ASTGenVisitor {
     // spelling of the yielding accessors; rewrite them to match the C++ parser
     // (ParsedAccessors::record).  ASTGen only parses surface source.
     accessor.remapLegacyCoroutineAccessorIfEnabled()
+    if hasRejectedAttribute {
+      accessor.asDecl.setInvalid()
+    }
     accessor.asDecl.attachParsedAttrs(attrs)
     if allowBody, let body = node.body {
       self.attachBody(body, to: accessor.asDecl, declContext: accessor.asDeclContext) {
@@ -831,9 +834,12 @@ extension ASTGenVisitor {
     }
   }
 
+  /// - Parameter accessorsAreInvalid: Whether `storage` was already diagnosed
+  ///   as invalid, so the accessors are marked invalid too.
   private func generate(
     accessorBlock: AccessorBlockSyntax,
-    for storage: BridgedAbstractStorageDecl
+    for storage: BridgedAbstractStorageDecl,
+    accessorsAreInvalid: Bool = false
   ) -> BridgedAccessorRecord {
     let leftBrace = self.generateSourceLoc(accessorBlock.leftBrace)
 
@@ -972,7 +978,7 @@ extension ASTGenVisitor {
         generated,
         isSubscript: isSubscript,
         braceLoc: leftBrace,
-        isInvalid: accessorBlock.hasError || self.accessorsAreInvalid || protocolBodyDiagnosed,
+        isInvalid: accessorBlock.hasError || accessorsAreInvalid || protocolBodyDiagnosed,
         storageSyntax: accessorBlock.parent
       )
       return record
@@ -1020,7 +1026,7 @@ extension ASTGenVisitor {
         throwsSpecifierLoc: nil,
         thrownType: nil
       )
-      if self.accessorsAreInvalid {
+      if accessorsAreInvalid {
         accessor.asDecl.setInvalid()
       }
       self.attachImplicitGetterBody(
@@ -1033,7 +1039,15 @@ extension ASTGenVisitor {
     }
   }
 
-  func generate(patternBinding binding: PatternBindingSyntax, attrs: DeclAttributesResult, isAsyncLet: Bool, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedPatternBindingEntry? {
+  /// A generated pattern binding entry.
+  struct GeneratedPatternBindingEntry {
+    var entry: BridgedPatternBindingEntry
+    /// Whether the entry was diagnosed as malformed, so the declaration is
+    /// marked invalid.
+    var isInvalid: Bool
+  }
+
+  func generate(patternBinding binding: PatternBindingSyntax, attrs: DeclAttributesResult, isAsyncLet: Bool, topLevelDecl: BridgedTopLevelCodeDecl?) -> GeneratedPatternBindingEntry? {
     if binding.pattern.is(MissingPatternSyntax.self) {
       // The availability checker requires declarations to have valid SourceLocs, but MissingPatternSyntax lowers to
       // an implicit AnyPattern with invalid SourceLocs. A top-level MissingPatternSyntax could therefore cause us to
@@ -1041,6 +1055,8 @@ extension ASTGenVisitor {
       // No need to diagnose; SwiftParser should have already diagnosed the `MissingPatternSyntax`.
       return nil
     }
+
+    var isInvalid = false
 
     // A computed property needs a type: there is no initializer to infer it from.
     var missingType = false
@@ -1114,30 +1130,38 @@ extension ASTGenVisitor {
       }
     }
     if let accessors = binding.accessorBlock, !initializerDisallowed {
-      self.accessorsAreInvalid = missingType
-      defer { self.accessorsAreInvalid = false }
       // FIXME: We ought to have a better way of converting from the Nullable
       // wrapper back to Optional.
       if let primaryVar = pattern.singleVar.raw.map(BridgedVarDecl.init) {
         let storage = primaryVar.asAbstractStorageDecl
-        storage.setAccessors(generate(accessorBlock: accessors, for: storage))
+        storage.setAccessors(generate(accessorBlock: accessors, for: storage, accessorsAreInvalid: missingType))
 
       } else {
         self.diagnose(.getsetNontrivialPattern, at: binding.pattern)
-        self.patternBindingIsInvalid = true
+        isInvalid = true
       }
     }
-    return BridgedPatternBindingEntry(
+    let entry = BridgedPatternBindingEntry(
       pattern: pattern,
       equalLoc: equalLoc,
       init: initExpr.asNullable,
       initContext: initContext.asNullable
     )
+    return GeneratedPatternBindingEntry(entry: entry, isInvalid: isInvalid)
   }
 
-  private func generateBindingEntries(for node: VariableDeclSyntax, attrs: DeclAttributesResult, topLevelDecl: BridgedTopLevelCodeDecl?) -> BridgedArrayRef? {
+  /// Generate the entries of `node`.
+  ///
+  /// Returns `nil` if there are none, and otherwise the entries and whether one
+  /// of them was diagnosed as malformed, so the declaration is marked invalid.
+  private func generateBindingEntries(
+    for node: VariableDeclSyntax,
+    attrs: DeclAttributesResult,
+    topLevelDecl: BridgedTopLevelCodeDecl?
+  ) -> (entries: BridgedArrayRef, isInvalid: Bool)? {
     var propagatedType: BridgedTypeRepr?
     var entries: [BridgedPatternBindingEntry] = []
+    var isInvalid = false
 
     let isAsyncLet =
       node.bindingSpecifier.keywordKind == .let && node.modifiers.contains { $0.name.text == "async" }
@@ -1146,11 +1170,15 @@ extension ASTGenVisitor {
     // propagate to earlier patterns if needed.
     for binding in node.bindings.reversed() {
       guard
-        var entry = self.generate(
+        let generated = self.generate(
           patternBinding: binding, attrs: attrs, isAsyncLet: isAsyncLet, topLevelDecl: topLevelDecl)
       else {
         // Missing pattern. Drop this binding.
         continue
+      }
+      var entry = generated.entry
+      if generated.isInvalid {
+        isInvalid = true
       }
 
       // We can potentially propagate a type annotation back if we don't have an initializer, and are a bare NamedPattern.
@@ -1188,7 +1216,7 @@ extension ASTGenVisitor {
       return nil
     }
 
-    return entries.reversed().bridgedArray(in: self)
+    return (entries.reversed().bridgedArray(in: self), isInvalid)
   }
 
   /// - Parameter isABIOnly: Whether `node` is the counterpart in an `@abi`
@@ -1224,13 +1252,7 @@ extension ASTGenVisitor {
       topLevelDecl = nil
     }
 
-    // A declaration nested in an initializer has its own flag.
-    let outerBindingIsInvalid = self.patternBindingIsInvalid
-    self.patternBindingIsInvalid = false
-    let generatedEntries = self.generateBindingEntries(for: node, attrs: attrs, topLevelDecl: topLevelDecl)
-    let bindingIsInvalid = self.patternBindingIsInvalid
-    self.patternBindingIsInvalid = outerBindingIsInvalid
-    guard let entries = generatedEntries else {
+    guard let (entries, bindingIsInvalid) = self.generateBindingEntries(for: node, attrs: attrs, topLevelDecl: topLevelDecl) else {
       // No bindings with valid SourceLocs. A PatternBindingDecl generated from this would have an invalid SourceRange,
       // violating availability checker invariants. Drop the PBD instead.
       return nil
@@ -1299,7 +1321,7 @@ extension ASTGenVisitor {
       // global; one in a top-level 'do' block is local.
       isTopLevelGlobal: topLevelDecl != nil
     )
-    if bindingIsInvalid {
+    if bindingIsInvalid || attrs.hasRejectedAttribute {
       decl.asDecl.setInvalid()
     }
     if let topLevelDecl {
@@ -1369,7 +1391,7 @@ extension ASTGenVisitor {
       returnType: self.generate(type: node.returnClause.type),
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause)
     )
-    subscriptDecl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: subscriptDecl.asDecl)
 
     // A subscript is only valid in a type; the C++ parser still builds it, but
     // marks it invalid.
@@ -1513,7 +1535,6 @@ extension ASTGenVisitor {
   } 
   
   func generate(functionDecl node: FunctionDeclSyntax) -> BridgedFuncDecl? {
-    self.rejectedDeclAttribute = false
     var attrs = self.generateDeclAttributes(node, allowStatic: true)
 
     // A synthesized 'func' keyword means the parser invented this declaration
@@ -1559,11 +1580,7 @@ extension ASTGenVisitor {
     if signature.isRethrows {
       attrs.attributes.add(BridgedDeclAttribute.createSimple(self.ctx, kind: .Rethrows, atLoc: nil, nameLoc: signature.throwsLoc))
     }
-    if self.rejectedDeclAttribute {
-      decl.asDecl.setInvalid()
-      self.rejectedDeclAttribute = false
-    }
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     if let body = node.body {
       if self.isProtocolMember(node) {
@@ -1618,7 +1635,7 @@ extension ASTGenVisitor {
     if signature.isRethrows {
       attrs.attributes.add(BridgedDeclAttribute.createSimple(self.ctx, kind: .Rethrows, atLoc: nil, nameLoc: signature.throwsLoc))
     }
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
     if constructorsNotAllowed {
       decl.asDecl.setInvalid()
     }
@@ -1653,7 +1670,7 @@ extension ASTGenVisitor {
       declContext: self.declContext,
       deinitKeywordLoc: self.generateSourceLoc(node.deinitKeyword)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     // The C++ parser reads `deinit async` as a deinitializer with a name.
     if let async = node.effectSpecifiers?.asyncSpecifier {
@@ -1709,7 +1726,7 @@ extension ASTGenVisitor {
       definition: self.generate(expr: node.definition?.value),
       genericWhereClause: self.generate(genericWhereClause: node.genericWhereClause)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     return decl;
   }
@@ -1739,7 +1756,7 @@ extension ASTGenVisitor {
       rightAngleLoc: info.rightAngleLoc,
       args: info.arguments
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
 
     return decl
   }
@@ -1988,7 +2005,7 @@ extension ASTGenVisitor {
       lowerThanNames: self.generate(precedenceGroupNameList: body.lowerThanRelation?.precedenceGroups),
       rightBraceLoc: self.generateSourceLoc(node.rightBrace)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
     return decl
   }
 }
@@ -2069,7 +2086,7 @@ extension ASTGenVisitor {
         self.generateLocatedIdentifier($0.name)
       }.bridgedArray(in: self)
     )
-    decl.asDecl.attachParsedAttrs(attrs.attributes)
+    self.attachParsedAttrs(attrs, to: decl.asDecl)
     return decl
   }
 }
@@ -2081,7 +2098,10 @@ extension ASTGenVisitor {
 
     switch node.specifier {
     case .attribute(let attr):
-      self.generateDeclAttribute(attribute: attr) { bridgedAttr in
+      // A rejected attribute adds nothing, so the `addedAny` check below
+      // handles it.
+      var state = DeclAttributeListState()
+      _ = self.generateDeclAttribute(attribute: attr, state: &state) { bridgedAttr in
         attrs.add(bridgedAttr)
         addedAny = true
       }

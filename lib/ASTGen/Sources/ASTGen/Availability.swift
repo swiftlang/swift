@@ -82,15 +82,13 @@ extension ASTGenVisitor {
     args: AvailabilityArgumentListSyntax,
     isSPI: Bool
   ) -> [BridgedAvailableAttr] {
-    self.availabilitySpecListIsInvalid = false
-    let specs = self.generateAvailabilitySpecList(args: args, context: .availableAttr)
+    let (specs, specListIsInvalid) = self.generateAvailabilitySpecList(args: args, context: .availableAttr)
     // As in the C++ parser, an invalid specification list drops the attribute,
     // including one the parser could not read in full, such as
     // `@available(iOS 8.0,` with nothing after the comma. Otherwise Sema would
     // go on to ask for a '*' the user was never given the chance to write.
     let attributeIsUnterminated = args.parent?.as(AttributeSyntax.self).map { $0.rightParen?.presence != .present } ?? false
-    if self.availabilitySpecListIsInvalid || args.hasError || attributeIsUnterminated {
-      self.availabilitySpecListIsInvalid = false
+    if specListIsInvalid || args.hasError || attributeIsUnterminated {
       return []
     }
 
@@ -372,7 +370,9 @@ extension ASTGenVisitor {
 
     let name = allocateBridgedString(node.platformVersion.platform.text)
     let version = self.generate(versionTuple: node.platformVersion.version)
-    let specs = self.generateAvailabilitySpecList(args: node.specs, context: .macro)
+    // A macro definition keeps the specifications that could be read; any
+    // that were dropped have already been diagnosed.
+    let specs = self.generateAvailabilitySpecList(args: node.specs, context: .macro).specs
 
     // A wildcard can only be the sole specification of a macro.
     if specs.count > 1 {
@@ -400,8 +400,17 @@ extension ASTGenVisitor {
     case macro
   }
 
-  func generateAvailabilitySpecList(args node: AvailabilityArgumentListSyntax, context: AvailabilitySpecListContext) -> [BridgedAvailabilitySpec] {
+  /// Generate the specifications in `node`.
+  ///
+  /// Returns the specifications and whether the list was diagnosed and had a
+  /// specification dropped, in which case the C++ parser rejects the whole
+  /// list.
+  func generateAvailabilitySpecList(
+    args node: AvailabilityArgumentListSyntax,
+    context: AvailabilitySpecListContext
+  ) -> (specs: [BridgedAvailabilitySpec], isInvalid: Bool) {
     var result: [BridgedAvailabilitySpec] = []
+    var isInvalid = false
 
     func handle(domainNode: TokenSyntax, versionNode: VersionTupleSyntax?) {
       let version = self.generate(versionTuple: versionNode)
@@ -414,7 +423,7 @@ extension ASTGenVisitor {
           CompilerDiagnostic.availQueryExpectedVersionNumber.warnUntilLanguageMode(6),
           at: versionNode
         )
-        self.availabilitySpecListIsInvalid = true
+        isInvalid = true
         return
       }
 
@@ -442,7 +451,7 @@ extension ASTGenVisitor {
         // A macro name with a version it does not define is an error, not a
         // domain for Sema to resolve.
         if ctx.availabilityMacroMap.has(name: domainNode.rawText.bridged) {
-          self.availabilitySpecListIsInvalid = true
+          isInvalid = true
           // A malformed version has already been diagnosed by the parser.
           if versionNode != nil && version == nil {
             return
@@ -537,11 +546,11 @@ extension ASTGenVisitor {
           self.diagnose(.availQueryMeantIntroduced, at: lastShorthand, fixIts: fixIts)
         }
         // The C++ parser gives up on the list here.
-        self.availabilitySpecListIsInvalid = true
+        isInvalid = true
       }
     }
 
-    return result
+    return (result, isInvalid)
   }
 
   typealias GeneratedPlatformVersion = (platform: swift.PlatformKind, version: BridgedVersionTuple)
@@ -740,8 +749,7 @@ extension ASTGenVisitor {
         "AvailabilityConditionSyntax keyword is neither '#available' nor '#unavailable'"
       )
     }
-    self.availabilitySpecListIsInvalid = false
-    let specs = self.generateAvailabilitySpecList(
+    let (specs, specListIsInvalid) = self.generateAvailabilitySpecList(
       args: node.availabilityArguments,
       context: specListContext
     )
@@ -756,9 +764,8 @@ extension ASTGenVisitor {
     )
     // As in the C++ parser, a specification list that failed to parse makes
     // the whole condition invalid.
-    if self.availabilitySpecListIsInvalid {
+    if specListIsInvalid {
       info.setInvalid()
-      self.availabilitySpecListIsInvalid = false
     }
     return info
   }
