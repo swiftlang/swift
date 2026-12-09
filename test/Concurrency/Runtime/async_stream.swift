@@ -14,7 +14,6 @@
 
 import _Concurrency
 import StdlibUnittest
-import Dispatch
 
 struct SomeError: Error, Equatable {
   var value: Int = 0
