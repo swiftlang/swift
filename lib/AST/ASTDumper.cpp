@@ -6821,6 +6821,7 @@ namespace {
           if (auto semantics = T->getExecutionSemantics())
             printField(*semantics, Label::always("execution_semantics"));
         }
+        printFlag(T->isPreconcurrency(), "preconcurrency");
         printFlag(T->isCoroutine(), "@yield_once");
         if (T->isDifferentiable()) {
           switch (T->getDifferentiabilityKind()) {
