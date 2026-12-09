@@ -15,6 +15,16 @@
 
 import Synchronization
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#elseif canImport(CRT)
+import CRT
+#endif
+
 let lastEnqueuedTask = Mutex<UnsafeCurrentTask?>(nil)
 
 @available(SwiftStdlib 6.5, *)
@@ -70,6 +80,11 @@ actor Custom {
         await actor.check()
       }.value
     }
+
+    // Stdout is a pipe, so it is fully buffered; flush explicitly rather than
+    // relying on the exit-time flush, which may have lost all output once
+    // on Windows CI (rdar://194388797).
+    fflush(stdout)
 
     // CHECK: ExecutorJob enqueue, task: true, name: Caplin
     // CHECK-NEXT: same task: true
