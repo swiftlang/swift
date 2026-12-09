@@ -1007,6 +1007,12 @@ static bool wouldBeIllegalInitializer(const AbstractFunctionDecl *MappedDecl) {
   return ParentClass->getForeignClassKind() != ClassDecl::ForeignKind::Normal;
 }
 
+template <typename T>
+static bool
+getFirstImplicitObjectParamAnnotation(const clang::ObjCMethodDecl *D) {
+  return false; // Only C++ methods have implicit params
+}
+
 static bool shouldSkipModule(ModuleDecl *M) {
   if (M->isClangBridgingHeaderImportModule()) {
     DLOG("is from bridging header (or C++ namespace)\n");
@@ -1370,8 +1376,39 @@ void ClangImporter::Implementation::swiftify(AbstractFunctionDecl *MappedDecl) {
   }
 
   auto ClangFuncDecl = dyn_cast_or_null<clang::FunctionDecl>(ClangDecl);
-  if (!ClangFuncDecl)
+  auto ClangObjCMethodDecl = dyn_cast_or_null<clang::ObjCMethodDecl>(ClangDecl);
+  if (!ClangFuncDecl && !ClangObjCMethodDecl)
     return;
+  ASSERT(!ClangFuncDecl || !ClangObjCMethodDecl);
+
+  // Protocol requirements cannot get a safe wrapper yet, because wrappers have
+  // to be `final` and protocol members cannot be `final`.
+  if (isa<ProtocolDecl>(MappedDecl->getParent()))
+    return;
+  // The importer also copies a protocol's requirements onto each conforming
+  // class. Such a copy is a member of the Swift class, so the check above
+  // cannot tell that it originally comes from a protocol, but its Clang decl
+  // is still the protocol's method. A copy could get a `final` wrapper like any
+  // class method, but swiftifyImpl takes the owning module from the Clang decl,
+  // i.e. the protocol's module rather than the class's module where the wrapper
+  // would live. Check the Clang decl to skip those copies until that is fixed.
+  // FIXME: support safe wrappers for protocol requirements copied onto classes.
+  if (ClangObjCMethodDecl &&
+      isa<clang::ObjCProtocolDecl>(ClangObjCMethodDecl->getDeclContext())) {
+    DLOG("ObjC protocol requirement (possibly mirrored onto a class); "
+         "protocols are not supported yet\n");
+    return;
+  }
+  // ObjC methods from categories and class extensions are imported into an
+  // extension that the importer synthesizes for the category and marks @objc
+  // (VisitObjCCategoryDecl). Thus, Swift would try to expose the wrapper to
+  // ObjC and fail, since its parameter types cannot be represented in
+  // Objective-C.
+  // FIXME: mark wrappers in such extensions @nonobjc instead of skipping them.
+  if (ClangObjCMethodDecl && isa<ExtensionDecl>(MappedDecl->getDeclContext())) {
+    DLOG("ObjC method in an extension; not supported yet\n");
+    return;
+  }
 
   MacroDecl *SwiftifyImportDecl = dyn_cast_or_null<MacroDecl>(getKnownSingleDecl(SwiftContext, "_SwiftifyImport"));
   if (!SwiftifyImportDecl) {
@@ -1434,7 +1471,10 @@ void ClangImporter::Implementation::swiftify(AbstractFunctionDecl *MappedDecl) {
         getClangASTContext(), SwiftContext, out, *SwiftifyImportDecl,
         typeMapping, DiagnosedMissingNullableAsEmptySpanParam, *this,
         MappedDecl);
-    if (!swiftifyImpl(*this, printer, MappedDecl, ClangFuncDecl)) {
+    bool foundInfo = ClangFuncDecl ?
+      swiftifyImpl(*this, printer, MappedDecl, ClangFuncDecl) :
+      swiftifyImpl(*this, printer, MappedDecl, ClangObjCMethodDecl);
+    if (!foundInfo) {
       DLOG("No relevant bounds or lifetime info found\n");
       return;
     }
