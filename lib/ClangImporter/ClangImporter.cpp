@@ -9822,6 +9822,56 @@ bool importer::hasIteratorAPIAttr(const clang::Decl *decl) {
   return hasSwiftAttribute(decl, {"import_iterator"});
 }
 
+static bool isSwiftNoEscapeAttr(const clang::SwiftAttrAttr *attr) {
+  return attr->getAttribute() == "noescape";
+}
+
+/// Whether \p decl is annotated with \c SWIFT_NOESCAPE, i.e.
+/// \c swift_attr("noescape"), whether or not it is valid there. Unlike
+/// \c isNoEscapeParam, this does not look for \c [[clang::noescape]].
+///
+/// Only declaration attributes count: like \c [[clang::noescape]],
+/// \c SWIFT_NOESCAPE applies to a declaration, not to a type.
+static bool hasSwiftNoEscapeAttr(const clang::Decl *decl) {
+  return llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
+                      isSwiftNoEscapeAttr);
+}
+
+/// Whether the type of \p param is annotated with \c SWIFT_NOESCAPE, which
+/// happens when it is written before the parameter name or, for an
+/// Objective-C method parameter, within the parentheses.
+///
+/// FIXME: Only attributes on the outermost type are found. In the
+/// decl-specifier position, e.g. 'SWIFT_NOESCAPE int *p', the attribute lands
+/// on the pointee type, so it is silently ignored instead of diagnosed.
+static bool hasSwiftNoEscapeTypeAttr(const clang::ParmVarDecl *param) {
+  bool found = false;
+  findSwiftAttributes(param->getOriginalType(),
+                      [&](const clang::SwiftAttrAttr *attr) {
+                        found |= isSwiftNoEscapeAttr(attr);
+                      });
+  return found;
+}
+
+/// Whether \c SWIFT_NOESCAPE has an effect on a parameter of type \p type: one
+/// of the types Clang accepts \c [[clang::noescape]] on, except for C++
+/// references, which Swift already treats as non-escaping. A reference to a
+/// block is the exception: the block it refers to is imported as a closure,
+/// which is escaping unless annotated.
+static bool isValidNoEscapeType(clang::QualType type) {
+  if (type->isReferenceType())
+    return type->getPointeeType()->isBlockPointerType();
+  return clang::isValidPointerAttrType(type) || type->isRecordType();
+}
+
+bool importer::isNoEscapeParam(const clang::ParmVarDecl *param) {
+  if (param->hasAttr<clang::NoEscapeAttr>())
+    return true;
+  // SWIFT_NOESCAPE is ignored wherever Clang would drop '[[clang::noescape]]',
+  // and on references, which need no annotation.
+  return hasSwiftNoEscapeAttr(param) && isValidNoEscapeType(param->getType());
+}
+
 bool importer::hasNonCopyableAttr(const clang::RecordDecl *decl) {
   return hasSwiftAttribute(decl, {"~Copyable"});
 }
@@ -10874,6 +10924,86 @@ void ClangImporter::Implementation::validateSwiftAttributes(
                    annotationName);
       }
     }
+  }
+}
+
+void ClangImporter::Implementation::diagnoseNoEscapeAnnotations(
+    const clang::NamedDecl *decl) {
+  // Check a template once, rather than once per instantiation.
+  // FIXME: A member template of a class template is still diagnosed once per
+  // specialization of the class template.
+  if (const auto *pattern = getTemplateInstantiationPattern(decl))
+    decl = cast<clang::NamedDecl>(pattern);
+
+  // A synthesized declaration carries the annotations of the one it was
+  // synthesized from, which is diagnosed in its own right.
+  if (decl->isImplicit())
+    return;
+
+  const auto *func = dyn_cast<clang::FunctionDecl>(decl);
+  const auto *objcMethod = dyn_cast<clang::ObjCMethodDecl>(decl);
+  ArrayRef<clang::ParmVarDecl *> params;
+  if (func)
+    params = func->parameters();
+  else if (objcMethod)
+    params = objcMethod->parameters();
+
+  // A declaration can be imported more than once, e.g. once per Swift version,
+  // and so can each instantiation of a template. Remember only the annotated
+  // ones, since the rest have nothing to diagnose.
+  bool declIsAnnotated = hasSwiftNoEscapeAttr(decl);
+  bool annotated =
+      declIsAnnotated ||
+      llvm::any_of(params, [](const clang::ParmVarDecl *param) {
+        return hasSwiftNoEscapeAttr(param) || hasSwiftNoEscapeTypeAttr(param);
+      });
+  if (!annotated ||
+      !CheckedNoEscapeAnnotations.insert(decl->getCanonicalDecl()).second)
+    return;
+
+  if (declIsAnnotated) {
+    // Swift already treats the implicit object parameter of a C++ member
+    // function as non-escaping, so the annotation is only meaningful on
+    // parameters.
+    const auto *method = dyn_cast_or_null<clang::CXXMethodDecl>(func);
+    bool hasThis = method && method->isImplicitObjectMemberFunction() &&
+                   !isa<clang::CXXConstructorDecl, clang::CXXDestructorDecl>(
+                       method);
+    diagnose(HeaderLoc(decl->getLocation()), diag::noescape_on_invalid_decl,
+             decl, hasThis);
+  }
+
+  for (auto [idx, param] : llvm::enumerate(params)) {
+    // Unnamed parameters are referred to by their 1-based position.
+    unsigned position = idx + 1;
+    bool named = !param->getName().empty();
+    if (hasSwiftNoEscapeTypeAttr(param))
+      diagnose(HeaderLoc(param->getLocation()), diag::noescape_on_param_type,
+               named, position, param->getName(), objcMethod != nullptr);
+    if (!hasSwiftNoEscapeAttr(param))
+      continue;
+    // A dependent type is valid unless it is a reference, so a template
+    // parameter is checked in the template, not in each instantiation.
+    clang::QualType type = param->getType();
+    if (!isValidNoEscapeType(type)) {
+      if (type->isReferenceType())
+        diagnose(HeaderLoc(param->getLocation()),
+                 diag::noescape_on_reference_param, named, position,
+                 param->getName());
+      else
+        diagnose(HeaderLoc(param->getLocation()),
+                 diag::noescape_on_invalid_param_type, named, position,
+                 param->getName(), type.getCanonicalType().getTypePtr());
+      continue;
+    }
+    if (param->hasAttr<clang::LifetimeBoundAttr>())
+      diagnose(HeaderLoc(param->getLocation()),
+               diag::noescape_conflicts_with_lifetime, named, position,
+               param->getName(), "lifetimebound");
+    if (param->hasAttr<clang::LifetimeCaptureByAttr>())
+      diagnose(HeaderLoc(param->getLocation()),
+               diag::noescape_conflicts_with_lifetime, named, position,
+               param->getName(), "lifetime_capture_by");
   }
 }
 

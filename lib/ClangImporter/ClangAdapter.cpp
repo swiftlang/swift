@@ -140,6 +140,27 @@ importer::mostRefinedFunctionRedecl(const clang::FunctionDecl *fn) {
   return best;
 }
 
+const clang::Decl *
+importer::getTemplateInstantiationPattern(const clang::Decl *D) {
+  if (const auto *func = dyn_cast<clang::FunctionDecl>(D))
+    return func->getTemplateInstantiationPattern(/*ForDefinition=*/false);
+  if (const auto *record = dyn_cast<clang::CXXRecordDecl>(D)) {
+    if (const auto *pattern = record->getTemplateInstantiationPattern())
+      return pattern;
+    if (const auto *spec =
+            dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+        spec && !spec->isExplicitSpecialization() &&
+        !isa<clang::ClassTemplatePartialSpecializationDecl>(spec))
+      return spec->getSpecializedTemplate()->getTemplatedDecl();
+    return nullptr;
+  }
+  if (const auto *enumDecl = dyn_cast<clang::EnumDecl>(D))
+    return enumDecl->getTemplateInstantiationPattern();
+  if (const auto *var = dyn_cast<clang::VarDecl>(D))
+    return var->getTemplateInstantiationPattern();
+  return nullptr;
+}
+
 void importer::printRecordName(llvm::raw_ostream &out,
                                const clang::RecordDecl *decl) {
   if (decl->getIdentifier())

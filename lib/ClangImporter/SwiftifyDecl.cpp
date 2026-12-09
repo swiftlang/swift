@@ -492,7 +492,7 @@ public:
   }
   static ClangBoundsInfo forParam(const clang::ParmVarDecl *param) {
     ClangBoundsInfo info(param->getType()->getAs<clang::CountAttributedType>());
-    info.nonescaping = param->hasAttr<clang::NoEscapeAttr>();
+    info.nonescaping = isNoEscapeParam(param);
     return info;
   }
 
@@ -905,25 +905,9 @@ struct UnaliasedInstantiationVisitor
   }
 };
 
-static const clang::Decl *getTemplateInstantiation(const clang::Decl *D) {
-  if (auto FuncD = dyn_cast<clang::FunctionDecl>(D)) {
-    return FuncD->getTemplateInstantiationPattern();
-  }
-  if (auto RecordD = dyn_cast<clang::CXXRecordDecl>(D)) {
-    return RecordD->getTemplateInstantiationPattern();
-  }
-  if (auto EnumD = dyn_cast<clang::EnumDecl>(D)) {
-    return EnumD->getTemplateInstantiationPattern();
-  }
-  if (auto VarD = dyn_cast<clang::VarDecl>(D)) {
-    return VarD->getTemplateInstantiationPattern();
-  }
-  return nullptr;
-}
-
 static clang::Module *getOwningModule(const clang::Decl *ClangDecl) {
   std::optional<clang::Module *> M;
-  if (const auto *Instance = getTemplateInstantiation(ClangDecl)) {
+  if (const auto *Instance = getTemplateInstantiationPattern(ClangDecl)) {
     M = importer::getClangSubmoduleForDecl(Instance, true);
   } else {
     M = importer::getClangSubmoduleForDecl(ClangDecl, true);
