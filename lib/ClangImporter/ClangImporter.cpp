@@ -5454,6 +5454,13 @@ StringRef ClangModuleUnit::getModuleDefiningPath() const {
   if (!clangModule || clangModule->DefinitionLoc.isInvalid())
     return "";
 
+  // A module deserialized from a PCM knows the path of its module map without
+  // resolving DefinitionLoc. Resolving it reads the module map as an input
+  // file of the PCM, which is a hard error if that file no longer exists.
+  const clang::Module *topLevel = clangModule->getTopLevelModule();
+  if (topLevel->IsFromModuleFile && !topLevel->PresumedModuleMapFile.empty())
+    return topLevel->PresumedModuleMapFile;
+
   auto &clangSourceMgr = owner.getClangASTContext().getSourceManager();
   return clangSourceMgr.getFilename(clangModule->DefinitionLoc);
 }
