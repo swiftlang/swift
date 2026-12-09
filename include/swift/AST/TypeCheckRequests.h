@@ -5642,6 +5642,26 @@ public:
   bool isCached() const { return true; }
 };
 
+/// Computes the scope parameters that restrict the values of a nominal type.
+class NominalScopeSignatureRequest
+    : public SimpleRequest<
+          NominalScopeSignatureRequest, ScopeSignature(NominalTypeDecl *),
+          RequestFlags::SeparatelyCached | RequestFlags::SplitCached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+private:
+  friend SimpleRequest;
+
+  ScopeSignature evaluate(Evaluator &evaluator, NominalTypeDecl *decl) const;
+
+public:
+  // Separate caching.
+  bool isCached() const { return true; }
+  std::optional<ScopeSignature> getCachedResult() const;
+  void cacheResult(ScopeSignature signature) const;
+};
+
 class CaptureInfoRequest :
     public SimpleRequest<CaptureInfoRequest,
                          CaptureInfo(AbstractFunctionDecl *),

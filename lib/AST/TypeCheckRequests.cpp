@@ -3219,3 +3219,25 @@ void DesugarForEachStmtRequest::cacheResult(BraceStmt *stmt) const {
   fes->desugaredStmtAndComputed.setInt(true);
   fes->setDesugaredStmt(stmt);
 }
+
+//----------------------------------------------------------------------------//
+// NominalScopeSignatureRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<ScopeSignature>
+NominalScopeSignatureRequest::getCachedResult() const {
+  auto *decl = std::get<0>(getStorage());
+  if (decl->hasNoScopeParams())
+    return ScopeSignature();
+  return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
+}
+
+void NominalScopeSignatureRequest::cacheResult(ScopeSignature signature) const {
+  auto *decl = std::get<0>(getStorage());
+  if (signature.empty()) {
+    decl->setHasNoScopeParams();
+    return;
+  }
+  decl->getASTContext().evaluator.cacheNonEmptyOutput(*this,
+                                                      std::move(signature));
+}
