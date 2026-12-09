@@ -298,6 +298,15 @@ static bool usesGenerics(SILFunction *F,
         tvi->getParamType().visit(FindArchetypesAndGenericTypes);
       }
 
+      // Scan the formal pack types of pack instructions. Those are not
+      // reflected in the operand or result types.
+      if (auto *pli = dyn_cast<PackLengthInst>(&I)) {
+        Type(pli->getPackType()).visit(FindArchetypesAndGenericTypes);
+      }
+      if (auto *pii = dyn_cast<AnyPackIndexInst>(&I)) {
+        Type(pii->getIndexedPackType()).visit(FindArchetypesAndGenericTypes);
+      }
+
       // Scan the formal types of a conditional cast.
       // (In particular, `test_only` casts have a formal target type
       // but no destination.)

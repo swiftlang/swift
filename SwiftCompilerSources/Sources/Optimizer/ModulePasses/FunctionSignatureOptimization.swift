@@ -1392,6 +1392,15 @@ private extension Function {
         if typeValue.paramType.hasPrimaryArchetype {
           return true
         }
+      // The formal pack types of pack instructions are not reflected in the operand or result types.
+      case let packLength as PackLengthInst:
+        if packLength.packType.hasPrimaryArchetype {
+          return true
+        }
+      case let packIndex as AnyPackIndexInst:
+        if packIndex.indexedPackType.hasPrimaryArchetype {
+          return true
+        }
       default:
         break
       }
