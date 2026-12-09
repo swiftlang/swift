@@ -46,46 +46,59 @@ public protocol Clock<Duration>: Sendable {
 #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 /// A clock that can schedule work itself.
 ///
-/// Executors only know how to schedule work against the clocks they
-/// recognise.  When an executor is asked to schedule against some other clock,
-/// and that clock is a `SchedulingClock`, the executor hands the work over to
-/// the clock, which is responsible for running it at the right time.  (A clock
-/// that is not a `SchedulingClock` is scheduled by way of a task that calls its
-/// `sleep(until:tolerance:)`, which is what the default for this requirement
-/// will be.)
+/// In the proposal this is a pair of requirements on `Clock` itself; here, where
+/// they can't be added to `Clock` as SPI with defaults, they are the
+/// requirements of a protocol that refines it.  A clock that is not a
+/// `SchedulingClock` is scheduled by way of a task that calls its
+/// `sleep(until:tolerance:)`, which is what the default for these requirements
+/// will be.
 ///
-/// `ContinuousClock` and `SuspendingClock` have requirements of their own on
-/// the executor (`scheduleContinuous` and `scheduleSuspending`), which an
-/// executor that doesn't schedule for itself leaves at their defaults, so that
-/// the default executor does it.  So forwarding to the clock is only for other
-/// clocks.
+/// `ContinuousClock` and `SuspendingClock` implement both `sleep` and
+/// `schedule`: `sleep` hands the job that resumes the task to the task's
+/// executor with `scheduleContinuous` or `scheduleSuspending`, and `schedule`
+/// hands the job to the *default* executor with the same requirement, which the
+/// default executor is required to implement directly.  A clock must implement
+/// `sleep` or `schedule` (the defaults call one another, so a clock that
+/// implements neither never finishes).  We expect a clock that wraps a platform
+/// notification system to implement `schedule`, and `sleep` to follow from it,
+/// and an existing clock to keep its `sleep`, so that the default `schedule` is
+/// for compatibility, and for operations such as deadlines that need to
+/// schedule a job against a clock that has no better way.
 ///
-/// A clock should implement `schedule(_:at:tolerance:)` by arranging to run the
-/// job on some executor at the fire time.  It must not do that by asking an
-/// executor to schedule the job against the clock itself, as the executor would
-/// simply hand the job straight back; instead it should either schedule against
-/// one of the standard clocks (as `ContinuousClock` and `SuspendingClock`
-/// schedule against the default executor), or hold the job itself and enqueue
-/// it when the time arrives.
+/// A clock that implements `sleep` by calling the executor's `schedule` must
+/// also implement `schedule` in a way that doesn't lead back to that executor:
+/// it should schedule against one of the standard clocks, or keep the work
+/// itself and enqueue the job when the time arrives, since an executor that does
+/// not recognise the clock will call the clock's `schedule`, and if that calls
+/// the executor's for the same clock, that never ends.
 ///
-/// The tokens that these methods return are cancelled through
-/// `ScheduledJobToken.canceller`.  If a clock keeps the job itself, it
-/// should also conform to `JobCanceller` (and so be a class) and name itself as
-/// the canceller.
+/// A clock that keeps jobs itself (one over a hardware timer, say) conforms to
+/// `JobCanceller` as well (so it must be a class), and names itself in the
+/// tokens it returns; one that forwards to an executor returns the executor's
+/// token.
+///
+/// Creating the job that resumes a task is not something that a clock outside
+/// the standard library can do at present, since it depends on runtime support
+/// that is not public.
 @_spi(ExperimentalScheduling)
 @available(StdlibDeploymentTarget 6.5, *)
 public protocol SchedulingClock<Duration>: Clock<Duration> {
-  /// Run the given job on an unspecified executor at some point after the
-  /// fire time.
+  /// Run the given job on an unspecified executor at some point after the fire
+  /// time.
   ///
-  /// Parameters:
+  /// - Parameters:
+  ///   - job:       The job we wish to run.
+  ///   - at:        The time at which we would like it to run.
+  ///   - tolerance: The ideal maximum delay we are willing to tolerate.
   ///
-  /// - job:       The job we wish to run.
-  /// - at:        The time at which we would like it to run.
-  /// - tolerance: The ideal maximum delay we are willing to tolerate.
+  /// - Returns: a `ScheduledJobToken` that can be used to cancel the job before
+  ///            it runs.
   ///
-  /// Returns a ``ScheduledJobToken`` that can be used to cancel the job
-  /// before it runs.
+  /// The default implementation creates a task that calls `sleep(until:)` and
+  /// then runs the job.  It exists for compatibility, and a clock should
+  /// implement this, or `sleep`, itself: it is used by `Executor`'s default
+  /// implementation for a clock that it doesn't recognise, and so by anything
+  /// that schedules a job (such as a deadline) against a clock.
   func schedule(_ job: consuming ExecutorJob,
                 at: SchedulingExecutorFireTime<Self>,
                 tolerance: Duration?) -> ScheduledJobToken
@@ -94,12 +107,13 @@ public protocol SchedulingClock<Duration>: Clock<Duration> {
 @_spi(ExperimentalScheduling)
 @available(StdlibDeploymentTarget 6.5, *)
 extension SchedulingClock {
-  /// A default `sleep` that wakes the task by scheduling the job that resumes
-  /// it, on the executor that the task is running on, so that a clock need only
-  /// implement `schedule(_:at:tolerance:)` to be usable with `Task.sleep()`.
-  /// The executor asks the clock to schedule the job unless it knows the clock
-  /// itself.  Cancelling the task fires the timer early, if the clock can,
-  /// which then throws.
+  /// Suspend until the instant, with a default implementation built on the
+  /// executor's `schedule` for the executor that the task is running on: it
+  /// wakes the task by scheduling the job that resumes it, so that a clock need
+  /// only implement `schedule(_:at:tolerance:)` to be usable with
+  /// `Task.sleep()`.  The executor asks the clock to schedule the job unless it
+  /// knows the clock itself.  Cancelling the task fires the timer early, if the
+  /// clock can, which then throws.
   public func sleep(
     until deadline: Instant, tolerance: Duration?
   ) async throws {

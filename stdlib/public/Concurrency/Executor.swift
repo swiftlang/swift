@@ -39,22 +39,21 @@ public protocol Executor: AnyObject, Sendable {
 
 #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
-/// Represents the time at which a scheduled job should run.
+/// Represents the time at which a job should be scheduled.
 ///
-/// A fire time is either relative or absolute, and provides methods to
-/// convert to whichever form a given executor needs.  This lets
-/// `SchedulingExecutor` have a single `enqueue` requirement that accepts
-/// either a `Duration` or an `Instant`.
+/// A `SchedulingExecutorFireTime` is either relative or absolute, and
+/// provides methods to convert to relative or absolute as required by its
+/// user.
 @_spi(ExperimentalScheduling)
 @available(StdlibDeploymentTarget 6.5, *)
 public enum SchedulingExecutorFireTime<C: Clock> {
-  /// A time relative to now.
+  /// A relative time.
   case after(C.Duration)
 
   /// An absolute time.
   case at(C.Instant)
 
-  /// Returns the duration from now until the fire time.
+  /// Return the duration from now until the fire time.
   public func asDuration(clock: C) -> C.Duration {
     switch self {
     case let .after(duration):
@@ -64,7 +63,7 @@ public enum SchedulingExecutorFireTime<C: Clock> {
     }
   }
 
-  /// Returns the absolute time represented by the fire time.
+  /// Return the absolute time represented by the fire time.
   public func asInstant(clock: C) -> C.Instant {
     switch self {
     case let .after(duration):
@@ -132,213 +131,152 @@ public enum JobCancellationResult: ~Copyable {
   case cancelled
 }
 
-/// Something that can cancel a job that it scheduled.
+/// Something that can cancel or escalate a job that it scheduled.
 ///
 /// Every `SchedulingExecutor` is one.  A `Clock` that schedules work itself
 /// (see `SchedulingClock`) can conform to this as well, if it needs to be the
-/// target of the cancellation tokens that it hands out, in which case it has to
-/// be a class.  (Being a class keeps `ScheduledJobToken` small, since it
-/// holds a reference to its canceller.)
+/// target of the tokens that it hands out.
+///
+/// Because `JobCanceller` is class-bound, a `Clock` that keeps jobs itself will
+/// need to be a class.  This has no effect for `Executor` implementations,
+/// because `Executor` is already class-bound.  (A non-class-bound existential
+/// is five words; requiring `JobCanceller` to be class-bound reduces that to
+/// two, which makes each token smaller.)
+///
+/// ### Implementing `cancel` and `escalate`
+///
+/// `cancel` and `escalate` can both be called from arbitrary threads, and in
+/// particular they may be called within a task's cancellation or escalation
+/// handlers.
+///
+/// Because the concurrency runtime runs these handlers with the task's status
+/// record lock held, there are a number of restrictions on what implementations
+/// may safely do within these methods.  Therefore:
+///
+/// * Avoid taking locks within these methods.  Remember that you can use
+///   atomics instead for many operations.
+///
+/// * If you must take a lock, don't call out while holding it, and ensure that
+///   no other thread that might hold that lock does so while performing any
+///   operation on a task that might take the status record lock.
+///
+/// * As a last resort, you could _try_ to take a lock, and if you can't then
+///   pass the request to whatever owns the lock or your timers (for `cancel`
+///   specifically, in this case you'd return `.cancelled`).
+///
+/// Some executors may specify that they are for single-threaded use only, and
+/// can therefore avoid some of these concerns, but in that case the
+/// documentation for the executor should make very clear what the restrictions
+/// are.
+///
+/// Note also that cancellation is inherently racy, so a result of `.cancelled`
+/// from `cancel` does not provide any information to the caller other than that
+/// the `JobCanceller` has handled the call.  It doesn't tell you that the job
+/// was actually cancelled: it might have run already, or it might already have
+/// been cancelled, or it might be just about to run.
+///
+/// Executors are expected to implement cancellation; waiting for the deadline
+/// to release resources creates a risk of denial of service attacks and should
+/// be avoided.
+///
+/// ### Deciding between the timer and `cancel`
+///
+/// There is a potential race between a timer firing and a cancellation, and in
+/// that case we need at most one of the two to succeed.
+///
+/// To that end, `ExecutorJob` provides `claimForTimer()`, which an executor
+/// calls when a job's timer fires.  An executor can call it and do nothing if
+/// it fails; this works because the split continuation implementation knows
+/// when it has been cancelled, so we can guarantee that _either_
+/// `claimForTimer()` returns the job, _or_ cancellation happens, but not both.
+///
+/// Timer jobs created by the runtime are always split continuations; if
+/// `claimForTimer()` is called on a job that is not a split continuation, it
+/// will just return the job.
+///
+/// For other jobs, the token must do nothing if used after a job has gone.
+/// However, for the specific case of timer jobs constructed by the runtime, the
+/// runtime guarantees that it will call `cancel` at most once, and only while
+/// the job hasn't yet run.  This makes it easier to use an address in the
+/// token, but it does mean that the executor must not keep or copy the token,
+/// or use it to cancel the job itself.
+///
+/// Note: some executors may allow `cancel` to run on another thread *and then
+/// execute the job immediately*.  This would free the underlying job, and so
+/// executors with this property cannot use `claimForTimer()` but must
+/// implement their own claim mechanism not based on the job, because the job
+/// may have gone away.  The Dispatch executor is an example of such an
+/// executor.
+///
+/// ### Escalation
+///
+/// A job's priority is fixed when the job is created, and the job that resumes
+/// a sleeping task takes the task's priority at that point.  If the task is
+/// escalated while it sleeps, the job doesn't know, so an executor that
+/// enqueues the job when its timer fires puts it in the queue at the old
+/// priority, where it can wait behind work of lower priority than the task's,
+/// creating a priority inversion.
+///
+/// To avoid this, the runtime installs an escalation handler while waiting for
+/// a timer, and from that handler it calls `escalate(jobWithToken:to:)` on the
+/// job's canceller, by way of `ScheduledJobToken.escalate(to:)`.  This call is
+/// made once when the task starts to wait, and again each time the task is
+/// escalated.
+///
+/// This allows an executor to handle the updated priority (for instance by
+/// reordering the job in its internal queues, or by telling the operating
+/// system to boost the timer's priority).
 @_spi(ExperimentalScheduling)
 @available(StdlibDeploymentTarget 6.5, *)
 public protocol JobCanceller: AnyObject, Sendable {
   /// Cancel a scheduled job.
   ///
-  /// Every job must be run exactly once, so cancelling a job means either
-  /// giving it back, so that the caller can deal with it, or running it early,
-  /// where it would have run had the timer fired.  Which of the two is up to
-  /// the scheduler, and it can always choose to run it.  The job, not the
-  /// scheduler, deals with having been cancelled; the job that resumes a
-  /// scheduled continuation, for instance, has been told before it runs that it
-  /// is to resume by throwing.
+  /// This method can safely be called more than once, and may safely be called
+  /// from any thread, as well as from a task's cancellation handler.
   ///
-  /// Return `.removed(job)` if you can take the job off the timer and give it
-  /// to the caller there and then (an executor whose timers are on the thread
-  /// that is cancelling, or that can remove one under a lock).  The caller owns
-  /// it from then on, and runs it, enqueues it, or (for a job that it made for
-  /// the purpose) disposes of it, so you must be finished with it: nothing of
-  /// yours can refer to it, and anything that you kept in it is undone.  What
-  /// you return must be the job that you were given to schedule, and not
-  /// something that you scheduled on its behalf (a trampoline, say): if you
-  /// scheduled something else, run that early and return `.cancelled`.
+  /// - Parameter jobWithToken: The token returned when the job was scheduled.
   ///
-  /// Otherwise, return `.cancelled`.  That means that the job is yours to run,
-  /// and you will run it promptly, without waiting for its deadline, or that
-  /// there was nothing to run early: it has already started running or has
-  /// finished, has already been cancelled, or is due to run now in any case.
-  /// It doesn't have to happen before `cancel` returns: a scheduler whose
-  /// timers belong to another thread can pass the request to that thread
-  /// (through an inbox, say) and return `.cancelled`, provided that the job then
-  /// runs promptly, and that nothing is left in the scheduler's timer
-  /// structures for it once it has.  Waiting until the deadline is not allowed: a
-  /// cancelled `Task.sleep()` would not return until then, and a timer that has
-  /// been cancelled would stay in the scheduler until it fired, which is the
-  /// problem that cancellation exists to solve.  `.cancelled` does not mean "I
-  /// can't cancel jobs"; a scheduler has to be able to run a pending job early,
-  /// or give it back.  (The one place where a `JobCanceller` cannot is for work
-  /// that has been handed to the runtime's global enqueue functions, which have
-  /// no way to cancel; `Task.sleep()` does not use them if it can help it, and
-  /// falls back to a helper task that wakes the sleeper when it has to.)
+  /// - Returns:
+  ///   - `.cancelled`: there is nothing for the caller to do.  This may mean
+  ///     that the job has already run, or is about to run, or that it has
+  ///     already been cancelled.
+  ///   - `.removed(job)`: the caller is now responsible for the job, which
+  ///     generally means it must run, or enqueue the job.
   ///
-  /// This may be called from any thread, unless the scheduler is documented as
-  /// being for use from a single thread only, as the cooperative executor is,
-  /// in which case it must be called from that thread.  A token for a job that
-  /// has already run or been cancelled must do nothing and return `.cancelled`,
-  /// and a token must never match a different job; in particular, `cancel` can
-  /// be called more than once with the same token, and only the first call
-  /// can return `.removed`.  (The exception is a job that the runtime scheduled
-  /// itself, whose token is only used by the runtime, once, while the job is
-  /// there; see "Tokens for a job that the runtime scheduled" below.)
+  /// N.B. You *MUST NOT* ignore this result; if you get `.removed(job)`, your
+  ///      code is responsible for running, enqueuing or otherwise disposing of
+  ///      the job in question.
   ///
-  /// ### Implementing `cancel`
+  /// N.B. Because this method may be called from a task's cancellation handler,
+  ///      it may be called with a task's status record lock held.  It must
+  ///      therefore take care not to take other locks, unless it can show that
+  ///      the lock will not be held by another thread that is attempting to
+  ///      take the status record lock.
   ///
-  /// Cancelling a `Task.sleep()` calls this from the task's cancellation
-  /// handler.  That handler runs synchronously, on whichever thread called
-  /// `task.cancel()`, and *while the runtime holds the task's status record
-  /// lock*.  The task cannot get past that lock (for instance to remove its
-  /// cancellation handler when it is resumed) until `cancel` returns, so:
-  ///
-  /// * `cancel` must return promptly, and must not call back into the task.
-  /// * If it is running the job, it must *enqueue* the job, not run it.  An
-  ///   arbitrary job may do anything, including running a task, which needs the
-  ///   status record lock.  Giving the job back runs nothing, which is part of
-  ///   the attraction of it: the runtime knows what the job that it scheduled
-  ///   does, and runs it itself, if it is given back.
-  /// * It must not wait for a lock that another thread can hold while it
-  ///   runs a job.  If a thread holds your lock and runs the resumed task
-  ///   inline (as an event loop that runs jobs under a lock will), that task
-  ///   needs the status record lock, which `cancel` holds, which is waiting for
-  ///   your lock: a deadlock.  For the same reason, the executor that the task
-  ///   awaiting a job that the runtime scheduled is enqueued on must not run
-  ///   the task inline.
-  ///
-  /// The simplest way to meet this is never to call out while holding your own
-  /// lock: do the bookkeeping under it, and drop it before you enqueue or run
-  /// anything, so that no one can wait for the status record lock with your
-  /// lock held.  Then `cancel` can take the lock, briefly.  If you cannot
-  /// arrange that, don't take the lock in `cancel`: either use a claim that
-  /// doesn't need it (an atomic exchange that decides whether `cancel` or the
-  /// timer gets the job, as the Dispatch executor does), or pass the request to
-  /// whatever owns the lock or the timers (an inbox that the thread running
-  /// your timers empties, say) and return `.cancelled`.
-  ///
-  /// ### Deciding between the timer and `cancel`
-  ///
-  /// The timer and `cancel` can both want the job, and exactly one may run it.
-  /// For a job that the runtime scheduled, which is to say a continuation that
-  /// was scheduled by `schedule(_:at:tolerance:clock:)` (as `Task.sleep()`
-  /// does), the runtime does the deciding.  When your timer fires, call
-  /// `claimForTimer()` on the job before running or enqueuing it:
-  ///
-  /// * If it returns `true`, the timer owns the job, and the runtime will not
-  ///   call `cancel` for it.
-  /// * If it returns `false`, the job was cancelled first.  Leave it alone:
-  ///   `cancel` has been, or is about to be, called, and it must give the job
-  ///   back or run it.  That means `cancel` must do that *even if your timer
-  ///   has already taken the job out of your timer structures*, and must not
-  ///   decide whether the job is still there by looking it up, as the job is
-  ///   there whether or not you can find it.
-  ///
-  /// Either way, then, a job is never both claimed by its timer and
-  /// cancelled, and a job that is cancelled is not run, freed or invalidated
-  /// until `cancel` gives it back or runs it, so a scheduler that serialises its
-  /// timers and its cancellations (an event loop, or anything that takes a lock
-  /// for both) needs no atomic of its own to decide between them, and can use
-  /// the address of the job in the token.  A scheduler whose timer can fire on
-  /// one thread while `cancel` runs the job on another cannot use the claim on
-  /// its own, since the job may be gone by the time that it makes it; it needs
-  /// its own claim, as the Dispatch executor has.
-  ///
-  /// ### Tokens for a job that the runtime scheduled
-  ///
-  /// A token is not usually proof against being used after its job has gone: it
-  /// must do nothing, and match no other job, whenever it is used.  A token
-  /// that is only the address of a job cannot do that, since the memory of a job
-  /// that has gone is reused, and looking at it to find out whether it has gone
-  /// is looking at memory that may be free.  So for a job that the runtime
-  /// scheduled itself, the contract is different, and it is the runtime that
-  /// keeps it: it calls `cancel` for such a job at most once, and only while the
-  /// job has not run, so the job is there when `cancel` is called, and `cancel`
-  /// may look at it and identify it by its address.  (The token for such a job
-  /// is held inside the `ScheduledContinuation` that the runtime keeps, which
-  /// is only cancelled by `ContinuationWaiter.wait(for:)`, and that asks the
-  /// continuation first, and does not call `cancel` for a job that has run.)
-  ///
-  /// The same goes for `escalate(jobWithToken:to:)`, which the runtime calls
-  /// from the escalation handler of the waiting task.  The job may have been
-  /// claimed by its timer, or run, by then, but it is still there, since its
-  /// storage is not freed until the handler has been removed, so the scheduler
-  /// can identify it by its address and see that it no longer has it.
-  ///
-  /// What this asks of a scheduler, or a clock, that is given such a job to
-  /// schedule is to hand back the token, and not to keep it, copy what is in
-  /// it, or use it to cancel the job itself: once it has been given the job,
-  /// nothing but the runtime knows when the job has gone.  A token can't be
-  /// copied, and has to be returned, so the only way to keep one is to make a
-  /// second with the `@unsafe` initializer, which is what this rules out; and
-  /// using it before the token is returned, while the job is certainly there,
-  /// is fine.
-  ///
-  /// A job that the runtime did not schedule itself, because a client gave it to
-  /// `schedule(_:at:tolerance:clock:)` as a job, is not arbitrated: for those,
-  /// `claimForTimer()` always returns `true` and it is up to the scheduler to
-  /// see that the job is run only once, and to cope with a token for a job that
-  /// has run already.
-  ///
-  /// An implementation can rely on the tokens that it issued itself, and must
-  /// not trust any other, since the data in a token is not checked (see
-  /// `ScheduledJobToken.init`).
-  ///
-  /// Parameters:
-  ///
-  /// - jobWithToken: The token returned when the job was scheduled.
-  ///
-  /// Returns `.removed(job)` if the job had not started and has been given back
-  /// to the caller, who must run or dispose of it, and `.cancelled` otherwise.
+  /// An implementation can rely only on the tokens that it issued.
   func cancel(jobWithToken: borrowing ScheduledJobToken)
     -> JobCancellationResult
 
-  /// Called when a token that this canceller issued is destroyed, so that it
-  /// can release anything it was keeping for the token (for example, a
-  /// reference to its own bookkeeping).
-  ///
-  /// This is called exactly once for each token that was issued, from the
-  /// token's `deinit`, on whatever thread that happens to be, and it is called
-  /// whether or not the job was cancelled.  `cancel` does not consume the token,
-  /// so `release` can be called after `cancel` has returned (and, if the token
-  /// is cancelled more than once, after all of the calls).  An implementation
-  /// that frees its bookkeeping in `cancel` must therefore not touch it again in
-  /// `release`: free it in one or the other (the Dispatch executor frees it only
-  /// here), or make them cope with having both run.
-  ///
-  /// It is called for every token, so it should do as little as it can; the
-  /// default does nothing.
+  /// Called exactly once when a token that this canceller issued is destroyed,
+  /// whether or not the job was cancelled.
   func release(token: borrowing ScheduledJobToken)
 
-  /// Tell the scheduler that the job's priority should now be `newPriority`.
+  /// Escalate a scheduled job.
   ///
-  /// This is called when the task that is waiting for a job that the runtime
-  /// scheduled (the task that is sleeping, for example) has had its priority
-  /// escalated.  The job's own priority was fixed when it was created, and the
-  /// runtime does not change it, so a scheduler that orders the jobs that it
-  /// has by priority, or that tells the operating system how urgent a timer is,
-  /// can use this to reflect the escalation: it can move the job, or its timer,
-  /// accordingly, so that the job, when it is due, does not wait behind work of
-  /// lower priority than the task that it will wake.
+  /// This method can safely be called from any thread, as well as from a task's
+  /// escalation handler.
   ///
-  /// It is always called at least once for each such job, soon after the job
-  /// has been scheduled, with the task's priority at that point, so that an
-  /// escalation that happened between the task's creating the job and the
-  /// scheduler's accepting it is not missed; after that it is called each time
-  /// that the task is escalated.  It is called from the thread that escalates
-  /// the task, concurrently with anything else that the scheduler is doing,
-  /// possibly while the timer fires, or the job runs, or has run: a token for a
-  /// job that has run or been cancelled must do nothing, as for `cancel`.  It
-  /// must return promptly, and it must not run the job (for the reasons given
-  /// for `cancel`); a scheduler that cannot do anything with a priority can
-  /// ignore it, which is what the default does.
+  /// - Parameters:
+  ///   - jobWithToken: The token representing the scheduled job.
+  ///   - newPriority: The new job priority.
   ///
-  /// The priority only ever goes up.
+  /// There is a default implementation that does nothing.
+  ///
+  /// N.B. Because this method may be called from a task's escalation handler,
+  ///      it may be called with the task's status record lock held.  It must
+  ///      therefore take care not to take other locks, unless it can show that
+  ///      the lock will not be held by another thread that is attempting to
+  ///      take the status record lock.
   func escalate(jobWithToken: borrowing ScheduledJobToken,
                 to newPriority: JobPriority)
 }
@@ -352,35 +290,45 @@ extension JobCanceller {
                        to newPriority: JobPriority) {}
 }
 
-/// Represents a job that has been scheduled for future execution.
+/// Represents a job that is scheduled for future execution.
 ///
-/// Executors create these in `SchedulingExecutor.schedule(...)`.  Calling
-/// `cancel()` asks the scheduler to run the job now, if it has not yet
-/// started running.
+/// The token records the entity responsible for cancellation and/or escalation
+/// as a `JobCanceller`, which allows executors and/or clocks to delegate
+/// cancellation, for example where they implement scheduling by asking some
+/// other executor (or clock) to schedule a job.
 ///
-/// Dropping the token without cancelling does not affect the job; the
-/// canceller's `release(token:)` is called so that it can release any resources
-/// it is keeping for cancellation.
+/// The token also contains two words of `JobCanceller`-specific data, which can
+/// be used to identify the job (for example by storing a job ID or a pointer to
+/// a job record).  The initializer is marked `@unsafe` because the
+/// `JobCanceller` implicitly trusts the data in the `opaqueData` array;
+/// cancellers should rely only on tokens they have themselves issued and should
+/// not inspect tokens issued by other cancellers.
+///
+/// When a token is destroyed, the canceller's `release(token:)` method will be
+/// called, which allows cancellers the opportunity to perform some clean-up
+/// where necessary.  Dropping the token without cancelling does not otherwise
+/// affect the job.
+///
+/// The `cancel()` method _borrows_ the token, rather than _consuming_ it,
+/// because doing the latter would force us to heap-box the token in order to
+/// use it from a cancellation or escalation handler (since closures can't
+/// capture a token that is being consumed).  The upshot of that is that it is
+/// possible to call `cancel()` more than once, and `JobCanceller`
+/// implementations must cope with that by returning `.cancelled` for every call
+/// after the first.
 @_spi(ExperimentalScheduling)
 @available(StdlibDeploymentTarget 6.5, *)
 public struct ScheduledJobToken: ~Copyable, Sendable {
-  /// What to ask to cancel the job: the executor that it was scheduled on or,
+  /// What to ask to cancel the job: the executor it was scheduled on or,
   /// for work scheduled by a `Clock`, possibly the clock.
   public let canceller: any JobCanceller
 
-  /// Opaque, executor-specific data, which is enough to identify the job to
-  /// the canceller, for example by holding a job ID that is never reused, or
-  /// the address of the executor's own record of the job.  (Executors that do
-  /// not need all of it can leave the rest zero.)
+  /// Opaque, `JobCanceller`-specific data.
   public let opaqueData: InlineArray<2, Int>
 
-  /// Create a token.
-  ///
-  /// Executors (and clocks) create tokens for the jobs they schedule, and they
-  /// trust the contents of the tokens they are given back when they are asked
-  /// to cancel; for example, an executor may treat `opaqueData` as the address
-  /// of its own bookkeeping.  Nothing checks that, so building a token that did
-  /// not come from `canceller` is unsafe.
+  /// Create a token.  This is unsafe: executors trust the contents of the
+  /// tokens they are given back, so a token that didn't come from `canceller`
+  /// could make it misbehave.
   @unsafe
   public init(canceller: any JobCanceller,
               opaqueData: InlineArray<2, Int>) {
@@ -392,32 +340,27 @@ public struct ScheduledJobToken: ~Copyable, Sendable {
     canceller.release(token: self)
   }
 
-  /// Cancel the scheduled job.
+  /// A convenience method that calls `canceller.cancel(jobWithToken:)` with
+  /// this token.
   ///
-  /// If the job had not started running, the executor either gives it back, in
-  /// which case this returns it, for the caller to run or dispose of, or takes
-  /// it off the timer and runs it (or enqueues it to run) now, perhaps by way of
-  /// another thread, and this returns `.cancelled`.  This also returns
-  /// `.cancelled` if the job has started or finished, or has already been
-  /// cancelled, in which case there is nothing to run early.  Either way the job
-  /// runs exactly once.
+  /// This method can safely be called more than once, and may safely be called
+  /// from any thread, as well as from a task's cancellation handler.
   ///
-  /// This does not consume the token, so that it can be used from a closure
-  /// that only borrows it (such as a cancellation handler), and it is safe to
-  /// call more than once: only the first call can return the job.  The token
-  /// is released when it is destroyed, as always.
+  /// - Returns:
+  ///   - `.cancelled`: there is nothing for the caller to do.  This may mean
+  ///     that the job has already run, or is about to run, or that it has
+  ///     already been cancelled.
+  ///   - `.removed(job)`: the caller is now responsible for the job, which
+  ///     generally means it must run, or enqueue the job.
   ///
-  /// The result is not to be ignored: if it has the job, nothing else will run
-  /// it.
+  /// N.B. You *MUST NOT* ignore this result; if you get `.removed(job)`, your
+  ///      code is responsible for running, enqueuing or otherwise disposing of
+  ///      the job in question.
   public borrowing func cancel() -> JobCancellationResult {
     return canceller.cancel(jobWithToken: self)
   }
 
-  /// Tell the scheduler that the priority of the job is now `newPriority`.
-  ///
-  /// See ``JobCanceller/escalate(jobWithToken:to:)``.  It is safe to call this
-  /// at any time, including when the job has run or been cancelled, and more
-  /// than once.
+  /// Tell the scheduler that the job's priority is now `newPriority`.
   public borrowing func escalate(to newPriority: JobPriority) {
     canceller.escalate(jobWithToken: self, to: newPriority)
   }
@@ -432,35 +375,33 @@ public protocol SchedulingExecutor: Executor, JobCanceller {
 
   /// Schedule a job to run at a specified time.
   ///
-  /// Parameters:
+  /// - Parameters:
+  ///   - job:       The job to schedule.
+  ///   - at:        A `SchedulingExecutorFireTime` specifying when the job
+  ///                should execute.  The job will not execute before the
+  ///                specified time.
+  ///   - tolerance: The maximum additional delay permissible before the job is
+  ///                executed.  `nil` means that the executor chooses a default
+  ///                (Dispatch, for example, allows about 6.7% of the delay, up
+  ///                to a minute).
+  ///   - clock:     The clock used to interpret `at`.
   ///
-  /// - job:       The job to schedule.
-  /// - at:        A `SchedulingExecutorFireTime` saying when the job should
-  ///              run.  The job will not run before that time.
-  /// - tolerance: The maximum additional delay permissible before the
-  ///              job is executed.  `nil` means that the executor chooses a
-  ///              default.
-  /// - clock:     The clock used to interpret `at`.
+  /// - Returns: a `ScheduledJobToken` that can be used to cancel the job before
+  ///            it runs.
   ///
-  /// Returns a token that can be used to cancel the job before it runs.
+  /// The default implementation handles the standard clocks by calling
+  /// `scheduleContinuous` or `scheduleSuspending`, and any other clock by
+  /// asking the clock, with `clock.schedule(_:at:tolerance:)`, to run a job
+  /// that enqueues `job` on this executor.
   @available(StdlibDeploymentTarget 6.5, *)
   func schedule<C: Clock>(_ job: consuming ExecutorJob,
                           at: SchedulingExecutorFireTime<C>,
                           tolerance: C.Duration?,
                           clock: C) -> ScheduledJobToken
 
-  /// Schedule a job against `ContinuousClock`.
-  ///
-  /// This is the same as `schedule(_:at:tolerance:clock:)` for that clock, but
-  /// doesn't need to be generic, and so is what the standard library calls for
-  /// it (an executor that handles the standard clocks should implement it
-  /// rather than look for the clock in `schedule`).
-  ///
-  /// The default implementation asks the default executor to run a job that
-  /// enqueues `job` on this executor, so an executor that only wants to run jobs
-  /// does nothing about it.  The default executor must implement this directly
-  /// (or provide `swift_task_enqueueGlobalWithDeadlineImpl`), since otherwise
-  /// the default would ask it.
+  /// Schedule a job against `ContinuousClock`.  The default implementation
+  /// asks the default executor to run a job that enqueues `job` on this one;
+  /// the default executor must override it.
   func scheduleContinuous(_ job: consuming ExecutorJob,
                           at: SchedulingExecutorFireTime<ContinuousClock>,
                           tolerance: Duration?) -> ScheduledJobToken
@@ -484,7 +425,8 @@ public protocol SchedulingExecutor: Executor {
 extension SchedulingExecutor {
   /// The default implementation handles the standard clocks by calling
   /// `scheduleContinuous` or `scheduleSuspending`, and any other clock by
-  /// asking the clock to run a job that enqueues `job` on this executor.
+  /// asking the clock, with `clock.schedule(_:at:tolerance:)`, to run a job
+  /// that enqueues `job` on this executor.
   public func schedule<C: Clock>(_ job: consuming ExecutorJob,
                                  at fireTime: SchedulingExecutorFireTime<C>,
                                  tolerance: C.Duration?,
@@ -614,7 +556,8 @@ extension SchedulingExecutor {
 
   #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
-  /// Schedule a job to run at a specified time, with no tolerance.
+  /// Schedule a job to run at a specified time, with no tolerance (which is the
+  /// same as passing `nil` for the tolerance).
   @available(StdlibDeploymentTarget 6.5, *)
   public func schedule<C: Clock>(_ job: consuming ExecutorJob,
                                  at fireTime: SchedulingExecutorFireTime<C>,
