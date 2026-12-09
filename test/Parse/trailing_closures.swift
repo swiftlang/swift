@@ -110,7 +110,7 @@ func produce(fn: () -> Int?, default d: () -> Int) -> Int { // expected-note {{d
   return fn() ?? d()
 }
 // TODO: The diagnostics here are perhaps a little overboard.
-_ = produce { 0 } default: { 1 } // expected-error {{missing argument for parameter 'default' in call}} expected-error {{consecutive statements}} expected-error {{'default' label can only appear inside a 'switch' statement}}
+_ = produce { 0 } default: { 1 } // expected-error {{missing argument for parameter 'default' in call}} expected-error {{consecutive statements}} expected-error {{'default' label can only appear inside a 'switch' statement}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 _ = produce { 2 } `default`: { 3 } // expected-cparser-error {{labeled block needs 'do'}} expected-cparser-warning {{integer literal is unused}}
 
 func f() -> Int { 42 }

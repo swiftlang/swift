@@ -28,5 +28,5 @@ _ = x
 // expected-astgen-error@+4 2 {{consecutive statements on a line must be separated by newline or ';'}}
 // expected-astgen-warning@+3 {{#line literal is unused}}
 // expected-astgen-warning@+2 {{integer literal is unused}}
-// expected-astgen-warning@+1 {{string literal is unused}}
+// expected-astgen-warning@+1 {{string literal is unused}} expected-astgen-note@+1 2 {{insert newline}} expected-astgen-note@+1 2 {{insert ';'}}
 #line 32000 "troops_on_the_water"

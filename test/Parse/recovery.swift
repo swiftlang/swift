@@ -191,7 +191,7 @@ func missingControllingExprInForEach() {
 
   // expected-cparser-error @+2 {{expected pattern}} expected-astgen-error@+2 {{expected 'in' and expression in 'for' statement}}
   // expected-cparser-error @+1 {{expected Sequence expression for for-each loop}} expected-astgen-error@+1 {{keyword 'in' cannot be used as an identifier here}}
-  for in { // expected-astgen-note {{if this name is unavoidable, use backticks to escape it}}
+  for in { //
   }
 
   // expected-error @+1 {{expected pattern}}
@@ -201,7 +201,7 @@ func missingControllingExprInForEach() {
   // expected-cparser-error @+3 {{expected pattern}}
   // expected-error @+2 {{expected Sequence expression for for-each loop}}
   // expected-cparser-error @+1 {{expected '{' to start the body of for-each loop}} expected-astgen-error@+1 {{keyword 'for' cannot be used as an identifier here}}
-  for for in { // expected-astgen-note {{if this name is unavoidable, use backticks to escape it}}
+  for for in { //
   }
 
   for i in { // expected-error {{expected Sequence expression for for-each loop}}
@@ -265,11 +265,11 @@ protocol Multi ident {}
 
 class CCC CCC<T> {}
 // expected-cparser-error @-1 {{found an unexpected second identifier in class declaration; is there an accidental break?}} expected-astgen-error@-1 {{found an unexpected second identifier in class; is there an accidental break?}}
-// expected-note @-2 {{join the identifiers together}} {{7-14=CCCCCC}}
+// expected-cparser-note @-2 {{join the identifiers together}} {{7-14=CCCCCC}}
 
 enum EE EE<T> where T : Multi {
 // expected-cparser-error @-1 {{found an unexpected second identifier in enum declaration; is there an accidental break?}} expected-astgen-error@-1 {{found an unexpected second identifier in enum; is there an accidental break?}} 
-// expected-note @-2 {{join the identifiers together}} {{6-11=EEEE}}
+// expected-cparser-note @-2 {{join the identifiers together}} {{6-11=EEEE}}
   
   case a a
   // expected-cparser-error @-1 {{found an unexpected second identifier in enum 'case' declaration; is there an accidental break?}} expected-astgen-error@-1 {{unexpected code 'a' in enum}} 
@@ -281,7 +281,7 @@ enum EE EE<T> where T : Multi {
 
 struct SS SS : Multi {
 // expected-cparser-error @-1 {{found an unexpected second identifier in struct declaration; is there an accidental break?}} expected-astgen-error@-1 {{found an unexpected second identifier in struct; is there an accidental break?}}
-// expected-note @-2 {{join the identifiers together}} {{8-13=SSSS}}
+// expected-cparser-note @-2 {{join the identifiers together}} {{8-13=SSSS}}
   
   private var a b : Int = ""
   // expected-cparser-error @-1 {{found an unexpected second identifier in variable declaration; is there an accidental break?}} expected-astgen-error@-1 {{found an unexpected second identifier in pattern; is there an accidental break?}}
@@ -799,7 +799,7 @@ func test23719432() {
 
 // <rdar://problem/19911096> QoI: terrible recovery when using '·' for an operator
 infix operator · {  // expected-error {{'·' is considered an identifier and must not appear within an operator name}} expected-astgen-error {{operator should not be declared with body}}
-  associativity none precedence 150 // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{integer literal is unused}} expected-astgen-error {{cannot find 'precedence' in scope}}
+  associativity none precedence 150 // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{integer literal is unused}} expected-astgen-error {{cannot find 'precedence' in scope}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 } // expected-astgen-error {{unexpected brace in source file}}
 
 infix operator -@-class Recover1 {} // expected-cparser-error {{'@' is not allowed in operator names}} expected-astgen-error {{'@-class' is not allowed in operator names}} expected-astgen-error {{cannot find 'Recover1' in scope; did you mean 'Decoder'?}}

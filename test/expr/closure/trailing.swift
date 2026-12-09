@@ -49,10 +49,10 @@ func notLiterals() {
   }
 
   var x: Int? = nil { get { } } // expected-error {{variable with getter/setter cannot have an initial value}}
-  _ = 1 {}
+  _ = 1 {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{9-9=do }}
-  _ = "hello" {}
+  _ = "hello" {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{15-15=do }}
   _ = [42] {}
@@ -94,7 +94,7 @@ var c3 = C().map // expected-note {{callee is here}}
 // <rdar://problem/16835718> Ban multiple trailing closures
 func multiTrailingClosure(_ a : () -> (), b : () -> ()) {  // expected-note {{'multiTrailingClosure(_:b:)' declared here}}
   multiTrailingClosure({}) {} // ok
-  multiTrailingClosure {} {}   // expected-error {{missing argument for parameter 'b' in call}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} {{26-26=;}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-error {{closure expression is unused}} expected-note{{did you mean to use a 'do' statement?}} {{27-27=do }}
+  multiTrailingClosure {} {}   // expected-error {{missing argument for parameter 'b' in call}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} {{26-26=;}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-error {{closure expression is unused}} expected-note{{did you mean to use a 'do' statement?}} {{27-27=do }} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 func labeledArgumentAndTrailingClosure() {

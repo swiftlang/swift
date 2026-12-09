@@ -496,7 +496,7 @@ do {
 
 // We don't allow postfix parsing.
 do {
-  let _ = if .random() { [1] } else { [1, 2] }.count
+  let _ = if .random() { [1] } else { [1, 2] }.count // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{reference to member 'count' cannot be resolved without a contextual type}}
 
@@ -523,7 +523,7 @@ do {
 }
 do {
   func takesInts(_ x: Int...) {}
-  let _ = if .random() { takesInts } else { takesInts }(1, 2, 3)
+  let _ = if .random() { takesInts } else { takesInts }(1, 2, 3) // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '(Int, Int, Int)' is unused}}
 
@@ -531,7 +531,7 @@ do {
   // expected-error@-1 {{'if' may only be used as expression in return, throw, or as the source of an assignment}}
 }
 func testSubscriptPostfix(_ x: HasSubscript) {
-  if .random() { x } else { x }[1, 2, 3]
+  if .random() { x } else { x }[1, 2, 3] // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type 'HasSubscript' is unused}}
   // expected-warning@-3 {{expression of type '[Int]' is unused}}

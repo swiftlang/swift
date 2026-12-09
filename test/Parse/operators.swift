@@ -119,11 +119,11 @@ infix operator !!
 func !!(x: Man, y: Man) {}
 let foo = Man()
 let bar = TheDevil()
-foo!!foo
+foo!!foo // expected-astgen-note {{insert newline}}{{6-6=\n}} expected-astgen-note {{insert ';'}}
 // expected-error@-1 {{cannot force unwrap value of non-optional type 'Man'}} {{4-5=}}
 // expected-error@-2 {{cannot force unwrap value of non-optional type 'Man'}} {{5-6=}}
-// expected-cparser-error@-3 {{consecutive statements}} {{6-6=;}} expected-astgen-error@-3 {{consecutive statements}}{{6-6=\n}}
+// expected-cparser-error@-3 {{consecutive statements}} {{6-6=;}} expected-astgen-error@-3 {{consecutive statements}}
 // expected-warning@-4 {{expression of type 'Man' is unused}}
 
-foo??bar // expected-error{{broken standard library}} expected-cparser-error{{consecutive statements}} {{6-6=;}} expected-astgen-error {{consecutive statements}}{{6-6=\n}}
+foo??bar // expected-error{{broken standard library}} expected-cparser-error{{consecutive statements}} {{6-6=;}} expected-astgen-error {{consecutive statements}} expected-astgen-note {{insert newline}}{{6-6=\n}} expected-astgen-note {{insert ';'}}
 // expected-warning @-1 {{expression of type 'TheDevil' is unused}}

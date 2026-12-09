@@ -68,7 +68,7 @@ var iryb: Int {
     // expected-disabled-error@-1{{cannot_find_in_scope}}
     fatalError()
   }
-  yielding borrow { // expected-enabled-error{{duplicate_accessor}}
+  yielding borrow { // expected-enabled-error{{duplicate_accessor}} expected-disabledx-astgen-note {{insert newline [bridged_note]}} expected-disabledx-astgen-note {{insert ';' [bridged_note]}}
       // expected-enabled-note@-5{{previous_accessor}}
       // expected-disabled-error@-2{{cannot_find_in_scope}}
       // expected-disabled-error@-3{{cannot_find_in_scope}}

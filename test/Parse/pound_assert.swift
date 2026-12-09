@@ -4,7 +4,7 @@
 
 #assert(true, "error \(1) message") // expected-cparser-error{{'#assert' message cannot be an interpolated string literal}} expected-astgen-error {{argument cannot be an interpolated string literal}}
 
-#assert true, "error message") // expected-cparser-error{{expected '(' in #assert directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{boolean literal is unused}} expected-astgen-error {{unexpected code ', "error message")' in source file}}
+#assert true, "error message") // expected-cparser-error{{expected '(' in #assert directive}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-warning {{boolean literal is unused}} expected-astgen-error {{unexpected code ', "error message")' in source file}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 
 #assert(, "error message") // expected-cparser-error{{expected a condition expression}} expected-astgen-error {{expected value in macro expansion}}
 

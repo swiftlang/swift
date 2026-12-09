@@ -421,7 +421,7 @@ func testPrefixOperatorOnTuple() {
 
   let foo = (1, 2)
   _ = ∫foo
-  _ = (∫)foo
+  _ = (∫)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '(Int, Int)' is unused}}
   (∫)(foo)
@@ -440,7 +440,7 @@ func testPostfixOperatorOnTuple<A, B>(a: A, b: B) {
   _ = foo§
 
   // FIX-ME: "...could not be inferred" is irrelevant
-  _ = (§)foo
+  _ = (§)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}

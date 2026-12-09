@@ -22,7 +22,7 @@ if (true ꝸꝸꝸ false) {} // expected-cparser-note {{identifier 'ꝸꝸꝸ' c
 if (5 ‒ 5) == 0 {} // expected-cparser-note {{unicode character '‒' (Figure Dash) looks similar to '-' (Hyphen Minus); did you mean to use '-' (Hyphen Minus)?}} {{7-10=-}} expected-astgen-error {{unexpected code '5' in tuple}}
 
 // GREEK QUESTION MARK (which looks like a semicolon) 
-print("A"); print("B")
+print("A"); print("B") // expected-astgen-note 2 {{insert newline}} expected-astgen-note 2 {{insert ';'}}
 // expected-cparser-error@-1 2{{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 2{{consecutive statements on a line must be separated by newline or ';'}}
 // expected-error@-2 {{cannot find ';' in scope}}
 // expected-note@-3 {{identifier ';' (Greek Question Mark) looks similar to ';' (Semicolon); did you mean ';' (Semicolon)?}} {{11-13=;}}

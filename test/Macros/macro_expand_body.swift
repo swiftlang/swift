@@ -84,7 +84,7 @@ func g(a: Int, b: String) async throws -> String {
 #if compiler(>=6.0) && TEST_DIAGNOSTICS
 @Remote
 func h(a: Int, b: String) async throws -> String {
-  does not
+  does not // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1{{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1{{consecutive statements on a line must be separated by newline or ';'}}
   parse
 }

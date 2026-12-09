@@ -165,12 +165,12 @@ func tuple_assign() {
 func missing_semicolons() {
   var w = 321
   func g() {}
-  g() w += 1             // expected-cparser-error{{consecutive statements}} {{6-6=;}} expected-astgen-error {{consecutive statements}}{{6-6= \n }}
-  var z = w"hello"    // expected-cparser-error{{consecutive statements}} {{12-12=;}} expected-astgen-error {{consecutive statements}}{{12-12=\n  }} expected-warning {{string literal is unused}}
+  g() w += 1             // expected-cparser-error{{consecutive statements}} {{6-6=;}} expected-astgen-error {{consecutive statements}} expected-astgen-note {{insert newline}}{{6-7= \n  }} expected-astgen-note {{insert ';'}}
+  var z = w"hello"    // expected-cparser-error{{consecutive statements}} {{12-12=;}} expected-astgen-error {{consecutive statements}} expected-warning {{string literal is unused}} expected-astgen-note {{insert newline}}{{12-12=\n  }} expected-astgen-note {{insert ';'}}
   // expected-warning@-1 {{initialization of variable 'z' was never used; consider replacing with assignment to '_' or removing it}}
-  class  C {}class  C2 {} // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}}{{14-14=\n  }}
-  struct S {}struct S2 {} // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}}{{14-14=\n  }}
-  func j() {}func k() {}  // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}}{{14-14=\n  }}
+  class  C {}class  C2 {} // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}} expected-astgen-note {{insert newline}}{{14-14=\n  }} expected-astgen-note {{insert ';'}}
+  struct S {}struct S2 {} // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}} expected-astgen-note {{insert newline}}{{14-14=\n  }} expected-astgen-note {{insert ';'}}
+  func j() {}func k() {}  // expected-cparser-error{{consecutive statements}} {{14-14=;}} expected-astgen-error {{consecutive statements}} expected-astgen-note {{insert newline}}{{14-14=\n  }} expected-astgen-note {{insert ';'}}
 }
 
 //===--- Return statement.
@@ -244,7 +244,7 @@ func DoWhileStmt1() { //
   // expected-cparser-note@+2 {{did you mean 'repeat-while' statement?}} {{3-5=repeat}}
   // expected-cparser-note@+1 {{did you mean separate 'do' and 'while' statements?}} {{+1:5-5=\n}}
   do { // expected-cparser-error {{'do-while' statement is not allowed}}
-  } while true // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{expected code block in 'while' statement}}
+  } while true // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-error {{expected code block in 'while' statement}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 func DoWhileStmt2() {

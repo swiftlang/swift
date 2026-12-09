@@ -9,7 +9,7 @@ class NoncopyableClass: ~Copyable {} // expected-error {{classes cannot be '~Cop
 func checkOldConsumeName() {
   let x = SomeValue()
 
-  let _ = _move x // expected-error {{cannot find '_move' in scope}}
+  let _ = _move x // expected-error {{cannot find '_move' in scope}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
   // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type 'SomeValue' is unused}}
 }
