@@ -317,14 +317,6 @@ bool OwnershipUseVisitor<Impl>::visitInnerBorrowScopeEnd(Operand *borrowEnd) {
     }
     break;
   }
-  case OperandOwnership::TrivialUse:
-    // A partial_apply [on_stack] that was stored into a stack slot can be
-    // destroyed there.
-    if (isa<DestroyAddrInst>(borrowEnd->getUser())) {
-      return handleUsePoint(borrowEnd,
-                            UseLifetimeConstraint::NonLifetimeEnding);
-    }
-    break;
   default:
     break;
   }

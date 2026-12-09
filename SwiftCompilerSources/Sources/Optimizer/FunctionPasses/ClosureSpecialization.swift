@@ -526,6 +526,14 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
           // dynamic-Self metadata argument must remain the last parameter.
           (!callee.isDefinition || !callee.mayBindDynamicSelf),
 
+          // The specialized function re-creates the closure. If the closure's function type contains dynamic
+          // Self, e.g. because the closure captures the `@thick @dynamic_self C.Type` metadata, the re-created
+          // closure needs the dynamic-Self metadata of the specialized function. But the specialized function
+          // only has such metadata if the capture happens to be its last parameter.
+          // The check above doesn't catch this if the closure body doesn't use the metadata (anymore), e.g.
+          // after a call through `Self` was inlined and constant folded.
+          !partialApply.callee.type.hasDynamicSelf,
+
           // Avoid an infinite specialization loop caused by repeated runs of ClosureSpecialization and
           // ConstantCapturePropagation.
           // ConstantCapturePropagation propagates constant function-literals. Such function specializations
@@ -881,17 +889,12 @@ private struct SpecializationInfo {
           // A noncopyable closure can consume its captures and always gets a destructor even
           // if it's stack-promoted. So all of the arguments that are consumed have to be passed
           // the same way to the specialized version.
-          if capturedArg.ownership != .none &&
-              (argOp.ownership == .destroyingConsume || argOp.ownership == .forwardingConsume) {
-            if capturedArg.type.isMoveOnly {
-              // A move-only value cannot be copied. Transfer it directly to the specialized
-              // call instead, and clear the original `partial_apply`'s operand (it isn't being
-              // deleted here, only folded into a direct call) so that a later cleanup pass
-              // doesn't also try to destroy the same value when it deletes the now-dead
-              // `partial_apply`.
-              argOp.set(to: Undef.get(type: capturedArg.type, context), context)
-              return capturedArg
-            }
+          if partialApply.isTransferredToSpecializedApply(argOp) {
+            // A move-only value cannot be copied. Transfer it directly to the specialized
+            // call instead. `deleteDeadClosures` then takes it from the `partial_apply`.
+            return capturedArg
+          }
+          if capturedArg.ownership != .none && argOp.endsLifetime {
             return capturedArg.copy(at: partialApply, andMakeAvailableIn: apply.parentBlock, context)
           }
           return capturedArg
@@ -950,15 +953,31 @@ private struct SpecializationInfo {
     }
   }
 
-  /// `argumentValues` are the values that were passed for `closureArguments`.
+  /// Deletes the closures that were passed for `closureArguments`, whose values were `argumentValues`.
   func deleteDeadClosures(passedAs argumentValues: [Value], _ context: FunctionPassContext) {
     for ((_, closure), argumentValue) in zip(closureArguments, argumentValues) where !closure.isDeleted {
       // A nondeinitable closure traps when it's destroyed, so the compensating destroy of the argument
       // must not survive: move it up to the root closure, which can then be deleted.
       foldDeadForwardingChain(from: argumentValue, to: closure, context)
+      if let partialApply = closure as? PartialApplyInst {
+        takeTransferredCaptures(from: partialApply, context)
+      }
       if context.tryDeleteDeadClosure(closure: closure) {
         context.notifyInvalidatedStackNesting()
       }
+    }
+  }
+
+  /// Takes the captures that were transferred to the specialized apply, which consumes them, from
+  /// `closure`, so that deleting `closure` doesn't destroy them again.
+  private func takeTransferredCaptures(from closure: PartialApplyInst, _ context: FunctionPassContext) {
+    guard closure.isNoncopyable, !closure.allArgumentsCanBeCopied else {
+      return
+    }
+    for argOp in closure.argumentOperands where closure.isTransferredToSpecializedApply(argOp) {
+      let capture = argOp.value
+      argOp.set(to: Undef.get(type: capture.type, context), context)
+      completeLifetime(of: capture, context)
     }
   }
 
@@ -1138,7 +1157,7 @@ private extension ParameterInfo {
     } else if partialApply.isNoncopyable {
       if argType.isTrivial(in: callee) {
         ArgumentConvention.directUnowned
-      } else if argOp.ownership == .destroyingConsume || argOp.ownership == .forwardingConsume {
+      } else if argOp.endsLifetime {
         ArgumentConvention.directOwned
       } else {
         ArgumentConvention.directGuaranteed
@@ -1300,6 +1319,14 @@ private func foldDeadForwardingChain(from value: Value, to closure: Closure, _ c
     }
     context.erase(instruction: value.definingInstruction!)
     value = forwardedValue
+  }
+}
+
+private extension PartialApplyInst {
+  /// True if the specialized apply takes the capture at `argOp` from this closure instead of a copy
+  /// of it: a move-only value that a noncopyable closure consumes.
+  func isTransferredToSpecializedApply(_ argOp: Operand) -> Bool {
+    isNoncopyable && argOp.value.type.isMoveOnly && argOp.value.ownership != .none && argOp.endsLifetime
   }
 }
 

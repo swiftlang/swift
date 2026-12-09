@@ -262,6 +262,12 @@ extension BadError {
     default: return nil
     }
   }
+
+  // The autoclosure for the right-hand side of `||` captures `self`, which is
+  // address-only in the serialized closure.
+  @available(BackDeploy 1.0, *)
+  @backDeployed(before: BackDeploy 2.0)
+  public var isBadOrReallyBad: Bool { self == .bad || self == .reallyBad }
 }
 
 #endif // !STRIP_V2_APIS

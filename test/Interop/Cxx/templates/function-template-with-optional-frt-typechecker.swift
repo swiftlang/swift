@@ -20,7 +20,7 @@ func testNullableDowncast(base: FRTBase, optionalBase: FRTBase?) {
 
 // A nullable template type parameter cannot be replaced by an optional type:
 // the instantiated C++ signature has a single level of nullability.
-// TODO: The error is reported at the template declaration in the header.
 func testNullableDowncastToDoubleOptional(base: FRTBase) {
   let _: FRTDerived?? = nullableDowncast(base)
+  // expected-error@-1 {{could not substitute parameters for C++ function template 'nullableDowncast': optional type 'FRTDerived?' cannot replace template parameter 'DerivedPtr', which is declared with a nullability specifier}}
 }

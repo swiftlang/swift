@@ -1,7 +1,7 @@
 // RUN: %target-swift-frontend %s \
 // RUN: -emit-sil -target %target-swift-5.1-abi-triple \
 // RUN: -enable-experimental-feature OnceFunctions \
-// RUN: -verify
+// RUN: -sil-verify-all -verify
 
 // REQUIRES: swift_feature_OnceFunctions
 
@@ -43,12 +43,12 @@ func testMoveThenCall(_ f: @callable(once) () -> Void) {
 
 func testMoveThenCallConditional(cond: Bool, _ f: @callable(once) () -> Void) {
   let g = f
-  // expected-error@-1 {{'g' consumed more than once}}
+  // expected-error@-1 {{'g' called more than once}}
 
-  g() // expected-note {{consumed here}}
+  g() // expected-note {{called here}}
 
   if cond {
-    g() // expected-note {{consumed again here}}
+    g() // expected-note {{called again here}}
   }
 }
 
@@ -56,14 +56,14 @@ func testImmediateCallOnReturnValue() {
   makeClosure()() // Ok
 }
 
-func testDoubleCall(_ f: @callable(once) () -> Void) { // expected-error {{'f' consumed more than once}}
-  f() // expected-note {{consumed here}}
-  f() // expected-note {{consumed again here}}
+func testDoubleCall(_ f: @callable(once) () -> Void) { // expected-error {{'f' called more than once}}
+  f() // expected-note {{called here}}
+  f() // expected-note {{called again here}}
 }
 
-func testCalledInLoop(_ f: @callable(once) () -> Void) { // expected-error {{'f' consumed in a loop}}
+func testCalledInLoop(_ f: @callable(once) () -> Void) { // expected-error {{'f' called in a loop}}
   for _ in 0..<10 {
-    f() // expected-note {{consumed here}}
+    f() // expected-note {{called in loop here}}
   }
 }
 
@@ -99,7 +99,7 @@ func testWrappedInLocalClosureAndReassigned3(_ f: @escaping @callable(once) () -
 
 func testWrappedInLocalClosureAndReassignedMultiConsume(_ f: @escaping @callable(once) () -> Void) { // expected-error {{'f' consumed more than once}}
   let g = { @callable(once) in f() } // expected-note {{consumed here}}
-  f() // expected-note {{consumed again here}}
+  f() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
   f = { }
   g() // Ok
   f() // Ok
@@ -114,7 +114,7 @@ func passThroughEscapingParam(fn: @escaping @callable(once) () -> Void) {
 }
 
 func testCallAtMostOnceThenForward(_ f: @callable(once) () -> Void) { // expected-error {{'f' consumed more than once}}
-  f() // expected-note {{consumed here}}
+  f() // expected-note {{called here; calling a '@callable(once)' function consumes it}}
   testCallAtMostOnce(f) // expected-note {{consumed again here}}
 }
 
@@ -124,7 +124,7 @@ func passThroughClosureOptional(fn: consuming (@callable(once) () -> Void)?) {
 }
 
 func passThroughClosureOptionalAndUnwrap(fn: consuming (@callable(once) () -> Void)?) { // expected-error {{'fn' consumed more than once}}
-  fn?() // expected-note {{consumed here}}
+  fn?() // expected-note {{called here; calling a '@callable(once)' function consumes it}}
   guard let fn else { return } // expected-note {{consumed again here}}
   _ = fn
 }
@@ -138,17 +138,17 @@ func passConditionalThroughParamThenCall(cond: Bool, fn: @callable(once) () -> V
   if cond {
     testCallAtMostOnce(fn) // expected-note {{consumed here}}
   }
-  fn() // expected-note {{consumed again here}}
+  fn() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
 }
 
 func localCaptureThenCall() {
   let fn: @callable(once) () -> Void = { } // expected-error {{'fn' consumed more than once}}
   _ = { @callable(once) [fn] in testCallAtMostOnce(fn) } // expected-note {{consumed here}}
-  fn() // expected-note {{consumed again here}}
+  fn() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
 
   let other: @callable(once) () -> Void = { } // expected-error {{'other' consumed more than once}}
   _ = { @callable(once) in testCallAtMostOnce(other) } // expected-note {{consumed here}}
-  other() // expected-note {{consumed again here}}
+  other() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
 }
 
 func captureInRegularClosure(
@@ -158,7 +158,7 @@ func captureInRegularClosure(
 ) {
   _ = { [f] in f() } // expected-error {{non-'Copyable' 'f' cannot be consumed when captured by an escaping closure or borrowed by a non-'Escapable' type}}
                      // expected-note@-1 {{called here; calling a '@callable(once)' function consumes it}}
-  _ = { g() } // expected-note {{consumed here}}
+  _ = { g() } // expected-note {{called here; calling a '@callable(once)' function consumes it}}
 
   guard let optF else { return }
   _ = { @callable(once) in optF() } // Ok
@@ -169,10 +169,10 @@ func testTwoIndependentParams(_ f: @callable(once) () -> Void, _ g: @callable(on
   g()
 }
 
-func testTwoIndependentParamsOneDoubled(_ f: @callable(once) () -> Void, _ g: @callable(once) () -> Void) { // expected-error {{'g' consumed more than once}}
+func testTwoIndependentParamsOneDoubled(_ f: @callable(once) () -> Void, _ g: @callable(once) () -> Void) { // expected-error {{'g' called more than once}}
   f()
-  g() // expected-note {{consumed here}}
-  g() // expected-note {{consumed again here}}
+  g() // expected-note {{called here}}
+  g() // expected-note {{called again here}}
 }
 
 func testSwitchEachCaseCallsAtMostOnce(_ x: Int, _ f: @callable(once) () -> Void) {
@@ -189,7 +189,7 @@ func testSwitchEachCaseCallsAtMostOnce(_ x: Int, _ f: @callable(once) () -> Void
 // about what `a`'s body does with its capture.
 func testParamCaptureThenCallDirectly(f: @escaping @callable(once) () -> Void) { // expected-error {{'f' consumed more than once}}
   let a = { @callable(once) in f() } // expected-note {{consumed here}}
-  f() // expected-note {{consumed again here}}
+  f() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
   a()
 }
 
@@ -225,10 +225,10 @@ func testClosureCapturesTwoIndependentValues(f: @escaping @callable(once) () -> 
 
 // The "at most once" checking still applies *inside* the closure body to its
 // own captures.
-func testClosureCapturesAndDoubleCallsOneOfThem(f: @escaping @callable(once) () -> Void, g: @callable(once) () -> Void) { // expected-error 2 {{'f' consumed more than once}}
+func testClosureCapturesAndDoubleCallsOneOfThem(f: @escaping @callable(once) () -> Void, g: @callable(once) () -> Void) { // expected-error 2 {{'f' called more than once}}
   let a = { @callable(once) in
-    f() // expected-note 2 {{consumed here}}
-    f() // expected-note 2 {{consumed again here}}
+    f() // expected-note 2 {{called here}}
+    f() // expected-note 2 {{called again here}}
   }
   a()
 }
@@ -254,9 +254,9 @@ func testNestedCalledAtMostOnceClosures(_ f: @escaping @callable(once) () -> Voi
 func testNestedCalledAtMostOnceClosuresDouble(_ f: @escaping @callable(once) () -> Void) {
   let inner = { @callable(once) in f() }
   let outer = { @callable(once) in inner() }
-  // expected-error@-1 {{'outer' consumed more than once}}
-  outer() // expected-note {{consumed here}}
-  outer() // expected-note {{consumed again here}}
+  // expected-error@-1 {{'outer' called more than once}}
+  outer() // expected-note {{called here}}
+  outer() // expected-note {{called again here}}
 }
 
 // Returning a closure that captures an at-most-once value: the capture is
@@ -288,7 +288,7 @@ func testVarCaptureUsedAgainWithoutReassignment(_ f: @escaping @callable(once) (
   // expected-error@-1 {{'f' consumed more than once}}
   let g = { @callable(once) in f() } // expected-note {{consumed here}}
   g()
-  f() // expected-note {{consumed again here}}
+  f() // expected-note {{called again here; calling a '@callable(once)' function consumes it}}
 }
 
 // Explicit capture-list renaming (`[g2 = f]`) goes through the same
@@ -441,6 +441,69 @@ func borrowedQueries(
   return f.isolation
 }
 
+func consumeIsolated(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) {}
+func consumeIsolatedAsync(
+  _ f: consuming @escaping @isolated(any) @callable(once) () async -> Void
+) {}
+
+// Reading the isolation of a function borrows it, so the function can be
+// consumed afterward.
+func isolationThenConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  let isolation = f.isolation
+  consumeIsolated(f)
+  return isolation
+}
+
+func isolationOfLetThenConsumed(
+  _ f: @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  let g = f
+  let isolation = g.isolation
+  consumeIsolated(g)
+  return isolation
+}
+
+func isolationOfLetConsumedWhileIsolationIsBound(
+  _ f: @escaping @isolated(any) @callable(once) () -> Void
+) {
+  let g = f
+  if let isolation = g.isolation {
+    consumeIsolated(g)
+    _ = isolation
+  }
+}
+
+func isolationOfNonescaping(
+  _ f: @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
+func isolationOfOwned(
+  _ f: __owned @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
+func isolationOfAsyncThenConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () async -> Void
+) -> (any Actor)? {
+  let isolation = f.isolation
+  consumeIsolatedAsync(f)
+  return isolation
+}
+
+func isolationAfterConsumed(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void // expected-error {{'f' used after consume}}
+) -> (any Actor)? {
+  consumeIsolated(f) // expected-note {{consumed here}}
+  return f.isolation // expected-note {{used here}}
+}
+
 func borrowedCalled(_ f: borrowing @callable(once) (Int) -> Int) -> Int {
   // expected-error@-1 {{'f' is borrowed and cannot be called}}
   f(1) // expected-note {{called here; calling a '@callable(once)' function consumes it}}
@@ -483,4 +546,42 @@ func borrowedCapturedByEscapingClosure(
   let g: () -> Void = { inspectEscapingAtMostOnce(f) }
   // expected-note@-1 {{closure capturing 'f' here}}
   g()
+}
+
+// A parameter or constant that holds a non-escaping noncopyable function is
+// bound as a value, so any closure that captures it captures it by value.
+
+func borrowAtMostOnce(_ f: borrowing @callable(once) () -> Void) {}
+func takeEscapingClosure(_ c: @escaping () -> Void) {}
+func borrowAtMostOnceAsync(
+  _ f: borrowing @callable(once) () -> Void
+) async -> Int { 0 }
+
+func capturedByLocalFunction(_ f: @callable(once) () -> Void) {
+  func local() { borrowAtMostOnce(f) }
+  local()
+}
+
+func constantCapturedByLocalFunction(_ f: @callable(once) () -> Void) {
+  let g = f
+  func local() { borrowAtMostOnce(g) }
+  local()
+}
+
+func capturedByAsyncLet(_ f: @callable(once) () -> Void) async {
+  async let result = borrowAtMostOnceAsync(f)
+  _ = await result
+}
+
+func capturedByEscapingClosure(_ f: @callable(once) () -> Void) {
+  takeEscapingClosure { f() }
+  // expected-error@-1 {{escaping closure captures non-escaping value}}
+  // expected-note@-2 {{captured here}}
+}
+
+// Diagnostics about a constant that's bound as a value point at the constant.
+func constantConsumedTwice(_ f: @callable(once) () -> Void) {
+  let g = consume f // expected-error {{'g' called more than once}}
+  g() // expected-note {{called here}}
+  g() // expected-note {{called again here}}
 }

@@ -104,6 +104,11 @@ extension ObjectIdentifier: CustomDebugStringConvertible {
 }
 
 extension ObjectIdentifier: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - x: A value to compare.
+  ///   - y: Another value to compare.
   @inlinable // trivial-implementation
   public static func == (x: ObjectIdentifier, y: ObjectIdentifier) -> Bool {
     return Bool(Builtin.cmp_eq_RawPointer(x._value, y._value))

@@ -20,6 +20,7 @@
 
 // This test measures RSS growth via a fixed byte threshold, which ASan invalidates rather than releasing
 // UNSUPPORTED: asan
+// UNSUPPORTED: executable_test_asan
 
 import Distributed
 import FakeDistributedActorSystems

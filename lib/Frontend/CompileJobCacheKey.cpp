@@ -14,7 +14,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "ArgsToFrontendOptionsConverter.h"
+#include "swift/AST/DiagnosticEngine.h"
+#include "swift/Basic/FileTypes.h"
+#include "swift/Basic/SourceManager.h"
 #include "swift/Option/Options.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CAS/CASReference.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Option/ArgList.h"
@@ -22,8 +27,8 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/EndianStream.h"
 #include "llvm/Support/Error.h"
-#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include <llvm/ADT/SmallString.h>
 #include <swift/Basic/Version.h>
@@ -53,6 +58,9 @@ enum class EntryKind : char {
   /// The input files on the command-line. The list of inputs, separated by
   /// NUL, is stored as the next reference. The entry is empty.
   InputList = 'I',
+  /// The kinds of the outputs an input produces, separated by commas. There
+  /// is one entry per input, in the order of the inputs.
+  Outputs = 'O',
 };
 } // namespace
 
@@ -83,10 +91,49 @@ static void assertNoCASID(llvm::cas::ObjectStore &CAS,
 }
 #endif
 
-llvm::Expected<llvm::cas::ObjectRef>
-swift::createCompileJobBaseCacheKey(llvm::cas::ObjectStore &CAS,
-                                    ArrayRef<const char *> Args,
-                                    llvm::vfs::FileSystem &FS) {
+/// Adds the kinds of the outputs each input produces to \p Out: its principal
+/// output, if any, and its supplementary outputs.
+///
+/// The paths of the outputs are not part of the cache key, but which outputs
+/// are requested is, since a cached result only has the outputs that were
+/// requested when it was stored. The outputs produced from the diagnostics are
+/// left out: they are replayed from the cached diagnostics.
+static llvm::Error
+addOutputKinds(const llvm::opt::ArgList &Args,
+               llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
+               SmallVectorImpl<char> &Out) {
+  // The diagnostics are not reported: the compilation reports them when it
+  // computes its outputs the same way.
+  SourceManager SM(FS);
+  DiagnosticEngine Diags(SM);
+  auto InputsAndOutputs =
+      ArgsToFrontendOptionsConverter::computeInputsAndOutputs(Diags, Args, *FS);
+  if (!InputsAndOutputs)
+    return llvm::createStringError(
+        "cannot compute the outputs of the compilation");
+
+  for (const auto &Input : InputsAndOutputs->getAllInputs()) {
+    SmallVector<StringRef> Kinds;
+    // Which inputs have a principal output tells apart, for example, a WMO
+    // compilation with one object file for the module from one with an object
+    // file per input file.
+    if (!Input.outputFilename().empty())
+      Kinds.push_back(
+          file_types::getTypeName(InputsAndOutputs->getPrincipalOutputType()));
+    Input.getPrimarySpecificPaths()
+        .SupplementaryOutputs.forEachSetOutputAndType(
+            [&](const std::string &, file_types::ID ID) {
+              if (!file_types::isProducedFromDiagnostics(ID))
+                Kinds.push_back(file_types::getTypeName(ID));
+            });
+    appendEntry(Out, EntryKind::Outputs, llvm::join(Kinds, ","));
+  }
+  return llvm::Error::success();
+}
+
+llvm::Expected<llvm::cas::ObjectRef> swift::createCompileJobBaseCacheKey(
+    llvm::cas::ObjectStore &CAS, ArrayRef<const char *> Args,
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS) {
   // Don't count the `-frontend` in the first location since only frontend
   // invocation can have a cache key.
   if (Args.size() > 1 && StringRef(Args.front()) == "-frontend")
@@ -113,7 +160,7 @@ swift::createCompileJobBaseCacheKey(llvm::cas::ObjectStore &CAS,
   auto addFileList =
       [&](const llvm::opt::Arg *A, SmallVectorImpl<char> &Out,
           SmallVectorImpl<llvm::cas::ObjectRef> &Refs) -> llvm::Error {
-    auto FileList = FS.getBufferForFile(A->getValue());
+    auto FileList = FS->getBufferForFile(A->getValue());
     if (!FileList)
       return llvm::errorCodeToError(FileList.getError());
     auto Ref = CAS.storeFromString(/*Refs*/ {}, (*FileList)->getBuffer());
@@ -246,6 +293,9 @@ swift::createCompileJobBaseCacheKey(llvm::cas::ObjectStore &CAS,
     appendEntry(CommandLine, EntryKind::Argument, Arg->getAsString(ParsedArgs));
   }
 
+  if (auto Err = addOutputKinds(ParsedArgs, FS, JobArgs))
+    return std::move(Err);
+
   if (InputListRefIndex) {
     auto Inputs = CAS.storeFromString(/*Refs*/ {}, InputList);
     if (!Inputs)
@@ -340,6 +390,10 @@ llvm::Error swift::printCompileJobCacheKey(llvm::cas::ObjectStore &CAS,
       Entry = Entry.drop_front();
       if (Kind == EntryKind::Argument) {
         BaseOS.indent(4) << Entry << "\n";
+        continue;
+      }
+      if (Kind == EntryKind::Outputs) {
+        BaseOS.indent(4) << "<outputs> " << Entry << "\n";
         continue;
       }
       if (NextRef >= Base->getNumReferences())

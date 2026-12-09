@@ -12,10 +12,10 @@ func calledExactlyOnceThrowing(_ fn: @once () -> Void) throws { fn() }
 
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKF : $@convention(thin) (@guaranteed NC) -> @error any Error {
 // CHECK: bb0([[NC:%.*]] : $NC):
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKFyyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4test3nc1yAA2NCV_tKFyyXEOfU_
 // CHECK:  [[PA:%.*]] = partial_apply [on_stack] [called_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@guaranteed NC) -> ()
 // CHECK:  [[DEP:%.*]] = mark_dependence [[PA]] on [[NC]]
-// CHECK:  [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion25calledExactlyOnceThrowingyyyyXEnKF
+// CHECK:  [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion25calledExactlyOnceThrowingyyyyXEOnKF
 // CHECK:  try_apply [[CALLEE]]([[DEP]]) : {{.*}}, normal [[NORMAL_BB:bb[0-9]+]], error [[ERROR_BB:bb[0-9]+]]
 //
 // CHECK: [[NORMAL_BB]]({{.*}}):
@@ -33,10 +33,10 @@ func test(nc1: borrowing NC) throws {
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion17testLocalVariableyyF : $@convention(thin) () -> () {
 // CHECK: [[NC_STACK:%.*]] = alloc_stack [lexical] [var_decl] $NC, let, name "nc1"
 // CHECK: [[NC:%.*]] = apply
-// CHECK: [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17testLocalVariableyyFyyXEfU_
+// CHECK: [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17testLocalVariableyyFyyXEOfU_
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@guaranteed NC) -> ()
 // CHECK: [[DEP:%.*]] = mark_dependence [[PA]] on [[NC]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEOnF
 // CHECK: apply [[CALLEE]]([[DEP]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK: dealloc_stack [[NC_STACK]]
@@ -50,10 +50,10 @@ func testLocalVariable() {
 
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyF : $@convention(thin) () -> () {
 // CHECK: [[NC_STACK:%.*]] = alloc_stack [lexical] [var_decl] $NC, let, name "nc1"
-// CHECK: [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyFyyXEfU_
+// CHECK: [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion30testConsumingCaptureIsPromotedyyFyyXEOfU_
 // CHECK: [[NC:%.*]] = load [[NC_STACK]]
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_once] [[CLOSURE]]([[NC]]) : $@convention(thin) (@owned NC) -> ()
-// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEOnF
 // CHECK: apply [[CALLEE]]([[PA]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK: dealloc_stack [[NC_STACK]]
@@ -80,7 +80,7 @@ struct GenericNC<T>: ~Copyable {
 // CHECK: copy_addr [take] {{%.*}} to [init] [[TEMP]]
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_once] {{%.*}}<T>([[TEMP]]) : $@convention(thin) <τ_0_0> (@in GenericNC<τ_0_0>) -> ()
 // CHECK: [[DEP:%.*]] = mark_dependence [nonescaping] [[PA]] on [[TEMP]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEOnF
 // CHECK: apply [[CALLEE]]([[DEP]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK-NEXT: dealloc_stack [[TEMP]]
@@ -102,7 +102,7 @@ func testGenericConsumingCapture<T>(_ nc: consuming GenericNC<T>) {
 // CHECK: [[PA:%.*]] = partial_apply [on_stack] [called_once] {{%.*}}<T>([[TEMP]], [[OTHER]]) : $@convention(thin) <τ_0_0> (@in GenericNC<τ_0_0>, @inout_aliasable GenericNC<τ_0_0>) -> ()
 // CHECK: [[DEP1:%.*]] = mark_dependence [nonescaping] [[PA]] on [[TEMP]]
 // CHECK: [[DEP2:%.*]] = mark_dependence [nonescaping] [[DEP1]] on [[OTHER]]
-// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEnF
+// CHECK: [[CALLEE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion17calledExactlyOnceyyyyXEOnF
 // CHECK: apply [[CALLEE]]([[DEP2]])
 // CHECK-NEXT: dealloc_stack [[PA]]
 // CHECK-NEXT: dealloc_stack [[TEMP]]
@@ -141,7 +141,7 @@ func transparentCalledExactlyOnce<R>(_ fn: @once () -> R) -> R { fn() }
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iF : $@convention(thin) (Int) -> Int {
 // CHECK-NOT: partial_apply
 // CHECK-NOT: alloc_stack [lexical]
-// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iFSiyXEfU_
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iFSiyXEOfU_
 // CHECK:   apply [[CLOSURE]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion29testInlinedConsumingParameteryS2iF'
 func testInlinedConsumingParameter(_ x: Int) -> Int {
@@ -154,15 +154,13 @@ func transparentRebound(_ fn: @once () -> Int) -> Int {
   return g()
 }
 
-// Once inlined, the closure is stored into the stack slot of `g`.
+// Once inlined, the closure is rebound to `g` as a value rather than through a
+// stack slot, so its call is inlined too.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   [[G:%.*]] = alloc_stack [lexical] [var_decl] $@noescape @once @callee_owned
-// CHECK:   store [[PA]] to [[G]]
+// CHECK-NOT: partial_apply
 // CHECK-NOT: alloc_stack
-// CHECK:   apply
-// CHECK:   dealloc_stack [[G]]
-// CHECK:   dealloc_stack [[PA]]
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iFSiyXEOfU_
+// CHECK:   apply [[CLOSURE]](
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion20testInlinedRebindingyS2iF'
 func testInlinedRebinding(_ x: Int) -> Int {
   transparentRebound { x + 1 }
@@ -173,12 +171,13 @@ func transparentForwarded(_ fn: @once () -> Int) -> Int {
   transparentRebound(fn)
 }
 
-// Once inlined, the closure is taken out of the stack slot of one parameter
-// and stored into the stack slot of another.
+// Once inlined, the closure is forwarded from one parameter to another as a
+// value, so its call is inlined too.
 // CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iF : $@convention(thin) (Int) -> Int {
-// CHECK:   [[PA:%.*]] = partial_apply [on_stack] [called_once]
-// CHECK:   apply
-// CHECK:   dealloc_stack [[PA]]
+// CHECK-NOT: partial_apply
+// CHECK-NOT: alloc_stack
+// CHECK:   [[CLOSURE:%.*]] = function_ref @$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iFSiyXEOfU_
+// CHECK:   apply [[CLOSURE]](
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion21testInlinedForwardingyS2iF'
 func testInlinedForwarding(_ x: Int) -> Int {
   transparentForwarded { x + 1 }
@@ -189,7 +188,7 @@ func testInlinedForwarding(_ x: Int) -> Int {
 func inspect(_ fn: borrowing @once () -> Void) {}
 func run(_ body: () -> Void) { body() }
 
-// CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion23testBorrowedOnceCaptureyyyyXEF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
+// CHECK-LABEL: sil hidden @$s33once_attr_closure_stack_promotion23testBorrowedOnceCaptureyyyyXEOF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> () {
 // CHECK: bb0([[FN:%.*]] : $@noescape @once @callee_owned () -> ()):
 // CHECK-NOT: copy_value
 // CHECK:   [[PA:%.*]] = partial_apply [callee_guaranteed] [on_stack] {{%.*}}([[FN]]) : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
@@ -197,7 +196,7 @@ func run(_ body: () -> Void) { body() }
 // CHECK:   apply {{%.*}}([[DEP]])
 // CHECK:   dealloc_stack [[PA]]
 // CHECK-NOT: destroy_value
-// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion23testBorrowedOnceCaptureyyyyXEF'
+// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion23testBorrowedOnceCaptureyyyyXEOF'
 func testBorrowedOnceCapture(_ fn: borrowing @once () -> Void) {
   run { inspect(fn) }
 }
@@ -236,12 +235,12 @@ func sink(_ k: consuming Klass) {}
 // CHECK:   strong_release [[K]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyF'
 
-// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
+// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEOfU_ : $@convention(thin) (@guaranteed Klass) -> () {
 // CHECK: bb0([[CAPTURE:%.*]] : @closureCapture $Klass):
 // CHECK:   strong_retain [[CAPTURE]]
 // CHECK:   [[SINK:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4sinkyyAA5KlassCnF
 // CHECK:   apply [[SINK]]([[CAPTURE]]) : $@convention(thin) (@owned Klass) -> ()
-// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEfU_'
+// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion27testConsumedCopyableCaptureyyFyyXEOfU_'
 func testConsumedCopyableCapture() {
   let k = Klass()
   calledExactlyOnce {
@@ -258,12 +257,12 @@ func testConsumedCopyableCapture() {
 // CHECK:   strong_release [[K]]
 // CHECK: } // end sil function '$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyF'
 
-// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEfU_ : $@convention(thin) (@guaranteed Klass) -> () {
+// CHECK-LABEL: sil private [closure] @$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEOfU_ : $@convention(thin) (@guaranteed Klass) -> () {
 // CHECK: bb0([[CAPTURE:%.*]] : @closureCapture $Klass):
 // CHECK:   strong_retain [[CAPTURE]]
 // CHECK:   [[SINK:%.*]] = function_ref @$s33once_attr_closure_stack_promotion4sinkyyAA5KlassCnF
 // CHECK:   apply [[SINK]]([[CAPTURE]]) : $@convention(thin) (@owned Klass) -> ()
-// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEfU_'
+// CHECK: } // end sil function '$s33once_attr_closure_stack_promotion37testExplicitlyConsumedCopyableCaptureyyFyyXEOfU_'
 func testExplicitlyConsumedCopyableCapture() {
   let k = Klass()
   calledExactlyOnce {

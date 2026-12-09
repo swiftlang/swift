@@ -666,6 +666,20 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $VSInstallRoot = & $vswhere -nologo -latest -products "*" -all -prerelease -property installationPath
 $msbuild = "$VSInstallRoot\MSBuild\Current\Bin\$BuildArchName\MSBuild.exe"
 
+# TODO: Remove the 14.52 bound once the bootstrap toolchain has been updated to 6.5.
+# The MSVC 14.52 headers require Clang 22+, and Swift 6.4 ships with Clang 21.
+$VCHostArch = if ($BuildArchName -eq "ARM64") { "ARM64" } else { "X64" }
+$VCToolsVersion = & $vswhere -nologo -latest -products "*" -all -prerelease -include packages -format json |
+  ConvertFrom-Json |
+  ForEach-Object { $_.packages } |
+  Where-Object { $_.id -match "^Microsoft\.VC\.[\d.]+\.Tools\.Host$VCHostArch\.Target$VCHostArch\.base$" } |
+  ForEach-Object { [version]([version]$_.version).ToString(2) } |
+  Where-Object { $_ -lt [version]"14.52" } |
+  Sort-Object -Descending | Select-Object -First 1 | ForEach-Object { $_.ToString() }
+if (-not $VCToolsVersion) {
+  Write-Warning "No MSVC toolset older than 14.52 is installed; using the default toolset."
+}
+
 $NugetRoot = "$ArtifactCache\nuget"
 
 ## Select and prepare build tools, platforms, parameters, etc.
@@ -1766,6 +1780,9 @@ function Invoke-VsDevShell([Hashtable] $Platform) {
   } elseif ($WinSDKVersion) {
     $DevCmdArguments += " -winsdk=$WinSDKVersion"
   }
+  if ($VCToolsVersion) {
+    $DevCmdArguments += " -vcvars_ver=$VCToolsVersion"
+  }
 
   # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
   Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
@@ -2566,7 +2583,7 @@ function Build-CMakeProject {
         Add-LinkerFlagsDefine $Defines @("/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF")
         Add-SharedLinkerFlagsDefine $Defines @("/MANIFEST:NO")
         Add-KeyValueIfNew $Defines CMAKE_USER_MAKE_RULES_OVERRIDE `
-          "$SourceCache\swift\utils\windows-clang-overrides.cmake"
+          "$SourceCache\swift\utils\windows-build\windows-clang-overrides.cmake"
 
         if ($DebugInfo) {
           if ($UseASM -or $UseC -or $UseCXX) {
@@ -2681,7 +2698,7 @@ function Build-CMakeProject {
             Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS ($AndroidLinkerFlags + @("-Xlinker", "--gc-sections"))
             Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $AndroidLinkerFlags
             Add-KeyValueIfNew $Defines SWIFT_ANDROID_LD_PATH $ld
-            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\android-overrides.cmake"
+            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\windows-build\android-overrides.cmake"
           } else {
             # Clang Runtime explicitly sets linker flags for every target,
             # making the `add_link_options()` approach via
@@ -3038,7 +3055,7 @@ function Build-BuildTools([Hashtable] $Platform) {
     -Assembler $Assemblers.Host `
     -CCompiler $Compilers.Host.C `
     -CXXCompiler $Compilers.Host.CXX `
-    -BuildTargets llvm-tblgen,clang-tblgen,clang-tidy-confusable-chars-gen,lldb-tblgen,llvm-config,swift-def-to-strings-converter,swift-serialize-diagnostics,swift-compatibility-symbols `
+    -BuildTargets llvm-tblgen,clang-tblgen,clang-tidy-confusable-chars-gen,lldb-tblgen,llvm-config,swift-def-to-strings-converter,swift-def-to-swift-converter,swift-serialize-diagnostics,swift-compatibility-symbols `
     -Defines @{
       CMAKE_CROSSCOMPILING = "NO";
       CLANG_ENABLE_LIBXML2 = "NO";
@@ -3083,6 +3100,7 @@ function Build-EarlySwiftDriver([Hashtable] $Platform) {
     -Defines @{
       BUILD_SHARED_LIBS = "NO";
       BUILD_TESTING = "NO";
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       # TODO(compnerd) - remove `-Xfrontend -use-static-resource-dir` - this is inferred by the `-static-stdlib`.
       CMAKE_Swift_FLAGS = @("-static-stdlib", "-Xfrontend", "-use-static-resource-dir");
@@ -3203,6 +3221,7 @@ function Get-CompilersDefines([Hashtable] $Platform,
     CLANG_TABLEGEN = (Join-Path -Path $BuildTools -ChildPath "clang-tblgen.exe");
     CLANG_TIDY_CONFUSABLE_CHARS_GEN = (Join-Path -Path $BuildTools -ChildPath "clang-tidy-confusable-chars-gen.exe");
     CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+    CMAKE_Swift_COMPILATION_MODE = "wholemodule";
     CMAKE_Swift_FLAGS = if ($LTO -ne "none") { @("-use-ld=lld") } else { @() };
     LibXml2_DIR = "$BinaryCache\$($Platform.Triple)\usr\lib\cmake\libxml2-2.11.5";
     LLDB_LIBXML2_VERSION = "2.11.5";
@@ -4426,6 +4445,7 @@ function Build-XCTest([Hashtable] $Platform,
     -Defines @{
       BUILD_SHARED_LIBS = "YES";
       CMAKE_INSTALL_BINDIR = $Platform.BinaryDir;
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       CMAKE_Swift_FLAGS = $SwiftFlags;
       ENABLE_TESTING = "NO";
       XCTest_INSTALL_NESTED_SUBDIR = "YES";
@@ -5154,6 +5174,7 @@ function Build-System([Hashtable] $Platform,
     -SwiftSDK $SwiftSDK `
     -BuildTargets default `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "NO";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
     }
@@ -5190,6 +5211,7 @@ function Build-ToolsProtocols([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
     }
 }
@@ -5243,6 +5265,7 @@ function Build-ToolsSupportCore([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
 
@@ -5263,6 +5286,7 @@ function Build-LLBuild([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       BUILD_TESTING = "NO";
       LLBUILD_SUPPORT_BINDINGS = "Swift";
@@ -5322,6 +5346,7 @@ function Build-ArgumentParser([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       BUILD_TESTING = "NO";
       BUILD_EXAMPLES = "NO";
@@ -5345,6 +5370,7 @@ function Build-Driver([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       TSC_DIR = (Get-ProjectCMakeModules $Platform ToolsSupportCore);
@@ -5396,6 +5422,7 @@ function Build-Collections([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
     }
@@ -5412,6 +5439,7 @@ function Build-ASN1([Hashtable] $Platform,
     -SwiftSDK $SwiftSDK `
     -BuildTargets default `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "NO";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
     }
@@ -5428,6 +5456,7 @@ function Build-Certificates([Hashtable] $Platform,
     -SwiftSDK $SwiftSDK `
     -BuildTargets default `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "NO";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       SwiftCrypto_DIR = (Get-ProjectCMakeModules $Platform Crypto);
@@ -5535,6 +5564,7 @@ function Build-Format([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "YES";
       ArgumentParser_DIR = (Get-ProjectCMakeModules $Platform ArgumentParser);
       SwiftSyntax_DIR = $SwiftSyntax_DIR;
@@ -5611,6 +5641,7 @@ function Build-IndexStoreDB([Hashtable] $Platform,
     -SwiftSDK $SwiftSDK `
     -BuildTargets default `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       BUILD_SHARED_LIBS = "NO";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       CMAKE_C_FLAGS = @("-I$SwiftSDK\usr\include", "-I$SwiftSDK\usr\include\Block");
@@ -5632,6 +5663,7 @@ function Build-SourceKitLSP([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       SwiftSyntax_DIR = $SwiftSyntax_DIR;
       TSC_DIR = (Get-ProjectCMakeModules $Platform ToolsSupportCore);
@@ -5846,6 +5878,7 @@ function Build-Inspect([Hashtable] $Platform,
                        [Hashtable] $Compilers,
                        [string]    $SwiftSDK) {
   $Defines = @{
+    CMAKE_Swift_COMPILATION_MODE = "wholemodule";
     CMAKE_Swift_FLAGS = @(
       "-Xcc", "-I$SwiftSDK\usr\include",
       "-Xcc", "-I$SwiftSDK\usr\lib\swift",
@@ -5897,6 +5930,9 @@ function Build-DocC([Hashtable] $Platform,
     -SwiftCompiler $Compilers.Swift `
     -SwiftSDK $SwiftSDK `
     -Defines @{
+      CMAKE_Swift_COMPILATION_MODE = "wholemodule";
+      # https://gitlab.kitware.com/cmake/cmake/-/work_items/28041
+      CMAKE_NINJA_FORCE_RESPONSE_FILE = "YES";
       BUILD_SHARED_LIBS = "YES";
       CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
       ArgumentParser_DIR = (Get-ProjectCMakeModules $Platform ArgumentParser);

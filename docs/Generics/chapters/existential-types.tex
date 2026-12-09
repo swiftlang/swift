@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{13}
+
 \chapter{Existential Types}\label{chap:existential types}
 
 \lettrine{P}{rotocols} serve two purposes in Swift: they can constrain type parameters in the requirements of a generic signature, and they can be used as \IndexDefinition{existential type}\emph{existential types}. An existential is a ``container'' that stores a dynamically-typed value. In the language, the two principal operations on existential types are \emph{erasure}, where we wrap a value in an existential container, and \emph{opening}, where we unwrap the value stored within.
@@ -24,9 +26,7 @@ s.draw()              // opening
 \end{minipage}
 \end{wrapfigure}
 
-We will look at existential opening first, and the \emph{existential archetypes} that live inside an existential. For example, we open the existential value~``\texttt{s}'' to make the call to \texttt{draw()} on the right.
-%
-Our next topic is \emph{erasure} of concrete types to existentials in \SecRef{sec:existential erasure}, which we can observe on the right when we assign a value of type \texttt{Circle} to a variable of type \texttt{any~Shape}. This is one of the type conversions supported by Swift, and we will summarize all of them for completeness. We also discuss the runtime representation for existentials in \SecRef{sec:existential representation}, and finally, existential conformance in \SecRef{sec:existential conformances}.
+We will examine existential opening first, and the \emph{existential archetypes} living inside. (For example, we open the existential value stored in~``\texttt{s}'' when we call \texttt{draw()}, to the right.) Our next topic is \emph{erasure} of concrete types to existentials in \SecRef{sec:existential erasure}. (There is an erasure operation where we assign a value of type \texttt{Circle} to a variable of type \texttt{any~Shape}, to the right.) This is one of the implicit conversions supported by Swift, and we will review all of them, for completeness. We then discuss the runtime representation for existentials in \SecRef{sec:existential representation}, and finally, existential conformance in \SecRef{sec:existential conformances}.
 
 \paragraph{Mandatory usage of any.}
 In the syntax tree, an existential type wraps a \index{constraint type!existential type}constraint type, which specifies the constraints on the concrete type stored inside (\DefRef{def:constraint type}). We discussed the spelling and structure of existential types in \SecRef{sec:more types}. We now say a bit more about the \texttt{any} keyword, which as we recall is the more modern syntax introduced in \IndexSwift{5.6}Swift~5.6~\cite{se0335}. Mandatory usage of \texttt{any} for types of values was postponed, but if desired, this is still available behind the \texttt{ExistentialAny} \IndexFlag{enable-upcoming-feature}upcoming feature:
@@ -36,7 +36,7 @@ $ swiftc app.swift -enable-upcoming-feature ExistentialAny
 Regardless of the keyword's presence, \index{type resolution!existential type}type resolution always wraps the resolved type in an existential type when the type appears in a position that denotes the type of a value, so neither the keyword nor the upcoming feature change semantics. On the other hand, it is an error to state \texttt{any} in a conformance requirement or similar. Finally, even with this upcoming feature enabled, the \texttt{any} keyword can be omitted if the constraint type is \Index{Any@\texttt{Any}!existential type}\texttt{Any} or \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject}, because ``\texttt{any~Any}'' or ``\texttt{any~AnyObject}'' look funny.
 
 \paragraph{More about protocol compositions.}
-We've already discussed the special \Index{Any@\texttt{Any}!existential type}\texttt{Any} type, which is modeled as an existential type whose constraint type is an empty protocol composition type. Now, let's discuss the somewhat mysterious \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} type. In addition to a list of member types, a protocol composition type has a flag indicating if \texttt{AnyObject} is part of the composition. Thus, the protocol composition \texttt{P \& AnyObject} has one member, the protocol type \texttt{P}, but also this flag is set. As for the declaration of \texttt{AnyObject} itself, this is just a type alias in the \index{standard library}standard library:
+We've already discussed the special \Index{Any@\texttt{Any}!existential type}\texttt{Any} type, which is modeled as an existential type whose constraint type is an empty protocol composition type. Now, let's discuss the somewhat mysterious \texttt{AnyObject} type. In addition to a list of member types, a protocol composition type has a flag indicating if \texttt{AnyObject} is part of the composition. Thus, the protocol composition \texttt{P \& AnyObject} has one member, the protocol type \texttt{P}, but also this flag is set. As for the declaration of \texttt{AnyObject} itself, this is just a type alias in the \index{standard library}standard library:
 \begin{Verbatim}
 typealias AnyObject = Builtin.AnyObject
 \end{Verbatim}
@@ -184,7 +184,7 @@ In a typical program, the same existential type is likely to appear more than on
 When given an existential type \AnyP\ constrained to a \index{protocol type!existential type}protocol type~\tP, generalization returns the type \tP\ with an empty substitution map, and the existential generic signature is \verb|<Self where Self: P>|. Recall that this is the generic signature of the protocol declaration \tP, known as the \index{protocol generic signature!existential type}protocol generic signature of \tP, and also denoted by $G_\tP$.
 \end{example}
 
-We get more interesting existential generic signatures when the constraint type is a \index{protocol composition type!existential type}protocol composition type or a \index{parameterized protocol type!existential type}parameterized protocol type. We \index{requirement decomposition!existential type}decompose the \index{conformance requirement!existential type}conformance requirement into multiple requirements as described in \SecRef{requirement desugaring}, and the generalization process introduces additional generic parameters in addition to \tSelf, as the next example demonstrates.
+We get more interesting existential generic signatures when the constraint type is a \index{protocol composition type!existential type}protocol composition type or a \index{parameterized protocol type!existential type}parameterized protocol type. We \index{requirement decomposition!existential type}decompose the \index{conformance requirement!existential type}conformance requirement into multiple requirements as described in \SecRef{sec:requirement desugaring}, and the generalization process introduces additional generic parameters in addition to \tSelf, as the next example demonstrates.
 
 \begin{example}\label{ex:existential signature}
 Here are the existential generic signatures for the existential types we looked at in \ExRef{ex:generalize existential} and \ExRef{ex:generalize existential 2}:
@@ -613,7 +613,7 @@ func existentialErasureExample(_ circle: Circle, _ shape: some Shape) {
 \end{Verbatim}
 The type of \texttt{circle} is the nominal type \texttt{Circle}, and the type of \texttt{shape} is the primary archetype $\archetype{\rT}$. Since these types don't exactly match the declared type of our variables, the type checker wraps the original expression with an \IndexDefinition{erasure expression}\emph{erasure expression} to make the conversion explicit when applying the solution. \index{SILGen}SILGen then lowers the erasure expressions to the appropriate \index{SIL instruction}SIL instructions that form the existential value.
 
-An erasure expression records a list of \index{conformance!erasure expression}conformances, one for each protocol listed in the constraint type (if the constraint type is a protocol composition, there may be more than one such protocol, or none at all if the constraint type is \texttt{Any} or \texttt{AnyObject}). The conforming type of each conformance is the type of the subexpression. The syntax trees for each expression are almost identical:
+An erasure expression records a list of \index{conformance!erasure expression}conformances, one for each protocol listed in the constraint type (if the constraint type is a protocol composition, there may be more than one such protocol, or none at all if the constraint type is \Index{Any@\texttt{Any}}\texttt{Any} or \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject}). The conforming type of each conformance is the type of the subexpression. The syntax trees for each expression are almost identical:
 \begin{center}
 \begin{forest}
 for tree={folder, grow'=0, fit=band, s sep=2pt, draw=black, thick, rounded corners}
@@ -729,7 +729,7 @@ Takes a generic signature~$G$ and a type parameter~\tT\ as input. Outputs the mo
 \begin{enumerate}
 \item Set the class flag to the result of $\Query{requiresClass}{G,\,\tT}$.
 \item Initialize the list of members with an empty list.
-\item If $\Query{getSuperclassBound}{G,\,\tT}$ is not null, add this \index{class type!existential erasure}class type to the member list and clear the class flag. (We don't need to add an explicit \texttt{AnyObject} member to our constraint type; it is implied by the superclass bound.)
+\item If $\Query{getSuperclassBound}{G,\,\tT}$ is not null, add this \index{class type!existential erasure}class type to the member list and clear the class flag. (We don't need to add an explicit \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} member to our constraint type; it is implied by the superclass bound.)
 \item For each \index{protocol declaration!existential erasure}protocol declaration \tP\ in $\Query{getRequiredProtocols}{G,\,\tT}$:
 \begin{enumerate}
 \item Let $\GP$ be the \index{protocol generic signature!existential erasure}protocol generic signature of \tP. If $\Query{requiresClass}{\GP,\,\rT}$ is true, clear the class flag. (We don't need to add an explicit \texttt{AnyObject} member to our constraint type; it is implied by the protocol itself.)
@@ -745,7 +745,7 @@ Takes a generic signature~$G$ and a type parameter~\tT\ as input. Outputs the mo
 \end{enumerate}
 \item If the member list consists of a \index{class type!existential erasure}class type and nothing else, return this class type.
 \item If the member list consists of a \index{protocol type!existential erasure}protocol type and the class flag is not set, return this protocol type.
-\item Otherwise, form a \index{protocol composition type!existential erasure}protocol composition type from the member list, as well as \texttt{AnyObject} if the class flag is set, and return this protocol composition type. (The member list might be empty, in which case we return \texttt{Any} or \texttt{AnyObject}.)
+\item Otherwise, form a \index{protocol composition type!existential erasure}protocol composition type from the member list, also adding \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} if the class flag is set. (If the member list is empty, we get one of \Index{Any@\texttt{Any}}\texttt{Any} or \texttt{AnyObject}.)
 \end{enumerate}
 \end{algorithm}
 
@@ -895,7 +895,7 @@ For example:
 
 \item \index{metatype!subtype relation}\index{existential metatype!subtype relation}\textbf{Existential metatype to existential metatype conversions} follow the same rules as existential to existential conversions, but on instance types of metatypes. For example, \verb|any Sequence<Int>.Type| is a subtype of \verb|any Sequence.Type|.
 
-\item \index{class type!subtype relation}\textbf{Subclass to superclass conversions} convert from a class type to one of its \index{superclass type!subtype relation}superclass types (\SecRef{sec:subclassing}). For example, given the below, \verb|Squircle| is a subtype of \verb|Square|:
+\item \index{class type!subtype relation}\textbf{Subclass to superclass conversions} convert from a class type to one of its \index{superclass type!subtype relation}superclass types (\SecRef{sec:generic classes}). For example, given the below, \verb|Squircle| is a subtype of \verb|Square|:
 \begin{Verbatim}
 class Square {}
 class Squircle: Square {}
@@ -976,7 +976,7 @@ Next, we derive the \IndexDefinition{existential representation kind}\emph{exist
 Receives an existential layout as input. Returns one of \IndexDefinition{existential representation}\textsf{opaque}, \textsf{class}, \textsf{objc}, or \textsf{error}.
 \begin{enumerate}
 \item Initialize an empty list of witness tables, and clear the class flag.
-\item If the existential layout has the explicit \texttt{AnyObject} flag set, or if it has a superclass bound, set the class flag.
+\item If the existential layout has the explicit \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} flag set, or if it has a superclass bound, set the class flag.
 \item For each protocol \tP\ in the existential layout:
 \begin{enumerate}
 \item If \IndexQuery{requiresClass}$\texttt{requiresClass}(\GP,\,\tSelf)$ is true, set the class flag.
@@ -1000,7 +1000,7 @@ Two remarks:
 \item 
 The list of protocols in the existential layout can differ from the list reported by applying the \IndexQuery{getRequiredProtocols}$\Query{getRequiredProtocols}{}$ \index{generic signature query!existential layout}generic signature query to the existential generic signature in the case we mentioned at the beginning of the chapter, where a protocol composition contains a class together with a protocol that this class conforms to.
 
-\item The presence of a superclass bound only changes the representation kind in the same way as adding an \texttt{AnyObject} member to a protocol composition; the exact class does not matter. Similarly, a \index{parameterized protocol type!existential layout}parameterized protocol type has the same representation kind as its underlying protocol type.
+\item The presence of a superclass bound only changes the representation kind in the same way as adding an \Index{AnyObject@\texttt{AnyObject}!existential layout}\texttt{AnyObject} member to a protocol composition; the exact class does not matter. Similarly, a \index{parameterized protocol type!existential layout}parameterized protocol type has the same representation kind as its underlying protocol type.
 \end{itemize}
 
 Now, we will look at each existential representation kind in turn.
@@ -1026,7 +1026,7 @@ Word 6:&\ldots\\
 \end{minipage}
 \end{wrapfigure}
 
-\IndexDefinition{opaque existential}\paragraph{Opaque existentials.} This is the most general representation which can hold any value. It consists of a three-word buffer, a pointer to \index{runtime type metadata!existential type}runtime type metadata for the concrete type, and zero or more witness tables. If the concrete type is word \index{alignment of value}aligned and its \index{size of value}size fits in the three-word buffer, the value is stored directly in the buffer. Otherwise, the first word of the buffer stores a pointer to a copy-on-write heap-allocated box that contains the value.
+\IndexDefinition{opaque existential}\paragraph{Opaque existentials.} This is the most general representation which can hold any value. It consists of a three-word buffer, a pointer to \index{runtime type metadata!existential type}runtime type metadata for the concrete type, and zero or more witness tables. If the concrete type is word \index{alignment of value}aligned and its \index{size of value}size fits in the three-word buffer, the value is stored directly in the buffer. Otherwise, the first word of the buffer stores a pointer to a copy-on-write \index{heap allocation}heap-allocated box that contains the value.
 
 \begin{wrapfigure}[5]{r}{13.5em}
 \begin{minipage}{13em}
@@ -1073,7 +1073,7 @@ Word 1:&Pointer\\
 \end{minipage}
 \end{wrapfigure}
 
-\IndexDefinition{error existential}\paragraph{Error existentials.} The very special case of the \texttt{any~Error} existential. An error existential is just a single \index{reference count}reference-counted pointer, which points at a heap object that happens to be layout-compatible with the \index{Objective-C}Objective-C \texttt{NSError} class. Both the concrete value and the witness table for the \texttt{Error} conformance are stored inside this heap object. Error existentials also conform to the \texttt{Error} protocol, as described in the next section.
+\IndexDefinition{error existential}\paragraph{Error existentials.} The very special case of the \texttt{any~Error} existential. An error existential is just a single \index{reference counting}reference-counted pointer, which points at a \index{heap allocation}heap object that happens to be layout-compatible with the \index{Objective-C}Objective-C \texttt{NSError} class. Both the concrete value and the witness table for the \texttt{Error} conformance are stored inside this heap object. Error existentials also conform to the \texttt{Error} protocol, as described in the next section.
 
 \begin{wrapfigure}[6]{r}{13.5em}
 \begin{minipage}{13em}
@@ -1108,7 +1108,7 @@ Some of the limiting cases are interesting:
 \paragraph{Metatype identity.}
 The \index{standard library}standard library provides an overload of \texttt{==} that takes two \texttt{Any.Type} values, so one can compare two \index{metatype!equality}metatypes for equality. This is implemented as a pointer equality check on runtime type metadata. Thus, if two types are canonically equal at compile time, they must be represented by the same metadata structure at run time. Thus, we must ensure that existential type metadata is properly uniqued.
 
-Prior to the introduction of parameterized protocol types, the metadata for an existential type had a simple structure, consisting of a list of protocols, type metadata for the superclass bound if there is one, and a flag to indicate the presence of an \texttt{AnyObject} flag. This scheme completely described all possible existential types at the time, but it was not extensible at all. With \IndexSwift{5.7}Swift~5.7, came a new flavor of existential type, called \IndexDefinition{extended existential metadata}\emph{extended existential metadata}. To accommodate parameterized protocol types and any future extensions to the model, extended existential metadata encodes the \index{existential generic signature!runtime metadata}existential generic signature and a \index{generalization substitution map!runtime metadata}substitution map.
+Prior to the introduction of parameterized protocol types, the metadata for an existential type had a simple structure, consisting of a list of protocols, type metadata for the superclass bound if there is one, and a flag to indicate the presence of an \Index{AnyObject@\texttt{AnyObject}!existential metadata}\texttt{AnyObject} flag. This scheme completely described all possible existential types at the time, but it was not extensible at all. With \IndexSwift{5.7}Swift~5.7, came a new flavor of existential type, called \IndexDefinition{extended existential metadata}\emph{extended existential metadata}. To accommodate parameterized protocol types and any future extensions to the model, extended existential metadata encodes the \index{existential generic signature!runtime metadata}existential generic signature and a \index{generalization substitution map!runtime metadata}substitution map.
 
 Recall that \AlgRef{alg:existential signature} for building the existential generic signature begins by ``generalizing'' the existential type with \AlgRef{alg:generalize existential}. The initial motivation for this construction was the need to separate any type variable types that appear in the existential type from the generic signature, because of how memory is managed by the compiler. Arguably this is an artificial design constraint, because one can imagine a compiler that works differently.
 
@@ -1130,7 +1130,7 @@ Now, \texttt{generic1()} is called with the substitution map $\Sigma_1$, and \te
 \Sigma_1 := \SubstMap{\SubstType{\rT}{Int}} \qquad
 \Sigma_2 := \SubstMap{\SubstType{\rT}{Bool}}
 \end{gather*}
-This would have a problem, because on one hand:
+This would be a problem, because on one hand:
 \[
 \texttt{any P<\rT, Bool>} \otimes \Sigma_1 = \texttt{any P<Int, \rT>} \otimes \Sigma_2 = \texttt{any P<Int, Bool>}
 \]
@@ -1225,7 +1225,7 @@ The first two cases where this is allowed are ``cheating'' because they do not i
 \paragraph{Any.} Since \Index{Any@\texttt{Any}!existential type}\texttt{Any} is an empty protocol composition, the requirement $\ConfReq{T}{Any}$ \index{requirement desugaring}desugars to nothing. So indeed, every existential type ``conforms'' to \texttt{Any}, including \texttt{Any} itself:
 \VerbInput{existential-types/self_conformance_any.swift}
 
-\paragraph{AnyObject.} A type satisfies the \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} layout constraint if it is represented as a single reference-counted pointer. The \texttt{AnyObject} existential itself fits the bill, and so do Objective-C existentials, but other class-constrained existentials in general do not, because they have witness tables:
+\paragraph{AnyObject.} A type satisfies the \Index{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} layout constraint if it is represented as a single \index{reference counting}reference-counted pointer. The \texttt{AnyObject} existential itself fits the bill, and so do Objective-C existentials, but other class-constrained existentials in general do not, because they have witness tables:
 \VerbInput{existential-types/self_conformance_anyobject.swift}
 
 Once we consider existential types that involve protocols, we immediately see there is an inherent reason why at least \emph{some} protocols cannot conform to themselves. Suppose we have a protocol with a \index{constructor declaration}constructor (a \index{method declaration}static method will also do):
@@ -1251,7 +1251,7 @@ The constructor call ``\texttt{T()}'' inside \texttt{makeT()} becomes unsound if
 \paragraph{Marker protocols.} A \index{marker protocol!existential conformance}\verb|@_marker| protocol cannot have members at all, so the semantic problems outlined above are ruled out. Furthermore, a marker protocol imposes no constraints on the layout of a conforming type, so in fact an existential type conforms to every marker protocol that it is a subtype of. For example, the \IndexProto{Sendable}\texttt{Sendable} protocol is a marker protocol~\cite{se0302}, and in fact marker protocols were devised for this purpose. Thus, not only does \texttt{any Sendable} conform to \texttt{Sendable}, but more generally, existentials that involve protocols inheriting from \texttt{Sendable}, as well as protocol compositions that contain \texttt{Sendable}, also conform to \texttt{Sendable}:
 \VerbInput{existential-types/self_conformance_marker.swift}
 
-\paragraph{Objective-C protocols.} An \verb|@objc| protocol requires that its conforming types satisfy the \texttt{AnyObject} layout constraint. However, \verb|@objc| existentials also satisfy the \texttt{AnyObject} layout constraint, because they are the special case of class existentials with no witness tables. So, as long as an Objective-C protocol \tP\ does not declare any constructors or static methods, the existential type \AnyP\ will in fact conform to \tP. However, unlike the marker protocol case, a protocol composition that involves protocols with witness tables cannot conform to an \verb|@objc| protocol, because an existential type with witness tables no longer satisfies the \texttt{AnyObject} layout constraint:
+\paragraph{Objective-C protocols.} An \verb|@objc| protocol requires that its conforming types satisfy the \Index{AnyObject@\texttt{AnyObject}!existential layout}\texttt{AnyObject} layout constraint. However, \verb|@objc| existentials also satisfy the \texttt{AnyObject} layout constraint, because they are the special case of class existentials with no witness tables. So, as long as an Objective-C protocol \tP\ does not declare any constructors or static methods, the existential type \AnyP\ will in fact conform to \tP. However, unlike the marker protocol case, a protocol composition that involves protocols with witness tables cannot conform to an \verb|@objc| protocol, because an existential type with witness tables no longer satisfies the \texttt{AnyObject} layout constraint:
 \VerbInput{existential-types/self_conformance_objc.swift}
 
 \paragraph{The Error protocol.} Recall that the \Index{Error protocol@\texttt{Error} protocol!existential conformance}\texttt{any~Error} existential is special-cased by the compiler to make it look like a single pointer to an instance of the Objective-C \texttt{NSError} class. In particular, it also satisfies the \texttt{AnyObject} layout constraint. The \texttt{Error} protocol does have a couple of requirements, but no constructors or static methods. The requirements that it does have are dispatched through a \index{witness table}witness table, but this witness table is stored inside the heap allocation that holds the concrete value.
@@ -1264,7 +1264,7 @@ The answer is that the compiler emits a special \index{witness table!existential
 
 \paragraph{What about other protocols?} In theory, we could allow any existential with the \textsf{opaque} representation to conform to any protocol it is a subtype of, as long as that protocol does not declare any associated types, constructors, or static members. We would accomplish this like in the \texttt{Error} case, by emitting a self conformance witness table. Doing this for all eligible protocols would increase code size though, so at the very least, this would need to be opt-in rather than the default.
 
-For \textsf{class} existentials, the details get murkier. A class existential with a witness table cannot itself satisfy the \texttt{AnyObject} layout constraint that it imposes on its conforming types, so to pass off such an existential as an \texttt{AnyObject}-constrained value, we would either need to drop the witness table and then somehow recover it from the value, or introduce an additional layer of indirection where the reference to the value is packaged up with any witness tables in a second heap-allocated box.
+For \textsf{class} existentials, the details get murkier. A class existential with a witness table cannot itself satisfy the \Index{AnyObject@\texttt{AnyObject}!existential layout}\index{layout requirement}\texttt{AnyObject} layout constraint that it imposes on its conforming types, so to pass off such an existential as an \texttt{AnyObject}-constrained value, we would either need to drop the witness table and then somehow recover it from the value, or introduce an additional layer of indirection where the reference to the value is packaged up with any witness tables in a second \index{heap allocation}heap-allocated box.
 
 \paragraph{Existential opening versus existential conformance.}
 \index{existential conformance!ambiguity}Suppose we're in a situation where we have an existential that conforms to a protocol, but we can also open the existential, to get an existential archetype that conforms to the protocol. Do we open the existential or not? The answer depends on the \IndexFlag{language-mode}\texttt{-language-mode} flag. In Swift~5 language mode, the expression type checker does not open an existential if the existential already conforms, for source compatibility with programs that predate the introduction of existential opening in Swift~5.7 \cite{se0352}. In Swift 6 language mode, the expression type checker always opens an existential if possible, which is simpler to reason about.
@@ -1317,7 +1317,7 @@ A \IndexSource{protocol composition type}protocol composition type.
 \begin{enumerate}
 \item \texttt{getMembers()} returns an \texttt{ArrayRef<Type>} containing all of the existential type's members.
 \item \texttt{getMinimalCanonicalType()} returns a more strongly minimized form of this protocol composition type, which omits any protocol term made redundant by a conformance of a superclass. This is only used for \IndexSource{redeclaration checking}redeclaration checking.
-\item \texttt{hasExplicitAnyObject()} answers if this is a canonical protocol composition type with an explicit \texttt{AnyObject} member.
+\item \texttt{hasExplicitAnyObject()} answers if this is a canonical protocol composition type with an explicit \IndexSource{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} member.
 \end{enumerate}
 
 \apiref{ParameterizedProtocolType}{class}
@@ -1344,7 +1344,7 @@ The struct has two fields:
 See also \SecRef{src:compilation model}.
 \begin{itemize}
 \item \texttt{getAnyExistentialType()} Returns the \IndexSource{Any@\texttt{Any}}\texttt{Any} existential type.
-\item \texttt{getAnyObjectExistentialType()} Returns the \IndexSource{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} existential type.
+\item \texttt{getAnyObjectExistentialType()} Returns the \IndexSource{AnyObject@\texttt{AnyObject}!existential type}\texttt{AnyObject} existential type.
 \item \texttt{getAnyObjectType()} Returns the \texttt{AnyObject} constraint type.
 \item \texttt{getOpenedExistentialSignature()} builds an \IndexSource{existential generic signature}existential generic signature for the given constraint type. This is \AlgRef{alg:existential signature}.
 \end{itemize}
@@ -1455,7 +1455,7 @@ This is the return type of \IndexSource{existential layout}\texttt{TypeBase::get
 \item \texttt{requiresClass()} returns whether this existential type requires the stored concrete type to be a class, that is, whether it uses class representation.
 \item \texttt{getSuperclass()} returns the existential's superclass bound, either one explicitly stated as part of a protocol composition, or declared on a protocol.
 \item \texttt{getProtocols()} returns the existential's protocol conformances. The protocols in this array are minimized with respect to protocol inheritance, and sorted in canonical protocol order (\AlgRef{linear protocol order}).
-\item \texttt{getLayoutConstraint()} returns the existential's layout constraint, if there is one. This is the \texttt{AnyObject} layout constraint if the existential can store any Swift or \index{Objective-C}Objective-C class instance. If the superclass bound is further known to be a Swift-native class, this is the stricter \verb|_NativeClass| layout constraint.
+\item \texttt{getLayoutConstraint()} returns the existential's layout constraint, if there is one. This is the \IndexSource{AnyObject@\texttt{AnyObject}!existential layout}\texttt{AnyObject} \IndexSource{layout requirement}layout constraint if the existential can store any Swift or \IndexSource{Objective-C}Objective-C class instance. If the superclass bound is further known to be a Swift-native class, this is the stricter \verb|_NativeClass| layout constraint.
 \end{itemize}
 The same information can be recovered by asking questions about the existential \tSelf\ type in the existential generic signature (\SecRef{sec:queries}), or by asking for the local requirements of an existential archetype (\SecRef{sec:local requirements}).
 

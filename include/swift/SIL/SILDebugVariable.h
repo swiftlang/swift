@@ -83,6 +83,13 @@ struct SILDebugVariable {
   /// or nullptr if we don't have one.
   VarDecl *getDecl() const;
 
+  /// Returns the type of the part of the variable this denotes: `Type`
+  /// narrowed by the fragments in `DIExpr`. Equal to `Type` if `DIExpr`
+  /// has no fragments. Returns the null SILType if the fragments or type are
+  /// invalid.
+  /// TODO: Use `Type` directly once fragments are removed.
+  SILType getFragmentType(SILFunction const &F) const;
+
   // DIExpr is compared (and hashed) so that, e.g., different fragments of the
   // same source variable are distinct keys.  Use withoutDIExpr() to compare
   // just the underlying variable.

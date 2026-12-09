@@ -162,6 +162,39 @@ llvm::Value *emitBuiltinTaskCancellationScopePush(IRGenFunction &IGF);
 /// Emit IR for the taskCancellationScopePop builtin.
 void emitBuiltinTaskCancellationScopePop(IRGenFunction &IGF, llvm::Value *record);
 
+/// Store the boxed error of a normal continuation without resuming it.
+void emitInitializeContinuationError(IRGenFunction &IGF,
+                                     llvm::Value *continuation,
+                                     llvm::Value *error);
+
+/// Move the error at `errorPtr` into the error buffer of a continuation that
+/// expects an unboxed error, and record that it threw, without resuming it.
+void emitInitializeContinuationUnboxedError(IRGenFunction &IGF,
+                                            llvm::Value *continuation,
+                                            llvm::Value *errorPtr,
+                                            SILType errorTy);
+
+/// Whether a continuation expects an unboxed error rather than a box.
+llvm::Value *emitContinuationHasUnboxedError(IRGenFunction &IGF,
+                                             llvm::Value *continuation);
+
+/// Load the context of a continuation, which is a task or a split
+/// continuation.
+Address emitLoadOfContinuationContext(IRGenFunction &IGF,
+                                      llvm::Value *continuation);
+
+/// The address of the error type word in a continuation context. See
+/// ContinuationAsyncContext::ErrorType.
+Address emitAddrOfContinuationErrorType(IRGenFunction &IGF, Address context);
+
+/// The address of the pointer to the normal result in a continuation context.
+Address emitAddrOfContinuationNormalResultPointer(IRGenFunction &IGF,
+                                                  Address context);
+
+/// The address of the error result in a continuation context.
+Address emitAddrOfContinuationErrorResultPointer(IRGenFunction &IGF,
+                                                 Address context);
+
 } // end namespace irgen
 } // end namespace swift
 

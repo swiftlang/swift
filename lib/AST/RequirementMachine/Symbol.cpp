@@ -364,6 +364,16 @@ Symbol Symbol::forLayout(LayoutConstraint layout,
   return symbol;
 }
 
+static void checkSubstitutionTerms(ArrayRef<Term> substitutions) {
+  if (substitutions.empty())
+    return;
+
+  auto *rootProtocol = substitutions[0].getRootProtocol();
+  for (unsigned i = 1, e = substitutions.size(); i < e; ++i) {
+    ASSERT(rootProtocol == substitutions[i].getRootProtocol());
+  }
+}
+
 /// Creates a superclass symbol, representing a superclass constraint.
 Symbol Symbol::forSuperclass(CanType type, ArrayRef<Term> substitutions,
                              RewriteContext &ctx) {
@@ -390,6 +400,7 @@ Symbol Symbol::forSuperclass(CanType type, ArrayRef<Term> substitutions,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
   ctx.Symbols.insert(symbol, insertToken);
@@ -421,6 +432,7 @@ Symbol Symbol::forConcreteType(CanType type, ArrayRef<Term> substitutions,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
   ctx.Symbols.insert(symbol, insertToken);
@@ -455,6 +467,7 @@ Symbol Symbol::forConcreteConformance(CanType type,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
   ctx.Symbols.insert(symbol, insertToken);
@@ -490,7 +503,9 @@ const ProtocolDecl *Symbol::getRootProtocol() const {
     break;
   }
 
-  llvm_unreachable("Bad root symbol");
+  ABORT([&](llvm::raw_ostream &out) {
+    out << "Bad root symbol: " << *this << "\n";
+  });
 }
 
 /// Linear order on symbols, returning -1, 0, 1 or None if the symbols are

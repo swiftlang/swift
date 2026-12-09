@@ -15,6 +15,10 @@
 
 import Synchronization
 
+#if os(Windows)
+import CRT
+#endif
+
 let lastEnqueuedTask = Mutex<UnsafeCurrentTask?>(nil)
 
 @available(SwiftStdlib 6.5, *)
@@ -70,6 +74,11 @@ actor Custom {
         await actor.check()
       }.value
     }
+
+    // Flush on Windows to ensure we don't miss messages
+    #if os(Windows)
+    fflush(stdout)
+    #endif
 
     // CHECK: ExecutorJob enqueue, task: true, name: Caplin
     // CHECK-NEXT: same task: true

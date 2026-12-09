@@ -194,13 +194,13 @@
                 "swift-experimental-string-processing": "main",
                 "swift-sdk-generator": "main",
                 "wasi-libc": "wasi-sdk-34",
-                "wasmkit": "0.4.1",
+                "wasmkit": "0.5.1",
                 "curl": "curl-8_20_0",
                 "libxml2": "v2.11.5",
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         },
@@ -255,7 +255,7 @@
                 "swift-experimental-string-processing": "release/6.5.x",
                 "swift-sdk-generator": "release/6.5.x",
                 "wasi-libc": "wasi-sdk-34",
-                "wasmkit": "0.4.1",
+                "wasmkit": "0.5.1",
                 "curl": "curl-8_20_0",
                 "libxml2": "v2.11.5",
                 "zlib": "v1.4",
@@ -1109,13 +1109,13 @@
                 "swift-experimental-string-processing": "main",
                 "swift-sdk-generator": "main",
                 "wasi-libc": "wasi-sdk-34",
-                "wasmkit": "0.4.1",
+                "wasmkit": "0.5.1",
                 "curl": "curl-8_20_0",
                 "libxml2": "v2.11.5",
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         },
@@ -1172,13 +1172,13 @@
                 "swift-experimental-string-processing": "main",
                 "swift-sdk-generator": "main",
                 "wasi-libc": "wasi-sdk-34",
-                "wasmkit": "0.4.1",
+                "wasmkit": "0.5.1",
                 "curl": "curl-8_20_0",
                 "libxml2": "v2.11.5",
                 "zlib": "v1.4",
                 "brotli": "v1.2.0",
                 "mimalloc": "v3.5.0",
-                "swift-subprocess": "1.0.1",
+                "swift-subprocess": "1.0.3",
                 "boringssl": "0226f30467f540a3f62ef48d453f93927da199b6"
             }
         }

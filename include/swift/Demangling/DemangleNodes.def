@@ -430,8 +430,10 @@ NODE(ConstValue)
 CONTEXT_NODE(BorrowAccessor)
 CONTEXT_NODE(MutateAccessor)
 NODE(AsyncMainEntryPoint)
+// The execution semantics of a Swift function type, as its first child.
 NODE(CalledOnceFunctionType)
 NODE(YieldTypes)
+// The execution semantics of a Swift function type, as its first child.
 NODE(CalledAtMostOnceFunctionType)
 NODE(ImplCalledAtMostOnceFunction)
 NODE(BackDeploymentCopy)

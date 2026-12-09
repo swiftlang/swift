@@ -218,6 +218,12 @@ public:
   ArrayRef<std::pair<const SourceFile *, ValueDecl *>>
   getUniqueMacroNameDecls(const ModuleDecl &module, DeclBaseName name);
 
+  /// Register the introduced names of an attached macro that was resolved and
+  /// attached to \p anchor after this cache was already populated. Necessary
+  /// for compiler synthesized macros.
+  void recordMacroIntroducedNames(Decl *anchor, CustomAttr *attr,
+                                  MacroDecl *macro, MacroRole role);
+
   /// Retrieves all the operator decls. The order of the results is not
   /// guaranteed to be meaningful.
   void getOperatorDecls(SmallVectorImpl<OperatorDecl *> &results);
@@ -536,6 +542,21 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
   }
 
   MayHaveAuxiliaryDecls.clear();
+}
+
+void SourceLookupCache::recordMacroIntroducedNames(Decl *anchor,
+                                                   CustomAttr *attr,
+                                                   MacroDecl *macro,
+                                                   MacroRole role) {
+  SmallVector<DeclName, 2> introducedNames;
+  macro->getIntroducedNames(role, dyn_cast<ValueDecl>(anchor), introducedNames);
+  for (auto name : introducedNames) {
+    auto *placeholder = MissingDecl::forUnexpandedMacro(attr, anchor);
+    if (name == MacroDecl::getArbitraryName())
+      TopLevelArbitraryMacros.push_back(placeholder);
+    else
+      name.addToLookupTable(TopLevelAuxiliaryDecls, placeholder);
+  }
 }
 
 SourceLookupCache::SourceLookupCache(ASTContext &ctx)
@@ -943,6 +964,11 @@ SourceLookupCache &ModuleDecl::getSourceLookupCache() const {
         std::make_unique<SourceLookupCache>(*this);
   }
   return *Cache;
+}
+
+void ModuleDecl::recordMacroIntroducedNames(Decl *anchor, CustomAttr *attr,
+                                            MacroDecl *macro, MacroRole role) {
+  Cache->recordMacroIntroducedNames(anchor, attr, macro, role);
 }
 
 ModuleDecl *ModuleDecl::getTopLevelModule(bool overlay) {
@@ -2164,6 +2190,11 @@ bool SourceFile::registerMainDecl(ValueDecl *mainDecl, SourceLoc diagLoc) {
   MainDeclDiagLoc = diagLoc;
 
   return false;
+}
+
+bool SourceFile::isScriptMode() const {
+  return evaluateOrDefault(getASTContext().evaluator, IsScriptModeRequest{this},
+                           false);
 }
 
 NominalTypeDecl *ModuleDecl::getMainTypeDecl() const {
@@ -3645,12 +3676,6 @@ SourceFile::SourceFile(ModuleDecl &M, SourceFileKind K,
   assert(!IsPrimary || M.isMainModule() &&
          "A primary cannot appear outside the main module");
 
-  if (isScriptMode()) {
-    bool problem = M.registerEntryPointFile(this, SourceLoc(), std::nullopt);
-    assert(!problem && "multiple main files?");
-    (void)problem;
-  }
-
   if (Kind == SourceFileKind::MacroExpansion)
     M.addMacroExpansionFile(this);
 
@@ -4056,6 +4081,9 @@ public:
     return MacroWalking::Expansion;
   }
 
+  // We don't need to collect local decls in skipped bodies.
+  bool shouldWalkIntoSkippedBodies() const override { return false; }
+
   PreWalkAction walkToDeclPre(Decl *D) override {
     switch (D->getKind()) {
     case DeclKind::Enum:
@@ -4222,10 +4250,11 @@ visitAllAuxiliaryExtensions(Decl *D,
 ArrayRef<ASTNode>
 FileUnit::getTopLevelItemsWithAuxiliaryDecls(SmallVectorImpl<ASTNode> &scratch,
                                              bool visitFreestanding) const {
-  std::function<void(Decl *)> addDecl;
-  addDecl = [&](Decl *decl) {
-    scratch.push_back(decl);
-    decl->visitAuxiliaryDecls(addDecl, visitFreestanding);
+  auto add = [&](Decl *decl) { scratch.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
   };
   // Currently only SourceFiles have top-level code items.
   if (auto *SF = dyn_cast<SourceFile>(this)) {
@@ -4252,10 +4281,11 @@ FileUnit::getTopLevelItemsWithAuxiliaryDecls(SmallVectorImpl<ASTNode> &scratch,
 
 void FileUnit::getTopLevelDeclsWithAuxiliaryDecls(
     SmallVectorImpl<Decl *> &results, bool visitFreestanding) const {
-  std::function<void(Decl *)> addDecl;
-  addDecl = [&](Decl *decl) {
-    results.push_back(decl);
-    decl->visitAuxiliaryDecls(addDecl, visitFreestanding);
+  auto add = [&](Decl *decl) { results.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
   };
   SmallVector<Decl *, 32> nonExpandedDecls;
   getTopLevelDecls(nonExpandedDecls);

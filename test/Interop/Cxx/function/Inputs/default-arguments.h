@@ -85,6 +85,89 @@ struct HasMethodWithDefaultArg {
 struct DerivedFromHasMethodWithDefaultArg : public HasMethodWithDefaultArg {};
 struct DerivedFromDerivedFromHasMethodWithDefaultArg : public DerivedFromHasMethodWithDefaultArg {};
 
+static constexpr int kVirtualDefaultValue = 42;
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+FRTWithVirtualMethodWithDefaultArg {
+  virtual int sum(int a, int b = 5) { return a * 100 + b; }
+  virtual int getValue(int a = kVirtualDefaultValue) { return a; }
+  virtual const char *getStr(const char *s = nullptr) { return s; }
+  int nonVirtualSum(int a, int b = 5) { return a * 100 + b; }
+  virtual int overridden(int a = 1) { return a; }
+};
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+DerivedFromFRTWithVirtualMethodWithDefaultArg
+    : public FRTWithVirtualMethodWithDefaultArg {
+  // C++ uses the default argument of the static type of the object.
+  int overridden(int a = 2) override { return a + 1000; }
+};
+
+inline FRTWithVirtualMethodWithDefaultArg *getFRTWithVirtualMethod() {
+  static FRTWithVirtualMethodWithDefaultArg value;
+  return &value;
+}
+
+inline DerivedFromFRTWithVirtualMethodWithDefaultArg *
+getDerivedFromFRTWithVirtualMethod() {
+  static DerivedFromFRTWithVirtualMethodWithDefaultArg value;
+  return &value;
+}
+
+inline FRTWithVirtualMethodWithDefaultArg *
+getDerivedFromFRTWithVirtualMethodAsBase() {
+  return getDerivedFromFRTWithVirtualMethod();
+}
+
+template <typename T>
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+TemplatedFRTWithVirtualMethodWithDefaultArg {
+  virtual int dependent(T v = T(5)) { return v; }
+  virtual int nonDependent(int v = 7) { return v; }
+};
+typedef TemplatedFRTWithVirtualMethodWithDefaultArg<int>
+    TemplatedFRTWithVirtualMethodWithDefaultArgInt;
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong
+    : public TemplatedFRTWithVirtualMethodWithDefaultArg<long> {};
+
+inline TemplatedFRTWithVirtualMethodWithDefaultArgInt *
+getTemplatedFRTWithVirtualMethod() {
+  static TemplatedFRTWithVirtualMethodWithDefaultArgInt value;
+  return &value;
+}
+
+inline DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong *
+getDerivedFromTemplatedFRTWithVirtualMethod() {
+  static DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong value;
+  return &value;
+}
+
+struct NotConstructibleFromInt {
+  int value;
+};
+
+// The default argument can't be instantiated, so it should not be imported.
+template <typename T>
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+TemplatedFRTWithVirtualMethodWithInvalidDefaultArg {
+  virtual int invalidDefault(T v = T(5)) { return 1; }
+};
+typedef TemplatedFRTWithVirtualMethodWithInvalidDefaultArg<
+    NotConstructibleFromInt>
+    TemplatedFRTWithVirtualMethodWithInvalidDefaultArgNotConstructible;
+
 struct HasStaticMethodWithDefaultArg {
   static int value;
   static bool isNonZero(int v = value);

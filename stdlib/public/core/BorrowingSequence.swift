@@ -86,6 +86,13 @@ extension BorrowingIteratorProtocol where Self: ~Copyable & ~Escapable, Element:
     try nextSpan(maxCount: Int.max)
   }
   
+  /// Advances the iterator by up to the specified number of items.
+  ///
+  /// - Parameter offset: The number of items to skip. `offset` must be
+  ///   nonnegative.
+  /// - Returns: The number of items that were skipped. If the returned count is
+  ///   less than `offset`, the underlying type did not have enough elements
+  ///   left.
   @available(SwiftStdlib 6.4, *)
   @export(implementation)
   @_lifetime(self: copy self)
@@ -140,6 +147,13 @@ extension Span where Element: ~Copyable {
         .extracting(first: c)
     }
     
+    /// Advances the iterator by up to the specified number of items.
+    ///
+    /// - Parameter offset: The number of items to skip. `offset` must be
+    ///   nonnegative.
+    /// - Returns: The number of items that were skipped. If the returned count
+    ///   is less than `offset`, the underlying type did not have enough
+    ///   elements left.
     @available(SwiftStdlib 6.4, *)
     @export(implementation)
     @_lifetime(self: copy self)

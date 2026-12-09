@@ -21,6 +21,14 @@ func testMultiStatementClosure() { // expected-note 2 {{add '@available' attribu
   }
 }
 
+func testNotLastElement() { // expected-note {{add '@available' attribute to enclosing global function}}
+  take {
+    f(1) // expected-error {{'f' is only available in macOS 13.0 or newer}}
+    // expected-note@-1 {{add 'if #available' version check}}
+    _ = 0
+  }
+}
+
 func testSingleExpressionClosure() { // expected-note {{add '@available' attribute to enclosing global function}}
   take { f(1) } // expected-error {{'f' is only available in macOS 13.0 or newer}}
   // expected-note@-1 {{add 'if #available' version check}}

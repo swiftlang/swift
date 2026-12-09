@@ -22,18 +22,6 @@ using namespace swift;
 using namespace dependencies;
 using namespace module_dependency_cache_serialization;
 
-namespace {
-ModuleDependencyKind &operator++(ModuleDependencyKind &e) {
-  if (e == ModuleDependencyKind::LastKind) {
-    llvm_unreachable(
-        "Attempting to increment last enum value on ModuleDependencyKind");
-  }
-  e = ModuleDependencyKind(
-      static_cast<std::underlying_type<ModuleDependencyKind>::type>(e) + 1);
-  return e;
-}
-} // namespace
-
 // MARK: Deserialization
 namespace swift {
 

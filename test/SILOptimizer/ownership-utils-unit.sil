@@ -6,6 +6,10 @@ import Builtin
 
 class C {}
 
+class Box {
+  @_hasStorage var c: C
+}
+
 struct S {
   let c: C
 }
@@ -79,6 +83,8 @@ exit:
 sil @make_c : $@convention(thin) (@guaranteed C) -> @owned C
 
 sil @write_to_addr : $@convention(thin) (@inout C) -> ()
+
+sil @write_to_box : $@convention(thin) (@inout Box) -> ()
 
 // CHECK-LABEL: sil [ossa] @extend_begin_borrow :
 // CHECK:         %1 = begin_borrow %0
@@ -182,6 +188,178 @@ bb0(%0 : $*C):
   destroy_value %3
   %5 = tuple ()
   return %5
+}
+
+// The address of the inner `load_borrow` is projected from the outer borrowed reference, so the
+// outer borrow scope has to be extended as well. The inner `end_borrow` must stay nested inside the
+// outer one.
+// CHECK-LABEL: sil [ossa] @extend_load_borrow_nested_in_load_borrow :
+// CHECK:         apply
+// CHECK-NEXT:    tuple
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NEXT:    destroy_value %5
+// CHECK:       } // end sil function 'extend_load_borrow_nested_in_load_borrow'
+sil [ossa] @extend_load_borrow_nested_in_load_borrow : $@convention(thin) (@in_guaranteed Box) -> () {
+bb0(%0 : $*Box):
+  specify_test "extend_borrow_scope %3 %5 true"
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Box, #Box.c
+  %3 = load_borrow %2
+  %4 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %3
+  end_borrow %1
+  %6 = tuple ()
+  destroy_value %5
+  return %6
+}
+
+// Same, but the outer borrow scope cannot be extended across the write to the box.
+// CHECK-LABEL: sil [ossa] @extend_load_borrow_nested_in_load_borrow_fail :
+// CHECK:         apply %4(%3)
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    end_borrow %1
+// CHECK:       } // end sil function 'extend_load_borrow_nested_in_load_borrow_fail'
+sil [ossa] @extend_load_borrow_nested_in_load_borrow_fail : $@convention(thin) (@inout Box) -> () {
+bb0(%0 : $*Box):
+  specify_test "extend_borrow_scope %3 %5 false"
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Box, #Box.c
+  %3 = load_borrow %2
+  %4 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %3
+  end_borrow %1
+  %6 = function_ref @write_to_box : $@convention(thin) (@inout Box) -> ()
+  apply %6(%0) : $@convention(thin) (@inout Box) -> ()
+  %7 = tuple ()
+  destroy_value %5
+  return %7
+}
+
+// The phi has two borrow introducers: the inner `load_borrow` %3 and the outer `load_borrow` %1, which
+// is also the enclosing scope of %3. Its scope must only be extended once, i.e. there must be exactly
+// one `end_borrow` of each scope, with the inner one first.
+// CHECK-LABEL: sil [ossa] @extend_introducer_which_is_also_enclosing_scope :
+// CHECK:         apply
+// CHECK-NEXT:    tuple
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NEXT:    destroy_value
+// CHECK-NOT:     end_borrow
+// CHECK:       } // end sil function 'extend_introducer_which_is_also_enclosing_scope'
+sil [ossa] @extend_introducer_which_is_also_enclosing_scope : $@convention(thin) (@in_guaranteed Box) -> () {
+bb0(%0 : $*Box):
+  specify_test "extend_borrow_scope %8 %10 true"
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Box, #Box.c
+  %3 = load_borrow %2
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = unchecked_ref_cast %1 : $Box to $C
+  br bb3(%4 : $C)
+
+bb2:
+  %6 = unchecked_ref_cast %3 : $C to $C
+  br bb3(%6 : $C)
+
+bb3(%7 : @guaranteed $C):
+  %8 = borrowed %7 : $C from (%1 : $Box, %3 : $C)
+  %9 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %10 = apply %9(%8) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %3
+  end_borrow %1
+  %11 = tuple ()
+  destroy_value %10
+  return %11
+}
+
+// The inner `load_borrow` could be extended, but its enclosing scope cannot: the outer
+// `load_borrow` is reborrowed inside the range. Then neither scope is extended.
+// CHECK-LABEL: sil [ossa] @dont_extend_load_borrow_if_enclosing_scope_cannot_be_extended :
+// CHECK:         apply
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    br bb1(%1)
+// CHECK:       bb1(%{{[0-9]+}} : @reborrow $Box):
+// CHECK-NEXT:    borrowed
+// CHECK-NEXT:    destroy_value
+// CHECK-NEXT:    end_borrow
+// CHECK:       } // end sil function 'dont_extend_load_borrow_if_enclosing_scope_cannot_be_extended'
+sil [ossa] @dont_extend_load_borrow_if_enclosing_scope_cannot_be_extended : $@convention(thin) (@in_guaranteed Box) -> () {
+bb0(%0 : $*Box):
+  specify_test "extend_borrow_scope %3 %5 false"
+  %1 = load_borrow %0
+  %2 = ref_element_addr %1 : $Box, #Box.c
+  %3 = load_borrow %2
+  %4 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %3
+  br bb1(%1 : $Box)
+
+bb1(%6 : @reborrow $Box):
+  %7 = borrowed %6 : $Box from ()
+  destroy_value %5
+  end_borrow %7
+  %r = tuple ()
+  return %r
+}
+
+// A reborrow is not supported as borrow introducer.
+// CHECK-LABEL: sil [ossa] @dont_extend_reborrow :
+// CHECK:         [[B:%[0-9]+]] = borrowed
+// CHECK:         apply
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value
+// CHECK:       } // end sil function 'dont_extend_reborrow'
+sil [ossa] @dont_extend_reborrow : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  specify_test "extend_borrow_scope %3 %5 false"
+  %1 = begin_borrow %0
+  br bb1(%1 : $C)
+
+bb1(%2 : @reborrow $C):
+  %3 = borrowed %2 : $C from (%0 : $C)
+  %4 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %3
+  destroy_value %5
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// The new inner `end_borrow` is inserted before the (moved) `end_borrow` of the enclosing scope, but
+// not before the `end_borrow` of the unrelated `store_borrow`.
+// CHECK-LABEL: sil [ossa] @extend_load_borrow_nested_in_begin_borrow_with_unrelated_end_borrow :
+// CHECK:         [[BB:%[0-9]+]] = begin_borrow
+// CHECK:         [[LB:%[0-9]+]] = load_borrow
+// CHECK:         [[SB:%[0-9]+]] = store_borrow
+// CHECK:         apply
+// CHECK-NEXT:    end_borrow [[SB]]
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK-NEXT:    end_borrow [[BB]]
+// CHECK-NEXT:    destroy_value
+// CHECK:       } // end sil function 'extend_load_borrow_nested_in_begin_borrow_with_unrelated_end_borrow'
+sil [ossa] @extend_load_borrow_nested_in_begin_borrow_with_unrelated_end_borrow : $@convention(thin) (@owned Box, @guaranteed C) -> () {
+bb0(%0 : @owned $Box, %1 : @guaranteed $C):
+  specify_test "extend_borrow_scope %4 %7 true"
+  %2 = begin_borrow %0
+  %3 = ref_element_addr %2 : $Box, #Box.c
+  %4 = load_borrow %3
+  %s = alloc_stack $C
+  %5 = store_borrow %1 to %s
+  %6 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %7 = apply %6(%4) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %4
+  end_borrow %2
+  end_borrow %5
+  destroy_value %7
+  dealloc_stack %s
+  destroy_value %0
+  %r = tuple ()
+  return %r
 }
 
 // CHECK-LABEL: sil [ossa] @dont_extend_nested_borrow_scopes :
@@ -295,3 +473,94 @@ bb3:
   return %r
 }
 
+
+// A guaranteed phi can have several borrow introducers - here the two guaranteed function
+// arguments. `lookThroughForwardingInstructions` only looks through a `borrowed_from` with a single
+// enclosing value, so this needs `getBorrowIntroducers`.
+// CHECK-LABEL: sil [ossa] @extend_multiple_function_arg_introducers :
+// CHECK:       } // end sil function 'extend_multiple_function_arg_introducers'
+sil [ossa] @extend_multiple_function_arg_introducers : $@convention(thin) (@guaranteed C, @guaranteed C) -> () {
+bb0(%0 : @guaranteed $C, %1 : @guaranteed $C):
+  specify_test "extend_borrow_scope %4 %6 true"
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%0 : $C)
+
+bb2:
+  br bb3(%1 : $C)
+
+bb3(%3 : @guaranteed $C):
+  %4 = borrowed %3 : $C from (%0 : $C, %1 : $C)
+  %5 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %6 = apply %5(%4) : $@convention(thin) (@guaranteed C) -> @owned C
+  destroy_value %6
+  %r = tuple ()
+  return %r
+}
+
+// With several `begin_borrow` introducers, all of their `end_borrow`s must be moved out of the
+// range. The scopes are only extended after every introducer has been checked, so that no scope is
+// modified if one of them cannot be extended.
+// CHECK-LABEL: sil [ossa] @extend_multiple_begin_borrow_introducers :
+// CHECK:         apply
+// CHECK-NEXT:    debug_step
+// CHECK-NEXT:    end_borrow %3
+// CHECK-NEXT:    end_borrow %2
+// CHECK-NEXT:    destroy_value
+// CHECK:       } // end sil function 'extend_multiple_begin_borrow_introducers'
+sil [ossa] @extend_multiple_begin_borrow_introducers : $@convention(thin) (@owned S, @owned S) -> () {
+bb0(%0 : @owned $S, %1 : @owned $S):
+  specify_test "extend_borrow_scope %7 %9 true"
+  %2 = begin_borrow %0
+  %3 = begin_borrow %1
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = struct_extract %2 : $S, #S.c
+  br bb3(%4 : $C)
+
+bb2:
+  %5 = struct_extract %3 : $S, #S.c
+  br bb3(%5 : $C)
+
+bb3(%6 : @guaranteed $C):
+  %7 = borrowed %6 : $C from (%2 : $S, %3 : $S)
+  %8 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %9 = apply %8(%7) : $@convention(thin) (@guaranteed C) -> @owned C
+  end_borrow %2
+  end_borrow %3
+  debug_step
+  destroy_value %9
+  destroy_value %0
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}
+
+// A trivial value has no borrow scope, so the range is trivially overlapped.
+// CHECK-LABEL: sil [ossa] @extend_trivial_value :
+// CHECK:       } // end sil function 'extend_trivial_value'
+sil [ossa] @extend_trivial_value : $@convention(thin) () -> () {
+bb0:
+  specify_test "extend_borrow_scope %0 %1 true"
+  %0 = integer_literal $Builtin.Int32, 0
+  %1 = integer_literal $Builtin.Int32, 1
+  fix_lifetime %1
+  %r = tuple ()
+  return %r
+}
+
+// An owned value is not a borrow scope at all.
+// CHECK-LABEL: sil [ossa] @dont_extend_owned_value :
+// CHECK:       } // end sil function 'dont_extend_owned_value'
+sil [ossa] @dont_extend_owned_value : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  specify_test "extend_borrow_scope %0 %2 false"
+  %1 = function_ref @make_c : $@convention(thin) (@guaranteed C) -> @owned C
+  %2 = apply %1(%0) : $@convention(thin) (@guaranteed C) -> @owned C
+  destroy_value %2
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}

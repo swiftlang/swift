@@ -166,13 +166,13 @@ static AccessScopeTypeAttr *getAccessBinding(DiagnosticEngine &diags,
 }
 
 bool swift::resolvesScopesInSignature(AbstractFunctionDecl *fn) {
-  if (!fn->getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions))
+  if (!scopeRestrictionsEnabled(fn))
     return false;
   // TODO: Support accessors, whose parameters are consumed by default.
   if (isa<AccessorDecl>(fn))
     return false;
-  // Imported and deserialized functions have no written signature.
-  return fn->getParentSourceFile() && !fn->hasClangNode();
+  // Deserialized functions have no written signature.
+  return fn->getParentSourceFile() != nullptr;
 }
 
 /// Whether \p fn can leave out the scopes of its types. Scopes aren't part of
@@ -703,4 +703,25 @@ void swift::checkScopedSignature(AbstractFunctionDecl *fn) {
       if (auto *binding = getAccessBinding(ctx.Diags, repr))
         checkAccess(fn, param, binding->getAttrLoc());
   }
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: - Storage
+//===----------------------------------------------------------------------===//
+
+void swift::checkStorageScopes(AbstractStorageDecl *storage) {
+  // TODO: Support accessors.
+  // FIXME: Stored properties are allowed, but their accessors have neither
+  // scopes nor lifetime dependencies.
+  // FIXME: Diagnose a scope-unsaturated function type in a stored property.
+  if (!scopeRestrictionsEnabled(storage->getDeclContext()) ||
+      storage->hasStorage())
+    return;
+  auto ty = storage->getValueInterfaceType();
+  if (ty->hasError() || !hasScopeUnsaturatedType(ty))
+    return;
+  auto *repr = storage->getResultTypeRepr();
+  storage->getASTContext().Diags.diagnose(
+      repr ? repr->getStartLoc() : storage->getLoc(),
+      diag::scoped_nonescapable_in_storage, isa<SubscriptDecl>(storage));
 }

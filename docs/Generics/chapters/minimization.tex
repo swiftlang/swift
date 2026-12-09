@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{19}
+
 \chapter{Minimization}\label{chap:minimization}
 
 \textbf{This chapter is still a rough draft.}
@@ -25,7 +27,7 @@ We previously saw in \SecRef{minimal requirements} that the same-type requiremen
 \item The roles of ``left'' and ``right'' are reversed because requirements use a different convention; in a reduced same-type requirement $\SameReq{U}{V}$, we have $\texttt{U} < \texttt{V}$, whereas in a rewrite rule $(u, v)$ we have $v<u$.
 \item Reduced same-type requirements have the ``shortest'' distance between the left-hand and right-hand side, so if \tT, \texttt{U} and \texttt{V} are all equivalent and $\tT<\texttt{U}<\texttt{V}$, the corresponding requirements are $\TU$, $\SameReq{U}{V}$. On the other hand, if we have three terms $t$, $u$ and $v$ with $t<u<v$, then the two corresponding rewrite rules would be $(u, t)$ and $(v, t)$.
 \end{itemize}
-These differences are explained by the original \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} minimization algorithm, described as finding a minimum \index{spanning tree}spanning tree for a graph of connected components. The notion of reduced requirement output by this algorithm became part of the Swift stable \index{ABI}ABI. In \SecRef{sec:build requirements} we show that a list of rewrite rules in a reduced rewriting system defines a list of reduced requirements via a certain transformation.
+These differences are explained by the original \IndexGSB\texttt{GenericSignatureBuilder} minimization algorithm, described as finding a minimum \index{spanning tree}spanning tree for a graph of connected components. The notion of reduced requirement output by this algorithm became part of the Swift stable \index{ABI}ABI. In \SecRef{sec:build requirements} we show that a list of rewrite rules in a reduced rewriting system defines a list of reduced requirements via a certain transformation.
 
 We describe an algorithm, based on \cite{loggedrewriting} and \cite{homotopicalcompletion}, to find rewrite rules that can be deleted without changing the term equivalence relation.
 
@@ -255,6 +257,8 @@ TODO:
 \item describe each heuristic
 \end{itemize}
 
+\index{redundant rule}\textbf{redundant} flag.
+
 \begin{algorithm}[Homotopy reduction procedure]\label{alg:homotopy reduction}
   
 \end{algorithm}
@@ -332,6 +336,8 @@ TODO:
 \item Revisit the soundness issue from \SecRef{sec:conditional conformances}. Preserving same-type requirements between same-name associated types.
 \end{itemize}
 
+\index{explicit rule}\textbf{explicit} flag.
+
 \begin{algorithm}[Propagate explicit rules]\label{alg:explicit rules}
   
 \end{algorithm}
@@ -377,6 +383,8 @@ struct G2<U, X> where X: R, U: Q, X.Y.Z == X, X.Y == U.V {}
 \IndexTwoFlag{debug-requirement-machine}{minimization}
 \IndexTwoFlag{debug-requirement-machine}{redundant-rules}
 \IndexTwoFlag{debug-requirement-machine}{redundant-rules-detail}
+
+\index{recursive rule}\textbf{recursive} flag.
 
 TODO:
 \begin{itemize}
@@ -437,7 +445,7 @@ By \DefRef{conflicting req def}, we can understand the interaction between the t
 
 This generic signature certainly generates a different, much smaller theory than the original list of requirements that includes $\ConfReq{Contents}{Sequence}$. For example, the dependent member type \texttt{Contents.Element} is not a valid type parameter in the new generic signature, precisely because we cannot derive $\ConfReq{Contents}{Sequence}$. This gives us another example where requirement minimization does not preserve equivalence of generic signatures, because of gaps in our theoretical understanding.
 
-This is one of those \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} behaviors that proved to be slightly obnoxious in hindsight; it would have been nicer if the conformance requirement was not actually considered to be redundant here. As a practical matter, it means that a valid type parameter of the extended type's generic signature might no longer be a valid type parameter in the generic signature of the extension. The implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query makes a special exception to allow such type parameters anyway, by attempting to resolve the \index{concrete conformance}concrete conformance (\SecRef{sec:queries impl}).
+This is one of those \IndexGSB\texttt{GenericSignatureBuilder} behaviors that proved to be slightly obnoxious in hindsight; it would have been nicer if the conformance requirement was not actually considered to be redundant here. As a practical matter, it means that a valid type parameter of the extended type's generic signature might no longer be a valid type parameter in the generic signature of the extension. The implementation of the \IndexQuery{getReducedType}$\Query{getReducedType}{}$ generic signature query makes a special exception to allow such type parameters anyway, by attempting to resolve the \index{concrete conformance}concrete conformance (\SecRef{sec:queries impl}).
 
 TODO:
 \begin{itemize}

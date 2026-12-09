@@ -1588,6 +1588,10 @@ extension ContiguousArray: Hashable where Element: Hashable {
   @inlinable
   public func hash(into hasher: inout Hasher) {
     hasher.combine(count) // discriminator
+    if Element.self == UInt8.self || Element.self == Int8.self {
+      self.withUnsafeBytes { unsafe hasher.combine(bytes: $0) }
+      return
+    }
     for element in self {
       hasher.combine(element)
     }

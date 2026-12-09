@@ -437,21 +437,39 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
 
-  case BuiltinValueKind::CreateSplitContinuation: {
-    // Ignore the metatype argument; the result type comes from the
-    // substitution.
-    (void)args.claimAll();
-    auto resultTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
-    auto metadata = IGF.emitTypeMetadataRef(resultTy);
-    auto call = IGF.Builder.CreateCall(
-        IGF.IGM.getContinuationCreateSplitFunctionPointer(), {metadata});
-    call->setCallingConv(IGF.IGM.SwiftCC);
-    // The call returns the RawUnsafeContinuation for the new continuation.
-    auto &rawContTI = IGF.IGM.getRawUnsafeContinuationTypeInfo();
-    out.add(IGF.Builder.CreateBitOrPointerCast(call,
-                                               rawContTI.getStorageType()));
+  case BuiltinValueKind::InitializeContinuationResult: {
+    auto continuation = args.claimNext();
+    auto valueTy = argTypes[1];
+    auto valuePtr = args.claimNext();
+    IGF.emitInitializeAsyncContinuationResult(continuation, valuePtr, valueTy);
     return;
   }
+
+  case BuiltinValueKind::InitializeContinuationError: {
+    auto continuation = args.claimNext();
+    auto error = args.claimNext();
+    emitInitializeContinuationError(IGF, continuation, error);
+    return;
+  }
+
+  case BuiltinValueKind::InitializeContinuationUnboxedError: {
+    auto continuation = args.claimNext();
+    auto errorTy = argTypes[1];
+    auto errorPtr = args.claimNext();
+    emitInitializeContinuationUnboxedError(IGF, continuation, errorPtr, errorTy);
+    return;
+  }
+
+  case BuiltinValueKind::ContinuationHasUnboxedError: {
+    auto continuation = args.claimNext();
+    out.add(emitContinuationHasUnboxedError(IGF, continuation));
+    return;
+  }
+
+  case BuiltinValueKind::CreateSplitContinuation:
+  case BuiltinValueKind::DestroySplitContinuation:
+    llvm_unreachable("lowered by IRGenSILFunction, which pairs the storage "
+                     "of the two");
 
   case BuiltinValueKind::GetSplitContinuationAddr: {
     // Binding the continuation to this frame is done by the
@@ -460,12 +478,6 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto continuation = args.claimNext();
     (void)args.claimAll();
     out.add(continuation);
-    return;
-  }
-
-  case BuiltinValueKind::DestroySplitContinuation: {
-    auto continuation = args.claimNext();
-    IGF.emitDestroySplitContinuation(continuation);
     return;
   }
 

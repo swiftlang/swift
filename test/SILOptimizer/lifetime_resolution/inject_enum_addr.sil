@@ -1,0 +1,59 @@
+// RUN: %target-sil-opt %s -lifetime-resolution | %FileCheck %s
+
+// `inject_enum_addr` of a case without a payload initializes the whole enum.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+class Kl {}
+
+sil @useOptK : $@convention(thin) (@guaranteed Optional<Kl>) -> ()
+
+// CHECK-LABEL: sil [ossa] @inject_none_initializes :
+// CHECK:       [[A:%.*]] = alloc_stack $Optional<Kl>
+// CHECK-NEXT:  inject_enum_addr [[A]], #Optional.none!enumelt
+// CHECK-NOT:   assign undef
+// CHECK:       [[B:%.*]] = load_borrow [[A]]
+// CHECK:       end_borrow [[B]]
+// CHECK-NEXT:  store {{%.*}} to [assign] [[A]]
+// CHECK-NEXT:  [[X:%.*]] = load [take] [[A]]
+// CHECK-LABEL: } // end sil function 'inject_none_initializes'
+sil [ossa] [unresolved] @inject_none_initializes : $@convention(thin) (@owned Optional<Kl>) -> @owned Optional<Kl> {
+bb0(%0 : @owned $Optional<Kl>):
+  %useFn = function_ref @useOptK : $@convention(thin) (@guaranteed Optional<Kl>) -> ()
+  %a = alloc_stack $Optional<Kl>
+  inject_enum_addr %a, #Optional.none!enumelt
+  %b = load_borrow %a
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Optional<Kl>) -> ()
+  end_borrow %b
+  store %0 to [assign] %a
+  %x = load [take] %a
+  dealloc_stack %a
+  return %x
+}
+
+// Injecting `none` over a value destroys that value first.
+
+// CHECK-LABEL: sil [ossa] @inject_none_reinitializes :
+// CHECK:       [[A:%.*]] = alloc_stack $Optional<Kl>
+// CHECK-NEXT:  store %0 to [init] [[A]]
+// CHECK:       end_borrow
+// CHECK-NEXT:  destroy_addr [[A]]
+// CHECK-NEXT:  inject_enum_addr [[A]], #Optional.none!enumelt
+// CHECK-NEXT:  [[X:%.*]] = load [take] [[A]]
+// CHECK-LABEL: } // end sil function 'inject_none_reinitializes'
+sil [ossa] [unresolved] @inject_none_reinitializes : $@convention(thin) (@owned Optional<Kl>) -> @owned Optional<Kl> {
+bb0(%0 : @owned $Optional<Kl>):
+  %useFn = function_ref @useOptK : $@convention(thin) (@guaranteed Optional<Kl>) -> ()
+  %a = alloc_stack $Optional<Kl>
+  store %0 to [init] %a
+  %b = load_borrow %a
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Optional<Kl>) -> ()
+  end_borrow %b
+  inject_enum_addr %a, #Optional.none!enumelt
+  %x = load [take] %a
+  dealloc_stack %a
+  return %x
+}

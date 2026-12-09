@@ -32,6 +32,7 @@ set(SWIFT_BENCH_MODULES
     single-source/Array2D
     single-source/ArrayAppend
     single-source/ArrayCastTest
+    single-source/ArrayHashing
     single-source/ArrayInClass
     single-source/ArrayLiteral
     single-source/ArrayOfGenericPOD
@@ -230,6 +231,7 @@ set(SWIFT_BENCH_MODULES
     single-source/Concurrency/ChildTaskCreation
     single-source/Concurrency/ClockMeasure
     single-source/Concurrency/ContinuationResume
+    single-source/Concurrency/SplitContinuation
     single-source/Concurrency/TaskIsCancelledCancellationScopes
     single-source/Concurrency/TaskDeadlines
     single-source/WithUnsafeCurrentTask

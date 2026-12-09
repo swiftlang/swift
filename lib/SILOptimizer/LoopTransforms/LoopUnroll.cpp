@@ -624,6 +624,17 @@ static bool isPackIterationLoop(SILLoop *Loop) {
     for (auto *use : arg->getUses()) {
       if (isa<DynamicPackIndexInst>(use->getUser()))
         return true;
+
+      // In a reverse dynamic pack loop, the `dynamic_pack_index` uses the index
+      // after it is decremented, so look through subtractions from the index.
+      if (auto *bi = dyn_cast<BuiltinInst>(use->getUser());
+          bi && use->getOperandNumber() == 0 &&
+          bi->getBuiltinInfo().ID == BuiltinValueKind::Sub) {
+        for (auto *biUse : bi->getUses()) {
+          if (isa<DynamicPackIndexInst>(biUse->getUser()))
+            return true;
+        }
+      }
     }
   }
   return false;
@@ -656,6 +667,7 @@ static auto collectPackLoopHeaders(SILLoopInfo *LoopInfo, SILFunction *Fun) {
       for (auto &Inst : *BB) {
         // Match the pattern:
         // headerbb(%arg):
+        //   (builtin "sub_Word" %arg)?
         //   dynamic_pack_index %arg
         //   (pack_pack_index)*
         //   open_pack_element ... of $Pack{Concrete, Types}
@@ -669,7 +681,17 @@ static auto collectPackLoopHeaders(SILLoopInfo *LoopInfo, SILFunction *Fun) {
         auto *dpi = dyn_cast<DynamicPackIndexInst>(opeIdx);
         if (!dpi)
           continue;
-        auto *indexArg = dyn_cast<SILArgument>(dpi->getOperand());
+
+        auto indexOp = dpi->getOperand();
+
+        // In a reverse dynamic pack loop, the `dynamic_pack_index` uses the
+        // index after it is decremented. Reverse pack loops subtract from the
+        // index (the builtin's operand 0) without overflow.
+        if (auto *bi = dyn_cast<BuiltinInst>(indexOp);
+            bi && bi->getBuiltinInfo().ID == BuiltinValueKind::Sub) {
+          indexOp = bi->getOperand(0);
+        }
+        auto *indexArg = dyn_cast<SILArgument>(indexOp);
         if (!indexArg || !LoopInfo->isLoopHeader(indexArg->getParent()))
           continue;
 

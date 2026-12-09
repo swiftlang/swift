@@ -322,6 +322,10 @@ public:
   /// The set of eagerly emitted opaque types.
   llvm::SmallPtrSet<OpaqueTypeDecl *, 4> EmittedNonLazyOpaqueTypeDecls;
 
+  /// Opaque types to be emitted into a different IGM; see emitOpaqueTypeDecl.
+  /// emitLazyDefinitions() emits them with getGenModuleForOpaqueType() current.
+  llvm::SmallVector<OpaqueTypeDecl *, 4> DeferredOpaqueTypeDecls;
+
   /// A record of all ExtensionDescriptors emitted for protocol-to-protocol
   /// conformances, as two such LinkEntity's can be unequal
   /// (point to different extensions of the same protocol) but name the same
@@ -407,6 +411,10 @@ public:
   /// Returns the IRGenModule of the containing source file, or if this cannot
   /// be determined, returns the primary IRGenModule.
   IRGenModule *getGenModule(DeclContext *ctxt);
+
+  /// Get the IRGenModule into which an opaque type's descriptor and descriptor
+  /// accessor are emitted.
+  IRGenModule *getGenModuleForOpaqueType(const OpaqueTypeDecl *opaque);
 
   /// Get an IRGenModule for a function.
   /// Returns the IRGenModule of the containing source file, or if this cannot
@@ -1279,6 +1287,9 @@ public:
       CStringSectionType sectionType = CStringSectionType::Default,
       bool willBeRelativelyAddressed = false);
   llvm::Constant *getAddrOfGlobalUTF16String(StringRef utf8);
+  /// The \c #fileID string of the file of this module whose \c #filePath
+  /// string is \p filePath.
+  std::string getFileIDString(StringRef filePath);
   llvm::Constant *
   getAddrOfGlobalIdentifierString(StringRef utf8,
                                   bool willBeRelativelyAddressed = false);
@@ -1443,6 +1454,10 @@ private:
   llvm::StringMap<std::pair<llvm::GlobalVariable*, llvm::Constant*>> FieldNames;
   llvm::StringMap<llvm::Constant*> ObjCSelectorRefs;
   llvm::StringMap<llvm::Constant*> ObjCMethodNames;
+  /// The \c #fileID strings of this module's files by their \c #filePath
+  /// strings, computed when first needed.
+  std::optional<llvm::StringMap<std::pair<std::string, /*isWinner=*/bool>>>
+      FileIDsByFilePath;
 
   std::unique_ptr<ConstantIntegerLiteralMap> ConstantIntegerLiterals;
 

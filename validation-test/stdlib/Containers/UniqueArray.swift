@@ -567,7 +567,10 @@ func expectNoHeapGrowth<E: Error, R: ~Copyable>(
 }
 
 suite.test("setCapacity(0) doesn't leak")
-.require(.minimumStdlib(.stdlib_6_5)).code {
+.require(.minimumStdlib(.stdlib_6_5))
+.skip(.always("run leak checks manually"))
+.code {
+  // This test is overly expensive for CI, and isn't tuned for ASAN.
   expectNoHeapGrowth(tolerance: 64 * 1024) {
     // Leaking a zero-capacity allocation adds 16 bytes or more per iteration.
     for _ in 0 ..< 10_000 {

@@ -218,6 +218,10 @@ static bool isBarrier(SILInstruction *inst) {
     case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationThrowing:
+    case BuiltinValueKind::InitializeContinuationResult:
+    case BuiltinValueKind::InitializeContinuationError:
+    case BuiltinValueKind::InitializeContinuationUnboxedError:
+    case BuiltinValueKind::ContinuationHasUnboxedError:
     case BuiltinValueKind::GetSplitContinuationAddr:
     case BuiltinValueKind::CreateSplitContinuation:
     case BuiltinValueKind::DestroySplitContinuation:

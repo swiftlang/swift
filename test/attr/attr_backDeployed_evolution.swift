@@ -172,6 +172,8 @@ do {
 precondition(BadError(fromEmoji: "💥") == nil)
 precondition(BadError(fromEmoji: "❗️") == .bad)
 precondition(BadError(fromEmoji: "‼️") == .reallyBad)
+precondition(BadError.bad.isBadOrReallyBad)
+precondition(BadError.reallyBad.isBadOrReallyBad)
 
 do {
   let defaulted = IntArray()

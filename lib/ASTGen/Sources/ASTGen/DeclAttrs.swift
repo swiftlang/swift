@@ -408,6 +408,33 @@ extension ASTGenVisitor {
     return handle(self.generateCustomAttr(attribute: node)?.asDeclAttribute)
   }
 
+  /// Diagnose an attribute that requires an argument clause but has none at
+  /// all, i.e. `node.arguments == nil`.
+  ///
+  /// By default this points at the attribute name rather than at the `@`, as
+  /// most of the C++ parser does; pass `loc` for the attributes where it
+  /// points elsewhere.
+  func diagnoseExpectedAttributeLParen(_ node: AttributeSyntax, at loc: SourceLoc? = nil) {
+    self.diagnose(
+      .attrExpectedLparen(node.attributeName.trimmedDescription, /*isModifier=*/false),
+      at: loc ?? self.generateSourceLoc(node.attributeName)
+    )
+  }
+
+  /// Diagnose an attribute whose arguments are missing or unusable.
+  ///
+  /// A missing argument clause gets the C++ parser's `attr_expected_lparen`.
+  /// An argument clause that is present but unusable gets a generic
+  /// diagnostic, because what the C++ parser emits for it depends on the
+  /// attribute.
+  func diagnoseExpectedAttributeArguments(_ node: AttributeSyntax) {
+    if node.arguments == nil {
+      self.diagnoseExpectedAttributeLParen(node)
+    } else {
+      self.diagnose(.expectedArgumentsInAttribute(node))
+    }
+  }
+
   /// E.g.:
   ///   ```
   ///   @abi(func fn())
@@ -529,7 +556,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateAvailableAttr(attribute node: AttributeSyntax, attrName: SyntaxText) -> [BridgedAvailableAttr] {
     guard let args = node.arguments else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return []
     }
     guard let args = args.as(AvailabilityArgumentListSyntax.self) else {
@@ -551,7 +578,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateBackDeployedAttr(attribute node: AttributeSyntax) -> [BridgedBackDeployedAttr] {
     guard let args = node.arguments else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return []
     }
     guard let args = args.as(BackDeployedAttributeArgumentsSyntax.self) else {
@@ -1166,7 +1193,7 @@ extension ASTGenVisitor {
   ///   ```
   func generateSectionAttr(attribute node: AttributeSyntax) -> BridgedSectionAttr? {
     guard let arg = node.arguments?.as(SectionAttributeArgumentSyntax.self) else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeArguments(node)
       return nil
     }
 
@@ -2662,7 +2689,7 @@ extension ASTGenVisitor {
     _ generatorFunction: (inout Slice<LabeledExprListSyntax>) throws -> T?
   ) rethrows -> T? {
     guard var args = node.arguments?.as(LabeledExprListSyntax.self)?[...] else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeArguments(node)
       return nil
     }
     guard let result = try generatorFunction(&args) else {
@@ -2733,7 +2760,7 @@ extension ASTGenVisitor {
       if let valueIfOmitted {
         return valueIfOmitted
       }
-      self.diagnose(.expectedArgumentsInAttribute(node))
+      self.diagnoseExpectedAttributeLParen(node)
       return nil
     }
 

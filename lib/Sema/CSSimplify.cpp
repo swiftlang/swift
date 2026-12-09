@@ -168,6 +168,17 @@ bool constraints::containsPackExpansionType(TupleType *tuple) {
   });
 }
 
+bool constraints::containsUnresolvedPackExpansionTypeVariable(Type type) {
+  if (!type->hasTypeVariable())
+    return false;
+
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
+  type->getTypeVariables(typeVars);
+  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
+    return typeVar->getImpl().isPackExpansion();
+  });
+}
+
 bool constraints::doesMemberRefApplyCurriedSelf(Type baseTy,
                                                 const ValueDecl *decl) {
   assert(decl->getDeclContext()->isTypeContext() &&
@@ -7377,21 +7388,30 @@ static bool isTupleWithUnresolvedPackExpansion(Type type) {
   return false;
 }
 
-static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-    ConstraintSystem &cs, Type type) {
-  if (!type->is<DependentMemberType>())
+/// Whether \p type is a tuple with an unresolved pack expansion element, or a
+/// dependent member type whose root references an unresolved pack expansion
+/// type variable, once fixed types are substituted.
+static bool hasUnresolvedPackExpansionForMatching(ConstraintSystem &cs,
+                                                  Type type) {
+  if (!type->hasTypeVariable())
     return false;
 
   // FIXME: It's really unfortunate we need to use `simplifyType` here since
   // this is called from `matchTypes`. We need to completely simplify the type
   // though since pack expansions can be present in fixed types for nested
   // type vars.
-  auto baseTy = cs.simplifyType(type->getDependentMemberRoot());
-  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
-  baseTy->getTypeVariables(typeVars);
-  return llvm::any_of(typeVars, [](const TypeVariableType *typeVar) {
-    return typeVar->getImpl().isPackExpansion();
-  });
+  if (type->is<DependentMemberType>()) {
+    return containsUnresolvedPackExpansionTypeVariable(
+        cs.simplifyType(type->getDependentMemberRoot()));
+  }
+
+  // Check the original tuple too, because a pack expansion element can
+  // disappear under substitution (e.g. an empty pack) while the other side of
+  // the match still needs to be wrapped in a tuple.
+  if (!type->is<TupleType>())
+    return false;
+  return isTupleWithUnresolvedPackExpansion(type) ||
+         isTupleWithUnresolvedPackExpansion(cs.simplifyType(type));
 }
 
 ConstraintSystem::ImpliedResultConversionKind
@@ -7703,6 +7723,32 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
     return formUnsolvedResult();
   }
 
+  // Dependent members cannot be simplified if base type contains unresolved
+  // pack expansion type variables because they don't give enough information
+  // to substitution logic to form a correct type. For example:
+  //
+  // ```
+  // protocol P { associatedtype V }
+  // struct S<each T> : P { typealias V = (repeat (each T)?) }
+  // ```
+  //
+  // If pack expansion is represented as `$T1` and its pattern is `$T2`, a
+  // reference to `V` would get a type `S<Pack{$T}>.V` and simplified version
+  // would be `Optional<Pack{$T1}>` instead of `Pack{repeat Optional<$T2>}`
+  // because `$T1` is treated as a substitution for `each T` until bound.
+  bool hasUnresolvedPackExpansion1 =
+      hasUnresolvedPackExpansionForMatching(*this, origType1);
+  bool hasUnresolvedPackExpansion2 =
+      hasUnresolvedPackExpansionForMatching(*this, origType2);
+
+  if ((hasUnresolvedPackExpansion1 && origType1->is<DependentMemberType>()) ||
+      (hasUnresolvedPackExpansion2 && origType2->is<DependentMemberType>())) {
+    // It's important to preserve the original types here because any attempt
+    // at simplification or canonicalization wouldn't produce a correct type
+    // until pack expansion type variables are bound.
+    return formUnsolvedResult(/*useOriginalTypes=*/true);
+  }
+
   // If the original type on one side consisted of a tuple type with
   // unresolved pack expansion(s), let's make sure that both sides are
   // tuples to enable proper pack matching for situations like:
@@ -7730,8 +7776,7 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
   // them. If they
   //  are valid wrapping targets, they will be tuple-wrapped after the lvalue is
   //  converted.
-  if (isTupleWithUnresolvedPackExpansion(origType1) ||
-      isTupleWithUnresolvedPackExpansion(origType2)) {
+  if (hasUnresolvedPackExpansion1 || hasUnresolvedPackExpansion2) {
     auto isTypeVariableWrappedInOptional = [](Type type) {
       if (type->getOptionalObjectType()) {
         return type->lookThroughAllOptionalTypes()->isTypeVariableOrMember();
@@ -7754,29 +7799,6 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
                                     : TupleType::get({type2}, getASTContext()),
           kind, flags, locator);
     }
-  }
-
-  // Dependent members cannot be simplified if base type contains unresolved
-  // pack expansion type variables because they don't give enough information
-  // to substitution logic to form a correct type. For example:
-  //
-  // ```
-  // protocol P { associatedtype V }
-  // struct S<each T> : P { typealias V = (repeat (each T)?) }
-  // ```
-  //
-  // If pack expansion is represented as `$T1` and its pattern is `$T2`, a
-  // reference to `V` would get a type `S<Pack{$T}>.V` and simplified version
-  // would be `Optional<Pack{$T1}>` instead of `Pack{repeat Optional<$T2>}`
-  // because `$T1` is treated as a substitution for `each T` until bound.
-  if (isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType1) ||
-      isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
-          *this, origType2)) {
-    // It's important to preserve the original types here because any attempt
-    // at simplification or canonicalization wouldn't produce a correct type
-    // util pack expansion type variables are bound.
-    return formUnsolvedResult(/*useOriginalTypes=*/true);
   }
 
   llvm::SmallVector<RestrictionOrFix, 4> conversionsOrFixes;
@@ -10134,7 +10156,13 @@ ConstraintSystem::simplifyForEachElementConstraint(
   /// and expressed in terms of member types instead.
 
   Type seqTy = getFixedTypeRecursive(first, flags, /*wantRValue=*/true);
-  if (seqTy->isTypeVariableOrMember()) {
+  // Simplify seqTy to help catch any unresolved pack expansions nested within
+  // generic arguments.
+  seqTy = simplifyType(seqTy);
+  if (seqTy->isTypeVariableOrMember() ||
+      // Delay dependent member lookup until pack expansions are resolved.
+      // Otherwise, they would be substituted as scalars.
+      containsUnresolvedPackExpansionTypeVariable(seqTy)) {
     if (flags.contains(TMF_GenerateConstraints)) {
       addUnsolvedConstraint(
           Constraint::create(*this, ConstraintKind::ForEachElement, first,
@@ -14016,8 +14044,13 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyApplicableFnConstraint(
       break;
     }
 
-    // Erase all of the opened existentials.
+    // A call to a single-yield function has the yielded type.
     Type result2 = func2->getResult();
+    if (func2->isCoroutine()) {
+      result2 = func2->getSingleYield().getType();
+    }
+
+    // Erase all of the opened existentials.
     if (result2->hasTypeVariable() && !openedExistentials.empty()) {
       for (const auto &opened : openedExistentials) {
         auto originalTy = result2;
@@ -14410,13 +14443,8 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyShapeOfConstraint(
   // We can't compute a reduced shape if the input type still
   // contains type variables that might bind to pack archetypes
   // or pack expansions.
-  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
-  packTy->getTypeVariables(typeVars);
-  for (auto *typeVar : typeVars) {
-    if (typeVar->getImpl().canBindToPack() ||
-        typeVar->getImpl().isPackExpansion())
-      return formUnsolved();
-  }
+  if (hasUnresolvedPackVars(packTy))
+    return formUnsolved();
 
   if (packTy->hasHole()) {
     if (!shouldAttemptFixes())

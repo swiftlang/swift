@@ -6,19 +6,35 @@ func makeClosure() -> @callable(once) () -> Void {
   return {}
 }
 
-// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr18testCallAtMostOnceyyyyXEnF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr18testCallAtMostOnceyyyyXEOonF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
 // CHECK: bb0([[F:%.*]] : @owned $@noescape @callable(once) @callee_owned () -> ()):
 // CHECK:  [[LOCAL:%.*]] = alloc_box ${ let @callable(once) @callee_owned () -> () }, let, name "local"
-// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr18testCallAtMostOnceyyyyXEnFyyXOofU_ : $@convention(thin) () -> ()
+// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr18testCallAtMostOnceyyyyXEOonFyyXOofU_ : $@convention(thin) () -> ()
 // CHECK:  [[CLOSURE_CALLED_ONCE:%.*]] = thin_to_thick_function [[CLOSURE_REF]] : $@convention(thin) () -> () to $@callable(once) @callee_owned () -> ()
-// CHECK: } // end sil function '$s18callable_once_attr18testCallAtMostOnceyyyyXEnF'
+// CHECK: } // end sil function '$s18callable_once_attr18testCallAtMostOnceyyyyXEOonF'
 func testCallAtMostOnce(_ f: @callable(once) () -> Void) {
   let local: @callable(once) () -> Void = {}
   _ = local
 }
 
+// The execution semantics of a parameter are part of its mangling, so these
+// overloads don't collide with the `__owned` overloads of the plain function
+// types.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr13ownedOverloadyyyyXEnF :
+func ownedOverload(_ f: __owned () -> Void) {}
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr13ownedOverloadyyyyXEOonF :
+func ownedOverload(_ f: @callable(once) () -> Void) { f() }
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr24ownedAutoclosureOverloadyySiyXKnF :
+func ownedAutoclosureOverload(_ f: __owned @autoclosure () -> Int) {}
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr24ownedAutoclosureOverloadyySiyXKOonF :
+func ownedAutoclosureOverload(_ f: @autoclosure @callable(once) () -> Int) { _ = f() }
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr32ownedEscapingAutoclosureOverloadyySiyXAnF :
+func ownedEscapingAutoclosureOverload(_ f: __owned @escaping @autoclosure () -> Int) {}
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr32ownedEscapingAutoclosureOverloadyySiyXAOonF :
+func ownedEscapingAutoclosureOverload(_ f: @escaping @autoclosure @callable(once) () -> Int) { _ = f() }
+
 func run() {
-  // CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr3runyyFyyXEfU_ : $@convention(thin) () -> ()
+  // CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr3runyyFyyXEOofU_ : $@convention(thin) () -> ()
   testCallAtMostOnce { }
 }
 
@@ -36,13 +52,13 @@ func testCallAtMostOnceEscaping(_ f: @escaping @callable(once) () -> Void) {
   _ = local
 }
 
-// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr22testClosureWithCapture1fyyyXEn_tF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
-// CHECK:  [[FN:%.*]] = alloc_box ${ let @noescape @callable(once) @callee_owned () -> () }, let, name "f", argno 1
-// CHECK:  [[FN_PROJ:%.*]] = project_box [[FN]] : ${ let @noescape @callable(once) @callee_owned () -> () }
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr22testClosureWithCapture1fyyyXEOon_tF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// CHECK: bb0([[F:%.*]] : @owned $@noescape @callable(once) @callee_owned () -> ()):
+// CHECK:  [[FN_MOVE:%.*]] = move_value [lexical] [[F]] : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[FN:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[FN_MOVE]] : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  [[G_PROJ:%.*]] = project_box {{.*}} : ${ let @callable(once) @callee_owned () -> () }, 0
-// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr22testClosureWithCapture1fyyyXEn_tFyyXOofU_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
-// CHECK:  [[FN_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[FN_PROJ]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  [[FN_VALUE:%.*]] = load [take] [[FN_ADDR]] : $*@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr22testClosureWithCapture1fyyyXEOon_tFyyXOofU_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+// CHECK:  [[FN_VALUE:%.*]] = copy_value [[FN]] : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  [[CLOSURE_WITH_CAPTURE:%.*]] = partial_apply [called_at_most_once] [[CLOSURE_REF]]([[FN_VALUE]]) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
 // CHECK:  store [[CLOSURE_WITH_CAPTURE]] to [init] [[G_PROJ]]
 // CHECK:  [[X_BOX:%.*]] = alloc_box ${ let @callable(once) @callee_owned () -> () }, let, name "x"
@@ -54,18 +70,19 @@ func testCallAtMostOnceEscaping(_ f: @escaping @callable(once) () -> Void) {
 // CHECK:  [[X_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[X_PROJ]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  [[X_FAKE_COPY:%.*]] = load [copy] [[X_ADDR]] : $*@callable(once) @callee_owned () -> ()
 // CHECK:  apply [[X_FAKE_COPY]]() : $@callable(once) @callee_owned () -> ()
-// CHECK: } // end sil function '$s18callable_once_attr22testClosureWithCapture1fyyyXEn_tF'
+// CHECK: } // end sil function '$s18callable_once_attr22testClosureWithCapture1fyyyXEOon_tF'
 
-// Make sure that the closure uses `consumable_and_assignable` to access the capture.
-// CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr22testClosureWithCapture1fyyyXEn_tFyyXOofU_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// Make sure that the closure binds the capture as a `consumable_and_assignable`
+// value instead of storing it to memory.
+// CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr22testClosureWithCapture1fyyyXEOon_tFyyXOofU_ : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
 // CHECK: bb0([[F_CAPTURE:%.*]] : @closureCapture @owned $@noescape @callable(once) @callee_owned () -> ()):
-// CHECK:  [[F_BOX:%.*]] = alloc_stack $@noescape @callable(once) @callee_owned () -> (), var, name "f"
-// CHECK:  [[F_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_BOX]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  store [[F_CAPTURE:%.*]] to [init] [[F_ADDR]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  [[F_ADDR_2:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_ADDR]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  [[F_FAKE_COPY:%.*]] = load [copy] [[F_ADDR_2]] : $*@noescape @callable(once) @callee_owned () -> ()
+// CHECK-NOT: alloc_stack
+// CHECK:  [[F_MOVE:%.*]] = move_value [lexical] [[F_CAPTURE]] : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[F:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_MOVE]] : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[F_BORROW:%.*]] = begin_borrow [[F]] : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[F_FAKE_COPY:%.*]] = copy_value [[F_BORROW]] : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  apply [[F_FAKE_COPY]]() : $@noescape @callable(once) @callee_owned () -> ()
-// CHECK: } // end sil function '$s18callable_once_attr22testClosureWithCapture1fyyyXEn_tFyyXOofU_'
+// CHECK: } // end sil function '$s18callable_once_attr22testClosureWithCapture1fyyyXEOon_tFyyXOofU_'
 func testClosureWithCapture(f: @callable(once) () -> Void) {
   let g = { @callable(once) in f() }
   let x = g
@@ -127,28 +144,26 @@ func testClosureWithVarCapture(_ f: @escaping @callable(once) () -> Void) {
 // `count`'s box is captured *by reference* (via `copy_value` on the box
 // itself, keeping by-reference semantics so later reads/writes through
 // `count` in the closure and the enclosing function stay in sync), while `f`
-// is still moved out of its box via [consumable_and_assignable] + load [take]
-// at the point the closure literal is formed.
+// is a value whose copy the closure takes when its literal is formed, which the
+// move checker turns into a move.
 //
-// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr21testMixedCaptureKindsyyyyXEnF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
-// CHECK:  [[F_PROJ:%.*]] = project_box {{.*}} : ${ let @noescape @callable(once) @callee_owned () -> () }, 0
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr21testMixedCaptureKindsyyyyXEOonF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// CHECK:  [[F:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] {{%.*}} : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  [[COUNT_BOX:%.*]] = alloc_box ${ var Int }, var, name "count"
 // CHECK:  [[COUNT_BORROW:%.*]] = begin_borrow [var_decl] [[COUNT_BOX]] : ${ var Int }
 // CHECK:  [[COUNT_BOX_COPY:%.*]] = copy_value [[COUNT_BORROW]] : ${ var Int }
-// CHECK:  [[F_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_PROJ]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  [[F_VALUE:%.*]] = load [take] [[F_TAKE_ADDR]] : $*@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[F_VALUE:%.*]] = copy_value [[F]] : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  partial_apply [called_at_most_once] {{.*}}([[COUNT_BOX_COPY]], [[F_VALUE]]) : $@convention(thin) (@guaranteed { var Int }, @owned @noescape @callable(once) @callee_owned () -> ()) -> ()
-// CHECK: } // end sil function '$s18callable_once_attr21testMixedCaptureKindsyyyyXEnF'
+// CHECK: } // end sil function '$s18callable_once_attr21testMixedCaptureKindsyyyyXEOonF'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr21testMixedCaptureKindsyyyyXEnFyyXOofU_ : $@convention(thin) (@guaranteed { var Int }, @owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s18callable_once_attr21testMixedCaptureKindsyyyyXEOonFyyXOofU_ : $@convention(thin) (@guaranteed { var Int }, @owned @noescape @callable(once) @callee_owned () -> ()) -> () {
 // CHECK: bb0([[COUNT_CAPTURE:%.*]] : @closureCapture @guaranteed ${ var Int }, [[F_CAPTURE:%.*]] : @closureCapture @owned $@noescape @callable(once) @callee_owned () -> ()):
 // CHECK:  [[COUNT_PROJ:%.*]] = project_box [[COUNT_CAPTURE]] : ${ var Int }, 0
-// CHECK:  [[F_STACK:%.*]] = alloc_stack $@noescape @callable(once) @callee_owned () -> (), var, name "f"
-// CHECK:  [[F_INIT_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_STACK]] : $*@noescape @callable(once) @callee_owned () -> ()
-// CHECK:  store [[F_CAPTURE]] to [init] [[F_INIT_ADDR]] : $*@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[F_MOVE:%.*]] = move_value [lexical] [[F_CAPTURE]] : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  mark_unresolved_non_copyable_value [consumable_and_assignable] [[F_MOVE]] : $@noescape @callable(once) @callee_owned () -> ()
 // CHECK:  [[COUNT_ACCESS:%.*]] = begin_access [modify] [unknown] [[COUNT_PROJ]] : $*Int
 // CHECK:  end_access [[COUNT_ACCESS]] : $*Int
-// CHECK: } // end sil function '$s18callable_once_attr21testMixedCaptureKindsyyyyXEnFyyXOofU_'
+// CHECK: } // end sil function '$s18callable_once_attr21testMixedCaptureKindsyyyyXEOonFyyXOofU_'
 func testMixedCaptureKinds(_ f: @callable(once) () -> Void) {
   var count = 0
   let g = { @callable(once) in
@@ -169,24 +184,44 @@ func borrowedIsolation(
   f.isolation
 }
 
+// The isolation of a consuming parameter is extracted from a borrow of its
+// storage, not from a copy.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr18consumingIsolationyScA_pSgyyYAXOonF : $@convention(thin) (@owned @isolated(any) @callable(once) @callee_owned () -> ()) -> @owned Optional<any Actor> {
+// CHECK-NOT: load [copy]
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[ACCESS]]
+// CHECK-NOT: load [copy]
+// CHECK:   [[FN:%.*]] = load_borrow [[MARK]]
+// CHECK:   [[ISOLATION:%.*]] = function_extract_isolation [[FN]]
+// CHECK:   copy_value [[ISOLATION]]
+// CHECK:   end_borrow [[FN]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK-NOT: load [copy]
+// CHECK: } // end sil function '$s18callable_once_attr18consumingIsolationyScA_pSgyyYAXOonF'
+func consumingIsolation(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
 func runAtMostOnce(_ body: @callable(once) () -> Void) { body() }
 
-// A constant that holds a non-escaping at-most-once function is bound in an
-// immutable box, and a closure consumes it by value.
-// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEnF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
-// CHECK:  [[BODY_BOX:%.*]] = alloc_box ${ let @noescape @callable(once) @callee_owned () -> () }, let, name "body", argno 1
-// CHECK:  [[BODY_PROJ:%.*]] = project_box [[BODY_BOX]]
-// CHECK:  [[COPY_BOX:%.*]] = alloc_box ${ let @noescape @callable(once) @callee_owned () -> () }, let, name "copy"
-// CHECK:  [[COPY_BORROW:%.*]] = begin_borrow [lexical] [var_decl] [[COPY_BOX]]
-// CHECK:  [[COPY_PROJ:%.*]] = project_box [[COPY_BORROW]]
-// CHECK:  [[BODY_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[BODY_PROJ]]
-// CHECK:  [[BODY:%.*]] = load [copy] [[BODY_ADDR]]
-// CHECK:  store [[BODY]] to [init] [[COPY_PROJ]]
-// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEnFyyXEfU_
-// CHECK:  [[COPY_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[COPY_PROJ]]
-// CHECK:  [[COPY:%.*]] = load [take] [[COPY_ADDR]]
-// CHECK:  partial_apply [called_at_most_once] [[CLOSURE_REF]]([[COPY]]) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
-// CHECK: } // end sil function '$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEnF'
+// A parameter or constant that holds a non-escaping noncopyable function is
+// bound as a value rather than a box, and a closure that consumes it captures a
+// copy, which the move checker turns into a move.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEOonF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> () {
+// CHECK-NOT: alloc_box
+// CHECK:  [[BODY_MOVE:%.*]] = move_value [lexical] {{%.*}} : $@noescape @callable(once) @callee_owned () -> ()
+// CHECK:  [[BODY:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[BODY_MOVE]]
+// CHECK:  [[BODY_BORROW:%.*]] = begin_borrow [[BODY]]
+// CHECK:  [[BODY_COPY:%.*]] = copy_value [[BODY_BORROW]]
+// CHECK:  [[COPY_MOVE:%.*]] = move_value [lexical] [var_decl] [[BODY_COPY]]
+// CHECK:  [[COPY:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[COPY_MOVE]]
+// CHECK:  [[CLOSURE_REF:%.*]] = function_ref @$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEOonFyyXEOofU_
+// CHECK:  [[CAPTURE:%.*]] = copy_value [[COPY]]
+// CHECK:  partial_apply [called_at_most_once] [[CLOSURE_REF]]([[CAPTURE]]) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> ()) -> ()
+// CHECK-NOT: alloc_box
+// CHECK: } // end sil function '$s18callable_once_attr27testNonEscapingConstCaptureyyyyXEOonF'
 func testNonEscapingConstCapture(_ body: @callable(once) () -> Void) {
   let copy = body
   runAtMostOnce { copy() }

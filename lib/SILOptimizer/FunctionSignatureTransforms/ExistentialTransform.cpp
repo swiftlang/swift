@@ -644,6 +644,7 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
   auto NewFTy = createExistentialSpecializedFunctionType();
 
   /// Step 1: Create the new protocol constrained generic function.
+  bool isNewlyCloned = false;
   if (auto *CachedFn = F->getModule().lookUpFunction(Name)) {
     // The specialized body still exists (because it is now called directly),
     // but the thunk has been dead-code eliminated.
@@ -689,6 +690,7 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
                                         ArgToGenericTypeMap,
                                         ExistentialArgDescriptor);
     cloner.cloneAndPopulateFunction();
+    isNewlyCloned = true;
   }
   /// Step 2: Create the thunk with always_inline and populate its body.
   populateThunkBody();
@@ -713,6 +715,17 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
 
   // We didn't introduce any incomplete lifetimes in the specialized function.
   NewF->setNeedCompleteLifetimes(false);
+
+  // The original existential argument is replaced by a forwarding instruction
+  // (e.g. `init_existential_ref`) of the new generic argument. Therefore cloned
+  // `borrowed-from` instructions, which had the original argument as enclosing
+  // value, now refer to a value which is not a borrow introducer. Re-compute
+  // the enclosing values.
+  if (isNewlyCloned && NewF->hasOwnership()) {
+    invocation->initializeNestedSwiftPassInvocation(NewF);
+    updateAllGuaranteedPhis(pm, NewF);
+    invocation->deinitializeNestedSwiftPassInvocation();
+  }
 
   LLVM_DEBUG(llvm::dbgs() << "After ExistentialSpecializer Pass\n"; F->dump();
              NewF->dump(););

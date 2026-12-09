@@ -2174,37 +2174,70 @@ static ManagedValue emitBuiltinWithUnsafeThrowingContinuation(
                                            /*throws=*/true);
 }
 
-// Emit SIL for the named builtin: awaitSplitThrowingContinuation.
+/// The initialization of the indirect result of the current function, if the
+/// context of a call lets us deliver the result of type `resultType` straight
+/// into it; otherwise null.
+static Initialization *
+getIndirectResultInitialization(SILGenFunction &SGF, SILLocation loc,
+                                SGFContext C, SILType resultType) {
+  auto *init = C.getEmitInto();
+  if (!init || !init->canPerformInPlaceInitialization())
+    return nullptr;
+  auto address = init->getAddressForInPlaceInitialization(SGF, loc);
+  auto *argument = dyn_cast<SILFunctionArgument>(address);
+  if (!argument || !argument->isIndirectResult() ||
+      address->getType() != resultType.getAddressType())
+    return nullptr;
+  return init;
+}
+
+/// Emit SIL for the named builtin: awaitSplitThrowingContinuation. It binds
+/// the continuation to this frame and suspends. The await moves the value or
+/// the error from the buffers of the creator into the destinations it is
+/// given, so the value goes straight into the indirect result of the function
+/// if it can:
+///
+///   %err  = alloc_stack $F
+///   %cont = builtin "getSplitContinuationAddr"<T, F>(%raw, %result, %err, ...)
+///   await_async_continuation %cont, resume bb1, error bb2
 static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     ArrayRef<ManagedValue> args, SGFContext C) {
-  // Allocate space to receive the resume value when the continuation is
-  // resumed.
-  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
-  auto opaqueResumeType =
-      SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType);
-  auto resumeBuf = SGF.emitTemporaryAllocation(loc, opaqueResumeType);
-
-  // The continuation, not yet bound to this frame (a
-  // Builtin.RawUnsafeContinuation).
-  SILValue unboundContinuation = args[0].getValue();
-
-  // Bind the continuation to this frame's resume buffer.
-  // `getSplitContinuationAddr` takes the same single generic parameter as
-  // this builtin, so the substitutions carry over unchanged.
   auto &ctx = SGF.getASTContext();
+  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto substErrorType = subs.getReplacementTypes()[1]->getCanonicalType();
+  auto opaqueResultType =
+      SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType);
+  auto opaqueErrorType =
+      SGF.getLoweredType(AbstractionPattern::getOpaque(), substErrorType);
+
+  // The destination of the value: the indirect result of the function if the
+  // value is returned from it, or a temporary.
+  auto *resultInit =
+      getIndirectResultInitialization(SGF, loc, C, opaqueResultType);
+  SILValue resultBuf =
+      resultInit ? resultInit->getAddressForInPlaceInitialization(SGF, loc)
+                 : SGF.emitTemporaryAllocation(loc, opaqueResultType);
+  SILValue errorBuf = SGF.emitTemporaryAllocation(loc, opaqueErrorType);
+
+  // Bind the continuation to this frame's destinations, together with the
+  // handlers to install while it is suspended.
   auto continuation = SGF.B.createBuiltin(
       loc, BuiltinNames::GetSplitContinuationAddr,
       SILType::getPrimitiveObjectType(ctx.TheRawUnsafeContinuationType), subs,
-      {unboundContinuation, resumeBuf});
+      {args[0].getValue(), resultBuf, errorBuf, args[2].getValue(),
+       args[3].getValue()});
 
+  // A continuation that can't throw has no error successor.
+  bool canThrow = !substErrorType->isUninhabited();
   SILBasicBlock *resumeBlock = SGF.createBasicBlock();
-  SILBasicBlock *errorBlock = SGF.createBasicBlock(FunctionSection::Postmatter);
+  SILBasicBlock *errorBlock =
+      canThrow ? SGF.createBasicBlock(FunctionSection::Postmatter) : nullptr;
 
   SGF.B.createAwaitAsyncContinuation(loc, continuation, resumeBlock, errorBlock);
 
   // Propagate an error if we have one.
-  {
+  if (errorBlock) {
     SGF.B.emitBlock(errorBlock);
 
     // Hop back to the expected executor after resuming with a failure (see
@@ -2212,12 +2245,11 @@ static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
     ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
 
     Scope errorScope(SGF, loc);
-
-    auto errorTy = SGF.getASTContext().getErrorExistentialType();
-    auto errorVal = SGF.B.createTermResult(
-        SILType::getPrimitiveObjectType(errorTy), OwnershipKind::Owned);
-
-    SGF.emitThrow(loc, errorVal, true);
+    auto error = SGF.emitLoad(loc, errorBuf, AbstractionPattern::getOpaque(),
+                              substErrorType,
+                              SGF.getTypeLowering(substErrorType), SGFContext(),
+                              IsTake);
+    SGF.emitThrow(loc, error, /*emitWillThrow=*/true);
   }
 
   SGF.B.emitBlock(resumeBlock);
@@ -2225,9 +2257,14 @@ static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
   // Hop back to the expected executor after resuming.
   ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
 
-  // Move the value out of the resume buffer, reabstracting it to the
-  // substituted type.
-  return SGF.emitLoad(loc, resumeBuf, AbstractionPattern::getOpaque(),
+  if (resultInit) {
+    resultInit->finishInitialization(SGF);
+    return ManagedValue::forInContext();
+  }
+
+  // Move the value out of the temporary, reabstracting it to the substituted
+  // type.
+  return SGF.emitLoad(loc, resultBuf, AbstractionPattern::getOpaque(),
                       substResultType, SGF.getTypeLowering(substResultType),
                       C, IsTake);
 }
@@ -2590,6 +2627,107 @@ static ManagedValue emitApplyIgnoringIsolation(SILGenFunction &SGF,
                  SubstitutionMap(), fnArgs, calleeTypeInfo, options, C,
                  std::nullopt)
       .getAsSingleValue(SGF, loc);
+}
+
+namespace {
+/// Destroys a split continuation when its scope exits, on both the normal and
+/// the error path.
+class DestroySplitContinuationCleanup : public Cleanup {
+  SILValue continuation;
+
+public:
+  DestroySplitContinuationCleanup(SILValue continuation)
+      : continuation(continuation) {}
+
+  void emit(SILGenFunction &SGF, CleanupLocation loc,
+            ForUnwind_t forUnwind) override {
+    SGF.B.createBuiltin(loc, BuiltinNames::DestroySplitContinuation,
+                        SILType::getEmptyTupleType(SGF.getASTContext()),
+                        SubstitutionMap(), {continuation});
+  }
+
+  void dump(SILGenFunction &) const override {
+#ifndef NDEBUG
+    llvm::errs() << "DestroySplitContinuationCleanup\n"
+                 << "State:" << getState() << "\n"
+                 << "Continuation:" << continuation << "\n";
+#endif
+  }
+};
+} // end anonymous namespace
+
+/// withSplitContinuation allocates the result and error buffers of the
+/// continuation with an ordinary alloc_stack, so the continuation itself is
+/// only a scope:
+///
+///   %buf  = alloc_stack $T
+///   %err  = alloc_stack $F
+///   %cont = builtin "createSplitContinuation"<T, F>(%buf, %err)
+///   try_apply %fn(%cont)
+///   builtin "destroySplitContinuation"(%cont)
+///   dealloc_stack %err
+///   dealloc_stack %buf
+static ManagedValue emitBuiltinWithSplitContinuation(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  assert(args.size() == 3 && "expected (T.Type, F.Type, fn)");
+  auto &ctx = SGF.getASTContext();
+
+  // The resumers and the await use the result and the error at the opaque
+  // abstraction.
+  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto substErrorType = subs.getReplacementTypes()[1]->getCanonicalType();
+  auto resultBuf = SGF.emitTemporaryAllocation(
+      loc, SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType));
+  auto errorBuf = SGF.emitTemporaryAllocation(
+      loc, SGF.getLoweredType(AbstractionPattern::getOpaque(), substErrorType));
+
+  auto *createDecl = cast<FuncDecl>(
+      getBuiltinValueDecl(ctx, BuiltinNames::CreateSplitContinuation));
+  auto createSubs = SubstitutionMap::get(createDecl->getGenericSignature(),
+                                         {substResultType, substErrorType},
+                                         LookUpConformanceInModule());
+  SILValue continuation = SGF.B.createBuiltin(
+      loc, BuiltinNames::CreateSplitContinuation,
+      SILType::getPrimitiveObjectType(ctx.TheRawUnsafeContinuationType),
+      createSubs, {resultBuf, errorBuf});
+  SGF.Cleanups.pushCleanup<DestroySplitContinuationCleanup>(continuation);
+  auto destroyCleanup = SGF.Cleanups.getTopCleanup();
+
+  // The function inherits the caller's isolation, so pass it the current
+  // isolation as its implicit leading argument.
+  ManagedValue fn = args[2];
+  auto fnType = fn.getType().castTo<SILFunctionType>();
+  SmallVector<ManagedValue, 2> fnArgs;
+  if (auto isolated = fnType->maybeGetIsolatedParameter();
+      isolated && isolated->hasOption(SILParameterInfo::ImplicitLeading)) {
+    auto executor = SGF.emitExpectedExecutor(loc);
+    auto erasedActor =
+        SGF.emitActorInstanceIsolation(loc, executor,
+                                       executor.getType().getASTType())
+            .borrow(SGF, loc);
+    fnArgs.push_back(SGF.B.convertToImplicitActor(loc, erasedActor));
+  }
+  fnArgs.push_back(ManagedValue::forObjectRValueWithoutOwnership(continuation));
+
+  // The result is the builtin's third generic parameter, `R`.
+  auto substBodyResultType = subs.getReplacementTypes()[2]->getCanonicalType();
+  CalleeTypeInfo calleeTypeInfo(fnType, AbstractionPattern::getOpaque(),
+                                substBodyResultType);
+  ResultPlanPtr resultPlan =
+      ResultPlanBuilder::computeResultPlan(SGF, calleeTypeInfo, loc, C);
+  ArgumentScope argScope(SGF, loc);
+  ApplyOptions options;
+  if (!SGF.ThrowDest.isValid())
+    options |= ApplyFlags::DoesNotThrow;
+  auto result = SGF.emitApply(std::move(resultPlan), std::move(argScope), loc,
+                              fn, SubstitutionMap(), fnArgs, calleeTypeInfo,
+                              options, C, std::nullopt)
+                    .getAsSingleValue(SGF, loc);
+
+  SGF.Cleanups.popAndEmitCleanup(destroyCleanup, CleanupLocation(loc),
+                                 NotForUnwind);
+  return result;
 }
 
 static ManagedValue

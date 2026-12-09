@@ -68,6 +68,7 @@ class AsyncContext;
 class Job;
 struct OpaqueValue;
 struct SwiftError;
+class ActiveTaskStatus;
 class TaskStatusRecord;
 class TaskDependencyStatusRecord;
 class TaskExecutorPreferenceStatusRecord;
@@ -561,6 +562,15 @@ public:
   /// waiting on.
   void flagAsSuspendedOnTask(AsyncTask *task);
   void flagAsSuspendedOnContinuation(ContinuationAsyncContext *context);
+
+  /// Like the above, but publishes the records that `linkRecords` links below
+  /// the dependency record in the same status update, and doesn't suspend if
+  /// `linkRecords` returns false. `linkRecords` runs inside the status update,
+  /// possibly more than once and with the status record lock held.
+  bool flagAsSuspendedOnContinuation(
+      ContinuationAsyncContext *context, bool withLock,
+      llvm::function_ref<bool(const ActiveTaskStatus &, TaskStatusRecord *)>
+          linkRecords);
   void flagAsSuspendedOnTaskGroup(TaskGroup *taskGroup);
 
 private:
@@ -1137,20 +1147,28 @@ public:
 /// An async context that can be resumed as a continuation.
 class ContinuationAsyncContext : public AsyncContext {
 public:
-  class FlagsType : public FlagSet<size_t> {
+  /// Zero for a continuation that expects a boxed error. For a continuation
+  /// that expects an unboxed error, the type of the error, which is at least
+  /// ContinuationUnboxedErrorTypeMinimum, with ContinuationUnboxedErrorThrew
+  /// set once it threw. Older runtimes store flags here, which are all below
+  /// that minimum. Public ABI.
+  uintptr_t ErrorType;
+
+  /// The values of ContinuationStatus so that the flags share its word.
+  enum class AwaitStatus : uint16_t {
+    Pending = uint16_t(ContinuationStatus::Pending),
+    Awaited = uint16_t(ContinuationStatus::Awaited),
+    Resumed = uint16_t(ContinuationStatus::Resumed),
+  };
+
+  class FlagsType : public FlagSet<uint16_t> {
   public:
     enum {
-      CanThrow = 0,
-      IsExecutorSwitchForced = 1,
+      IsExecutorSwitchForced = 0,
     };
 
-    explicit FlagsType(size_t bits) : FlagSet(bits) {}
+    explicit FlagsType(uint16_t bits) : FlagSet(bits) {}
     constexpr FlagsType() {}
-
-    /// Whether this is a throwing continuation.
-    FLAGSET_DEFINE_FLAG_ACCESSORS(CanThrow,
-                                  canThrow,
-                                  setCanThrow)
 
     /// See AsyncContinuationFlags::isExecutorSwitchForced().
     FLAGSET_DEFINE_FLAG_ACCESSORS(IsExecutorSwitchForced,
@@ -1158,13 +1176,14 @@ public:
                                   setIsExecutorSwitchForced)
   };
 
-  /// Flags for the continuation.  Not public ABI.
-  FlagsType Flags;
-
   /// An atomic object used to ensure that a continuation is not
   /// scheduled immediately during a resume if it hasn't yet been
   /// awaited by the function which set it up.  Not public ABI.
-  std::atomic<ContinuationStatus> AwaitSynchronization;
+  std::atomic<AwaitStatus> AwaitSynchronization;
+
+  /// Flags that do not change after init, in the same word as
+  /// AwaitSynchronization. Not public ABI.
+  FlagsType Flags;
 
   /// The error result value of the continuation.
   /// This should be null-initialized when setting up the continuation.
@@ -1195,10 +1214,36 @@ public:
     ErrorResult = error;
   }
 
+  /// Whether the continuation expects an unboxed error. `ErrorResult` then
+  /// points at the buffer for the error.
+  bool hasUnboxedError() const {
+    return ErrorType >= ContinuationUnboxedErrorTypeMinimum;
+  }
+
   bool isExecutorSwitchForced() const {
     return Flags.isExecutorSwitchForced();
   }
 };
+
+static_assert(std::atomic<ContinuationAsyncContext::AwaitStatus>::
+                  is_always_lock_free,
+              "the status of a continuation must be lock-free");
+
+/// The layout of ContinuationAsyncContext with a word-sized status, as older
+/// runtimes have it.
+struct ContinuationAsyncContextWordLayout : AsyncContext {
+  uintptr_t ErrorType;
+  std::atomic<size_t> AwaitSynchronization;
+  SwiftError *ErrorResult;
+  OpaqueValue *NormalResult;
+  SerialExecutorRef ResumeToExecutor;
+#if defined(SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
+  ConditionVariable *Cond;
+#endif
+};
+static_assert(sizeof(ContinuationAsyncContext) ==
+                  sizeof(ContinuationAsyncContextWordLayout),
+              "the status and flags of a continuation share a word");
 
 /// An asynchronous context within a task that describes a general "Future".
 /// task.

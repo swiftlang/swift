@@ -347,6 +347,7 @@ MIGRATABLE_UPCOMING_FEATURE(MemberImportVisibility, 444, LanguageMode::future)
 MIGRATABLE_UPCOMING_FEATURE(InferIsolatedConformances, 470, LanguageMode::future)
 MIGRATABLE_UPCOMING_FEATURE(NonisolatedNonsendingByDefault, 461, LanguageMode::future)
 UPCOMING_FEATURE(ImmutableWeakCaptures, 481, LanguageMode::future)
+UPCOMING_FEATURE(ObjCAsyncBridgeImmediateTask, 0, LanguageMode::future)
 
 //===----------------------------------------------------------------------===//
 // MARK: - Optional features
@@ -541,6 +542,18 @@ EXPERIMENTAL_FEATURE(SafeInteropWrappers, true)
 // behavior is already standard in the stabilized version.
 EXPERIMENTAL_FEATURE(SafeInteropWrappersNullAsEmptySpan, true)
 
+// Enable @c @implementation on Swift functions that use safe types to
+// implement a C-declared function with __counted_by/__sized_by/noescape
+// annotations. The compiler synthesizes an @_AddSafeFFImplPeer peer macro
+// invocation to generate the unsafe C-callable bridge.
+//
+// Known limitation: this lowering is currently unsound, because C cannot
+// guarantee the exclusivity that `[Mutable]Span` requires of its storage, so a
+// caller may legally alias a buffer that the safe implementation assumes is
+// exclusively borrowed. Parameters should eventually map to `Span<Cell>`
+// variants instead. Source-breaking changes are expected.
+EXPERIMENTAL_FEATURE(SafeForeignFunctionImpl, true)
+
 /// Ignore resilience errors due to C++ types.
 EXPERIMENTAL_FEATURE(AssumeResilientCxxTypes, true)
 
@@ -717,7 +730,8 @@ EXPERIMENTAL_FEATURE(ScopeRestrictions, false)
 /// Builtins for relaxed floating-point operations.
 LANGUAGE_FEATURE(BuiltinRelaxedFP, 0, "Support for Builtin.F[Add,Sub,Mul]Relaxed")
 
-/// Enable usage of `Cell`, `ConstCell`, and `Volatile` from the standard library.
+/// Enable usage of `Cell`, `MutableCell`, and `ConstCell` from the standard
+/// library.
 EXPERIMENTAL_FEATURE(Cells, true)
 
 /// Extend `@specialized` for `@specialized(exported: true, ...)`.
@@ -739,6 +753,15 @@ EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
 /// availability of affected declarations and is not expected to be incorporated
 /// into a future language version.
 EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
+
+/// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
+/// passing `-enable-lifetime-resolution`.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
+
+/// Allow pointers to C arrays (an InlineArray, or the homogeneous tuple it
+/// imports as in the legacy projection) in the signatures of `@objc` and `@c`
+/// declarations.
+EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 
 /// Coalesce identical Mach-O reflection names at link time.
 EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(PoolReflectionNames, true)

@@ -716,6 +716,10 @@ private func getHash(
     hasher.combine(ObjectIdentifier(x.protocolDecl))
 
   case let x as ValueMetatypeInst:
+    // The address form reads the dynamic type of mutable storage.
+    if x.operand.value.type.isAddress {
+      return nil
+    }
     hasher.combine(ObjectIdentifier(ValueMetatypeInst.self))
     hasher.combine(x.type)
     hasher.combine(x.operands[0].value.hashable)

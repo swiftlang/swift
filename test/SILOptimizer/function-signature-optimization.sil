@@ -393,6 +393,46 @@ bb0(%0 : $Int):
   return %r
 }
 
+// The formal pack type of a `pack_length` keeps the specialized function generic.
+sil [ossa] @implicitly_generic_pack_length : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word {
+bb0(%0 : $*(repeat each T)):
+  %1 = pack_length $Pack{repeat each T}
+  return %1
+}
+
+// CHECK-LABEL: sil [ossa] @call_implicitly_generic_pack_length :
+// CHECK:         [[F:%.*]] = function_ref @$s30implicitly_generic_pack_lengthTf4d_n : $@convention(thin) <each τ_0_0> () -> Builtin.Word
+// CHECK:           = apply [[F]]<Pack{Int, Int}>() : $@convention(thin) <each τ_0_0> () -> Builtin.Word
+// CHECK:       } // end sil function 'call_implicitly_generic_pack_length'
+sil [ossa] @call_implicitly_generic_pack_length : $@convention(thin) (@in_guaranteed (Int, Int)) -> Builtin.Word {
+bb0(%0 : $*(Int, Int)):
+  %1 = function_ref @implicitly_generic_pack_length : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word
+  %2 = apply %1<Pack{Int, Int}>(%0) : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> Builtin.Word
+  return %2
+}
+
+// The indexed pack type of a pack index instruction keeps the specialized function generic.
+sil [ossa] @implicitly_generic_pack_index : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> () {
+bb0(%0 : $*(repeat each T)):
+  %1 = integer_literal $Builtin.Word, 0
+  %2 = dynamic_pack_index %1 of $Pack{repeat each T}
+  fix_lifetime %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @call_implicitly_generic_pack_index :
+// CHECK:         [[F:%.*]] = function_ref @$s29implicitly_generic_pack_indexTf4d_n : $@convention(thin) <each τ_0_0> () -> ()
+// CHECK:           = apply [[F]]<Pack{Int, Int}>() : $@convention(thin) <each τ_0_0> () -> ()
+// CHECK:       } // end sil function 'call_implicitly_generic_pack_index'
+sil [ossa] @call_implicitly_generic_pack_index : $@convention(thin) (@in_guaranteed (Int, Int)) -> () {
+bb0(%0 : $*(Int, Int)):
+  %1 = function_ref @implicitly_generic_pack_index : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> ()
+  %2 = apply %1<Pack{Int, Int}>(%0) : $@convention(thin) <each T> (@in_guaranteed (repeat each T)) -> ()
+  %r = tuple ()
+  return %r
+}
+
 // A dead generic metatype argument is kept, because IRGen uses it as a source for the type metadata.
 sil [ossa] @dead_generic_metatype : $@convention(thin) <T> (@thick T.Type, Int) -> () {
 bb0(%0 : $@thick T.Type, %1 : $Int):

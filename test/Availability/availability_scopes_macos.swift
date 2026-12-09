@@ -387,6 +387,102 @@ func switchStatementRefinement(e: SomeEnum) {
   }
 }
 
+// Deprecated and obsoleted elements refine the body too. Versioned deprecation
+// and obsoletion only refine the body when the enclosing context is at least
+// that version.
+
+// CHECK-NEXT: {{^}}  (decl version=51 decl=SomeLegacyEnum
+// CHECK-NEXT: {{^}}    (decl version=51 deprecated decl=deprecated
+// CHECK-NEXT: {{^}}    (decl version=51 decl=deprecatedIn52
+// CHECK-NEXT: {{^}}    (decl version=51 decl=obsoletedIn52
+// CHECK-NEXT: {{^}}    (decl version=52 decl=introducedAndDeprecated
+
+@available(OSX 51, *)
+enum SomeLegacyEnum {
+  @available(OSX, deprecated)
+  case deprecated
+
+  @available(OSX, deprecated: 52)
+  case deprecatedIn52
+
+  @available(OSX, obsoleted: 52)
+  case obsoletedIn52
+
+  @available(OSX, introduced: 52, deprecated: 53)
+  case introducedAndDeprecated
+
+  case unrestricted
+}
+
+// CHECK-NEXT: {{^}}  (decl version=51 decl=switchStatementLegacyRefinement51(e:)
+// CHECK-NEXT: {{^}}    (switch_stmt version=51
+// CHECK-NEXT: {{^}}      (switch_case_body version=51 deprecated
+// CHECK-NEXT: {{^}}      (switch_case_body version=52
+
+@available(OSX 51, *)
+func switchStatementLegacyRefinement51(e: SomeLegacyEnum) {
+  switch e {
+  case .deprecated:
+    someFunction()
+  case .deprecatedIn52:
+    someFunction()
+  case .obsoletedIn52:
+    someFunction()
+  case .introducedAndDeprecated:
+    someFunction()
+  case .unrestricted:
+    someFunction()
+  }
+}
+
+// CHECK-NEXT: {{^}}  (decl version=53 decl=switchStatementLegacyRefinement53(e:)
+// CHECK-NEXT: {{^}}    (switch_stmt version=53
+// CHECK-NEXT: {{^}}      (switch_case_body version=53 deprecated
+// CHECK-NEXT: {{^}}      (switch_case_body version=53 deprecated
+// CHECK-NEXT: {{^}}      (switch_case_body version=53 unavailable=macOS
+// CHECK-NEXT: {{^}}      (switch_case_body version=53 deprecated
+
+@available(OSX 53, *)
+func switchStatementLegacyRefinement53(e: SomeLegacyEnum) {
+  switch e {
+  case .deprecated:
+    someFunction()
+  case .deprecatedIn52:
+    someFunction()
+  case .obsoletedIn52:
+    someFunction()
+  case .introducedAndDeprecated:
+    someFunction()
+  case .unrestricted:
+    someFunction()
+  }
+}
+
+// Refinement also applies when matching through an optional.
+
+// CHECK-NEXT: {{^}}  (decl version=51 decl=switchStatementOptionalRefinement(e:)
+// CHECK-NEXT: {{^}}    (switch_stmt version=51
+// CHECK-NEXT: {{^}}      (switch_case_body version=52
+// CHECK-NEXT: {{^}}      (switch_case_body version=53
+// CHECK-NEXT: {{^}}      (switch_case_body version=53
+// CHECK-NEXT: {{^}}      (switch_case_body version=51 unavailable=macOS
+
+@available(OSX 51, *)
+func switchStatementOptionalRefinement(e: SomeEnum?) {
+  switch e {
+  case .a:
+    someFunction()
+  case .some(.b):
+    someFunction()
+  case .c?:
+    someFunction()
+  case .d:
+    someFunction()
+  case .e, nil:
+    someFunction()
+  }
+}
+
 // Refinement also applies inside `switch` expressions.
 
 // CHECK-NEXT: {{^}}  (decl version=51 decl=switchExpressionRefinement(e:)

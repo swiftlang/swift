@@ -2861,11 +2861,16 @@ clang::CXXMethodDecl *SwiftDeclSynthesizer::synthesizeCXXForwardingMethod(
 
   llvm::SmallVector<clang::ParmVarDecl *, 4> params;
   for (auto *param : method->parameters()) {
+    clang::Expr *defaultArg = nullptr;
+    if (param->hasDefaultArg() && !param->hasUnparsedDefaultArg() &&
+        ImporterImpl.isDefaultArgSafeToImport(param) &&
+        !param->hasUninstantiatedDefaultArg())
+      defaultArg = const_cast<clang::Expr *>(param->getDefaultArg());
+
     auto *newParam = clang::ParmVarDecl::Create(
         clangCtx, newMethod, param->getSourceRange().getBegin(),
         param->getLocation(), param->getIdentifier(), param->getType(),
-        param->getTypeSourceInfo(), param->getStorageClass(),
-        /*DefExpr=*/nullptr);
+        param->getTypeSourceInfo(), param->getStorageClass(), defaultArg);
     // The forwarding method is imported in its own right, so carry over the
     // annotations that tell Swift what a parameter's lifetime means, alongside
     // the method-level ones copied above. Without them the importer infers a

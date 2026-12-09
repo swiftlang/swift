@@ -71,6 +71,34 @@ enum {
   /// The number of words in a task deadline record.
   NumWords_TaskDeadline = 16,
 
+  /// The number of words in the storage of a split continuation, which the
+  /// compiler allocates in the frame of the function that creates it. The
+  /// storage needs 18 words on 64-bit platforms today. We leave a bit more room
+  /// to grow for the future.
+  NumWords_SplitContinuation = 24,
+
+  /// The number of words in the record of a cancellation handler, which the
+  /// compiler allocates in the frame of the function that installs it.
+  NumWords_TaskCancellationHandler = 8,
+
+  /// The number of words in the record of a priority escalation handler, which
+  /// the compiler allocates in the frame of the function that installs it.
+  NumWords_TaskEscalationHandler = 8,
+
+  /// The words of the record of a cancellation handler at which the compiler
+  /// stores the handler's function and context before a split continuation
+  /// await. The function is signed with the address of its word and
+  /// SpecialPointerAuthDiscriminators::CancellationNotificationWithReasonFunction.
+  WordOffset_TaskCancellationHandlerFunction = 2,
+  WordOffset_TaskCancellationHandlerContext = 3,
+
+  /// The words of the record of a priority escalation handler at which the
+  /// compiler stores the handler's function and context before a split
+  /// continuation await. The function is signed with the address of its word
+  /// and SpecialPointerAuthDiscriminators::EscalationNotificationFunction.
+  WordOffset_TaskEscalationHandlerFunction = 2,
+  WordOffset_TaskEscalationHandlerContext = 3,
+
   /// The size of a unique hash.
   NumBytes_UniqueHash = 16,
 
@@ -161,6 +189,33 @@ const size_t Alignment_AsyncLet = MaximumAlignment;
 
 /// The alignment of a TaskDeadline record slot.
 const size_t Alignment_TaskDeadline = MaximumAlignment;
+
+/// The alignment of the storage of a split continuation.
+const size_t Alignment_SplitContinuation = MaximumAlignment;
+
+/// A continuation expects an unboxed error if the error type word of its
+/// context is at least this value, and the error slot then points at the buffer
+/// for the error. Older runtimes store flags in that word, which are all below
+/// this value.
+const uintptr_t ContinuationUnboxedErrorTypeMinimum = 2048;
+
+/// Set in the type word of a continuation with an unboxed error once it threw.
+/// Metadata is pointer-aligned, so the bit is otherwise clear.
+const uintptr_t ContinuationUnboxedErrorThrew = 1;
+
+/// The type word of a continuation with an unboxed error on a platform where no
+/// code compiled before typed errors can resume the continuation, so the
+/// runtime never has to unbox an error.
+const uintptr_t ContinuationUnboxedErrorUnknownType = 4096;
+static_assert(ContinuationUnboxedErrorUnknownType >=
+                  ContinuationUnboxedErrorTypeMinimum,
+              "the unknown error type must mark an unboxed error");
+
+/// The alignment of the record of a cancellation handler.
+const size_t Alignment_TaskCancellationHandler = MaximumAlignment;
+
+/// The alignment of the record of a priority escalation handler.
+const size_t Alignment_TaskEscalationHandler = MaximumAlignment;
 
 /// Flags stored in the value-witness table.
 template <typename int_type>

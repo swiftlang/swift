@@ -1109,6 +1109,10 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
   addClosureSpecializePassPipeline(P);
 
   P.addKillInvalidDebugValues();
+
+  // Must run right before the OwnershipModelEliminator because it inserts unsafe ownership conversions.
+  P.addLateCopyToBorrowOptimization();
+
   P.addOwnershipModelEliminator();
 
   // Run another iteration of the SSA optimizations to optimize the

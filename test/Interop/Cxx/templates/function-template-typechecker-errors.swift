@@ -22,9 +22,9 @@ public protocol B { }
 public protocol C { }
 
 public func caller1(x: A & B) -> A & B {
-  return passThrough(x)
+  return passThrough(x) // expected-error {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'passThrough' could not be converted: any A & B}}
 }
 
 public func caller2(x: A & B, y: A & C) -> A & B {
-  return addMixedTypeParams(x, y)
+  return addMixedTypeParams(x, y) // expected-error {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'addMixedTypeParams' could not be converted: any A & B, any A & C}}
 }

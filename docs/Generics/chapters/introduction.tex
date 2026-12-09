@@ -8,7 +8,7 @@
 \begin{enumerate}
 \item Generic functions should be independently type checked, without knowledge of all possible generic arguments that they can be invoked with.
 \item Shared libraries that export generic types or functions should be able to evolve \index{resilience}resiliently without requiring recompilation of clients.
-\item Generic struct and enum types should store their fields inline without boxing, so their layout needs to be defined abstractly in terms of their generic argument types.
+\item Generic struct and enum types should store their fields inline without \index{heap allocation}boxing, so their layout needs to be defined abstractly in terms of their generic argument types.
 \item This flexibility should only impose runtime overhead when absolutely necessary, such as when calling across module boundaries, or when complete type information is not available at compile time.
 \end{enumerate}
 
@@ -105,14 +105,14 @@ func identity(_ x: String) -> String { return x }
 The \index{calling convention}calling conventions of these functions differ significantly:
 \begin{enumerate}
 \item The first function receives and returns the \texttt{Int} value in a machine register. The \texttt{Int} type is \index{trivial type}\emph{trivial}, meaning that its values can be copied and moved without doing anything special. (\index{C++}C++ also calls this a ``POD'' type.)
-\item The second function is trickier. A \texttt{String} is stored as a 16-byte value in memory, and contains a pointer to a \index{reference count}reference-counted buffer. When manipulating values of a non-trivial type like \texttt{String}, memory \index{ownership}ownership comes into play.
+\item The second function is trickier. A \texttt{String} is stored as a 16-byte value in memory, and contains a pointer to a \index{reference counting}reference-counted \index{heap allocation}heap allocation. When manipulating values of a non-trivial type like \texttt{String}, memory \index{ownership}ownership comes into play.
 \end{enumerate}
 
 The default ownership rules for a Swift function are that the caller retains ownership over the parameter values passed into the callee, while the callee transfers ownership of the return value to the caller. Thus the generic implementation of \verb|identity()| must create a logical copy of \texttt{x} and then move this copy back to the caller, and do this in a manner that abstracts over all possible concrete types.
 
 The calling convention for a generic function passes \IndexDefinition{runtime type metadata}\emph{runtime type metadata} for each generic parameter in the function's generic signature. Runtime type metadata describes the \index{size of value}size and \index{alignment of value}alignment of a concrete type, and provides implementations of the \emph{move}, \emph{copy} and \emph{destroy} operations.
 
-For a trivial type, the move and copy operations simply copy the bytes of the value, while destroy does nothing. For a reference type, the value is a \index{reference count}reference-counted pointer, so copy and destroy operations update the \index{reference counting}reference count, while a move leaves the reference count unchanged. The value operations for structs and enums are defined recursively from their members. Finally, \index{weak reference type}weak references and existential types also have special value operations.
+For a trivial type, the move and copy operations simply copy the bytes of the value, while destroy does nothing. For a reference type, the value is a reference-counted pointer, so copy and destroy operations update the reference count, while a move leaves the reference count unchanged. The value operations for structs and enums are defined recursively from their members. Finally, \index{weak reference type}weak references and existential types also have special value operations.
 
 Traditionally, all types in the language were copyable. For a copyable type, a move is semantically equivalent to a copy followed by a destroy, only more efficient. \IndexSwift{5.9}Swift 5.9 introduced \index{non-copyable type}\emph{non-copyable types} \cite{se0390}, and \IndexSwift{6.0}Swift 6 extended generics to work with non-copyable types \cite{se0427}. We will not discuss non-copyable types in this book.
 
@@ -300,7 +300,7 @@ func drawShapes(_ shapes: Array<any Shape>) {
   }
 }
 \end{Verbatim}
-This function uses the \texttt{Shape} protocol in a new way. The existential type \texttt{any Shape} is a container for a value of some concrete type, together with its \index{runtime type metadata}runtime type metadata and a witness table describing the conformance. This container stores small values inline, otherwise it points to a heap-allocated \index{boxing}box. Observe the difference between the type \texttt{Array<S>} from the previous variant of \verb|drawShapes()|, and \texttt{Array<any Shape>} here. Every element of the latter has its own runtime type metadata and \index{witness table}witness table, so we can mix multiple types of shapes in one array. In the implementation, existential types are built on top of the core primitives of the generics system.
+This function uses the \texttt{Shape} protocol in a new way. The existential type \texttt{any Shape} is a container for a value of some concrete type, together with its \index{runtime type metadata}runtime type metadata and a witness table describing the conformance. This container stores small values inline, otherwise it points to a \index{heap allocation}heap-allocated box. Observe the difference between the type \texttt{Array<S>} from the previous variant of \verb|drawShapes()|, and \texttt{Array<any Shape>} here. Every element of the latter has its own runtime type metadata and \index{witness table}witness table, so we can mix multiple types of shapes in one array. In the implementation, existential types are built on top of the core primitives of the generics system.
 
 \begin{MoreDetails}
 \item Existential types: \ChapRef{chap:existential types}
@@ -509,7 +509,7 @@ This also means that at run time, we can recover a witness table for a conforman
 
 \begin{MoreDetails}
 \item Requirement signatures: \SecRef{requirement sig}
-\item Derived requirements: \SecRef{derived req}
+\item Derived requirements: \SecRef{sec:derived requirements}
 \item Valid type parameters: \SecRef{valid type params}
 \item Associated conformances: \SecRef{associated conformances}
 \item Recursive conformances: \SecRef{sec:recursive conformances}
@@ -554,7 +554,7 @@ Rust's \emph{traits} are similar to Swift's protocols; traits can declare associ
 Rust's ``\texttt{where} clause elaboration'' is more limited than Swift's derived requirements formalism, and associated requirements sometimes need to be restated in the \texttt{where} clause of a generic declaration \cite{rust_bug}. An early attempt at formalizing Rust traits appears in a PhD dissertation from 2015 \cite{Milewski_2015}. A more recent effort is ``Chalk,'' an implementation of a \index{Prolog}Prolog-like solver based on Horn clauses~\cite{rust_chalk}.
 
 \paragraph{Java.}
-Traditional \index{Java}Java generics are implemented by erasing generic argument types at compile time, so that values of generic parameter type are always represented by object pointers, and primitive value types must be \index{boxing}boxed first. This avoids the complexity of dependent layout, at the cost of more runtime checks and heap allocations. Java generics also support \index{variance}\emph{variance}, a form of subtyping between different instantiations of the same generic type, defined in terms of the \index{subtype relation}subtype relation on their corresponding generic arguments~\cite{java_faq}. An effort to extend the Java virtual machine with support for user-defined value types and reified generics is currently underway~\cite{valhalla}.
+Traditional \index{Java}Java generics are implemented by erasing generic argument types at compile time, so that values of generic parameter type are always represented by object pointers, and primitive value types must be \index{heap allocation}boxed first. This avoids the complexity of dependent layout, at the cost of more runtime checks and heap allocations. Java generics also support \index{variance}\emph{variance}, a form of subtyping between different instantiations of the same generic type, defined in terms of the \index{subtype relation}subtype relation on their corresponding generic arguments~\cite{java_faq}. An effort to extend the Java virtual machine with support for user-defined value types and reified generics is currently underway~\cite{valhalla}.
 
 \paragraph{Hylo.}
 \index{Hylo} Hylo is a research language with a focus on mutable value semantics \cite{hylo}. Hylo's generic programming capabilities are similar to Swift and Rust. A previous iteration of the Hylo compiler used an implementation of generics based on string rewriting, like the Requirement Machine~\cite{hylorqm}. More recently, they switched to a different approach~\cite{hylogenerics}.

@@ -263,6 +263,8 @@ static MetadataResponse getSuperclassForMaybeIncompleteMetadata(
     // Its Superclass field is valid, so just read that field to get to the
     // superclass to proceed to the next step.
     auto *superMetadata = getMetadataForClass(classMetadata->Superclass);
+    if (!superMetadata)
+      return {nullptr, MetadataState::Complete};
     auto superState = tryGetCompleteMetadataNonblocking(superMetadata);
     return {superMetadata, superState};
   } else if (instantiateSuperclassMetadata) {

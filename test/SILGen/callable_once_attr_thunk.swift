@@ -53,21 +53,21 @@ func makeCalledAtMostOnceEscaping(_ f: @escaping (Big) -> Void) -> @callable(onc
 // CHECK: [[THUNK:%.*]] = function_ref @$s24callable_once_attr_thunk3BigVIegy_ACIeOoxy_TR : $@convention(thin) (Big, @guaranteed @callee_guaranteed (Big) -> ()) -> ()
 // CHECK-NEXT: [[ESCAPING:%.*]] = partial_apply [called_at_most_once] [[THUNK]]({{%.*}}) : $@convention(thin) (Big, @guaranteed @callee_guaranteed (Big) -> ()) -> ()
 // CHECK-NEXT: [[NOESCAPE:%.*]] = convert_escape_to_noescape [[ESCAPING]] : $@callable(once) @callee_owned (Big) -> () to $@noescape @callable(once) @callee_owned (Big) -> ()
-// CHECK: function_ref @$s24callable_once_attr_thunk23consumeCalledAtMostOnceyyyAA3BigVXEn_ADtF
+// CHECK: function_ref @$s24callable_once_attr_thunk23consumeCalledAtMostOnceyyyAA3BigVXEOon_ADtF
 // CHECK-NEXT: apply {{%.*}}([[NOESCAPE]], {{%.*}}) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Big) -> (), Big) -> ()
 // CHECK: } // end sil function '$s24callable_once_attr_thunk34testNoEscapeConversionThroughThunkyyyAA3BigVc_ADtF'
 func testNoEscapeConversionThroughThunk(_ f: @escaping (Big) -> Void, _ big: Big) {
   consumeCalledAtMostOnce(identity(f), big)
 }
 
-// CHECK-LABEL: sil hidden [ossa] @$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEn_ADtF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Big) -> (), Big) -> () {
-// CHECK: [[F_PROJ:%.*]] = project_box {{.*}} : ${ let @noescape @callable(once) @callee_owned (Big) -> () }, 0
-// CHECK: [[F_ADDR:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[F_PROJ]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
-// CHECK: [[F_VALUE:%.*]] = load [copy] [[F_ADDR]] : $*@noescape @callable(once) @callee_owned (Big) -> ()
+// CHECK-LABEL: sil hidden [ossa] @$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEOon_ADtF : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Big) -> (), Big) -> () {
+// CHECK: [[F:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] {{%.*}} : $@noescape @callable(once) @callee_owned (Big) -> ()
+// CHECK: [[F_BORROW:%.*]] = begin_borrow [[F]] : $@noescape @callable(once) @callee_owned (Big) -> ()
+// CHECK: [[F_VALUE:%.*]] = copy_value [[F_BORROW]] : $@noescape @callable(once) @callee_owned (Big) -> ()
 // CHECK: [[THUNK:%.*]] = function_ref @$s24callable_once_attr_thunk3BigVIOoxy_ACIeOoxn_TR
 // CHECK: partial_apply [called_at_most_once] [[THUNK]]([[F_VALUE]]) : $@convention(thin) (@in_guaranteed Big, @owned @noescape @callable(once) @callee_owned (Big) -> ()) -> ()
-// CHECK: function_ref @$s24callable_once_attr_thunk29acceptGenericCalledAtMostOnceyyyxXEn_xtlF
-// CHECK: } // end sil function '$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEn_ADtF'
+// CHECK: function_ref @$s24callable_once_attr_thunk29acceptGenericCalledAtMostOnceyyyxXEOon_xtlF
+// CHECK: } // end sil function '$s24callable_once_attr_thunk36testGenericCalledAtMostOnceParameteryyyAA3BigVXEOon_ADtF'
 func testGenericCalledAtMostOnceParameter(_ f: @callable(once) (Big) -> Void, _ big: Big) {
   acceptGenericCalledAtMostOnce(f, big)
 }

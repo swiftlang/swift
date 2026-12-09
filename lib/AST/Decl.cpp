@@ -39,6 +39,7 @@
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/InlinableText.h"
+#include "swift/AST/InternalMacro.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/LookupKinds.h"
 #include "swift/AST/MacroDefinition.h"
@@ -472,11 +473,19 @@ void Decl::attachParsedAttrs(DeclAttributes attrs) {
 
 void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                                bool visitFreestandingExpanded,
-                               bool visitExtensions) const {
+                               bool visitExtensions, bool recursive) const {
   auto &ctx = getASTContext();
   auto *mutableThis = const_cast<Decl *>(this);
   SourceManager &sourceMgr = ctx.SourceMgr;
   auto *moduleDecl = getModuleContext();
+
+  auto visit = [&](Decl *aux) {
+    callback(aux);
+    if (recursive) {
+      aux->visitAuxiliaryDecls(callback, visitFreestandingExpanded,
+                               visitExtensions, recursive);
+    }
+  };
 
   auto peerBuffers =
       evaluateOrDefault(ctx.evaluator,
@@ -487,7 +496,7 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
     auto startLoc = sourceMgr.getLocForBufferStart(bufferID);
     auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
     for (auto *peer : sourceFile->getTopLevelDecls()) {
-      callback(peer);
+      visit(peer);
     }
   }
 
@@ -516,14 +525,14 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
         auto startLoc = sourceMgr.getLocForBufferStart(*bufferID);
         auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
         for (auto *decl : sourceFile->getTopLevelDecls())
-          callback(decl);
+          visit(decl);
       }
     }
   }
 
   if (visitExtensions) {
     if (auto *NTD = dyn_cast<NominalTypeDecl>(this))
-      NTD->visitAuxiliaryExtensions(callback);
+      NTD->visitAuxiliaryExtensions(visit);
   }
 
   // FIXME: fold VarDecl::visitAuxiliaryVars into this.
@@ -564,6 +573,36 @@ void Decl::forEachAttachedMacro(MacroRole role,
 
     macroCallback(customAttr, macroDecl);
   }
+}
+
+void Decl::attachInternalMacro(MacroDecl *macro, MacroRole role) {
+  ASTContext &ctx = getASTContext();
+
+  // Build an implicit `@<macro>` custom attribute owned by this decl. A valid
+  // source location is required for the attribute to be expanded, so anchor it
+  // at this decl's location.
+  SourceLoc attrLoc = getLoc();
+  DeclNameRef macroName(macro->getBaseIdentifier());
+  auto *typeRepr =
+      UnqualifiedIdentTypeRepr::create(ctx, DeclNameLoc(attrLoc), macroName);
+  auto *typeExpr = new (ctx) TypeExpr(typeRepr);
+  auto *customAttr = CustomAttr::create(ctx, /*atLoc=*/attrLoc, typeExpr,
+                                        /*owner=*/this, /*implicit=*/true);
+  ASSERT(customAttr->AtLoc.isValid() &&
+         "macros with invalid source locations are not expanded");
+  addAttribute(customAttr);
+
+  // The macro is synthesized and never declared in source, so bind the
+  // attribute directly to it instead of relying on name lookup.
+  ctx.evaluator.cacheOutput(
+      ResolveMacroRequest{UnresolvedMacroReference(customAttr)},
+      ConcreteDeclRef(macro));
+
+  // Internal macros are attached during type checking, after the module's
+  // source lookup cache may already have been populated. The normal
+  // cache-population path won't find it; register the names it introduces
+  // explicitly so unqualified lookup of those names finds the expanded peer.
+  getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro, role);
 }
 
 unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
@@ -2661,6 +2700,57 @@ bool ExtensionDecl::isForReparenting() const {
   return false;
 }
 
+/// Whether \p ty (looking through optional sugar) is one of the
+/// standard-library types that `@_SwiftifyImport` generates for a safe wrapper:
+/// a `*Span` or a `Unsafe*BufferPointer`.
+static bool isSafeInteropType(Type ty) {
+  if (!ty || ty->hasError())
+    return false;
+
+  auto *nominal = ty->lookThroughAllOptionalTypes()->getAnyNominal();
+  if (!nominal)
+    return false;
+
+  // Only types the forward transform actually produces belong here.
+  ASTContext &ctx = nominal->getASTContext();
+  const NominalTypeDecl *safeInteropTypes[] = {
+      ctx.getSpanDecl(),
+      ctx.getRawSpanDecl(),
+      ctx.getMutableSpanDecl(),
+      ctx.getMutableRawSpanDecl(),
+      ctx.getUnsafeBufferPointerDecl(),
+      ctx.getUnsafeMutableBufferPointerDecl(),
+      ctx.getUnsafeRawBufferPointerDecl(),
+      ctx.getUnsafeMutableRawBufferPointerDecl(),
+  };
+  return llvm::is_contained(safeInteropTypes, nominal);
+}
+
+bool AbstractFunctionDecl::hasSafeInteropSignature() const {
+  if (auto *params = getParameters()) {
+    for (auto *param : *params) {
+      if (isSafeInteropType(param->getInterfaceType()))
+        return true;
+    }
+  }
+  // FIXME: add support for safe return value
+  return false;
+}
+
+bool AbstractFunctionDecl::hasSafeInteropResultType() const {
+  auto *fd = dyn_cast<FuncDecl>(this);
+  return fd && isSafeInteropType(fd->getResultInterfaceType());
+}
+
+bool AbstractFunctionDecl::isSafeFFImpl() const {
+  // Note: This deliberately doesn't check whether the
+  // `SafeForeignFunctionImpl` feature is enabled. `hasOnlyCEntryPoint()`
+  // and `checkAccess()` use it to decide the function's mangling, calling
+  // convention and visibility, which must be the same in every compile job,
+  // including clients built without the feature.
+  return isObjCImplementation() && hasSafeInteropSignature();
+}
+
 bool Decl::hasOnlyCEntryPoint() const {
   if (ExternAttr::find(getAttrs(), ExternKind::C))
     return true;
@@ -2668,8 +2758,17 @@ bool Decl::hasOnlyCEntryPoint() const {
   if (auto cdeclAttr = getAttrs().getAttribute<CDeclAttr>()) {
     // The @c syntax only provides C entrypoints, not Swift ones. The historical
     // @_cdecl introduces both Swift and C entrypoints.
-    if (!cdeclAttr->Underscored)
+    if (!cdeclAttr->Underscored) {
+      // A Safe Foreign Function Implementation (SafeFFImpl) is annotated with
+      // `@c`, but it doesn't provide a C entry point itself, so return false
+      // in this case. Instead, a peer function generated by the
+      // `@_AddSafeFFImplPeer` macro provides the C entry point.
+      auto *AFD = dyn_cast<AbstractFunctionDecl>(this);
+      if (AFD && AFD->isSafeFFImpl())
+        return false;
+
       return true;
+    }
   }
 
   if (getAttrs().hasAttribute<CxxDeclAttr>())
@@ -6231,11 +6330,23 @@ static bool checkAccess(const DeclContext *useDC, const ValueDecl *VD,
   // If this is an @_objcImplementation member implementation, and we aren't in
   // a context where we would access its storage directly, forbid access. Name
   // lookups will instead find and use the matching interface decl.
+  //
+  // Exception: a Safe Foreign Function Implementation (SafeFFImpl) remains
+  // callable from Swift. Its C entry point is a separate, generated
+  // `@_AddSafeFFImplPeer` peer that calls into the Swift function.
+  //
   // FIXME: Passing `true` for `isAccessOnSelf` may cause false positives.
+  //
+  // `isSafeFFImpl()` can only be true for an `@implementation`, so test it
+  // *after* the `@implementation` guards: in the common case it is never
+  // evaluated, avoiding a redundant walk of the attribute list on every lookup
+  // result.
+  auto *AFD = dyn_cast<AbstractFunctionDecl>(VD);
   if ((VD->isObjCImplementation() ||
-         isObjCMemberImplementation(VD, getAccessLevel)) &&
-      VD->getAccessSemanticsFromContext(useDC, /*isAccessOnSelf=*/true)
-          != AccessSemantics::DirectToStorage)
+       isObjCMemberImplementation(VD, getAccessLevel)) &&
+      !(AFD && AFD->isSafeFFImpl()) &&
+      VD->getAccessSemanticsFromContext(useDC, /*isAccessOnSelf=*/true) !=
+          AccessSemantics::DirectToStorage)
     return false;
 
   if (VD->getASTContext().isAccessControlDisabled())
@@ -6355,8 +6466,16 @@ bool ValueDecl::isAccessibleFrom(const DeclContext *useDC,
                      [&]() { return getFormalAccess(); });
 }
 
+ModuleDecl *Decl::getModuleContextForImportAccess() const {
+  auto *module = getModuleContext();
+  if (!module->isClangBridgingHeaderImportModule() ||
+      isa_and_nonnull<clang::NamespaceDecl>(getClangDecl()))
+    return module;
+  return getModuleContextForNameLookup();
+}
+
 ImportAccessLevel Decl::getImportAccessFrom(const DeclContext *useDC) const {
-  ModuleDecl *Mod = getModuleContext();
+  ModuleDecl *Mod = getModuleContextForImportAccess();
   if (useDC && useDC->getParentModule() != Mod) {
     if (auto useSF = useDC->getParentSourceFile()) {
       return useSF->getImportAccessLevel(Mod);
@@ -6933,6 +7052,16 @@ GenericTypeDecl::GenericTypeDecl(DeclKind K, DeclContext *DC,
                                  GenericParamList *GenericParams) :
     GenericContext(DeclContextKind::GenericTypeDecl, DC, GenericParams),
     TypeDecl(K, DC, name, nameLoc, inherited) {}
+
+bool GenericTypeDecl::isGenericOrUnboundTypeAlias() const {
+  if (hasGenericParamList())
+    return true;
+
+  if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(this))
+    return typeAliasDecl->getUnderlyingType()->is<UnboundGenericType>();
+
+  return false;
+}
 
 TypeAliasDecl::TypeAliasDecl(SourceLoc TypeAliasLoc, SourceLoc EqualLoc,
                              Identifier Name, SourceLoc NameLoc,
@@ -8386,7 +8515,7 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(
@@ -11179,6 +11308,45 @@ Type AbstractFunctionDecl::getMethodInterfaceType() const {
   return Ty->castTo<AnyFunctionType>()->getResult();
 }
 
+// These helpers are copied from ImporterImpl.h.
+// FIXME: Refactor C array helpers (these might become Decl methods)
+template <typename DeclTy>
+static DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  if (!attr || !attr->getCounterpart())
+    return nullptr;
+
+  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
+}
+
+template <typename DeclTy>
+static DeclTy *getDeclForCArrayProjection(DeclTy *decl,
+                                          CArrayProjection projection) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  if (!attr || attr->getProjection() == projection)
+    return decl;
+
+  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
+  if (!counterpart)
+    return nullptr;
+  auto *counterpartAttr =
+      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  return counterpartAttr && counterpartAttr->getProjection() == projection
+             ? counterpart : nullptr;
+}
+
+template <typename DeclTy>
+static DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
+                                                  const ValueDecl *reference) {
+  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
+  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
+              : decl;
+}
+
 AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
   // Async functions can't have async alternatives
   if (hasAsync())
@@ -11204,7 +11372,7 @@ AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
     }
   }
 
-  return alternative;
+  return getDeclForCArrayProjectionMatching(alternative, this);
 }
 
 static bool isPotentialCompletionHandler(const ParamDecl *param) {
@@ -11518,23 +11686,61 @@ bool AbstractFunctionDecl::isBodySkipped() const {
                            IsFunctionBodySkippedRequest{this}, false);
 }
 
-/// Determines whether typechecking can be skipped for a function body. Bodies
-/// are skipped as a performance optimization when an
-/// `-experimental-skip-*-function-bodies` flag is specified and the body meets
-/// the criteria for skipping. If a body is skipped during typechecking, it is
-/// also skipped during SILGen. Some bodies cannot be skipped, even when they
-/// otherwise meet the criteria, because typechecking them has essential
-/// side-effects that are required for correctness of the AST.
-bool IsFunctionBodySkippedRequest::evaluate(
-    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
-  auto &Ctx = afd->getASTContext();
-  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
-  if (skippingMode == FunctionBodySkipping::None)
+static bool isInSecondaryFile(const AbstractFunctionDecl *AFD) {
+  auto *SF = AFD->getOutermostParentSourceFile();
+  if (!SF || SF->isPrimary())
     return false;
 
+  switch (SF->Kind) {
+  case SourceFileKind::Main:
+  case SourceFileKind::Library: {
+    auto *M = SF->getParentModule();
+    return M->isMainModule() && !M->getPrimarySourceFiles().empty();
+  }
+  case SourceFileKind::Interface:
+  case SourceFileKind::SIL:
+    // These are always effectively primary files.
+    return false;
+  case SourceFileKind::SyntheticMacro:
+  case SourceFileKind::MacroExpansion:
+  case SourceFileKind::DefaultArgument:
+    ABORT("Not outermost files");
+  }
+  llvm_unreachable("bad SourceFileKind");
+}
+
+/// Determines whether typechecking can be skipped for a function body. Bodies
+/// are generally skipped when:
+/// - They are in secondary source files.
+/// - When the `-experimental-skip-*-function-bodies` flag is specified and the
+///   body meets the criteria for skipping.
+///
+/// If a body is skipped during typechecking, it is also skipped during SILGen.
+/// Some bodies cannot be skipped, even when they otherwise meet the criteria,
+/// because typechecking them has essential side-effects that are required for
+/// correctness of the AST.
+bool IsFunctionBodySkippedRequest::evaluate(
+    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
   // Functions that have been synthesized for clang modules will be serialized
-  // because they have shared linkage.
+  // because they have shared linkage. Check this first since
+  // `isInSecondaryFile` assumes macros always have outermost files.
   if (isa<ClangModuleUnit>(afd->getDeclContext()->getModuleScopeContext()))
+    return false;
+
+  bool inSecondary = isInSecondaryFile(afd);
+  if (auto *fd = dyn_cast<FuncDecl>(afd)) {
+    // HACK: Top-level functions in script-mode files can capture top-level
+    // vars, so they need to be type-checked to get their captures correct. Once
+    // we fix top-level code to consistently treat top-level vars as local or
+    // global we can remove this.
+    if (fd->hasTopLevelLocalContextCaptures())
+      inSecondary = false;
+  }
+
+  auto &Ctx = afd->getASTContext();
+  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
+
+  if (skippingMode == FunctionBodySkipping::None && !inSecondary)
     return false;
 
   if (auto *accessor = dyn_cast<AccessorDecl>(afd)) {
@@ -11557,8 +11763,8 @@ bool IsFunctionBodySkippedRequest::evaluate(
         return false;
 
   // Skipping all bodies won't serialize anything, so we can skip everything
-  // else.
-  if (skippingMode == FunctionBodySkipping::All)
+  // else. Same goes for secondaries.
+  if (skippingMode == FunctionBodySkipping::All || inSecondary)
     return true;
 
   // If we want all types (for LLDB) then we can't skip functions with nested
@@ -12825,7 +13031,7 @@ bool FuncDecl::isSingleYieldFunction() const {
 }
 
 AnyFunctionType::Yield FuncDecl::getSingleYieldType() const {
-  ASSERT(isSingleYieldFunction());
+  ASSERT(getYields() && getYields()->size() == 1);
   SmallVector<AnyFunctionType::Yield, 1> yields;
   getYieldInterfaceTypes(yields);
   return yields.front();
@@ -14333,6 +14539,12 @@ std::optional<BuiltinMacroKind> MacroDecl::getBuiltinKind() const {
   if (def.kind != MacroDefinition::Kind::Builtin)
     return std::nullopt;
   return def.getBuiltinKind();
+}
+
+bool MacroDecl::isSafeFFImplMacro() const {
+  return getDefinition() == MacroDefinition::Kind::Internal &&
+         getBaseName() == getASTContext().getIdentifier(
+                              InternalMacroName::AddSafeFFImplPeer);
 }
 
 MacroDefinition MacroDefinition::forExpanded(

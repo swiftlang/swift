@@ -1125,10 +1125,8 @@ public:
     Node::Kind kind;
     switch (F->getFlags().getConvention()) {
     case FunctionMetadataConvention::Swift:
-      kind = !F->getFlags().isEscaping()
-                 ? Node::Kind::NoEscapeFunctionType
-                 : getEscapingSwiftFunctionNodeKind(
-                       F->getExtFlags().getExecutionSemantics());
+      kind = !F->getFlags().isEscaping() ? Node::Kind::NoEscapeFunctionType
+                                         : Node::Kind::FunctionType;
       break;
     case FunctionMetadataConvention::Block:
       kind = Node::Kind::ObjCBlock;
@@ -1246,6 +1244,14 @@ public:
     // This needs to use the same order as the demangler.
 
     // TODO: the C function type would go here
+
+    if (F->getFlags().getConvention() == FunctionMetadataConvention::Swift) {
+      if (auto semanticsKind = getExecutionSemanticsNodeKind(
+              F->getExtFlags().getExecutionSemantics())) {
+        auto node = Dem.createNode(*semanticsKind);
+        funcNode->addChild(node, Dem);
+      }
+    }
 
     if (F->getExtFlags().hasSendingResult()) {
       auto node = Dem.createNode(Node::Kind::SendingResultFunctionType);

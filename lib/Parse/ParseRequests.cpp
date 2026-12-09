@@ -640,6 +640,29 @@ SourceFileParsingResult parseSourceFile(SourceFile &SF) {
 
 } // namespace
 
+//----------------------------------------------------------------------------//
+// IsScriptModeRequest computation.
+//----------------------------------------------------------------------------//
+
+bool IsScriptModeRequest::evaluate(Evaluator &evaluator,
+                                   const SourceFile *SF) const {
+  if (SF->Kind != SourceFileKind::Main)
+    return false;
+
+#if SWIFT_BUILD_SWIFT_SYNTAX
+  auto *exportedSourceFile = SF->getExportedSourceFile();
+  if (!exportedSourceFile)
+    return true;
+
+  // A main source file that declares an '@main' type is parsed like a library.
+  if (swift_ASTGen_sourceFileHasMainTypeDecl(SF->getASTContext(),
+                                             exportedSourceFile))
+    return false;
+#endif
+
+  return true;
+}
+
 SourceFileParsingResult ParseSourceFileRequest::evaluate(Evaluator &evaluator,
                                                          SourceFile *SF) const {
   assert(SF);
@@ -654,12 +677,21 @@ SourceFileParsingResult ParseSourceFileRequest::evaluate(Evaluator &evaluator,
   diags.setSuppressWarnings(didSuppressWarnings || shouldSuppress);
   SWIFT_DEFER { diags.setSuppressWarnings(didSuppressWarnings); };
 
+  auto result = [&] {
 #if SWIFT_BUILD_SWIFT_SYNTAX
-  if (shouldParseViaASTGen(*SF))
-    return parseSourceFileViaASTGen(*SF);
+    if (shouldParseViaASTGen(*SF))
+      return parseSourceFileViaASTGen(*SF);
 #endif
 
-  return parseSourceFile(*SF);
+    return parseSourceFile(*SF);
+  }();
+
+  if (SF->isScriptMode()) {
+    (void)SF->getParentModule()->registerEntryPointFile(
+        SF, SourceLoc(), /*kind=*/std::nullopt);
+  }
+
+  return result;
 }
 
 evaluator::DependencySource ParseSourceFileRequest::readDependencySource(

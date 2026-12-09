@@ -1152,6 +1152,35 @@ visitResumeThrowingContinuationThrowing(BuiltinInst *bi, StringRef attr) {
   return OperandOwnership::TrivialUse;
 }
 
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationResult(BuiltinInst *bi, StringRef attr) {
+  // The value operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationError(BuiltinInst *bi, StringRef attr) {
+  // The error operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationUnboxedError(BuiltinInst *bi, StringRef attr) {
+  // The error operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, ContinuationHasUnboxedError)
+
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, TaskRunInline)
 
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, InitializeDefaultActor)
@@ -1209,10 +1238,11 @@ OperandOwnershipBuiltinClassifier::visitTaskPushDeadline(BuiltinInst *bi,
 // Trivial use since our operand is just an UnsafeRawPointer.
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskPopDeadline)
 
+// The buffers are passed by address, and address operands are trivial at the
+// SIL level.
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, CreateSplitContinuation)
-// The resume buffer is passed by address, and address operands are trivial at
-// the SIL level.
-BUILTIN_OPERAND_OWNERSHIP(TrivialUse, GetSplitContinuationAddr)
+// The runtime uses the handlers until the await resumes.
+BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, GetSplitContinuationAddr)
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, DestroySplitContinuation)
 
 #undef BUILTIN_OPERAND_OWNERSHIP

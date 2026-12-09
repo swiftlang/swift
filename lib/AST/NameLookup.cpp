@@ -1330,9 +1330,14 @@ SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
                                                  ResolveToNominalOptions(),
                                                  modulesFound,
                                                  result.anyObject);
-    result.decls.insert(result.decls.end(),
-                        rhsNominals.begin(),
-                        rhsNominals.end());
+
+    for (auto *nominalDecl : rhsNominals) {
+      // Invalid code, eg Self: Foo where Foo is a struct
+      if (!isa<ClassDecl>(nominalDecl) && !isa<ProtocolDecl>(nominalDecl))
+        continue;
+
+      result.decls.push_back(nominalDecl);
+    }
 
     // Collect inverse markings on 'Self'.
     result.inverses.insertAll(rhsDecls.second);

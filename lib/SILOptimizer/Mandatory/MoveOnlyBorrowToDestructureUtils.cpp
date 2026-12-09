@@ -398,10 +398,12 @@ bool Implementation::gatherUses(SILValue value) {
       //
       // Likewise treat opening a borrowed existential as a full liveness use of
       // the existential: its payload is not part of the existential's type
-      // tree, so we can't destructure through it.
+      // tree, so we can't destructure through it. The same goes for the
+      // isolation of a function.
       if (isa<SwitchEnumInst>(nextUse->getUser()) ||
           (isa<OpenExistentialValueInst>(nextUse->getUser()) &&
-           isa<BeginBorrowInst>(nextUse->get()))) {
+           isa<BeginBorrowInst>(nextUse->get())) ||
+          isa<FunctionExtractIsolationInst>(nextUse->getUser())) {
         SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
         TypeTreeLeafTypeRange::get(nextUse, getRootValue(), leafRanges);
         if (!leafRanges.size()) {
@@ -1122,9 +1124,10 @@ static void insertEndBorrowsForNonConsumingUse(Operand *op,
       return true;
     });
   } else if (isa<SwitchEnumInst>(op->getUser()) ||
-             isa<OpenExistentialValueInst>(op->getUser())) {
-    LLVM_DEBUG(llvm::dbgs() << "    -- Ending borrow for switch or opened "
-                               "existential:\n"
+             isa<OpenExistentialValueInst>(op->getUser()) ||
+             isa<FunctionExtractIsolationInst>(op->getUser())) {
+    LLVM_DEBUG(llvm::dbgs() << "    -- Ending borrow for switch, opened "
+                               "existential, or function isolation:\n"
                                "    ";
                op->getUser()->print(llvm::dbgs()));
     // End the borrow where the original borrow of the subject was ended.

@@ -60,7 +60,7 @@ public func makeOnStack(_ box: Box) {
 
 // CHECK-LABEL: define{{.*}} swiftcc void @"$s4test11makeOnStackyyAA3BoxCF"(ptr %0)
 // CHECK: call ptr @swift_initStackObject(ptr getelementptr inbounds{{.*}} @metadata.{{[0-9]+}}
-// CHECK: call swiftcc void @"$s4test4takeyyyyXEnF"(
+// CHECK: call swiftcc void @"$s4test4takeyyyyXEOnF"(
 // CHECK: call void @swift_release(ptr %0)
 // CHECK: ret void
 
@@ -82,8 +82,8 @@ public struct GenericResource<T>: ~Copyable {
 // because the enclosing function still owns it, so the forwarder must not
 // destroy that field once the call has taken the consumed one.
 //
-// CHECK-LABEL: define internal swiftcc void @"$s4test24mixedNoncopyableCapturesyyAA3BoxCFyyXEfU_TA"(ptr swiftself %0)
-// CHECK:  call swiftcc void @"$s4test24mixedNoncopyableCapturesyyAA3BoxCFyyXEfU_"(
+// CHECK-LABEL: define internal swiftcc void @"$s4test24mixedNoncopyableCapturesyyAA3BoxCFyyXEOfU_TA"(ptr swiftself %0)
+// CHECK:  call swiftcc void @"$s4test24mixedNoncopyableCapturesyyAA3BoxCFyyXEOfU_"(
 // CHECK-NEXT: ret void
 public func mixedNoncopyableCaptures(_ box: Box) {
   let consumed = Resource(box: box)
@@ -99,12 +99,12 @@ public func mixedNoncopyableCaptures(_ box: Box) {
 // moves the value out of the context into a temporary for the call, so there
 // is nothing left to destroy or release.
 //
-// CHECK-LABEL: define internal swiftcc void @"$s4test19genericOwnedCaptureyyx_AA15GenericResourceVyxGntlFyyXEfU_TA"(ptr swiftself %0)
+// CHECK-LABEL: define internal swiftcc void @"$s4test19genericOwnedCaptureyyx_AA15GenericResourceVyxGntlFyyXEOfU_TA"(ptr swiftself %0)
 // CHECK:  [[FIELD:%.*]] = getelementptr inbounds i8, ptr %0, i64 {{%.*}}
 // CHECK:  call ptr @"$s4test15GenericResourceVyxGlWOb"(ptr [[FIELD]], ptr %arg.temp, ptr %T, ptr {{%.*}})
 // CHECK-NOT: call void @swift_release
 // CHECK-NOT: call void @swift_deallocUninitializedObject
-// CHECK:  call swiftcc void @"$s4test19genericOwnedCaptureyyx_AA15GenericResourceVyxGntlFyyXEfU_"(ptr noalias %arg.temp, ptr %T)
+// CHECK:  call swiftcc void @"$s4test19genericOwnedCaptureyyx_AA15GenericResourceVyxGntlFyyXEOfU_"(ptr noalias %arg.temp, ptr %T)
 // CHECK-NEXT: ret void
 public func genericOwnedCapture<T>(_ x: T, _ r: consuming GenericResource<T>) {
   take { r.use() }
@@ -123,10 +123,10 @@ public func genericOwnedCaptureEscaping<T>(_ x: T, _ r: consuming GenericResourc
 // context doesn't own the value and the forwarder only passes the address
 // along.
 //
-// CHECK-LABEL: define internal swiftcc void @"$s4test19genericInoutCaptureyyAA15GenericResourceVyxGzlFyyXEfU_TA"(ptr swiftself %0)
+// CHECK-LABEL: define internal swiftcc void @"$s4test19genericInoutCaptureyyAA15GenericResourceVyxGzlFyyXEOfU_TA"(ptr swiftself %0)
 // CHECK:  [[ADDR_FIELD:%.*]] = getelementptr inbounds nuw <{ %swift.refcounted, [8 x i8], ptr }>, ptr %0, i32 0, i32 2
 // CHECK-NEXT: [[ADDR:%.*]] = load ptr, ptr [[ADDR_FIELD]]
-// CHECK-NEXT: tail call swiftcc void @"$s4test19genericInoutCaptureyyAA15GenericResourceVyxGzlFyyXEfU_"(ptr [[ADDR]], ptr %T)
+// CHECK-NEXT: tail call swiftcc void @"$s4test19genericInoutCaptureyyAA15GenericResourceVyxGzlFyyXEOfU_"(ptr [[ADDR]], ptr %T)
 // CHECK-NEXT: ret void
 public func genericInoutCapture<T>(_ r: inout GenericResource<T>) {
   take { r.mutate() }
@@ -135,12 +135,12 @@ public func genericInoutCapture<T>(_ r: inout GenericResource<T>) {
 // A closure that consumes one value and mutates another owns only the
 // consumed value.
 //
-// CHECK-LABEL: define internal swiftcc void @"$s4test28genericOwnedAndInoutCapturesyyAA15GenericResourceVyxGn_AEztlFyyXEfU_TA"(ptr swiftself %0)
+// CHECK-LABEL: define internal swiftcc void @"$s4test28genericOwnedAndInoutCapturesyyAA15GenericResourceVyxGn_AEztlFyyXEOfU_TA"(ptr swiftself %0)
 // CHECK:  call ptr @"$s4test15GenericResourceVyxGlWOb"(ptr {{%.*}}, ptr %arg.temp, ptr %T, ptr {{%.*}})
 // CHECK:  [[ADDR:%.*]] = load ptr, ptr {{%.*}}
 // CHECK-NOT: call void @swift_release
 // CHECK-NOT: call void @swift_deallocUninitializedObject
-// CHECK:  call swiftcc void @"$s4test28genericOwnedAndInoutCapturesyyAA15GenericResourceVyxGn_AEztlFyyXEfU_"(ptr noalias %arg.temp, ptr [[ADDR]], ptr %T)
+// CHECK:  call swiftcc void @"$s4test28genericOwnedAndInoutCapturesyyAA15GenericResourceVyxGn_AEztlFyyXEOfU_"(ptr noalias %arg.temp, ptr [[ADDR]], ptr %T)
 // CHECK-NEXT: ret void
 public func genericOwnedAndInoutCaptures<T>(_ c: consuming GenericResource<T>, _ r: inout GenericResource<T>) {
   take {
@@ -157,9 +157,9 @@ public func genericOwnedAndInoutCaptures<T>(_ c: consuming GenericResource<T>, _
 public func inspect(_ f: borrowing @once () -> Void) {}
 public func run(_ body: () -> Void) { body() }
 
-// CHECK-LABEL: define{{.*}} swiftcc void @"$s4test15borrowedForwardyyyyXEF"(ptr %0, ptr %1)
+// CHECK-LABEL: define{{.*}} swiftcc void @"$s4test15borrowedForwardyyyyXEOF"(ptr %0, ptr %1)
 // CHECK-NOT: call {{.*}}@swift_retain
-// CHECK: call swiftcc void @"$s4test7inspectyyyyXEF"(ptr %0, ptr %1)
+// CHECK: call swiftcc void @"$s4test7inspectyyyyXEOF"(ptr %0, ptr %1)
 // CHECK-NOT: call {{.*}}@swift_release
 // CHECK: ret void
 public func borrowedForward(_ f: borrowing @once () -> Void) {
@@ -168,11 +168,11 @@ public func borrowedForward(_ f: borrowing @once () -> Void) {
 
 // An ordinary nonescaping closure that borrows the value has a context on the
 // stack, which doesn't own the value.
-// CHECK-LABEL: define{{.*}} swiftcc void @"$s4test15borrowedCaptureyyyyXEF"(ptr %0, ptr %1)
+// CHECK-LABEL: define{{.*}} swiftcc void @"$s4test15borrowedCaptureyyyyXEOF"(ptr %0, ptr %1)
 // CHECK: [[CONTEXT:%.*]] = alloca i8, i64 32
 // CHECK-NOT: call {{.*}}@swift_allocObject
 // CHECK-NOT: call {{.*}}@swift_retain
-// CHECK: call swiftcc void @"$s4test3runyyyyXEF"(ptr @"$s4test15borrowedCaptureyyyyXEFyyXEfU_TA{{(\.ptrauth)?}}", ptr [[CONTEXT]])
+// CHECK: call swiftcc void @"$s4test3runyyyyXEF"(ptr @"$s4test15borrowedCaptureyyyyXEOFyyXEfU_TA{{(\.ptrauth)?}}", ptr [[CONTEXT]])
 // CHECK-NOT: call {{.*}}@swift_release
 // CHECK: ret void
 public func borrowedCapture(_ f: borrowing @once () -> Void) {

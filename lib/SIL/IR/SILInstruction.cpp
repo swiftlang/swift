@@ -1472,6 +1472,12 @@ namespace {
   };
 } // end anonymous namespace
 
+bool AwaitAsyncContinuationInst::isSplitContinuation() const {
+  auto *builtin = dyn_cast<BuiltinInst>(getOperand());
+  return builtin && builtin->getBuiltinKind() ==
+                        BuiltinValueKind::GetSplitContinuationAddr;
+}
+
 bool SILInstruction::isAllocatingStack() const {
   return getStackAllocation().has_value();
 }
@@ -1533,7 +1539,6 @@ SILInstruction::getStackAllocation() const {
       BUILTIN_CASE(TaskAddCancellationHandlerWithReason, TaskAddCancellationHandler)
       BUILTIN_CASE(TaskPushDeadline, TaskPushDeadline)
       BUILTIN_CASE(TaskCancellationScopePush, TaskCancellationScopePush)
-      BUILTIN_CASE(CreateSplitContinuation, CreateSplitContinuation)
 #undef BUILTIN_CASE
 
       default:
@@ -1648,7 +1653,6 @@ SILInstruction::getStackDeallocation() const {
                    BuiltinTaskAddCancellationHandler)
       BUILTIN_CASE(TaskPopDeadline, BuiltinTaskPushDeadline)
       BUILTIN_CASE(TaskCancellationScopePop, BuiltinTaskCancellationScopePush)
-      BUILTIN_CASE(DestroySplitContinuation, BuiltinCreateSplitContinuation)
 #undef BUILTIN_CASE
 
       default:
@@ -2172,88 +2176,6 @@ bool SILInstruction::maySuspend() const {
   return false;
 }
 
-namespace {
-/// Walks the uses of a stack slot that holds an on-stack closure, such as the
-/// slot of an inlined `consuming` parameter. Succeeds only if the slot holds
-/// nothing but the closure: it's initialized once, by \c Initialization, and
-/// otherwise the closure is only taken out of it, moved into another slot, or
-/// destroyed in place.
-class OnStackClosureSlotWalker
-    : public TransitiveAddressWalker<OnStackClosureSlotWalker> {
-  friend TransitiveAddressWalker<OnStackClosureSlotWalker>;
-
-  AllocStackInst *Slot;
-  Operand *Initialization;
-  SmallVectorImpl<SILValue> &Takes;
-  SmallVectorImpl<SILInstruction *> &Destroys;
-  SmallVectorImpl<Operand *> &Moves;
-
-public:
-  OnStackClosureSlotWalker(AllocStackInst *slot, Operand *initialization,
-                           SmallVectorImpl<SILValue> &takes,
-                           SmallVectorImpl<SILInstruction *> &destroys,
-                           SmallVectorImpl<Operand *> &moves)
-      : Slot(slot), Initialization(initialization), Takes(takes),
-        Destroys(destroys), Moves(moves) {}
-
-private:
-  bool visitUse(Operand *use) {
-    if (use == Initialization)
-      return true;
-
-    auto *user = use->getUser();
-    if (isa<DeallocStackInst, EndAccessInst, DebugValueInst>(user))
-      return true;
-
-    // Anything else has to access the closure itself.
-    if (stripAccessMarkers(use->get()) != Slot)
-      return false;
-
-    if (auto *load = dyn_cast<LoadInst>(user)) {
-      if (load->getOwnershipQualifier() != LoadOwnershipQualifier::Take)
-        return false;
-      Takes.push_back(load);
-      return true;
-    }
-    if (isa<DestroyAddrInst>(user)) {
-      Destroys.push_back(user);
-      return true;
-    }
-    if (auto *copy = dyn_cast<CopyAddrInst>(user)) {
-      if (use->getOperandNumber() != CopyLikeInstruction::Src ||
-          !copy->isTakeOfSrc() || !copy->isInitializationOfDest())
-        return false;
-      Moves.push_back(&copy->getAllOperands()[CopyLikeInstruction::Dest]);
-      return true;
-    }
-    return false;
-  }
-};
-} // end anonymous namespace
-
-/// Finds where the on-stack closure that \p initialization stores into a stack
-/// slot is taken out of the slot or destroyed in place, following it into the
-/// slots it's moved into. Adds the closures taken out of the slots to \p takes
-/// and the destroys to \p destroys. Returns false if a slot has a use that this
-/// doesn't model, in which case \p takes and \p destroys are incomplete.
-static bool
-visitStackSlotsOfOnStackClosure(Operand *initialization,
-                                SmallVectorImpl<SILValue> &takes,
-                                SmallVectorImpl<SILInstruction *> &destroys) {
-  SmallVector<Operand *, 2> initializations = {initialization};
-  while (!initializations.empty()) {
-    auto *init = initializations.pop_back_val();
-    auto *slot = dyn_cast<AllocStackInst>(stripAccessMarkers(init->get()));
-    if (!slot)
-      return false;
-    OnStackClosureSlotWalker walker(slot, init, takes, destroys,
-                                    initializations);
-    if (walker.walk(slot) != AddressUseKind::NonEscaping)
-      return false;
-  }
-  return true;
-}
-
 /// Returns true if \p result, which is forwarded from \p use, holds the same
 /// closure as the operand rather than, for example, a closure that captures
 /// it along with other values.
@@ -2323,36 +2245,16 @@ PartialApplyInst::visitOnStackLifetimeEnds(
         continue;
       }
 
-      // An at-most-once closure passed to an inlined `consuming` parameter
-      // lives in the parameter's stack slot until the slot is promoted, so
-      // follow it into the values taken out of the slot.
-      if (auto *store = dyn_cast<StoreInst>(use->getUser());
-          store &&
-          store->getOwnershipQualifier() == StoreOwnershipQualifier::Init) {
-        // Only use what's found if every slot holds nothing but the closure.
-        SmallVector<SILValue, 2> takes;
-        SmallVector<SILInstruction *, 2> destroys;
-        if (visitStackSlotsOfOnStackClosure(
-                &store->getAllOperands()[CopyLikeInstruction::Dest], takes,
-                destroys)) {
-          for (auto take : takes)
-            pushDerivedValue(value, take, /*isSameClosure=*/true);
-          for (auto *destroy : destroys)
-            liveness.updateForUse(destroy, /*lifetimeEnding=*/true);
-          continue;
-        }
-      }
-
       auto forward = ForwardingOperand(use);
       if (!forward) {
         // There shouldn't be any other consumptions of a nonescaping
         // partial_apply that don't forward it along, aside from the ones
         // handled above: destroy_value, an apply of a closure whose call
-        // consumes it, move_value, and a store into a stack slot that holds
-        // nothing but the closure.
+        // consumes it, and move_value.
         //
         // On-stack partial_apply cannot be cloned, so it should never be used
-        // by a BranchInst.
+        // by a BranchInst. Its lifetime can only be followed through its SSA
+        // uses, so it should never be stored to memory.
         //
         // This is a fatal error because it performs SIL verification that is
         // not separately checked in the verifier. It is the only check that
@@ -2370,6 +2272,10 @@ PartialApplyInst::visitOnStackLifetimeEnds(
         if (isa<BranchInst>(user)) {
           llvm::report_fatal_error("partial_apply [on_stack] cannot be cloned");
         }
+        if (isa<StoreInst>(user)) {
+          llvm::report_fatal_error(
+              "partial_apply [on_stack] cannot be stored to memory");
+        }
         llvm::report_fatal_error("partial_apply [on_stack] has a consuming use "
                                  "that can't be followed to the end of its "
                                  "lifetime");
@@ -2385,15 +2291,10 @@ PartialApplyInst::visitOnStackLifetimeEnds(
 
   for (auto *inst : boundary.lastUsers) {
     Operand *consumingOperand = nullptr;
-    // A closure ends its lifetime at a `destroy_value`, at a `destroy_addr`
-    // of a stack slot that holds it, or at an apply of a closure whose call
-    // consumes it.
+    // A closure ends its lifetime at a `destroy_value` or at an apply of a
+    // closure whose call consumes it.
     if (auto *dvi = dyn_cast<DestroyValueInst>(inst)) {
       consumingOperand = &dvi->getOperandRef();
-    } else if (auto *dai = dyn_cast<DestroyAddrInst>(inst)) {
-      // The closure was destroyed in a stack slot, such as the slot of an
-      // inlined parameter.
-      consumingOperand = &dai->getOperandRef();
     } else {
       // at-most-once is consumed by an apply, look up the operand
       // where it appears. The apply may consume a value that this closure

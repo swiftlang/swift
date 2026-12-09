@@ -16,9 +16,11 @@ from . import scheme_mock
 
 
 class StashAndCleanTestCase(scheme_mock.SchemeMockTestCase):
-    """Coverage for the top-level repository's behaviour under the destructive
-    pre-update options.
+    """Coverage for the top-level repository's behaviour with uncommitted
+    changes.
 
+    Without --stash or --clean, updating a repository with uncommitted tracked
+    changes MUST fail without retrying and leave the changes untouched.
     --stash MUST preserve uncommitted tracked + untracked work (recoverable
     from `git stash`); --clean MUST discard it. Both modes additionally delete
     ignored files via the shared trailing `git clean -fdx`.
@@ -144,3 +146,33 @@ class StashAndCleanTestCase(scheme_mock.SchemeMockTestCase):
             os.path.isfile(os.path.join(self._repo1_path(), "build.ignored")),
             "--clean must delete ignored files.",
         )
+
+    def test_update_fails_on_uncommitted_changes(self):
+        self._clone()
+        self._seed_tracked_file()
+
+        local_repo1 = os.path.join(self.local_path, "repo1")
+        self.call(["git", "pull", "--rebase"], cwd=local_repo1)
+        self.call(
+            ["git", "commit", "--allow-empty", "-m", "upstream change"],
+            cwd=local_repo1,
+        )
+        self.call(["git", "push", "origin", "main"], cwd=local_repo1)
+
+        self._make_uncommitted_changes()
+        self._assert_working_tree_dirty()
+
+        with self.assertRaises(scheme_mock.PrintableSubprocessError) as cm:
+            self.call(self.base_args)
+
+        self.assertEqual(cm.exception.returncode, 1)
+        self.assertIn(
+            "[repo1] Cannot rebase 'repo1': working directory has uncommitted changes.",
+            cm.exception.output,
+        )
+        self.assertIn("update-checkout failed", cm.exception.output)
+        self.assertNotIn("Retry ", cm.exception.output)
+        self.assertNotIn("Traceback", cm.exception.output)
+
+        with open(os.path.join(self._repo1_path(), "tracked.txt")) as f:
+            self.assertEqual(f.read(), "MY UNCOMMITTED EDIT\n")

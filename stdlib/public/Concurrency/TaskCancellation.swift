@@ -381,7 +381,7 @@ extension Task where Success == Never, Failure == Never {
   /// - Returns: The ``CancellationError/Reason`` that was passed to the
   ///   originating cancellation call (e.g. via
   ///   ``Task/cancel(reason:)``, ``TaskGroup/cancelAll(reason:)``, or
-  ///   ``TaskCancellationScope/cancel(reason:)``), or
+  ///   `TaskCancellationScope.cancel(reason:)`), or
   ///   ``CancellationError/Reason/unspecified`` for tasks cancelled
   ///   through a reasonless entry point. `nil` if the current task is
   ///   not cancelled, or if there is no current task.

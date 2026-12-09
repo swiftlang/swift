@@ -34,15 +34,15 @@ func testNeverCalledThroughThunk() {
 }
 
 func testDoubleCallThroughThunk() {
-  let f = makeCalledAtMostOnce { x in print(x) } // expected-error {{'f' consumed more than once}}
-  f(1) // expected-note {{consumed here}}
-  f(2) // expected-note {{consumed again here}}
+  let f = makeCalledAtMostOnce { x in print(x) } // expected-error {{'f' called more than once}}
+  f(1) // expected-note {{called here}}
+  f(2) // expected-note {{called again here}}
 }
 
 func testGenericBodyThunkDoubleCall() {
-  let f = genericMakeCalledAtMostOnce { (x: Int) in print(x) } // expected-error {{'f' consumed more than once}}
-  f(1) // expected-note {{consumed here}}
-  f(2) // expected-note {{consumed again here}}
+  let f = genericMakeCalledAtMostOnce { (x: Int) in print(x) } // expected-error {{'f' called more than once}}
+  f(1) // expected-note {{called here}}
+  f(2) // expected-note {{called again here}}
 }
 
 func testCallAtMostOnceThroughThunkAtParameterBoundary(_ f: @escaping (Int) -> Void) {

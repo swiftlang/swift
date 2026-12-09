@@ -44,6 +44,9 @@ extension ApplyInst : OnoneSimplifiable, SILCombineSimplifiable {
 
 extension TryApplyInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
+    if tryTransformThickToThinCallee(of: self, context) {
+      return
+    }
     if tryRemoveUninhabitedErrorEdge(of: self, context) {
       return
     }
@@ -70,18 +73,16 @@ extension BeginApplyInst : OnoneSimplifiable {
 ///   %2 = thin_to_thick_function %1
 ///   %3 = apply %1(...): @convention(thin)
 ///
-private func tryTransformThickToThinCallee(of apply: ApplyInst, _ context: SimplifyContext) -> Bool {
+/// The same applies to a `try_apply`.
+///
+/// A consumed callee is only rewritten if it is noncopyable, because a copyable one might have a
+/// retain that the call balances.
+///
+private func tryTransformThickToThinCallee(of apply: FullApplySite, _ context: SimplifyContext) -> Bool {
   if let tttf = apply.callee as? ThinToThickFunctionInst,
-     !apply.callee.type.isCalleeConsumedFunction
+     !apply.callee.type.isCalleeConsumedFunction || apply.callee.type.isMoveOnly
   {
-    let builder = Builder(before: apply, context)
-    let newApply = builder.createApply(function: tttf.operand.value,
-                                       apply.substitutionMap,
-                                       arguments: Array(apply.arguments),
-                                       isNonThrowing: apply.isNonThrowing,
-                                       isNonAsync: apply.isNonAsync,
-                                       specializationInfo: apply.specializationInfo)
-    apply.replace(with: newApply, context)
+    apply.replace(withCallee: tttf.operand.value, arguments: Array(apply.arguments), context)
     return true
   }
   return false

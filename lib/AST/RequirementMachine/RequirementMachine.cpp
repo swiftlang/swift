@@ -436,7 +436,9 @@ RequirementMachine::performCompletion(RewriteSystem::ValidityPolicy policy) {
       unsigned ruleCount = System.getRules().size();
 
       // First, run the Knuth-Bendix algorithm to resolve overlapping rules.
-      auto error = System.performKnuthBendix(MaxRuleCount, MaxRuleLength);
+      auto error = System.performKnuthBendix(MaxRuleCount,
+                                             MaxRuleLength,
+                                             MaxTypeDifferences);
 
       unsigned rulesAdded = (System.getRules().size() - ruleCount);
 
@@ -459,7 +461,17 @@ RequirementMachine::performCompletion(RewriteSystem::ValidityPolicy policy) {
       // Build the property map, which also performs concrete term
       // unification; if this added any new rules, run the completion
       // procedure again.
-      Map.buildPropertyMap();
+      Map.buildPropertyMap(MaxTypeDifferences);
+
+      if (System.getLocalRules().size() > MaxRuleCount) {
+        return System.makeErrorResult(CompletionError::MaxRuleCount,
+                                      System.getRules().size() - 1);
+      }
+
+      if (System.getTypeDifferenceCount() > MaxTypeDifferences) {
+        return System.makeErrorResult(CompletionError::MaxTypeDifferences,
+                                      System.getRules().size() - 1);
+      }
 
       unsigned rulesAdded = (System.getRules().size() - ruleCount);
 
@@ -488,16 +500,6 @@ RequirementMachine::performCompletion(RewriteSystem::ValidityPolicy policy) {
           return System.makeErrorResult(CompletionError::MaxConcreteSize,
                                         ruleCount + i);
         }
-      }
-
-      if (System.getLocalRules().size() > MaxRuleCount) {
-        return System.makeErrorResult(CompletionError::MaxRuleCount,
-                                      System.getRules().size() - 1);
-      }
-
-      if (System.getTypeDifferenceCount() > MaxTypeDifferences) {
-        return System.makeErrorResult(CompletionError::MaxTypeDifferences,
-                                      System.getRules().size() - 1);
       }
     }
   }

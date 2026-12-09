@@ -339,7 +339,8 @@ CompletionError RewriteSystem::makeErrorResult(CompletionError::FailureKind kind
 /// succeeds, otherwise an error value indicating which limit was hit.
 std::optional<CompletionError>
 RewriteSystem::performKnuthBendix(unsigned maxRuleCount,
-                                  unsigned maxRuleLength) {
+                                  unsigned maxRuleLength,
+                                  unsigned maxTypeDifferences) {
   ASSERT(Initialized);
   ASSERT(!Minimized);
   ASSERT(!Frozen);
@@ -467,7 +468,12 @@ RewriteSystem::performKnuthBendix(unsigned maxRuleCount,
     resolvedLoops.clear();
 
     simplifyRightHandSides();
-    simplifyLeftHandSideSubstitutions(/*map=*/nullptr);
+    simplifyLeftHandSideSubstitutions(/*map=*/nullptr, maxTypeDifferences);
+
+    if (getTypeDifferenceCount() > maxTypeDifferences) {
+      return makeErrorResult(CompletionError::MaxTypeDifferences,
+                             getRules().size() - 1);
+    }
   } while (Rules.size() > ruleCount);
 
   return std::nullopt;

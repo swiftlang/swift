@@ -4,7 +4,7 @@
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_OnceFunctions
 
-// Only the Swift 6.5 runtime can demangle function types with execution
+// Only the Swift 6.6 runtime can demangle function types with execution
 // semantics.
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
@@ -48,4 +48,12 @@ print(describe(atMostOnce))
 print(describe(exactlyOnce))
 // CHECK-NEXT: @callable(once) (Swift.Int) throws -> Swift.String SSSiKXOo true
 print(describe(unsafeBitCast((@callable(once) (Int) throws -> String).self,
+                             to: UnsafeRawPointer.self)))
+
+// Non-escaping parameters keep their execution semantics.
+// CHECK-NEXT: (__owned @once () -> ()) -> () yyyXEOnc true
+print(describe(unsafeBitCast(((@once () -> Void) -> Void).self,
+                             to: UnsafeRawPointer.self)))
+// CHECK-NEXT: (__owned @callable(once) () -> Swift.Int) -> () ySiyXEOonc true
+print(describe(unsafeBitCast(((@callable(once) () -> Int) -> Void).self,
                              to: UnsafeRawPointer.self)))

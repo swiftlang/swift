@@ -36,6 +36,7 @@ namespace swift {
 
 class AnyFunctionType;
 class ASTContext;
+class DeclContext;
 class NominalTypeDecl;
 class Type;
 
@@ -471,6 +472,10 @@ public:
     return !(lhs == rhs);
   }
 };
+
+/// Whether scope restrictions apply to the declarations in \p dc. Lifetime
+/// dependencies should not be inferred, and @_lifetime should be rejected.
+bool scopeRestrictionsEnabled(const DeclContext *dc);
 
 /// The number of scope parameters a value of the declared type is restricted
 /// by.

@@ -118,7 +118,7 @@ extension AddressUseVisitor {
       return escapingAddressUse(of: operand)
 
     case is StructElementAddrInst, is TupleElementAddrInst,
-         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, 
+         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, is VectorBaseAddrInst,
          is InitEnumDataAddrInst,
          is InitExistentialAddrInst, is OpenExistentialAddrInst,
          is ProjectBlockStorageInst, is UncheckedAddrCastInst,
@@ -182,6 +182,7 @@ extension AddressUseVisitor {
       // Builtins that cannot load a nontrivial value.
       case .TSanInoutAccess, .ResumeThrowingContinuationReturning,
            .ResumeNonThrowingContinuationReturning, .GetSplitContinuationAddr,
+           .InitializeContinuationResult, .InitializeContinuationUnboxedError,
            .GenericAdd, .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
            .GenericFDiv, .GenericMul, .GenericFMul, .GenericSDiv,
            .GenericExactSDiv, .GenericShl, .GenericSRem, .GenericSub,

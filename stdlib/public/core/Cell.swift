@@ -39,6 +39,10 @@ public struct Cell<Value: ~Copyable>: ~Copyable {
   }
 }
 
+/// An alias for `Cell` with a proposed new name.
+@available(SwiftStdlib 5.0, *)
+public typealias MutableCell<Element: ~Copyable> = Cell<Element>
+
 extension Cell where Value: ~Copyable {
   @export(implementation)
   @_transparent
@@ -61,6 +65,28 @@ extension Cell where Value: ~Copyable {
   }
 }
 
+extension Cell where Value: ~Copyable {
+  /// Unsafely accesses the value within the cell through a borrow.
+  ///
+  /// This is unsafe because while borrows are outstanding, mutating the value
+  /// within the cell is formally disallowed under the Law of Exclusivity.
+  @unsafe
+  @export(implementation)
+  public var unsafeBorrow: Value {
+    @_transparent
+    @_unsafeSelfDependentResult
+    borrow {
+      unsafe _address.pointee
+    }
+
+    @_transparent
+    @_unsafeSelfDependentResult
+    nonmutating mutate {
+      unsafe &_address.pointee
+    }
+  }
+}
+
 extension Cell where Value: Copyable {
   @export(implementation)
   @_transparent
@@ -72,5 +98,44 @@ extension Cell where Value: Copyable {
     nonmutating set {
       set(newValue)
     }
+  }
+}
+
+@available(SwiftStdlib 6.2, *)
+extension MutableRef where Value: ~Copyable {
+  /// Converts this exclusive reference into a shared reference to a cell
+  /// containing the referenced value.
+  ///
+  /// This is safe because the mutable reference guarantees exclusive access
+  /// to the value. Consuming it gives up that exclusivity in exchange for
+  /// shared access through `Cell`, which permits mutation through any copy
+  /// of the resulting reference.
+  @export(implementation)
+  @_lifetime(copy self)
+  @_transparent
+  public consuming func cell() -> Ref<Cell<Value>> {
+    let ref = unsafe Ref(
+      unsafeAddress: UnsafeRawPointer(pointer)
+        .assumingMemoryBound(to: Cell<Value>.self),
+      borrowing: ()
+    )
+    return unsafe _overrideLifetime(ref, copying: self)
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+extension MutableSpan where Element: ~Copyable {
+  /// Converts this exclusive span into a shared span of cells containing its
+  /// elements.
+  ///
+  /// This is safe because the mutable span guarantees exclusive access to its
+  /// elements. Consuming it gives up that exclusivity in exchange for shared
+  /// access through `Cell`, which permits mutation through any copy of the
+  /// resulting span.
+  @export(implementation)
+  @_lifetime(copy self)
+  public consuming func cells() -> Span<Cell<Element>> {
+    let span = unsafe Span<Cell<Element>>(_unchecked: _pointer, count: _count)
+    return unsafe _overrideLifetime(span, copying: self)
   }
 }

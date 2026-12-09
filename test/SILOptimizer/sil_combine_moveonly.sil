@@ -150,6 +150,36 @@ bb0(%0: $Int):
   return %13
 }
 
+// Same as above, but with multiple destroys. Sinking the struct must not
+// replace the destroys of the struct by destroys of its operand.
+// rdar://194495112
+//
+// CHECK-LABEL: sil [ossa] @testNonCopyableForwardingStructDeinitMultipleDestroys :
+// CHECK:       bb1:
+// CHECK-NEXT:    [[S1:%[0-9]+]] = struct $NonCopyableForwardingStruct (%0 : $Int)
+// CHECK-NEXT:    destroy_value [[S1]]
+// CHECK:       bb2:
+// CHECK-NEXT:    [[S2:%[0-9]+]] = struct $NonCopyableForwardingStruct (%0 : $Int)
+// CHECK-NEXT:    destroy_value [[S2]]
+// CHECK-LABEL: } // end sil function 'testNonCopyableForwardingStructDeinitMultipleDestroys'
+sil [ossa] @testNonCopyableForwardingStructDeinitMultipleDestroys : $@convention(thin) (Int) -> () {
+bb0(%0: $Int):
+  %1 = struct $NonCopyableForwardingStruct(%0 : $Int)
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  br bb3
+
+bb2:
+  destroy_value %1
+  br bb3
+
+bb3:
+  %13 = tuple ()
+  return %13
+}
+
 // Test a "dead" non-Copyable enum-with-deinit that forwards a single
 // trivial value. The destroy_value cannot be eliminated without first
 // devirtualizing the deinit.

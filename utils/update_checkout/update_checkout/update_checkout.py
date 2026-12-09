@@ -22,7 +22,7 @@ from typing import Any, Dict, Hashable, Optional, List, Tuple, Union
 
 from .cli_arguments import CliArguments
 from .git_command import Git, GitException, is_any_repository_locked, is_commit_hash
-from .retry import exponential_retry
+from .retry import NonRetryableError, exponential_retry
 from .runner_arguments import AdditionalSwiftSourcesArguments, UpdateArguments
 from .parallel_runner import ParallelRunner
 from .commands import status
@@ -533,6 +533,15 @@ def update_single_repository(pool_args: UpdateArguments):
         # --rebase" that respects rebase.autostash.  See
         # http://stackoverflow.com/a/30209750/125349
         if not cross_repo and not detached_head:
+            dirty, _, _ = Git.run(
+                repo_path, ["status", "--porcelain", "--untracked-files=no"]
+            )
+            if dirty.strip():
+                raise NonRetryableError(
+                    f"[{repo_name}] Cannot rebase '{repo_name}': working directory "
+                    "has uncommitted changes. Commit or stash them, or rerun with "
+                    "--stash or --clean."
+                )
             Git.run(repo_path, ["rebase", "FETCH_HEAD"], echo=verbose, prefix=prefix)
         elif detached_head and verbose:
             print(
@@ -546,6 +555,8 @@ def update_single_repository(pool_args: UpdateArguments):
             echo=verbose,
             prefix=prefix,
         )
+    except NonRetryableError:
+        raise
     except Exception:
         if verbose:
             print('Error on repo "%s": %s' % (repo_path, traceback.format_exc()))
@@ -1298,9 +1309,11 @@ def main() -> int:
     # configuration, so remember what they looked like when we started.
     script_hashes = hash_files(script_file_paths())
 
+    fail_count = 0
+
     @exponential_retry(max_retries=args.max_retries, base_delay=args.retry_base_delay)
     def do_checkout() -> int:
-        nonlocal config, scheme_map, script_hashes
+        nonlocal config, scheme_map, script_hashes, fail_count
         clone_results = None
         skip_repo_list = []
         if args.clone or args.clone_with_ssh:
@@ -1403,9 +1416,19 @@ def main() -> int:
         fail_count = 0
         fail_count += ParallelRunner.check_results(clone_results, "CLONE")
         fail_count += ParallelRunner.check_results(update_results, "UPDATE")
+        if any(
+            isinstance(r, NonRetryableError)
+            for results in (clone_results, update_results)
+            if results is not None
+            for r in results
+        ):
+            raise NonRetryableError()
         return fail_count
 
-    fail_count = do_checkout()
+    try:
+        fail_count = do_checkout()
+    except NonRetryableError:
+        pass
     if fail_count > 0:
         print("update-checkout failed, fix errors and try again")
     elif not args.dump_hashes and not args.dump_hashes_config:

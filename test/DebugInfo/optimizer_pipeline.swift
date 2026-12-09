@@ -13,7 +13,7 @@ import Swift
 //
 // CHECK-LABEL: sil {{.*}}@$s18optimizer_pipeline1AVyACs13KeyValuePairsVyypypGcfC : $@convention(method) (@owned KeyValuePairs<Any, Any>, @thin A.Type) -> A {
 // CHECK: bb0(%0 : $KeyValuePairs<Any, Any>, %1 : $@thin A.Type):
-// CHECK: unreachable , scope [[S1]]
+// CHECK: unreachable , loc null, scope [[S1]]
 // CHECK-LABEL: } // end sil function '$s18optimizer_pipeline1AVyACs13KeyValuePairsVyypypGcfC'
 public struct A {
   public init(_ pairs: KeyValuePairs<Any, Any>) {

@@ -28,7 +28,7 @@ import Swift
 /// the continuation can only be used once.
 ///
 /// To create a continuation
-/// call ``withContinuation(of:throwing:_:)``.
+/// call ``withContinuation(of:throwing:_:)->Success``.
 ///
 /// To resume the task, suspended on a continuation, call ``resume(returning:)-5fa8w``,
 /// ``resume(throwing:)``, ``resume(with:)``, or ``resume()``.
@@ -99,8 +99,7 @@ public struct Continuation<Success: ~Copyable, Failure: Error>: ~Copyable, @unch
   @export(implementation)
   public consuming func resume(throwing error: __owned Failure) {
     #if $BuiltinContinuationNonCopyableSuccess
-    Builtin.resumeThrowingContinuationThrowing(context, error)
-    discard self // prevent deinit from firing
+    _continuationResumeThrowing(_takeContext(), error)
     #else
     fatalError("Swift compiler is incompatible with this SDK version")
     #endif
@@ -119,11 +118,10 @@ public struct Continuation<Success: ~Copyable, Failure: Error>: ~Copyable, @unch
     #if $BuiltinContinuationNonCopyableSuccess
     switch consume result {
     case .success(let val):
-      Builtin.resumeThrowingContinuationReturning(context, val)
+      resume(returning: val)
     case .failure(let err):
-      Builtin.resumeThrowingContinuationThrowing(context, err)
+      resume(throwing: err)
     }
-    discard self // prevent deinit from firing
     #else
     fatalError("Swift compiler is incompatible with this SDK version")
     #endif
@@ -218,7 +216,7 @@ public nonisolated(nonsending) func withContinuation<Success: ~Copyable>(
 /// the continuation is resumed.
 ///
 /// It must be waited on exactly once and cannot leave the
-/// ``withContinuation(of:throwing:_:)`` scope it was passed into, and it traps
+/// ``withContinuation(of:throwing:_:)->BodyResult`` scope it was passed into, and it traps
 /// if it is destroyed without being waited on.
 @available(SwiftStdlib 6.5, *)
 @safe
@@ -249,7 +247,12 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// call does not suspend at all and returns the value immediately.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait() async throws(Failure) -> sending Success {
-    try await Self._wait(context: _takeContext())
+    #if $BuiltinSplitContinuations
+    return try await Builtin.awaitSplitThrowingContinuation(
+      _takeContext(), Failure.self, nil, nil)
+    #else
+    fatalError("Swift compiler is incompatible with this SDK version")
+    #endif
   }
 
   /// Suspend until the paired ``Continuation`` is resumed, with a cancellation
@@ -257,12 +260,13 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// the suspension.
   ///
   /// If the continuation was already resumed before `wait` is called, this call
-  /// does not suspend at all and returns the value immediately.
+  /// does not suspend at all and returns the value immediately, and neither
+  /// handler runs.
   ///
   /// If the current task is already cancelled, `onCancel` runs before this
   /// function suspends.
   ///
-  /// `onPriorityEscalated` is always called once when `wait` is called, with
+  /// `onPriorityEscalated` is called once before the task suspends, with
   /// the task's current priority as both arguments, so that an escalation that
   /// happened before the handler was installed is not missed. It may therefore
   /// be called with a priority the work already runs at. Compare against the
@@ -280,14 +284,14 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// ```
   ///
   /// - Parameters:
-  ///   - onCancel: Run with the reason the task was cancelled with when it is
+  ///   - handleCancellation: Run with the reason the task was cancelled with when it is
   ///     cancelled while suspended here. It may run concurrently with the
   ///     resumption, and on any thread.
-  ///   - onPriorityEscalated: Run once when `wait` is called, and then when the
-  ///     task's priority is escalated while suspended here. The first argument
-  ///     is the old priority (before escalation), and the second argument is
-  ///     the new escalated priority. It may run concurrently with the
-  ///     resumption, and on any thread.
+  ///   - handlePriorityEscalation: Run once before the task suspends, and then when
+  ///     the task's priority is escalated while suspended here. The first
+  ///     argument is the old priority (before escalation), and the second
+  ///     argument is the new escalated priority. It may run concurrently with
+  ///     the resumption, and on any thread.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait(
     onCancel handleCancellation: sending (CancellationError.Reason) -> Void,
@@ -296,28 +300,35 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The handlers are wrapped so the runtime can hand them a raw reason and
     // raw priorities.
-    try await Self._wait(
-      context: _takeContext(),
-      onCancel: {
-        handleCancellation(CancellationError.Reason(_rawValue: $0) ?? .unspecified)
+    #if $BuiltinSplitContinuations
+    return try await Builtin.awaitSplitThrowingContinuation(
+      _takeContext(), Failure.self,
+      { reason in
+        handleCancellation(
+          CancellationError.Reason(_rawValue: reason) ?? .unspecified)
       },
-      onPriorityEscalated: {
+      { oldPriority, newPriority in
         handlePriorityEscalation(
-          TaskPriority(rawValue: $0), TaskPriority(rawValue: $1))
+          TaskPriority(rawValue: oldPriority),
+          TaskPriority(rawValue: newPriority))
       })
+    #else
+    fatalError("Swift compiler is incompatible with this SDK version")
+    #endif
   }
 
   /// Suspend until the paired ``Continuation`` is resumed, with a
   /// cancellation handler installed for the duration of the suspension.
   ///
   /// If the continuation was already resumed before `wait` is called, this
-  /// call does not suspend at all and returns the value immediately.
+  /// call does not suspend at all and returns the value immediately, and the
+  /// handler doesn't run.
   ///
   /// If the current task is already cancelled, `onCancel` runs before this
   /// function suspends.
   ///
   /// - Parameters:
-  ///   - onCancel: Run with the reason the task was cancelled with when it is
+  ///   - handleCancellation: Run with the reason the task was cancelled with when it is
   ///     cancelled while suspended here. It may run concurrently with the
   ///     resumption, and on any thread.
   @export(implementation)
@@ -325,20 +336,27 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
     onCancel handleCancellation: sending (CancellationError.Reason) -> Void
   ) async throws(Failure) -> sending Success {
     // The handler is wrapped so the runtime can hand it a raw reason.
-    try await Self._wait(
-      context: _takeContext(),
-      onCancel: {
-        handleCancellation(CancellationError.Reason(_rawValue: $0) ?? .unspecified)
-      })
+    #if $BuiltinSplitContinuations
+    return try await Builtin.awaitSplitThrowingContinuation(
+      _takeContext(), Failure.self,
+      { reason in
+        handleCancellation(
+          CancellationError.Reason(_rawValue: reason) ?? .unspecified)
+      },
+      nil)
+    #else
+    fatalError("Swift compiler is incompatible with this SDK version")
+    #endif
   }
 
   /// Suspend until the paired ``Continuation`` is resumed, with a
   /// priority-escalation handler installed for the duration of the suspension.
   ///
   /// If the continuation was already resumed before `wait` is called, this
-  /// call does not suspend at all and returns the value immediately.
+  /// call does not suspend at all and returns the value immediately, and the
+  /// handler doesn't run.
   ///
-  /// `onPriorityEscalated` is always called once when `wait` is called, with
+  /// `onPriorityEscalated` is called once before the task suspends, with
   /// the task's current priority as both arguments, so that an escalation that
   /// happened before the handler was installed is not missed. It may therefore
   /// be called with a priority the work already runs at. Compare against the
@@ -354,11 +372,11 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   /// ```
   ///
   /// - Parameters:
-  ///   - onPriorityEscalated: Run once when `wait` is called, and then when the
-  ///     task's priority is escalated while suspended here. The first argument
-  ///     is the old priority (before escalation), and the second argument is
-  ///     the new escalated priority. It may run concurrently with the
-  ///     resumption, and on any thread.
+  ///   - handlePriorityEscalation: Run once before the task suspends, and then when
+  ///     the task's priority is escalated while suspended here. The first
+  ///     argument is the old priority (before escalation), and the second
+  ///     argument is the new escalated priority. It may run concurrently with
+  ///     the resumption, and on any thread.
   @export(implementation)
   public nonisolated(nonsending) consuming func wait(
     onPriorityEscalated handlePriorityEscalation:
@@ -366,84 +384,15 @@ public struct ContinuationWaiter<Success: ~Copyable, Failure: Error>: ~Copyable,
   ) async throws(Failure) -> sending Success {
     // The escalation handler is wrapped so the runtime can hand it raw
     // priorities.
-    try await Self._wait(
-      context: _takeContext(),
-      onPriorityEscalated: {
-        handlePriorityEscalation(
-          TaskPriority(rawValue: $0), TaskPriority(rawValue: $1))
-      })
-  }
-
-  @export(implementation)
-  nonisolated(nonsending) static func _wait(
-    context: Builtin.RawUnsafeContinuation
-  ) async throws(Failure) -> sending Success {
     #if $BuiltinSplitContinuations
-    do {
-      return try await Builtin.awaitSplitThrowingContinuation(context)
-    } catch {
-      // Matches the cast Continuation.resume uses.
-      throw error as! Failure
-    }
-    #else
-    fatalError("Swift compiler is incompatible with this SDK version")
-    #endif
-  }
-
-  @export(implementation)
-  nonisolated(nonsending) static func _wait(
-    context: Builtin.RawUnsafeContinuation,
-    onCancel handleCancellation: sending (UInt8) -> Void,
-    onPriorityEscalated handlePriorityEscalation:
-      @Sendable (UInt8, UInt8) -> Void
-  ) async throws(Failure) -> sending Success {
-    #if $BuiltinCancellationHandlerWithReason && $BuiltinConcurrencyStackNesting
-    let cancellationRecord = unsafe Builtin.taskAddCancellationHandlerWithReason(
-      handler: handleCancellation)
-    defer { unsafe Builtin.taskRemoveCancellationHandler(record: cancellationRecord) }
-
-    let escalationRecord = unsafe Builtin.taskAddPriorityEscalationHandler(
-      handler: handlePriorityEscalation)
-    defer {
-      unsafe Builtin.taskRemovePriorityEscalationHandler(record: escalationRecord)
-    }
-
-    return try await _wait(context: context)
-    #else
-    fatalError("Swift compiler is incompatible with this SDK version")
-    #endif
-  }
-
-  @export(implementation)
-  nonisolated(nonsending) static func _wait(
-    context: Builtin.RawUnsafeContinuation,
-    onCancel handleCancellation: sending (UInt8) -> Void
-  ) async throws(Failure) -> sending Success {
-    #if $BuiltinCancellationHandlerWithReason
-    let cancellationRecord = unsafe Builtin.taskAddCancellationHandlerWithReason(
-      handler: handleCancellation)
-    defer { unsafe Builtin.taskRemoveCancellationHandler(record: cancellationRecord) }
-
-    return try await _wait(context: context)
-    #else
-    fatalError("Swift compiler is incompatible with this SDK version")
-    #endif
-  }
-
-  @export(implementation)
-  nonisolated(nonsending) static func _wait(
-    context: Builtin.RawUnsafeContinuation,
-    onPriorityEscalated handlePriorityEscalation:
-      @Sendable (UInt8, UInt8) -> Void
-  ) async throws(Failure) -> sending Success {
-    #if $BuiltinConcurrencyStackNesting
-    let escalationRecord = unsafe Builtin.taskAddPriorityEscalationHandler(
-      handler: handlePriorityEscalation)
-    defer {
-      unsafe Builtin.taskRemovePriorityEscalationHandler(record: escalationRecord)
-    }
-
-    return try await _wait(context: context)
+    return try await Builtin.awaitSplitThrowingContinuation(
+      _takeContext(), Failure.self,
+      nil,
+      { oldPriority, newPriority in
+        handlePriorityEscalation(
+          TaskPriority(rawValue: oldPriority),
+          TaskPriority(rawValue: newPriority))
+      })
     #else
     fatalError("Swift compiler is incompatible with this SDK version")
     #endif
@@ -495,14 +444,14 @@ public nonisolated(nonsending) func withContinuation<
   // `body`). The continuation is destroyed when this scope exits, after the
   // wait has resolved and moved the value out.
   //
-  // The continuation's storage comes from the task allocator, which is a
-  // stack, so it must be destroyed after everything allocated after it, such
-  // as the buffers for `body`'s result and error.
-  let rawContinuation = Builtin.createSplitContinuation(Success.self)
-  defer { Builtin.destroySplitContinuation(rawContinuation) }
-  let continuation = Continuation<Success, Failure>(rawContinuation)
-  let waiter = ContinuationWaiter<Success, Failure>(context: rawContinuation)
-  return try await body(consume continuation, consume waiter)
+  // The compiler allocates the continuation's storage and its result and error
+  // buffers in this frame.
+  return try await Builtin.withSplitContinuation(Success.self, Failure.self) {
+    (rawContinuation) async throws(BodyFailure) -> BodyResult in
+    let continuation = Continuation<Success, Failure>(rawContinuation)
+    let waiter = ContinuationWaiter<Success, Failure>(context: rawContinuation)
+    return try await body(consume continuation, consume waiter)
+  }
   #else
   fatalError("Swift compiler is incompatible with this SDK version")
   #endif
@@ -721,8 +670,8 @@ extension Continuation where Success: ~Copyable {
     _ serialExecutor: Builtin.Executor,
     _ taskExecutor: Builtin.Executor
   ) {
-    _continuationResumeOnExecutors(
-      _takeContext(), value, nil, serialExecutor, taskExecutor)
+    _continuationInitializeResult(context, value)
+    _continuationResumeOnExecutors(_takeContext(), serialExecutor, taskExecutor)
   }
 
   /// Resume by throwing `error`, offering the given executors to run the
@@ -733,10 +682,8 @@ extension Continuation where Success: ~Copyable {
     _ serialExecutor: Builtin.Executor,
     _ taskExecutor: Builtin.Executor
   ) {
-    // There is no value to return, so pass an empty one for the runtime to
-    // destroy.
-    _continuationResumeOnExecutors(
-      _takeContext(), (), error, serialExecutor, taskExecutor)
+    _continuationInitializeError(context, error)
+    _continuationResumeOnExecutors(_takeContext(), serialExecutor, taskExecutor)
   }
 
   /// Resume by returning or throwing, based on `result`, offering the given
@@ -759,18 +706,74 @@ extension Continuation where Success: ~Copyable {
 // ==== -----------------------------------------------------------------------
 // MARK: Runtime functions
 
-/// Resume `continuation` by returning `result` if `error` is nil, or by
-/// throwing `error` otherwise, offering the given executors to run the resumed
-/// task. Takes ownership of both `result` and `error`.
+/// Resume `continuation`, whose result or error is already stored, offering
+/// the given executors to run the resumed task.
 @usableFromInline
 @available(SwiftStdlib 6.5, *)
 @_silgen_name("swift_continuation_resumeOnExecutors")
-internal func _continuationResumeOnExecutors<T: ~Copyable>(
+internal func _continuationResumeOnExecutors(
   _ continuation: Builtin.RawUnsafeContinuation,
-  _ result: consuming T,
-  _ error: __owned (any Error)?,
   _ serialExecutor: Builtin.Executor,
   _ taskExecutor: Builtin.Executor)
+
+/// Resume a throwing `continuation`, whose result or error is already stored.
+@usableFromInline
+@available(SwiftStdlib 5.1, *)
+@_silgen_name("swift_continuation_throwingResume")
+internal func _continuationThrowingResume(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
+/// Resume a throwing `continuation` by throwing `error`, unboxed if the
+/// continuation expects that and boxed otherwise. A runtime without split
+/// continuations never sets one up, so this needs no availability check.
+@export(implementation)
+@available(SwiftStdlib 5.1, *)
+internal func _continuationResumeThrowing<E: Error>(
+  _ continuation: Builtin.RawUnsafeContinuation,
+  _ error: consuming E
+) {
+  #if $BuiltinSplitContinuations
+  if Bool(Builtin.continuationHasUnboxedError(continuation)) {
+    Builtin.initializeContinuationUnboxedError(continuation, error)
+    _continuationThrowingResume(continuation)
+    return
+  }
+  #endif
+  Builtin.resumeThrowingContinuationThrowing(continuation, error)
+}
+
+/// Store `value` as what `continuation` returns, without resuming it.
+@export(implementation)
+@available(SwiftStdlib 6.5, *)
+internal func _continuationInitializeResult<T: ~Copyable>(
+  _ continuation: Builtin.RawUnsafeContinuation,
+  _ value: consuming T
+) {
+  #if $BuiltinSplitContinuations
+  Builtin.initializeContinuationResult(continuation, value)
+  #else
+  fatalError("Swift compiler is incompatible with this SDK version")
+  #endif
+}
+
+/// Store `error` as what `continuation` throws, without resuming it: unboxed if
+/// the continuation expects that, and boxed otherwise.
+@export(implementation)
+@available(SwiftStdlib 6.5, *)
+internal func _continuationInitializeError<E: Error>(
+  _ continuation: Builtin.RawUnsafeContinuation,
+  _ error: consuming E
+) {
+  #if $BuiltinSplitContinuations
+  if Bool(Builtin.continuationHasUnboxedError(continuation)) {
+    Builtin.initializeContinuationUnboxedError(continuation, error)
+  } else {
+    Builtin.initializeContinuationError(continuation, error)
+  }
+  #else
+  fatalError("Swift compiler is incompatible with this SDK version")
+  #endif
+}
 
 
 // ==== -----------------------------------------------------------------------

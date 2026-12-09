@@ -193,6 +193,11 @@ static bool contributesToParentTypeStorage(const AbstractStorageDecl *ASD) {
   return !ND->isResilient() && ASD->hasStorage() && !ASD->isStatic();
 }
 
+bool swift::isPrintedInModuleInterfaceDespiteAccessLevel(const ValueDecl *VD) {
+  // Keep this in sync with `ShouldPrintForModuleInterface`.
+  return isPrespecilizationDeclWithTarget(VD);
+}
+
 static bool isInObjCImpl(const ValueDecl *VD) {
   auto *ED = dyn_cast<ExtensionDecl>(VD->getDeclContext());
   return ED && ED->isObjCImplementation();
@@ -2166,6 +2171,16 @@ void PrintAST::printSingleDepthOfGenericSignature(
                                      isFirstReq, flags, filter);
 }
 
+/// Whether \p param is a protocol's 'Self' that \p options omit.
+static bool isSkippedSelfGenericParam(GenericTypeParamType *param,
+                                      const PrintOptions &options) {
+  if (!options.SkipSelfGenericParam)
+    return false;
+  auto *decl = param->getDecl();
+  return decl && decl->getDepth() == 0 && decl->getIndex() == 0 &&
+         decl->getDeclContext()->getSelfProtocolDecl();
+}
+
 void PrintAST::printSingleDepthOfGenericSignature(
     ArrayRef<GenericTypeParamType *> genericParams,
     ArrayRef<Requirement> requirements,
@@ -2198,6 +2213,10 @@ void PrintAST::printSingleDepthOfGenericSignature(
     return param.subst(replacer, replacer,
                        SubstFlags::PreservePackExpansionLevel);
   };
+
+  if (!genericParams.empty() &&
+      isSkippedSelfGenericParam(genericParams.front(), Options))
+    genericParams = genericParams.drop_front();
 
   /// Separate the explicit generic parameters from the implicit, opaque
   /// generic parameters. We only print the former.
@@ -4852,11 +4871,14 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
   IndentRAII IndentMore(*this, NeedIndent);
   bool PrintedSomething = false;
 
-  std::function<void(Decl *)> printDecl;
-  printDecl = [&](Decl *d) {
+  auto printDecl = [&](Decl *d) {
     if (d->shouldPrintInContext(Options))
       visit(d);
-    d->visitAuxiliaryDecls(printDecl);
+  };
+  auto printDeclWithAuxiliaryDecls = [&](Decl *d) {
+    printDecl(d);
+    d->visitAuxiliaryDecls(printDecl, /*visitFreestandingExpanded=*/true,
+                           /*visitExtensions=*/false, /*recursive=*/true);
   };
 
   for (auto element : Elements) {
@@ -4864,7 +4886,7 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
     Printer.printNewline();
     indent();
     if (auto decl = element.dyn_cast<Decl*>()) {
-      printDecl(decl);
+      printDeclWithAuxiliaryDecls(decl);
     } else if (auto stmt = element.dyn_cast<Stmt*>()) {
       visit(stmt);
     } else {
@@ -6831,6 +6853,22 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
           break;
         }
       }
+
+      // Cxx namespaces and their members reside in the Clang header module,
+      // which clients can't name. Like any other Clang declaration, name the
+      // module that declares it instead.
+      if (Mod->isClangBridgingHeaderImportModule()) {
+        if (auto *owningModule = ClangDecl->getOwningModule()) {
+          auto *ClangModule = owningModule->getTopLevelModule();
+          if (ModuleDecl *DeclaringModule =
+                  Mod->getASTContext()
+                      .getClangModuleLoader()
+                      ->getWrapperForModule(ClangModule)) {
+            Mod = DeclaringModule;
+            ExportedModuleName = ClangModule->ExportAsModule;
+          }
+        }
+      }
     }
 
     if (Options.MapCrossImportOverlaysToDeclaringModule) {
@@ -7923,10 +7961,19 @@ public:
     printFunctionExtInfo(T, nrOptions);
     printScopeParams(T);
     SWIFT_DEFER { Printer.popScopeParams(); };
-    printGenericSignature(T->getGenericSignature(),
-                          PrintAST::PrintParams |
-                          PrintAST::defaultGenericRequirementFlags(Options));
-    Printer << " ";
+    // Print no generic parameter list, and no space after it, when every
+    // parameter is opaque or an omitted 'Self'.
+    auto genericSig = T->getGenericSignature();
+    if (llvm::any_of(genericSig.getGenericParams(),
+                     [&](GenericTypeParamType *param) {
+                       return !param->getOpaqueDecl() &&
+                              !isSkippedSelfGenericParam(param, Options);
+                     })) {
+      printGenericSignature(genericSig,
+                            PrintAST::PrintParams |
+                            PrintAST::defaultGenericRequirementFlags(Options));
+      Printer << " ";
+    }
 
     visitAnyFunctionTypeParams(T->getParams(),
                                /*printExternalLabels*/ true, /*printAllLabels*/

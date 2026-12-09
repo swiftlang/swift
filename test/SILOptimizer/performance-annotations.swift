@@ -643,9 +643,9 @@ func testDroppedAtMostOnceClosure(_ x: Int, _ y: Int) -> Bool {
 }
 
 @inline(never)
-func dropAtMostOnce(_ body: @callable(once) () -> Bool) -> Bool { // expected-once-error {{ending the lifetime of a value of type '@noescape @callable(once) @callee_owned () -> Bool' can cause a deallocation}}
+func dropAtMostOnce(_ body: @callable(once) () -> Bool) -> Bool {
   false
-}
+} // expected-once-error {{ending the lifetime of a value of type '@noescape @callable(once) @callee_owned () -> Bool' can cause a deallocation}}
 
 // Dropping a closure that's formed releases its context.
 @_noLocks

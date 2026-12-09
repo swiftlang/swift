@@ -5,6 +5,10 @@ from typing import Callable, TypeVar, Any
 T = TypeVar("T")
 
 
+class NonRetryableError(Exception):
+    """Exception raised for errors that should not be retried."""
+
+
 def exponential_retry(
     max_retries: int = 3,
     base_delay: float = 10.0,
@@ -31,6 +35,8 @@ def exponential_retry(
                 caught_exception = None
                 try:
                     fail_count = func(*args, **kwargs)
+                except NonRetryableError:
+                    raise
                 except Exception as e:
                     caught_exception = e
                     fail_count = 1

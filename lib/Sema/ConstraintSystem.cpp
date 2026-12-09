@@ -1556,6 +1556,27 @@ void ConstraintSystem::buildDisjunctionForOptionalVsUnderlying(
   addDisjunctionConstraint(choices, locator, RememberChoice);
 }
 
+/// Whether \p type contains a member type whose root references an unresolved
+/// pack expansion type variable, such as `$T.Value`.
+///
+/// Until it is bound, a pack expansion type variable stands in for a whole
+/// pack in substitutions, so a type witness like `(repeat (each T).Value)`
+/// comes out as `($T.Value)` instead of `(repeat (each $T).Value)`, which has
+/// the wrong shape once the pack is known.
+static bool containsMemberOfUnresolvedPackExpansion(Type type) {
+  if (!type->hasTypeVariable())
+    return false;
+
+  // Look through sugar such as type aliases, which the type walker does not
+  // visit.
+  return type->getCanonicalType().findIf([](Type ty) {
+    if (auto *member = ty->getAs<DependentMemberType>())
+      return containsUnresolvedPackExpansionTypeVariable(
+          member->getDependentMemberRoot());
+    return false;
+  });
+}
+
 namespace {
 
 struct TypeSimplifier : public TypeTransform<TypeSimplifier> {
@@ -1754,7 +1775,8 @@ struct TypeSimplifier : public TypeTransform<TypeSimplifier> {
         }
 
         auto result = conformance.getTypeWitness(assocType);
-        if (result && !result->hasError())
+        if (result && !result->hasError() &&
+            !containsMemberOfUnresolvedPackExpansion(result))
           return result;
       }
 

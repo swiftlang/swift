@@ -212,7 +212,7 @@ public:
                                 std::reverse_iterator<const Symbol *> end) const;
   PropertyBag *lookUpProperties(const MutableTerm &key) const;
 
-  void buildPropertyMap();
+  void buildPropertyMap(unsigned maxTypeDifferences);
 
   void dump(llvm::raw_ostream &out) const;
 

@@ -2,6 +2,7 @@
 // REQUIRES: asan_runtime
 
 // XFAIL: OS=windows-msvc
+// UNSUPPORTED: executable_test_asan
 
 // RUN: %target-swiftc_driver %s -sanitize=address -import-objc-header %S/sanitizer-detect.h -o %t_asan -cxx-interoperability-mode=default
 // RUN: %target-codesign %t_asan

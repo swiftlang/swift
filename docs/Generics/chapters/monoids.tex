@@ -2,9 +2,11 @@
 
 \begin{document}
 
+\setcounter{chapter}{15}
+
 \chapter{Monoids}\label{chap:monoids}
 
-\lettrine{M}{onoids} are one of the fundamental objects that we study in abstract algebra. The simple definition allows for a great deal of generality, so we will narrow our focus to \emph{finitely-presented} monoids. We will see that every finitely-presented monoid can be translated into a Swift generic signature, which establishes a connection between the derived requirements formalism of \SecRef{derived req}, and the \emph{word problem}. Like the halting problem of \SecRef{sec:halting problem}, we will see that the word problem is undecidable in general. On the other hand, it can be solved in those finitely-presented monoids that admit a \emph{finite complete} presentation. This prepares us for the next chapter, where we proceed to ``solve'' the derived requirements formalism by encoding a generic signature as a finitely-presented monoid. We begin with standard definitions, found in \cite{semigroup} or \cite{book2012string}.
+\lettrine{M}{onoids} are one of the fundamental objects that we study in abstract algebra. The simple definition allows for a great deal of generality, so we will narrow our focus to \emph{finitely-presented} monoids. We will see that every finitely-presented monoid can be translated into a Swift generic signature, which establishes a connection between the derived requirements formalism of \SecRef{sec:derived requirements}, and the \emph{word problem}. Like the halting problem of \SecRef{sec:halting problem}, we will see that the word problem is undecidable in general. On the other hand, it can be solved in those finitely-presented monoids that admit a \emph{finite complete} presentation. This prepares us for the next chapter, where we proceed to ``solve'' the derived requirements formalism by encoding a generic signature as a finitely-presented monoid. We begin with standard definitions, found in \cite{semigroup} or \cite{book2012string}.
 \begin{definition}
 A \IndexDefinition{monoid}\emph{monoid} \index{$\cdot$}\index{$\cdot$!z@\igobble|seealso{monoid}}$(M,\, \cdot,\, \varepsilon)$ is a structure consisting of a \index{set!monoid}set~$M$, a \index{binary operation}\IndexDefinition{monoid operation}binary operation~``\;$\cdot$\;'', and an identity element~$\varepsilon\in M$, which together satisfy the following three axioms:
 \begin{itemize}
@@ -115,7 +117,7 @@ Every word defines a \index{path!Cayley graph}path in the Cayley graph; we start
 
 Before we continue, we need a shorthand where $xxx$ becomes $x^3$, and so on:
 
-\begin{definition}
+\begin{definition}\label{def:power of word}
 Let $M$ be a monoid. If $x\in M$ and $n\in\NN$, we can define $x^n$ as the ``$n$th power'' of $x$:
 \[
 x^n = \begin{cases}
@@ -153,7 +155,7 @@ Putting everything together, we get $x^m\cdot x^n=x^{m+n}$. By induction, this i
 \end{proof}
 
 \begin{example}\label{monoid n graph}
-The free monoid over one generator $\{a\}^*$ is \index{monoid isomorphism}\emph{isomorphic} to $(\NN,+,0)$. We will talk about isomorphisms later, but essentially this means that both define the same object, up to a choice of notation.
+The free monoid with one generator $\{a\}^*$ is \index{monoid isomorphism}\emph{isomorphic} to $(\NN,+,0)$. We will talk about isomorphisms later, but essentially this means that both define the same object, up to a choice of notation.
 
 Indeed, every non-zero element of $\NN$ can be uniquely expressed as a sum of $1$'s. For example, $3=1+1+1$ and $5=1+1+1+1+1$. This means we can write $\varepsilon$ instead of~$0$, $a$ instead of~$1$, and $\cdot$ instead of~$+$. Now, the equation $3+5=8$ translates into $aaa\cdot aaaaa=aaaaaaaa$, or using exponent notation, $a^3\cdot a^5 = a^8$.
 
@@ -181,19 +183,21 @@ The free monoid over an \index{empty set}empty set $\varnothing^*$ is $\{\vareps
 
 \section{Finitely-Presented Monoids}\label{finitely presented monoids}
 
-Every element of a free monoid has a \emph{unique} expression as a product of generators. Finitely-presented monoids are more general, because multiple distinct combinations can name the same element. To model this phenomenon, we add a finite set of \emph{relations}, or \index{rule|see{rewrite rule}}\IndexDefinition{rewrite rule}\emph{rewrite rules}, which give us an equivalence relation on words. We first turned to equivalence relations in \SecRef{valid type params}, to understand the same-type requirements of a generic signature; the below construction is similar.
+Every element of a free monoid $A^*$ has a \emph{unique} expression as a product of generators. To model more general situations where multiple distinct combinations of generators can name the same element, we introduce a list of \emph{relations}, or \index{rule|see{rewrite rule}}\IndexDefinition{rewrite rule}\emph{rewrite rules}.
 
-A \IndexDefinition{monoid presentation}\emph{monoid presentation} is a list of generators and relations:
+If $A$ is any set and $R \subseteq A^* \times A^*$ is a set of pairs of words in $A^*$, we can talk about the \IndexDefinition{monoid presentation}\emph{monoid presentation}~$\AR$. A \IndexDefinition{finite monoid presentation}\emph{finite} presentation is one where both $A$ and $R$ are finite. A finite presentation can be specified by directly listing its generators and relations:
 \[\Pres{ \underbrace{a_1,\,\ldots,\, a_m}_{\text{generators\vphantom{l}}} }{ \underbrace{u_1 \Eq v_1,\,\ldots,\, u_n \Eq v_n}_{\text{relations\vphantom{g}}}} \]
 
-Also, if $A := \{a_1,\ldots, a_m\}$ and $R := \{(u_1,v_1),\,\ldots,\,(u_n,v_n)\}\subseteq A^* \times A^*$ are finite sets, we can form the monoid presentation~$\AR$. The equivalence relation on $A^*$ generated by this set~$R$ is known as a \index{monoid congruence}\emph{monoid congruence}. It is denoted by $x\Eq_R y$, or $x \Eq y$ when $R$ is clear from context. When we write $x=y$, we always mean that $x$ and $y$ are \emph{identical} words in $A^*$, not just equivalent with respect to the monoid congruence.
+We first turned to equivalence relations in \SecRef{valid type params}, to understand the same-type requirements of a generic signature. Similarly, a set $R \subseteq A^* \times A^*$ defines an equivalence relation on $A^*$, called the \index{monoid congruence}\emph{monoid congruence} generated by $R$, and denoted by $x\Eq_R y$, or just $x \Eq y$ when $R$ is clear from context. The basic idea is that a rule $(u,v)$ tells us that whenever $u$ appears in a word, we can replace it with $v$ to get another equivalent word, or vice versa. We can then can apply rewrite rules in either direction, any number of times, to prove two words are equivalent. We will make this precise in \SecRef{sec:rewriting}.
 
-We will describe the intuitive model behind this equivalence relation first, and then give a rigorous definition in the next section. Syntactically, a rewrite rule $(u,v)\in R$ is a pair of words. Semantically, a rewrite rule tells us that if $u$ appears within a word, we can replace it with $v$ or vice versa, to obtain another equivalent word. Monoid congruence is symmetric, so we can always go in both directions. Finally, it is transitive, so we can iterate these rewrite steps any number of times to prove two words are equivalent.
+A monoid presentation $\AR$ then \emph{presents} a monoid whose \index{set!finitely-presented monoid}elements are \index{equivalence class!words}equivalence classes of $\Eq_R$, the \index{identity element!finitely-presented monoid}identity element is the equivalence class of $\varepsilon$, and the \index{binary operation!finitely-presented monoid}binary operation is concatenation of words, which as we will see, is well-defined.
 
-A monoid presentation $\AR$ defines a \IndexDefinition{finitely-presented monoid}\emph{finitely-presented monoid} where the \index{set!finitely-presented monoid}elements are the \index{equivalence class!words}equivalence classes of $\Eq_R$, the \index{identity element!finitely-presented monoid}identity element is the equivalence class of $\varepsilon$, and the \index{binary operation!finitely-presented monoid}binary operation is concatenation of words (we will show it is well-defined later).
+Finally, a \IndexDefinition{finitely-presented monoid}\emph{finitely-presented monoid} is one given by a finite presentation $\AR$.
+
+Note that when we write $x=y$, we will always mean that $x$ and $y$ are \emph{identical} words in $A^*$, not just equivalent with respect to some monoid congruence $\Eq_R$.
 
 \begin{example}
-Finitely-presented monoids generalize the free monoids, because every free monoid (with a finite generating set) is also finitely presented if we add an empty set of rewrite rules. In this case $x\Eq y$ if and only if $x=y$.
+Finitely-presented monoids generalize free monoids with finite generating sets, because every free monoid has a presentation with an empty set of rules. In this case $x\Eq y$ if and only if $x=y$.
 \end{example}
 
 \begin{example}\label{monoid z4 example}
@@ -348,7 +352,7 @@ To understand the edge relation better, observe that if we multiply any word by 
 \end{example}
 
 \begin{example}
-Not every ``elementary'' monoid is finitely presented, one example being the \index{natural numbers!multiplication}natural numbers under \emph{multiplication}. This is a consequence of these four properties of the natural numbers:
+Not every ``elementary'' monoid can be finitely presented, one example being the \index{natural numbers!multiplication}natural numbers under \emph{multiplication}. This is a consequence of these four properties of the natural numbers:
 \begin{enumerate}
 \item Every non-zero \index{prime number}natural number has a unique representation as a product of prime numbers (\emph{The Fundamental Theorem of Arithmetic}).
 \item There are infinitely many \index{prime number}prime numbers (\emph{Euclid's Theorem}).
@@ -379,9 +383,9 @@ The next level of structure is the \emph{ring}. A ring is a set $R$ with \emph{t
 
 This tower of abstractions also describes the complex numbers, quaternions, matrices, polynomials, modular arithmetic, and other ``number-like'' objects which commonly arise in various applications of mathematics.
 
-\section{String Rewriting}\label{sec:rewriting}
+\section{The Squier Graph}\label{sec:rewriting}
 
-The \index{Cayley graph}Cayley graph of a monoid presentation helped us understand the relationships between equivalence classes. To better see the structure within a single equivalence class, we follow \cite{SQUIER1994271} and introduce another directed graph, called the \emph{rewrite graph} of a monoid presentation $\AR$. We begin by describing the edges of our graph.
+To give a rigorous definition of a monoid congruence $\Eq_R$ generated by a set of rules $R$, we follow \cite{SQUIER1994271} and introduce a second directed graph associated with a monoid presentation $\AR$, called the \emph{Squier graph}. We begin by describing the edges of this graph.
 
 \begin{definition}\label{rewrite step def} A monoid presentation $\AR$ generates a set of \emph{rewrite steps}:
 \begin{enumerate}
@@ -394,6 +398,10 @@ The \index{Cayley graph}Cayley graph of a monoid presentation helped us understa
 \Dst(s) := xvy
 \end{gather*}
 \end{enumerate}
+\end{definition}
+
+\begin{definition}\label{rewrite graph def}
+The \IndexDefinition{Squier graph}\emph{Squier graph} of a \index{monoid presentation!Squier graph}monoid presentation $\AR$ has the words of~$A^*$ as \index{vertex!Squier graph}vertices, and rewrite steps as \index{edge!Squier graph}edges. Except in the trivial case where $A=\varnothing$, this graph is \index{infinite graph!Squier graph}infinite, but we will only look at small \index{subgraph!Squier graph}subgraphs at any one time.
 \end{definition}
 
 The rewrite step $x(u\Red v)y$ represents the transformation of $xuy$ into $xvy$ via the replacement of $u$ with $v$, while leaving the whiskers $x$ and $y$ unchanged. (We can assume without loss of generality that $u\neq v$, ruling out redundant steps where $\Src(s)=\Dst(s)$.) We can draw a picture:
@@ -414,16 +422,17 @@ x&\Downarrow&y\\
 \end{array}
 \]
 \end{ceqn}
-
-\begin{definition}\label{rewrite graph def}
-The \IndexDefinition{rewrite graph}\emph{rewrite graph} of a \index{monoid presentation!rewrite graph}monoid presentation $\AR$ has the words of~$A^*$ as \index{vertex!rewrite graph}vertices, and rewrite steps as \index{edge!rewrite graph}edges. Except in the trivial case where $A=\varnothing$, this graph is \index{infinite graph!rewrite graph}infinite, but we will only look at small \index{subgraph!rewrite graph}subgraphs at any one time. For example, every rewrite step defines a subgraph with two vertices and one edge:
+We can also illustrate a rewrite step as an edge in the Squier graph:
 \begin{center}
 \begin{tikzcd}[column sep=huge]
 xuy\arrow[r, Rightarrow, "x(u\Red v)y"] &xvy
 \end{tikzcd}
 \end{center}
+
+\begin{definition}
+If $\AR$ is a monoid presentation, we define $x\Eq_R y$ to mean that the Squier graph of $\AR$ has a \index{path!Squier graph}\emph{path} with source~$x$ and destination~$y$.
 \end{definition}
-From the rewrite graph, we will then define $x\Eq_R y$ to mean that this graph has a \index{path!rewrite graph}\emph{path} with source~$x$ and destination~$y$. The following definition of a rewrite path is identical to the general case of a path in a \index{directed graph!rewrite graph}directed graph from \SecRef{type parameter graph}.
+The following definition of a rewrite path is identical to the general case of a path in a \index{directed graph!Squier graph}directed graph from \SecRef{type parameter graph}.
 
 \begin{definition}
 A \IndexDefinition{rewrite path}\emph{rewrite path} consists of an initial word $t\in A^*$ together with a sequence of zero or more rewrite steps $(s_1,\ldots,s_n)$ which satisfy the following conditions:
@@ -439,7 +448,7 @@ Like a rewrite step, each rewrite path also has a source and destination. We def
 t&\text{if $n=0$}
 \end{cases}
 \end{gather*}
-To each word $t\in A^*$ we can associate a rewrite path with an empty sequence of rewrite steps, called the \index{$1_t$}\index{$1_t$!z@\igobble|seealso{empty rewrite path}}\IndexDefinition{empty rewrite path}\emph{empty rewrite path} and denoted $1_t$. We have $\Src(1_t)=\Dst(1_t)=t$. (This is why a rewrite path must store its initial word, to specify the source and destination in the empty case.) A non-empty rewrite path $p$ can be written as a composition of steps: $p=s_1\circ\cdots\circ s_n$. We can also visualize a rewrite path as a path in the rewrite graph:
+To each word $t\in A^*$ we can associate a rewrite path with an empty sequence of rewrite steps, called the \index{$1_t$}\index{$1_t$!z@\igobble|seealso{empty rewrite path}}\IndexDefinition{empty rewrite path}\emph{empty rewrite path} and denoted $1_t$. We have $\Src(1_t)=\Dst(1_t)=t$. (This is why a rewrite path must store its initial word, to specify the source and destination in the empty case.) A non-empty rewrite path $p$ can be written as a composition of steps: $p=s_1\circ\cdots\circ s_n$. We can also visualize a rewrite path as a path in the Squier graph:
 
 \begin{center}
 \begin{tikzcd}[column sep=large]
@@ -472,10 +481,10 @@ baaba\arrow[r, "ba\BRule a", Rightarrow]&baa\arrow[r, "b\BRuleInv aa", Rightarro
 \end{center}
 \end{example}
 
-\paragraph{The algebra of rewriting.} To ensure that our \index{equivalence relation!finitely-presented monoid}equivalence relation on words ultimately satisfies the necessary axioms, we introduce some algebraic operations on rewrite steps and paths, called inversion, composition, and whiskering.
+\paragraph{The algebra of rewriting.} Our next goal is to show that a \index{monoid congruence}monoid congruence~$\Eq_R$ is an equivalence relation, and also compatible with word concatenation in a certain sense. To do this, we introduce the inversion, composition, and whiskering operations on rewrite paths. These operations will also be useful in subsequent chapters.
 
 \begin{definition}
-The \IndexDefinition{inverse rewrite step}\emph{inverse} of a rewrite step $s:=x(u\Red v)y$, denoted $s^{-1}$, is defined as $x(v\Red u)y$, so we swap the $u$ and the $v$. The inverse of a positive rewrite step is negative, and vice versa, which means that the edges in the rewrite graph come in complementary pairs:
+The \IndexDefinition{inverse rewrite step}\emph{inverse} of a rewrite step $s:=x(u\Red v)y$, denoted $s^{-1}$, is defined as $x(v\Red u)y$, so we swap the $u$ and the $v$. The inverse of a positive rewrite step is negative, and vice versa, which means that the edges in the Squier graph come in complementary pairs:
 \begin{center}
 \begin{tikzcd}[column sep=huge]
 xuy\arrow[r, Rightarrow, "x(u\Red v)y", bend left] \arrow[r, Leftarrow, "x(v\Red u)y"', bend right] & xvy
@@ -488,7 +497,7 @@ We can also \IndexDefinition{inverse rewrite path}invert a rewrite \emph{path}, 
 s_n^{-1}\circ\cdots\circ s_1^{-1}&\text{if $p=s_1\circ\cdots\circ s_n$}
 \end{cases}
 \]
-When shown in the rewrite graph, the inverse path $p^{-1}$ is $p$ but backwards:
+When shown in the Squier graph, the inverse path $p^{-1}$ is $p$ but backwards:
 \begin{center}
 \begin{tikzcd}[column sep=large]
   \Src(p)\arrow[r, "s_1", Leftarrow]&\cdots\arrow[r, Leftarrow, "\cdots"]&\cdots\arrow[r, "s_n", Leftarrow]&\Dst(p)
@@ -603,7 +612,7 @@ z\WL (p_1 \circ p_2) = (z\WL p_1) \circ (z\WL p_2)\\
 \end{definition}
 
 \begin{proposition}
-Let $\AR$ be a monoid presentation. Let $P$ be the set of rewrite paths of $\AR$. The following axioms characterize~$P$:
+Let $\AR$ be a monoid presentation. Let $P$ be the set of all paths in the Squier graph of $\AR$. The following axioms characterize~$P$:
 \begin{enumerate}
 \item (Base case) For each $(u,v)\in R$, there is an ``elementary'' rewrite path $(u\Red v)\in P$.
 \item (Closure under inversion) If $p\in P$, then $p^{-1}\in P$.
@@ -612,12 +621,12 @@ Let $\AR$ be a monoid presentation. Let $P$ be the set of rewrite paths of $\AR$
 \end{enumerate}
 \end{proposition}
 \begin{proof}
-By \DefRef{rewrite step def} there is a positive rewrite step $(u\Red v)$ for each $(u,v)\in R$. Since every rewrite step is also a rewrite path of length~1, this establishes (1). Also, rewrite steps are closed under inverses and whiskering, which establishes (2) and (4) for rewrite paths of length~1. The general case of (2), (3) and (4) can be shown by induction on the \index{rewrite path length}length of the rewrite path.
+By \DefRef{rewrite step def} there is a positive rewrite step $(u\Red v)$ for each $(u,v)\in R$. Since every rewrite step is also a rewrite path of length~1, this establishes (1). Also, rewrite steps are closed under inverses and whiskering as a consequence of the definition, which establishes (2) and (4) for rewrite paths of length~1. The general case of (2), (3) and (4) can be shown by induction on the \index{rewrite path length}length of the rewrite path.
 \end{proof}
 
-Recall that $x\Eq_R y$ means our rewrite graph has a path from $x$~to~$y$.
+Recall that $x\Eq_R y$ means our Squier graph has a path from $x$~to~$y$.
 
-\begin{proposition}
+\begin{proposition}\label{prop:monoid cong equiv}
 Let $\AR$ be a monoid presentation. Then $\Eq_R$ is an \index{equivalence relation!finitely-presented monoid}equivalence relation on $A^*$.
 \end{proposition}
 \begin{proof}
@@ -651,13 +660,13 @@ Let $M$ be a monoid. A relation $R\subseteq M\times M$ is \IndexDefinition{trans
 Consider the monoid $(\NN,+,0)$. The standard \index{linear order}linear order $<$ on \index{natural numbers!linear order}$\NN$ is translation-invariant. For instance $5<7$ also implies that $5+2<7+2$.
 \end{example}
 
-A translation-invariant equivalence relation is also known as a \IndexDefinition{monoid congruence}\emph{monoid congruence}, and what we called the monoid congruence $\Eq_R$ is a congruence on $A^*$ in this sense.
+Sometimes, a monoid congruence is \emph{defined} as any translation-invariant equivalence relation on $A^*$. Our relation $\Eq_R$ is also a monoid congruence in this sense.
 
 \begin{theorem}
-Let $\AR$ be a monoid presentation. Then $\Eq_R$ is a monoid congruence on $A^*$.
+Let $\AR$ be a monoid presentation. Then $\Eq_R$ is a translation-invariant equivalence relation on $A^*$.
 \end{theorem}
 \begin{proof}
-We've seen that $\Eq$ is an equivalence relation, so it remains to establish translation invariance. Let $P$ be the set of rewrite paths of $\AR$. Suppose that $x$, $y$, $z\in A^*$, and also that $x\Eq y$, so we have $p\in P$ such that $x=\Src(p)$ and $y=\Dst(p)$. We must show $zx\Eq zy$ and $xz\Eq yz$. For the first claim, we notice that $z\WL p\in P$, so $zx\Eq zy$:
+We showed that $\Eq$ is an equivalence relation in \PropRef{prop:monoid cong equiv}, so it remains to establish translation invariance. Once again, let $P$ be the set of paths in the Squier graph of $\AR$. Suppose that $x$, $y$, $z\in A^*$, and also that $x\Eq y$, so we have $p\in P$ such that $x=\Src(p)$ and $y=\Dst(p)$. We must show $zx\Eq zy$ and $xz\Eq yz$. For the first claim, we notice that $z\WL p\in P$, so $zx\Eq zy$:
 \begin{gather*}
 \Src(z\WL p)=z\cdot \Src(p)=zx\\
 \Dst(z\WL p)=z\cdot \Dst(p)=zy
@@ -665,7 +674,7 @@ We've seen that $\Eq$ is an equivalence relation, so it remains to establish tra
 To show that $xz \Eq yz$, consider $p\WR z$ instead.
 \end{proof}
 
-Thus, \emph{the set of equivalence classes} of $\Eq_R$ has the structure of a monoid:
+Our final theorem establishes that the equivalence classes of $\Eq_R$ have the structure of a monoid, with identity element $\EquivClass{\varepsilon}$:
 
 \begin{theorem}
 Let $\AR$ be a monoid presentation. Word concatenation is \index{well-defined mapping}well-defined on the \index{equivalence class!monoid operation}equivalence classes of $\Eq_R$; that is, if we pick two representative words and concatenate them together, the equivalence class of the result does not depend on the choice of representatives.
@@ -790,7 +799,7 @@ Because the monoid operation is associative, it follows that the stack effect of
 
 \section{A Swift Connection}\label{monoidsasprotocols}
 
-In this section, we will show that finitely-presented monoids map to Swift protocols in a very natural way. We make use of the \index{derived requirement!encoding monoid}derived requirements formalism we defined in \SecRef{derived req}, and some further results from \SecRef{generic signature validity}. By now, it should be apparent that there are some similarities between the two theories, even if the concepts do not completely overlap:
+In this section, we will show that finitely-presented monoids map to Swift protocols in a very natural way. We make use of the \index{derived requirement!encoding monoid}derived requirements formalism we defined in \SecRef{sec:derived requirements}, and some further results from \SecRef{generic signature validity}. By now, it should be apparent that there are some similarities between the two theories, even if the concepts do not completely overlap:
 \begin{center}
 \begin{tabular}{ll}
 \toprule
@@ -805,7 +814,7 @@ Reduced type equality&Monoid congruence\\
 \end{tabular}
 \end{center}
 
-\paragraph{Free monoids.} The below protocol---or rather the \index{protocol generic signature!free monoid}protocol generic signature~$\GM$---models the \index{free monoid}free monoid over the two generators $\{a,b\}^*$:
+\paragraph{Free monoids.} The below protocol---or rather the \index{protocol generic signature!free monoid}protocol generic signature~$\GM$---models the \index{free monoid}free monoid on two generators, $\{a,b\}^*$:
 \VerbInput{monoids/free_monoid.swift}
 We define a function $\varphi$ that sends each element of $\{a,b\}^*$ to a type parameter of $\GM$ by recursively constructing a \index{dependent member type!free monoid}dependent member type for each ``$a$'' and ``$b$'', until we finally get to the \index{empty word}empty word, which becomes the \Index{protocol Self type@protocol \tSelf\ type!free monoid}protocol \tSelf\ type:
 \begin{gather*}
@@ -1292,17 +1301,17 @@ At this point, we pause to observe that in all of our examples so far except the
 The three examples above all enjoy unique normal forms, something that is not true of an arbitrary monoid presentation.
 
 \paragraph{Uniqueness.}
-We now describe monoid presentations with unique normal forms:
+We now describe monoid presentations with unique normal forms.
+
+\begin{definition}\label{def:confluence}
+Let $\AR$ be a monoid presentation. The reduction relation $\Red_R$ is \IndexDefinition{confluence}\emph{confluent} if for all $t$, $x$, $y \in A^*$ such that $t \Red_R x$ and $t \Red_R y$, there exists a $z \in A^*$ such that $x \Red_R z$ and $y \Red_R z$.
+\end{definition}
 
 \begin{theorem}[Church-Rosser Theorem]\label{church rosser theorem}
-Let $\AR$ be a monoid presentation. The following two conditions are equivalent:
-\begin{enumerate}
-\item \IndexDefinition{confluence}(Confluence) For all $t\in A^*$, if $t\Red u$ and $t\Red v$ for some $u$, $v\in A^*$, there exists a word $z\in A^*$ such that $u\Red z$ and $v\Red z$.
-\item \IndexDefinition{Church-Rosser property}(Church-Rosser property) For all $x$, $y\in A^*$ such that $x\Eq y$, there exists $z\in A^*$ such that $x\Red z$ and $y\Red z$.
-\end{enumerate}
+Let $\AR$ be a monoid presentation. If $\Red_R$ is confluent, then $\Eq_R$ and $\Red_R$ satisfy the \IndexDefinition{Church-Rosser property}\emph{Church-Rosser property}: for all $x$, $y \in A^*$ where $x \Eq_R y$, there exists a $z \in A^*$ such that $x \Red_R z$ and $y \Red_R z$.
 \end{theorem}
 
-The Church-Rosser Theorem was discovered by \index{Alonzo Church}Alonzo Church and John Rosser~\cite{conversion}. The original result was about the \index{lambda calculus}lambda calculus, which is a rewriting system whose terms are combinations of variables, function applications, and anonymous functions. Lambda calculus is Turing-complete, so while reduction may not \index{terminating reduction relation}terminate with a given lambda term, it is always confluent, so the Church-Rosser property holds. Haskell~Curry (whom the \index{Haskell}Haskell language was named after) subsequently generalized the theorem away from the lambda calculus in \cite{combinatory}. We use the form of the statement where the terms are the words of a free monoid; a proof can be found in \cite{book2012string}.
+The above theorem was originally applied to the \index{lambda calculus}lambda calculus, which is a rewriting system whose terms are combinations of variables, function applications, and anonymous functions~\cite{conversion}. Lambda calculus is Turing-complete, so while not every lambda term has a normal form, this normal form is unique when it exists. Haskell~Curry (whom the \index{Haskell}Haskell language was named after) subsequently generalized the theorem away from the lambda calculus in \cite{combinatory}. We use the form of the statement where the terms are the words of a free monoid; a proof can be found in \cite{book2012string}.
 
 \begin{example}\label{non confluent example}
 Consider the following monoid presentation:
@@ -1374,7 +1383,7 @@ We will see in \SecRef{sec:recursive conformances redux} that the avoidance of t
 The second issue was originally explored in \cite{KAPUR1985337}, where we learn that the monoid presented by $\Pres{a,b}{aba\Eq bab}$ does not admit a finite complete presentation over the alphabet $\{a,b\}$, but adding a new symbol $c$ together with the rewrite rule $(ab, c)$ allows completion to succeed. In \SecRef{sec:recursive conformances redux}, we will see a similar example when we consider the requirement machine for protocol~\tN\ from \ExRef{protocol n example}.
 \end{example}
 
-The third case is more subtle. The first such examples are due to Craig C.~Squier, who showed that a monoid given by a finite complete presentation must satisfy the invariant referred to as~\index{FP3 monoid@$\FP_3$ monoid}$\FP_3$. (So while the monoid presented by $\Pres{a,b}{aba\Eq bab}$ from above does not have a finite complete presentation over $\{a,b\}$, it admits such a presentation over $\{a,b,c\}$, and so it must be $\FP_3$.)
+The third case is more subtle. The first such examples are due to Craig C.~Squier, whom the \index{Squier graph}Squier graph is named after. Squier showed that a monoid given by a finite complete presentation must satisfy the invariant known as~\index{FP3 monoid@$\FP_3$ monoid}$\FP_3$. (So while the monoid presented by $\Pres{a,b}{aba\Eq bab}$ from above does not have a finite complete presentation over $\{a,b\}$, it admits such a presentation over $\{a,b,c\}$, and so it must be $\FP_3$.)
 
 \begin{example}
 Squier demonstrated that for each $k \geq 0$, the monoid $S_k$ with presentation given below has a decidable word problem, but when $k \geq 2$, the monoid is not $\FP_3$, and thus, it has no finite complete presentation over any alphabet~\cite{fptype}:
@@ -1410,7 +1419,7 @@ b_3 a \Eq a b_3,\\
 Here are a few badly-behaved monoids with even fewer relations than Squier's $S_1$.
 
 \begin{example}
-Lafont and Prout{\'e} exhibit this non-$\FP_3$ monoid, with presentation consisting of five generators and three rules~\cite{Lafont1991ChurchRooserPA}:
+Lafont and Prout{\'e} exhibit this non-$\FP_3$ monoid, presented by five generators and three relations~\cite{Lafont1991ChurchRooserPA}:
 \[
 \Pres{a,b,c,d,e}{ab \Eq a, da \Eq ac, ea \Eq ac}
 \]

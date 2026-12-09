@@ -25,6 +25,7 @@ module CxxTemplates {
 }
 
 //--- use-templates.swift
+import CxxStdlib
 import CxxTemplates
 
 public func variantAlias(_ value: Variant) -> Variant { value }

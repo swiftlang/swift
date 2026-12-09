@@ -262,17 +262,15 @@ bb5:
   return %r : $()
 }
 
-// The shape SILGen emits for a borrowing switch over a noncopyable enum.
+// A borrowing switch over a noncopyable enum, as move checking leaves it.
 //
 // CHECK-LABEL: sil [ossa] @borrowed_switch_noncopyable : {{.*}} {
 // CHECK:       bb0([[ENUM:%[^,]+]] : $*BoxEnum<T>):
-// CHECK:         [[MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[ENUM]] : $*BoxEnum<T>
-// CHECK-NEXT:    [[ACCESS:%[^,]+]] = begin_access [read] [static] [no_nested_conflict] [[MARK]] : $*BoxEnum<T>
+// CHECK:         [[ACCESS:%[^,]+]] = begin_access [read] [static] [no_nested_conflict] [[ENUM]] : $*BoxEnum<T>
 // CHECK-NEXT:    switch_enum_addr [[ACCESS]] : $*BoxEnum<T>, case #BoxEnum.box!enumelt: [[BOX:bb[0-9]+]], case #BoxEnum.empty!enumelt: [[EMPTY:bb[0-9]+]]
 // CHECK:       [[BOX]]:
 // CHECK-NEXT:    [[PAYLOAD:%[^,]+]] = unchecked_inplace_enum_data_addr [[ACCESS]] : $*BoxEnum<T>, #BoxEnum.box!enumelt
-// CHECK:         [[PAYLOAD_MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[PAYLOAD]] : $*Box<T>
-// CHECK:         [[VALUE:%[^,]+]] = struct_element_addr [[PAYLOAD_MARK]] : $*Box<T>, #Box.value
+// CHECK:         [[VALUE:%[^,]+]] = struct_element_addr [[PAYLOAD]] : $*Box<T>, #Box.value
 // CHECK-NEXT:    apply {{%[^,]+}}<T>([[VALUE]])
 // CHECK-NEXT:    end_access [[ACCESS]] : $*BoxEnum<T>
 // CHECK:       [[EMPTY]]:
@@ -281,29 +279,18 @@ bb5:
 // CHECK-LABEL: } // end sil function 'borrowed_switch_noncopyable'
 sil [ossa] @borrowed_switch_noncopyable : $@convention(thin) <T> (@in_guaranteed BoxEnum<T>) -> () {
 bb0(%0 : @guaranteed $BoxEnum<T>):
-  %1 = copy_value %0 : $BoxEnum<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $BoxEnum<T>
-  %3 = begin_borrow [fixed] %2 : $BoxEnum<T>
-  switch_enum %3 : $BoxEnum<T>, case #BoxEnum.box!enumelt: bb1, case #BoxEnum.empty!enumelt: bb2
+  switch_enum %0 : $BoxEnum<T>, case #BoxEnum.box!enumelt: bb1, case #BoxEnum.empty!enumelt: bb2
 
-bb1(%5 : @guaranteed $Box<T>):
-  %6 = copy_value %5 : $Box<T>
-  %7 = mark_unresolved_non_copyable_value [no_consume_or_assign] %6 : $Box<T>
-  %8 = begin_borrow %7 : $Box<T>
-  %9 = struct_extract %8 : $Box<T>, #Box.value
-  %10 = function_ref @useOpaque : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  %11 = apply %10<T>(%9) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  end_borrow %8 : $Box<T>
-  destroy_value %7 : $Box<T>
-  end_borrow %3 : $BoxEnum<T>
+bb1(%2 : @guaranteed $Box<T>):
+  %3 = struct_extract %2 : $Box<T>, #Box.value
+  %4 = function_ref @useOpaque : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %5 = apply %4<T>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   br bb3
 
 bb2:
-  end_borrow %3 : $BoxEnum<T>
   br bb3
 
 bb3:
-  destroy_value %2 : $BoxEnum<T>
   %r = tuple ()
   return %r : $()
 }
@@ -347,45 +334,31 @@ bb3:
   return %r : $()
 }
 
-// The payload's borrow covers its noncopyable copy, which the move-only checker
-// replaces with the borrow.
+// A loadable payload of a noncopyable enum is borrowed until the case exits.
 //
 // CHECK-LABEL: sil [ossa] @borrowed_switch_noncopyable_loadable_payload : {{.*}} {
 // CHECK:         [[ACCESS:%[^,]+]] = begin_access [read] [static] [no_nested_conflict] {{%[^,]+}} : $*HandleEnum<T>
 // CHECK:         [[ADDR:%[^,]+]] = unchecked_inplace_enum_data_addr [[ACCESS]] : $*HandleEnum<T>, #HandleEnum.handle!enumelt
 // CHECK-NEXT:    [[HANDLE:%[^,]+]] = load_borrow [[ADDR]] : $*Handle
-// CHECK-NEXT:    [[COPY:%[^,]+]] = copy_value [[HANDLE]] : $Handle
-// CHECK-NEXT:    [[MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[COPY]] : $Handle
-// CHECK:         destroy_value [[MARK]] : $Handle
+// CHECK:         apply {{%[^,]+}}({{%[^,]+}})
 // CHECK-NEXT:    end_borrow [[HANDLE]] : $Handle
 // CHECK-NEXT:    end_access [[ACCESS]] : $*HandleEnum<T>
 // CHECK-NEXT:    br
 // CHECK-LABEL: } // end sil function 'borrowed_switch_noncopyable_loadable_payload'
 sil [ossa] @borrowed_switch_noncopyable_loadable_payload : $@convention(thin) <T> (@in_guaranteed HandleEnum<T>) -> () {
 bb0(%0 : @guaranteed $HandleEnum<T>):
-  %1 = copy_value %0 : $HandleEnum<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $HandleEnum<T>
-  %3 = begin_borrow [fixed] %2 : $HandleEnum<T>
-  switch_enum %3 : $HandleEnum<T>, case #HandleEnum.handle!enumelt: bb1, case #HandleEnum.opaque!enumelt: bb2
+  switch_enum %0 : $HandleEnum<T>, case #HandleEnum.handle!enumelt: bb1, case #HandleEnum.opaque!enumelt: bb2
 
-bb1(%5 : @guaranteed $Handle):
-  %6 = copy_value %5 : $Handle
-  %7 = mark_unresolved_non_copyable_value [no_consume_or_assign] %6 : $Handle
-  %8 = begin_borrow %7 : $Handle
-  %9 = struct_extract %8 : $Handle, #Handle.klass
-  %10 = function_ref @useKlass : $@convention(thin) (@guaranteed Klass) -> ()
-  %11 = apply %10(%9) : $@convention(thin) (@guaranteed Klass) -> ()
-  end_borrow %8 : $Handle
-  destroy_value %7 : $Handle
-  end_borrow %3 : $HandleEnum<T>
+bb1(%2 : @guaranteed $Handle):
+  %3 = struct_extract %2 : $Handle, #Handle.klass
+  %4 = function_ref @useKlass : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Klass) -> ()
   br bb3
 
-bb2(%16 : @guaranteed $T):
-  end_borrow %3 : $HandleEnum<T>
+bb2(%7 : @guaranteed $T):
   br bb3
 
 bb3:
-  destroy_value %2 : $HandleEnum<T>
   %r = tuple ()
   return %r : $()
 }
@@ -494,18 +467,16 @@ bb6:
   return %r : $()
 }
 
-// The shape SILGen emits for a borrowing switch over a noncopyable enum.
+// A borrowing switch over a noncopyable enum, as move checking leaves it.
 //
 // CHECK-LABEL: sil [serialized] [ossa] @resilient_switch_noncopyable : {{.*}} {
 // CHECK:       bb0([[ENUM:%[^,]+]] : $*ResilientBoxEnum<T>):
-// CHECK:         [[MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[ENUM]] : $*ResilientBoxEnum<T>
-// CHECK-NEXT:    [[ACCESS:%[^,]+]] = begin_access [read] [static] [no_nested_conflict] [[MARK]] : $*ResilientBoxEnum<T>
+// CHECK:         [[ACCESS:%[^,]+]] = begin_access [read] [static] [no_nested_conflict] [[ENUM]] : $*ResilientBoxEnum<T>
 // CHECK-NEXT:    switch_enum_addr [[ACCESS]] : $*ResilientBoxEnum<T>, case #ResilientBoxEnum.box!enumelt: [[BOX:bb[0-9]+]], default [[DEFAULT:bb[0-9]+]]
 // CHECK:       [[BOX]]:
 // CHECK-NEXT:    [[SCRATCH:%[^,]+]] = alloc_stack $ResilientBoxEnum<T>
 // CHECK-NEXT:    [[PAYLOAD:%[^,]+]] = unchecked_borrow_enum_data_addr [[ACCESS]] : $*ResilientBoxEnum<T>, #ResilientBoxEnum.box!enumelt in [[SCRATCH]] : $*ResilientBoxEnum<T>
-// CHECK:         [[PAYLOAD_MARK:%[^,]+]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[PAYLOAD]] : $*Box<T>
-// CHECK:         [[VALUE:%[^,]+]] = struct_element_addr [[PAYLOAD_MARK]] : $*Box<T>, #Box.value
+// CHECK:         [[VALUE:%[^,]+]] = struct_element_addr [[PAYLOAD]] : $*Box<T>, #Box.value
 // CHECK-NEXT:    apply {{%[^,]+}}<T>([[VALUE]])
 // CHECK-NEXT:    end_access [[ACCESS]] : $*ResilientBoxEnum<T>
 // CHECK-NEXT:    dealloc_stack [[SCRATCH]] : $*ResilientBoxEnum<T>
@@ -515,29 +486,18 @@ bb6:
 // CHECK-LABEL: } // end sil function 'resilient_switch_noncopyable'
 sil [serialized] [ossa] @resilient_switch_noncopyable : $@convention(thin) <T> (@in_guaranteed ResilientBoxEnum<T>) -> () {
 bb0(%0 : @guaranteed $ResilientBoxEnum<T>):
-  %1 = copy_value %0 : $ResilientBoxEnum<T>
-  %2 = mark_unresolved_non_copyable_value [no_consume_or_assign] %1 : $ResilientBoxEnum<T>
-  %3 = begin_borrow [fixed] %2 : $ResilientBoxEnum<T>
-  switch_enum %3 : $ResilientBoxEnum<T>, case #ResilientBoxEnum.box!enumelt: bb1, default bb2
+  switch_enum %0 : $ResilientBoxEnum<T>, case #ResilientBoxEnum.box!enumelt: bb1, default bb2
 
-bb1(%5 : @guaranteed $Box<T>):
-  %6 = copy_value %5 : $Box<T>
-  %7 = mark_unresolved_non_copyable_value [no_consume_or_assign] %6 : $Box<T>
-  %8 = begin_borrow %7 : $Box<T>
-  %9 = struct_extract %8 : $Box<T>, #Box.value
-  %10 = function_ref @useOpaque : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  %11 = apply %10<T>(%9) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
-  end_borrow %8 : $Box<T>
-  destroy_value %7 : $Box<T>
-  end_borrow %3 : $ResilientBoxEnum<T>
+bb1(%2 : @guaranteed $Box<T>):
+  %3 = struct_extract %2 : $Box<T>, #Box.value
+  %4 = function_ref @useOpaque : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %5 = apply %4<T>(%3) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   br bb3
 
-bb2(%16 : @guaranteed $ResilientBoxEnum<T>):
-  end_borrow %3 : $ResilientBoxEnum<T>
+bb2(%7 : @guaranteed $ResilientBoxEnum<T>):
   br bb3
 
 bb3:
-  destroy_value %2 : $ResilientBoxEnum<T>
   %r = tuple ()
   return %r : $()
 }

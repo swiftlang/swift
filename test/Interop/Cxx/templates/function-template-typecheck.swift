@@ -13,17 +13,10 @@ module CxxHeader {
 //--- Inputs/header.h
 #pragma once
 
-// TODO: the following diagnostics should be moved to main.swift at the call site
-//       that triggers the instantiation (see static-cast-typecheck.swift)
-// expected-error@+2{{could not substitute parameters for C++ function template 'funcTempl' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
-// expected-error@+1{{could not substitute parameters for C++ function template 'funcTempl' with Swift closure of '(Int32, inout Int32) -> ()' type that has an inout parameter}}
 template <class T> void funcTempl(T value) { }
 
-// expected-error@+2 2{{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
-// expected-error@+1 2{{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(Int32, inout Int32) -> ()' type that has an inout parameter}}
 template <class T, class U> void funcTempl2(T t, U u) { }
 
-// expected-error@+1 {{could not substitute parameters for C++ function template 'funcTemplAndIntRef' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
 template <class T> void funcTemplAndIntRef(T value, int &ref) { }
 
 int get42(void) { return 42; }
@@ -62,19 +55,19 @@ funcTempl2(get42, add)
 
 // BAD: (inout Int32) -> ()
 func inoutFoo(_ a : inout Int32) { a += 1 }
-funcTempl(inoutFoo)
+funcTempl(inoutFoo) // expected-error {{could not substitute parameters for C++ function template 'funcTempl' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
 
 // BAD: (Int32, inout Int32) -> ()
 func inoutBar(_ a: Int32, _ b : inout Int32) { b += 1 }
-funcTempl(inoutBar)
+funcTempl(inoutBar) // expected-error {{could not substitute parameters for C++ function template 'funcTempl' with Swift closure of '(Int32, inout Int32) -> ()' type that has an inout parameter}}
 
 // BAD: (Int32, Int32) -> Int32 & (inout Int32) -> ()
-funcTempl2(add, inoutFoo)
-funcTempl2(inoutFoo, add)
+funcTempl2(add, inoutFoo) // expected-error {{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
+funcTempl2(inoutFoo, add) // expected-error {{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}
 
 // BAD: (Int32, Int32) -> Int32 & (Int32, inout Int32) -> ()
-funcTempl2(add, inoutBar)
-funcTempl2(inoutBar, add)
+funcTempl2(add, inoutBar) // expected-error {{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(Int32, inout Int32) -> ()' type that has an inout parameter}}
+funcTempl2(inoutBar, add) // expected-error {{could not substitute parameters for C++ function template 'funcTempl2' with Swift closure of '(Int32, inout Int32) -> ()' type that has an inout parameter}}
 
 // OK: Int32 & inout Int32
 funcTemplAndIntRef(x, &y)
@@ -83,4 +76,4 @@ funcTemplAndIntRef(x, &y)
 funcTemplAndIntRef({() in ()}, &x)
 
 // BAD: (inout Int32) -> () & inout Int32
-funcTemplAndIntRef(inoutFoo, &x)
+funcTemplAndIntRef(inoutFoo, &x) // expected-error {{could not substitute parameters for C++ function template 'funcTemplAndIntRef' with Swift closure of '(inout Int32) -> ()' type that has an inout parameter}}

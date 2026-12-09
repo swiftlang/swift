@@ -155,10 +155,9 @@ fileprivate struct _CapacityAndFlags {
  
  For "one crumb" breadcrumbs, the breadcrumbs pointer is replaced with what
  would have been the last breadcrumb itself. This allows .utf16.count to be fast
- without requiring extra storage. This is detected by checking if the breadcrumb
- pointer has a numeric value of less than or equal to Int32.max. This encoding
- is disabled by WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS on targets where valid
- heap pointers can occupy that range.
+ without requiring extra storage. The count is stored as `(count << 1) | 1`.
+ Heap pointers are aligned, so bit 0 of a pointer is always 0. This is detected
+ by checking if bit 0 of the breadcrumb slot is set.
 
  H                                                                             n
  ├─────────────────────────────────────────────────────────────────────────────┤
@@ -217,7 +216,7 @@ fileprivate func _allocateStringStorage(
 ) -> (__StringStorage, _CapacityAndFlags) {
   let headerSize = Int(_StringObject.nativeBias)
   let codeUnitSize = capacity + 1 /* code units and null */
-#if _pointerBitWidth(_64) && !WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
+#if !_pointerBitWidth(_16)
   let needBreadcrumbs = utf16Len != nil ||
     capacity >= _StringBreadcrumbs.breadcrumbStride
 #else
@@ -235,7 +234,8 @@ fileprivate func _allocateStringStorage(
    */
   let breadcrumbAlignment = MemoryLayout<_StringBreadcrumbs?>.alignment
   _internalInvariant(headerSize % breadcrumbAlignment == 0)
-  // _oneCrumb stores an Int in the breadcrumbs slot instead of a reference.
+  // _oneCrumb stores a tagged Int in the breadcrumbs slot instead of a
+  // reference.
   _internalInvariant(
     MemoryLayout<Int>.size <= MemoryLayout<_StringBreadcrumbs?>.size &&
     MemoryLayout<Int>.alignment <= breadcrumbAlignment)
@@ -360,14 +360,14 @@ extension __StringStorage {
       storage._capacityAndFlags._storage == capAndFlags._storage)
     _internalInvariant(
       storage.unusedCapacity == capAndFlags.capacity - countAndFlags.count)
-#if _pointerBitWidth(_64) && !WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
+#if !_pointerBitWidth(_16)
     _internalInvariant(
        ((utf16Len != nil) && storage.hasBreadcrumbs) || (utf16Len == nil)
     )
 #endif
-    
-#if _pointerBitWidth(_64) && !WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
-    if let utf16Len, utf16Len <= Int32.max {
+
+#if !_pointerBitWidth(_16)
+    if let utf16Len, utf16Len <= __StringStorage._maxOneCrumbCount {
       storage._oneCrumb = utf16Len
     } else if storage.hasBreadcrumbs {
       unsafe storage._breadcrumbsAddress.initialize(to: nil)
@@ -453,22 +453,43 @@ extension __StringStorage {
   }
 }
 
+// One-crumb encoding
+extension __StringStorage {
+  // The breadcrumbs slot holds 0, a breadcrumbs pointer, or a one-crumb
+  // UTF-16 count stored as `(count << 1) | 1`. Heap pointers are aligned, so
+  // bit 0 of a pointer is always 0.
+  @inline(__always)
+  fileprivate static func _encodeOneCrumb(_ count: Int) -> Int {
+    return (count &<< 1) | 1
+  }
+
+  @inline(__always)
+  fileprivate static func _isOneCrumb(_ word: Int) -> Bool {
+    return word & 1 == 1
+  }
+
+  @inline(__always)
+  fileprivate static func _decodeOneCrumb(_ word: Int) -> Int {
+    return word &>> 1
+  }
+
+  // The largest UTF-16 count that `_encodeOneCrumb` can store without overflow.
+  fileprivate static var _maxOneCrumbCount: Int { Int.max &>> 1 }
+}
+
 // Usage
 extension __StringStorage {
   internal var hasBreadcrumbs: Bool { _capacityAndFlags.hasBreadcrumbs }
   
   internal var hasOneCrumb: Bool {
-#if _pointerBitWidth(_32) || _pointerBitWidth(_16) || WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
-    // On 32-bit platforms, Int(Int32.max) == Int.max, so we can't distinguish
-    // a one-crumb integer from a valid pointer. The workaround also disables
-    // this optimization on targets that permit low-address heap pointers.
+#if _pointerBitWidth(_16)
+    // One-crumb is not enabled on 16-bit platforms.
     return false
 #else
     if !_capacityAndFlags.hasBreadcrumbs {
       return false
     }
-    let crumbValue = _oneCrumb
-    return crumbValue != 0 && crumbValue <= Int(Int32.max)
+    return __StringStorage._isOneCrumb(_oneCrumb)
 #endif
   }
   
@@ -531,8 +552,8 @@ extension __StringStorage {
     set(newValue) {
       _internalInvariant(hasBreadcrumbs)
       unsafe UnsafeMutableRawPointer(_realCapacityEnd).storeBytes(
-        of: newValue, as: Int.self)
-      _internalInvariant(_oneCrumb == newValue)
+        of: __StringStorage._encodeOneCrumb(newValue), as: Int.self)
+      _internalInvariant(__StringStorage._decodeOneCrumb(_oneCrumb) == newValue)
     }
     @inline(__always) get {
       _internalInvariant(hasBreadcrumbs)
@@ -628,18 +649,19 @@ extension __StringStorage {
 #endif
     unsafe self.terminator.pointee = 0
 
-#if _pointerBitWidth(_64) && !WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
-    if let utf16Len, hasBreadcrumbs, utf16Len <= Int32.max {
+#if !_pointerBitWidth(_16)
+    if let utf16Len, hasBreadcrumbs,
+       utf16Len <= __StringStorage._maxOneCrumbCount {
       // `_oneCrumb`'s setter uses a raw `storeBytes`, so an ARC reference in
       // the slot would be leaked. Current callers only pass `utf16Len` on
-      // freshly-created storage where the slot holds a small integer or nil
+      // freshly-created storage where the slot holds a tagged count or nil
       // pointer; this invariant catches future misuse.
       _internalInvariant(!hasAllocatedBreadcrumbs)
       self._oneCrumb = utf16Len
     } else if hasAllocatedBreadcrumbs {
       unsafe self._breadcrumbsAddress.pointee = nil
     } else if hasOneCrumb {
-      // The slot holds a raw integer (UTF-16 count), not an ARC reference.
+      // The slot holds a tagged UTF-16 count, not an ARC reference.
       // Use a raw store to avoid swift_release on the integer value.
       unsafe UnsafeMutableRawPointer(_breadcrumbsAddress)
         .storeBytes(of: 0, as: Int.self)
@@ -906,15 +928,15 @@ extension _StringGuts {
     var knownUTF16Count: Int? = nil
     if oneCrumb {
       /*
-       The slot holds a raw integer (UTF-16 count), not an ARC reference.
-       Capture it for use in full crumb creation, then CAS it to zero so the
-       nil-handling path can initialize real breadcrumbs. The range check
+       The slot holds a tagged UTF-16 count, not an ARC reference.
+       Decode it for use in full crumb creation, then CAS it to zero so the
+       nil-handling path can initialize real breadcrumbs. The bit 0 check
        ensures we never zero out a valid breadcrumbs pointer if another thread
        already upgraded.
        */
       let word = Builtin.atomicload_acquire_Word(mutPtr._rawValue)
-      if Int(word) > 0 && Int(word) <= Int(Int32.max) {
-        knownUTF16Count = Int(word)
+      if __StringStorage._isOneCrumb(Int(word)) {
+        knownUTF16Count = __StringStorage._decodeOneCrumb(Int(word))
         _ = Builtin.cmpxchg_acqrel_acquire_Word(
           mutPtr._rawValue, word, 0._builtinWordValue)
       }
@@ -934,24 +956,17 @@ extension _StringGuts {
   
   @_effects(releasenone)
   internal func getUTF16Count() -> Int {
-#if _pointerBitWidth(_64) && !WORKAROUND_LOW_ENTROPY_VA_BREADCRUMBS
+#if !_pointerBitWidth(_16)
     // Read the one-crumb value in a single atomic load to avoid a TOCTOU race
     // with loadUnmanagedBreadcrumbs(), which can CAS the slot to zero or
     // replace it with a real breadcrumbs pointer concurrently.
-    //
-    // On 32-bit platforms, Int(Int32.max) == Int.max, so any positive value
-    // (including a breadcrumbs pointer) would pass the range check below,
-    // causing a pointer address to be returned as a UTF-16 count. The
-    // one-crumb optimization is already disabled on 32-bit (hasOneCrumb
-    // returns false), so skip this fast path entirely. The workaround also
-    // skips it on targets that permit low-address heap pointers.
     if hasNativeStorage {
       let val = _object.withNativeStorage { storage -> Int in
-        guard storage.hasBreadcrumbs else { return -1 }
+        guard storage.hasBreadcrumbs else { return 0 }
         return storage._oneCrumb
       }
-      if val > 0 && val <= Int(Int32.max) {
-        return val
+      if __StringStorage._isOneCrumb(val) {
+        return __StringStorage._decodeOneCrumb(val)
       }
     }
 #endif

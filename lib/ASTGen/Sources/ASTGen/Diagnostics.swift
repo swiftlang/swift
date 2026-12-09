@@ -116,13 +116,6 @@ extension ASTGenDiagnostic {
     )
   }
 
-  static func nonTrivialPatternForAccessor(_ pattern: some SyntaxProtocol) -> Self {
-    Self(
-      node: pattern,
-      message: "getter/setter can only be defined for a single variable"
-    )
-  }
-
   static func unknownAccessorSpecifier(_ specifier: TokenSyntax) -> Self {
     Self(
       node: specifier,
@@ -133,20 +126,6 @@ extension ASTGenDiagnostic {
 
 /// Decl diagnostics
 extension ASTGenDiagnostic {
-  static func illegalTopLevelStmt(_ stmt: some SyntaxProtocol) -> Self {
-    Self(
-      node: stmt,
-      message: "statements are not allowed at the top level"
-    )
-  }
-
-  static func illegalTopLevelExpr(_ expr: some SyntaxProtocol) -> Self {
-    Self(
-      node: expr,
-      message: "expressions are not allowed at the top level"
-    )
-  }
-
   static func invalidFileDefaultSpecifier(_ specifier: some SyntaxProtocol) -> Self {
     Self(
       node: specifier,

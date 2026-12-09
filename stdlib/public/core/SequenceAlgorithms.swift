@@ -754,6 +754,21 @@ extension Sequence {
     // FIXME(performance): optimize to 1 pass?  But Array(self) can be
     // optimized to a memcpy() sometimes.  Those cases are usually collections,
     // though.
+    //
+    // Using a `MutableSpan` hoists uniqueness checking out of the loop.
+    if #available(
+      macOS 10.14.4, iOS 12.2, watchOS 5.2, tvOS 12.2, visionOS 1.0, *
+    ) {
+      var result = ContiguousArray(self)
+      let count = result.count
+      if count > 1 {
+        var span = result.mutableSpan
+        for i in 0..<count/2 {
+          unsafe span.swapAt(unchecked: i, unchecked: count &- (i + 1))
+        }
+      }
+      return Array(result)
+    }
     var result = Array(self)
     let count = result.count
     for i in 0..<count/2 {

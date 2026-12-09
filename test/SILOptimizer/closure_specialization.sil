@@ -1105,6 +1105,32 @@ bb0(%0 : $Bool, %1 : @guaranteed $Act):
   return %8
 }
 
+// The closure body doesn't use the dynamic-Self metadata, but the type of the closure still contains dynamic Self.
+sil [ossa] @unused_dynamic_self_closure : $@convention(thin) (@thick @dynamic_self Act.Type) -> () {
+bb0(%0 : $@thick @dynamic_self Act.Type):
+  %1 = tuple ()
+  return %1
+}
+
+// CHECK-LABEL: sil [ossa] @test_unused_dynamic_self_closure
+// CHECK:         [[DYNAMIC_FN:%.*]] = function_ref @unused_dynamic_self_closure
+// CHECK:         [[DYNAMIC_CLOSURE:%.*]] = partial_apply {{.*}} [[DYNAMIC_FN]]
+// CHECK:         apply {{.*}}([[DYNAMIC_CLOSURE]],
+// CHECK:       } // end sil function 'test_unused_dynamic_self_closure'
+sil [ossa] @test_unused_dynamic_self_closure : $@convention(method) (Bool, @guaranteed Act) -> () {
+bb0(%0 : $Bool, %1 : @guaranteed $Act):
+  %2 = metatype $@thick @dynamic_self Act.Type
+  %3 = function_ref @unused_dynamic_self_closure : $@convention(thin) (@thick @dynamic_self Act.Type) -> ()
+  %4 = partial_apply [callee_guaranteed] [on_stack] %3(%2) : $@convention(thin) (@thick @dynamic_self Act.Type) -> ()
+  %5 = function_ref @bool_closure : $@convention(thin) (Bool) -> ()
+  %6 = partial_apply [callee_guaranteed] [on_stack] %5(%0) : $@convention(thin) (Bool) -> ()
+  %7 = function_ref @use_two_closures : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> (), @guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  %8 = apply %7(%4, %6) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> (), @guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  destroy_value %6
+  destroy_value %4
+  return %8
+}
+
 // Check that specializing the same function for the same closure, one time non-escaping and the other time escaping,
 // does not violate ownership rules for parameter passing.
 sil [ossa] @guaranteed_capture_inner_fn : $@convention(thin) (@guaranteed AnyObject) -> ()

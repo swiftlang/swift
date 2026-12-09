@@ -44,13 +44,16 @@ func sum(_ x: [Int]) -> Int {
   return s
 }
 
+@_optimize(none)
+func blackHole<T>(_: T) {}
+
 @main struct Test {
   static func main() {
     swift_tsan_invisible_barrier_init(2)
     let a = MyClass()
     a.modifyArray()  // gives the array its own, uniquely referenced buffer
     DispatchQueue.global().async {
-      print(sum(a.getCopyOfArray()))
+      blackHole(sum(a.getCopyOfArray()))
       swift_tsan_invisible_barrier_wait()
     }
     swift_tsan_invisible_barrier_wait()

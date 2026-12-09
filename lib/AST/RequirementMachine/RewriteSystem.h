@@ -204,13 +204,16 @@ public:
                                   unsigned ruleID) const;
 
   std::optional<CompletionError>
-  performKnuthBendix(unsigned maxRuleCount, unsigned maxRuleLength);
+  performKnuthBendix(unsigned maxRuleCount,
+                     unsigned maxRuleLength,
+                     unsigned maxTypeDifferences);
 
   void simplifyLeftHandSides();
 
   void simplifyRightHandSides();
 
-  void simplifyLeftHandSideSubstitutions(const PropertyMap *map);
+  void simplifyLeftHandSideSubstitutions(const PropertyMap *map,
+                                         unsigned maxTypeDifferences);
 
   enum ValidityPolicy {
     AllowInvalidRequirements,

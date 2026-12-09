@@ -362,14 +362,18 @@ template <> struct WitnessTableStorage<0> {};
 
 // Witness-function loader shared by both existential wrappers. It touches
 // no wrapper state, so it lives here instead of being defined per class.
+// Uses the ptrauth builtins: '__ptrauth' rejects a template-dependent
+// discriminator.
 template <size_t EntryOffset, uint16_t PtrAuthDisc, typename FnTy>
 FnTy _loadWitness(const void *_Nonnull wt) {
-  struct slot {
-    FnTy __ptrauth_swift_protocol_witness_function_pointer(PtrAuthDisc) fn;
-  };
-  auto *s = reinterpret_cast<const slot *>(
-      reinterpret_cast<const void *const *>(wt) + EntryOffset);
-  return s->fn;
+  auto *slot = reinterpret_cast<const void *const *>(wt) + EntryOffset;
+  void *fn = const_cast<void *>(*slot);
+#if defined(__arm64e__) && __has_include(<ptrauth.h>)
+  if (fn)
+    fn = ptrauth_auth_function(fn, ptrauth_key_function_pointer,
+                               ptrauth_blend_discriminator(slot, PtrAuthDisc));
+#endif
+  return reinterpret_cast<FnTy>(fn);
 }
 
 // --- Combined conversion/storage base ---

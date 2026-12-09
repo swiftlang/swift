@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{8}
+
 \chapter{Type Resolution}\label{chap:type resolution}
 
 \IndexDefinition{type resolution}\lettrine{T}{ype resolution} transforms the syntactic \IndexDefinition{type representation}type representations produced by the \index{parser}parser into the semantic \index{type}types of \ChapRef{chap:types}. Type representations have a \index{tree}tree structure. The leaf nodes are \emph{identifier type representations} without generic arguments, such as \texttt{Int}. Nodes with children include \emph{member type representations} which recursively store a base type representation, such as \texttt{T.Element}. There are also type representations for function types, metatypes, tuples, and existentials; they have children and follow the same shape as the corresponding kind of type. Finally, identifier and member type representations may have children in the form of generic arguments, such as \texttt{Array<Int>}. One of our main goals in this chapter is to understand how type resolution forms a generic nominal type from a reference to a type declaration and a list of generic arguments.
@@ -76,7 +78,7 @@ Recall from \SecRef{name lookup} and \ChapRef{chap:decls} that \index{unqualifie
 
 Thus, our identifier type representation might refer to a member type of a superclass of some outer nominal type declaration. In this case, the declared interface type will be written using type parameters that are not visible in the current scope. To get the final resolved type, we \index{type substitution!type resolution}apply a \index{substitution map}substitution map to the \index{declared interface type!type substitution}declared interface type.
 
-If we found a member of the base type's immediate superclass, we use the context substitution map of the \index{superclass type}superclass type. (In the general case, we use \AlgRef{superclassfordecl} from \SecRef{sec:subclassing}). In the below example, unqualified lookup of \texttt{Inner} inside \texttt{Derived} finds the member of \texttt{Base}. The generic parameter \tT\ of \texttt{Base} is always \texttt{Int} in \texttt{Derived}, so the \index{superclass substitution map!type resolution}superclass substitution map we apply to members of \texttt{Base} when seen from \texttt{Derived}, is $\SubstMap{\SubstType{T}{Int}}$:
+If we found a member of the base type's immediate superclass, we use the context substitution map of the \index{superclass type}superclass type. In the general case, we use \AlgRef{alg:superclass type for decl}; in the below example, unqualified lookup of \texttt{Inner} inside \texttt{Derived} finds the member of \texttt{Base}. The generic parameter \tT\ of \texttt{Base} is always \texttt{Int} in \texttt{Derived}, so the \index{superclass substitution map!type resolution}superclass substitution map we apply to members of \texttt{Base} when seen from \texttt{Derived}, is $\SubstMap{\SubstType{T}{Int}}$:
 \begin{Verbatim}
 class Base<T> {
   struct Inner {}
@@ -676,7 +678,7 @@ Takes a substituted requirement $R\in\ReqObjCtx{H}$ as input, where the generic 
 \begin{enumerate}
 \item If \tX\ is a class type \index{canonical type equality}canonically equal to \tC, return true.
 \item If \tX\ and \tC\ are two distinct generic class types for the same \index{class declaration}class declaration, return false.
-\item If \tX\ does not have a \index{superclass type}\index{subclassing}superclass type (\SecRef{sec:subclassing}), return false.
+\item If \tX\ does not have a \index{superclass type}\index{subclassing}superclass type (\SecRef{sec:generic classes}), return false.
 \item Otherwise, let $\tX'$ be the superclass type of \tX. Recursively apply the algorithm to the superclass requirement $\ConfReq{$\tX'$}{C}$.
 \end{enumerate}
 \item For a \index{layout requirement!checking}\textbf{layout requirement} $\ConfReq{X}{AnyObject}$, we check if \tX\ is a class type, an archetype satisfying the \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} \index{layout constraint}layout constraint, or an \index{Objective-C!existential type}\texttt{@objc} existential, and if so, we return true. Otherwise, we return false. (We'll discuss representation of existentials in \ChapRef{chap:existential types}.)
@@ -767,7 +769,7 @@ There are also two related problems which follow different code paths but reason
 \begin{enumerate}
 \item The \index{expression type checker}expression type checker translates generic requirements to constraints when type checking a reference to a generic function; these constraints are then solved by the constraint solver and a substitution map is formed for the call. This is entirely analogous to what happens in type resolution when referencing a generic type declaration.
 
-\item Requirement inference is the step in building a new generic signature where we \emph{add} requirements to ensure that certain substituted requirements will be satisfied (\SecRef{requirementinference}).
+\item Requirement inference is the step in building a new generic signature where we \emph{add} requirements to ensure that certain substituted requirements will be satisfied (\SecRef{sec:requirement inference}).
 \end{enumerate}
 
 \section{Unbound Generic Types}\label{unbound generic types}
@@ -854,34 +856,25 @@ The \IndexSource{type resolution context}type resolution context, which encodes 
 \begin{itemize}
 \item \texttt{TypeResolverContext::None}: no special type handling is required.
 \item \texttt{TypeResolverContext::ScalarGenericArgument}: generic arguments of a \IndexSource{generic nominal type}generic nominal type or \IndexSource{parameterized protocol type}parameterized protocol type.
-\item \texttt{TypeResolverContext::TupleElement}: elements of a \IndexSource{tuple type}tuple type.
 \item \texttt{TypeResolverContext::AbstractFunctionDecl}: the base context of a \IndexSource{function declaration}function declaration's parameter list.
 \item \texttt{TypeResolverContext::SubscriptDecl}: the base context of a \IndexSource{subscript declaration}subscript declaration's parameter list.
-\item \texttt{TypeResolverContext::ClosureExpr}: the base context of a \IndexSource{closure expression}closure expression's parameter list. The generic arguments of a generic type may be omitted here, or the type of a closure parameter may be omitted entirely.
-\item \texttt{TypeResolverContext::FunctionInput}: the type of a parameter in a function type or declaration. A function type appearing in this position becomes \IndexSource{non-escaping function type}non-escaping by default.
-\item \texttt{TypeResolverContext::VariadicFunctionInput}: the type of a variadic parameter in a function type or declaration. This differs from the above in that nested function types remain \texttt{@escaping}. Recall from \SecRef{sec:more types} that a variadic parameter is lowered to a parameter of array type; non-escaping function types cannot be stored in arrays.
-\item \texttt{TypeResolverContext::InoutFunctionInput}: the type of an \IndexSource{inout parameter@\texttt{inout} parameter}\texttt{inout} parameter in a function type or declaration.
+\item \texttt{TypeResolverContext::ClosureExpr}: the base context of a \IndexSource{closure expression}closure expression's parameter list. \IndexSource{unbound generic type}Unbound generic type may appear here, and parameter types may be omitted entirely.
+\item \texttt{TypeResolverContext::FunctionInput}: the type of a parameter in a \IndexSource{function type}function type or declaration. A function type appearing in this position becomes \IndexSource{non-escaping function type}non-escaping by default.
+\item \texttt{TypeResolverContext::VariadicFunctionInput}: the type of a \IndexSource{variadic parameter}variadic parameter in a function type or declaration. This differs from the above in that nested function types remain \texttt{@escaping}. (Recall from \SecRef{sec:more types} that a variadic parameter is lowered to a parameter of array type; non-escaping function types cannot be stored in arrays.)
+\item \texttt{TypeResolverContext::InoutFunctionInput}: the type of an \IndexSource{inout parameter@\texttt{inout} parameter}\texttt{inout} parameter in a function type or declaration. A function type here remains \texttt{@escaping}.
 \item \texttt{TypeResolverContext::FunctionResult}: the result type of a function type or declaration.
-\item \texttt{TypeResolverContext::PatternBindingDecl}: the type of a pattern in a pattern binding declaration.
-\item \texttt{TypeResolverContext::ForEachStmt}: the type of a variable in a \texttt{for} statement.
-\item \texttt{TypeResolverContext::ExtensionBinding}: the extended type of an \IndexSource{extension declaration}extension declaration.
-\item \texttt{TypeResolverContext::InExpression}: a type appearing inside an expression.
-\item \texttt{TypeResolverContext::ExplicitCastExpr}: the target type of an \texttt{as} cast expression.
+\item \texttt{TypeResolverContext::PatternBindingDecl}: the type of a pattern in a \IndexSource{pattern binding declaration}pattern binding declaration.
+\item \texttt{TypeResolverContext::ExtensionBinding}: the \IndexSource{extended type}extended type of an \IndexSource{extension declaration}extension declaration (\ChapRef{chap:extensions}). Unbound generic type may appear here.
+\item \texttt{TypeResolverContext::InExpression}: a type appearing inside an \IndexSource{expression}expression.
 \item \texttt{TypeResolverContext::EnumElementDecl}: the base context of an \IndexSource{enum element declaration}enum element parameter list.
-\item \texttt{TypeResolverContext::EnumPatternPayload}: the payload type of an enum element pattern, in a \texttt{switch} or \texttt{if~case} statement. Tweaks the behavior of tuple element labels.
 \item \texttt{TypeResolverContext::TypeAliasDecl}: the underlying type of a non-generic \IndexSource{type alias declaration}type alias. This can be an \IndexSource{unbound generic type}unbound generic type.
 \item \texttt{TypeResolverContext::GenericTypeAliasDecl}: the underlying type of a generic type alias. This cannot be an unbound generic type.
-\item \texttt{TypeResolverContext::ExistentialConstraint}: the constraint type of an \IndexSource{existential type}existential type (\ChapRef{chap:existential types}).
+\item \texttt{TypeResolverContext::ExistentialConstraint}: the constraint type of an \IndexSource{existential type}existential type (see \ChapRef{chap:existential types}).
 \item \texttt{TypeResolverContext::GenericRequirement}: the constraint type of a \IndexSource{conformance requirement}conformance requirement in a \texttt{where} clause.
 \item \texttt{TypeResolverContext::SameTypeRequirement}: the subject type or constraint type of a same-type requirement in a \texttt{where} clause.
-\item \texttt{TypeResolverContext::ProtocolMetatypeBase}: the instance type of a protocol \IndexSource{metatype}metatype, like \texttt{T.Protocol}.
-\item \texttt{TypeResolverContext::MetatypeBase}: the base type of a concrete metatype, like \texttt{T.Type}.
-\item \texttt{TypeResolverContext::ImmediateOptionalTypeArgument}: the payload type of an \IndexSource{optional sugared type}optional sugared type, like \texttt{T?}. This just tailors some diagnostics.
-\item \texttt{TypeResolverContext::EditorPlaceholderExpr}: the type of an editor placeholder.
 \item \texttt{TypeResolverContext::Inherited}: the \IndexSource{inheritance clause}inheritance clause of a concrete type.
 \item \texttt{TypeResolverContext::GenericParameterInherited}: the inheritance clause of a generic parameter.
 \item \texttt{TypeResolverContext::AssociatedTypeInherited}: the inheritance clause of an associated type.
-\item \texttt{TypeResolverContext::CustomAttr}: the type of a custom attribute referencing a property wrapper or result builder.
 \end{itemize}
 
 \IndexSource{type resolution flags}
@@ -893,11 +886,10 @@ A set of flags to control various esoteric behaviors:
 \item \texttt{TypeResolutionFlags::SILMode}: used when resolving a position where ordinary AST types appear, but in textual SIL, which enables special syntax, for example \verb|@dynamic_self| for the \IndexSource{dynamic Self type@dynamic \tSelf\ type}dynamic \tSelf\ type. This only comes up in SIL source files.
 \item \texttt{TypeResolutionFlags::FromNonInferredPattern}: when resolving an explicitly-stated type annotation in a pattern binding, muffles warnings where the type of a variable binding is inferred as \texttt{()} or \texttt{Never}, which suggests a programmer mistake unless the type was explicitly stated.
 \item \texttt{TypeResolutionFlags::Direct}: set when resolving the top-level type representation, and cleared when type resolution recurses on a child. Allows certain type representations which cannot be nested inside other type representations, such as \IndexSource{inout parameter@\texttt{inout} parameter}\texttt{inout T} for an \texttt{inout} parameter type.
-\item \texttt{TypeResolutionFlags::SilenceDiagnostics}: disables diagnostics, simply returning an error type if type resolution fails. Used in pattern resolution when it is not known if a pattern refers to a type or some other member.
 \item \texttt{TypeResolutionFlags::AllowModule}: allows an identifier type representation with a single component to resolve to a \texttt{ModuleType}, which is usually prohibited.
 \item \texttt{TypeResolutionFlags::AllowUsableFromInline}: makes internal type declarations annotated with the \texttt{@usableFromInline} attribute visible, which is used in the implementation of the \verb|@_specialize| attribute.
-\item \texttt{TypeResolutionFlags::DisallowOpaqueTypes}: prevents opaque parameter declarations from appearing in contexts where they would otherwise be allowed, such as the generic arguments of a parameterized protocol type \verb|any P<some Q>|.
-\item \texttt{TypeResolutionFlags::Preconcurrency}: when resolving a reference to a type alias marked with the \texttt{@preconcurrency} attribute, strip off \texttt{@Sendable} and global actor attributes from function types in the underlying type of the type alias~\cite{se0337}.
+\item \texttt{TypeResolutionFlags::DisallowOpaqueTypes}: bans \IndexSource{opaque parameter}opaque result types (see \ChapRef{chap:opaque result types}) in contexts where they would otherwise be allowed, such as the generic arguments of a parameterized protocol type \verb|any P<some Q>|.
+\item \texttt{TypeResolutionFlags::Preconcurrency}: when resolving a reference to a type alias marked with the \texttt{@preconcurrency} attribute, strip off \texttt{@Sendable} and related attributes from function types in the underlying type of the type alias~\cite{se0337}.
 \end{itemize}
 
 \apiref{TypeResolution}{class}
@@ -1026,13 +1018,13 @@ Key source files:
 Resolves subsequent components of an identifier type representation. Performs a qualified lookup, disambiguates results, applies generic arguments if they were provided, and diagnoses errors.
 
 \apiref{TypeResolver::resolveDependentMemberType()}{function}
-Implements the special behavior where a member type of a type parameter directly resolves to an unbound dependent member type in the structural resolution stage, or via name lookup to a bound dependent member type or type alias type in the interface resolution stage.
+Resolves a member type of a type parameter resolves to an unbound dependent member type in the structural resolution stage, or via name lookup to a bound dependent member type or type alias type in the interface resolution stage.
 
 \apiref{TypeChecker::lookupMemberType()}{function}
 Wrapper around qualified lookup which only considers type declarations, and resolves type witnesses of concrete types when it finds an associated type declaration with a concrete base type.
 
 \apiref{TypeChecker::isUnsupportedMemberTypeAccess()}{function}
-Determines if a member type access is invalid. This detects various oddities, like accessing a protocol type alias where the base type is the protocol itself (\SecRef{member type repr}), and accessing a member type of an unbound generic type referencing a type alias (\SecRef{unbound generic types}).
+Determines if a member type access is invalid. This detects various oddities, like accessing a protocol type alias with a protocol base (\SecRef{member type repr}), and accessing a type alias member with an unbound generic type base (\SecRef{unbound generic types}).
 
 \subsection*{Applying Generic Arguments}
 

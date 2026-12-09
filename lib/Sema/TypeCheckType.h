@@ -920,6 +920,10 @@ void addSelfScopes(AbstractFunctionDecl *fn,
 /// accesses of consumed parameters, if its signature resolves scopes.
 void checkScopedSignature(AbstractFunctionDecl *fn);
 
+/// Diagnose \p storage if it's a computed property or subscript whose type
+/// contains a non-escapable type, since its accessors don't resolve scopes.
+void checkStorageScopes(AbstractStorageDecl *storage);
+
 } // end namespace swift
 
 #endif /* SWIFT_SEMA_TYPE_CHECK_TYPE_H */

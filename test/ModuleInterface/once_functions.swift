@@ -182,17 +182,17 @@ import OnceFunctions
 
 // An explicit `consuming` doesn't change the parameter's ownership.
 
-// CLIENT-DAG: function_ref @$s13OnceFunctions5test1yyyyXEnF
-// CLIENT-DAG: function_ref @$s13OnceFunctions17explicitConsumingyyyyXEnF
-// CLIENT-DAG: function_ref @$s13OnceFunctions4TestV1fyyyyyXEnXEF
-// CLIENT-DAG: function_ref @$s13OnceFunctions31explicitConsumingInFunctionTypeyyyyyXEnXEF
+// CLIENT-DAG: function_ref @$s13OnceFunctions5test1yyyyXEOonF
+// CLIENT-DAG: function_ref @$s13OnceFunctions17explicitConsumingyyyyXEOonF
+// CLIENT-DAG: function_ref @$s13OnceFunctions4TestV1fyyyyyXEOonXEF
+// CLIENT-DAG: function_ref @$s13OnceFunctions31explicitConsumingInFunctionTypeyyyyyXEOonXEF
 
 // A `borrowing` parameter stays borrowed.
 
-// CLIENT-DAG: function_ref @$s13OnceFunctions17explicitBorrowingyyyyXEF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
-// CLIENT-DAG: function_ref @$s13OnceFunctions14aliasBorrowingyyyyXEF : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_owned () -> ()) -> ()
-// CLIENT-DAG: function_ref @$s13OnceFunctions31explicitBorrowingInFunctionTypeyyyyyXEXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed (@guaranteed @noescape @callable(once) @callee_owned () -> ()) -> ()) -> ()
-// CLIENT-DAG: function_ref @$s13OnceFunctions18inlinableBorrowingyyyyXEF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
+// CLIENT-DAG: function_ref @$s13OnceFunctions17explicitBorrowingyyyyXEOF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
+// CLIENT-DAG: function_ref @$s13OnceFunctions14aliasBorrowingyyyyXEOoF : $@convention(thin) (@guaranteed @noescape @callable(once) @callee_owned () -> ()) -> ()
+// CLIENT-DAG: function_ref @$s13OnceFunctions31explicitBorrowingInFunctionTypeyyyyyXEOoXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed (@guaranteed @noescape @callable(once) @callee_owned () -> ()) -> ()) -> ()
+// CLIENT-DAG: function_ref @$s13OnceFunctions18inlinableBorrowingyyyyXEOF : $@convention(thin) (@guaranteed @noescape @once @callee_owned () -> ()) -> ()
 
 func useBorrowingOnceFunctions(
   _ f: @once () -> Void, _ g: @callable(once) () -> Void

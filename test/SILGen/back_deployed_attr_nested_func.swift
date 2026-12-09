@@ -2,6 +2,8 @@
 // RUN: %target-swift-emit-sil -Xllvm -sil-print-types -parse-as-library -module-name back_deploy %s -target %target-cpu-apple-macosx10.50 -verify
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -parse-as-library -module-name back_deploy %s | %FileCheck %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -parse-as-library -module-name back_deploy %s -target %target-cpu-apple-macosx10.50 | %FileCheck %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -parse-as-library -module-name back_deploy %s -enable-library-evolution | %FileCheck %s --check-prefixes=CHECK,CHECK-RESILIENT
+// RUN: %target-swift-emit-sil -parse-as-library -module-name back_deploy %s -enable-library-evolution -verify
 
 // REQUIRES: OS=macosx
 
@@ -93,6 +95,65 @@ public func hasNestedFunc() -> Int {
 public func hasNestedClosure() -> Int {
   let c = { () -> Int in 42 }
   return c()
+}
+
+public struct S {}
+
+// -- The closure takes `s` by address because `S` is address-only in the
+// -- serialized closure.
+// CHECK-RESILIENT-LABEL: sil shared [serialized] [closure] [ossa] @$s11back_deploy34hasClosureCapturingResilientStructyyAA1SVFADycfU_ : $@convention(thin) (@in_guaranteed S) -> @out S
+
+// -- Original definition of hasClosureCapturingResilientStruct() can load `s`,
+// -- so it stores `s` to a temporary to pass it to the closure.
+// CHECK-RESILIENT-LABEL: sil [available 52.1] [ossa] @$s11back_deploy34hasClosureCapturingResilientStructyyAA1SVF : $@convention(thin) (@in_guaranteed S) -> ()
+// CHECK-RESILIENT:       bb0([[ARG:%.*]] : $*S):
+// CHECK-RESILIENT:         [[VALUE:%.*]] = load [trivial] [[ARG]] : $*S
+// CHECK-RESILIENT:         [[CLOSUREFN:%.*]] = function_ref @$s11back_deploy34hasClosureCapturingResilientStructyyAA1SVFADycfU_ : $@convention(thin) (@in_guaranteed S) -> @out S
+// CHECK-RESILIENT:         [[TEMP:%.*]] = alloc_stack $S
+// CHECK-RESILIENT:         store [[VALUE]] to [trivial] [[TEMP]] : $*S
+// CHECK-RESILIENT:         partial_apply [callee_guaranteed] [[CLOSUREFN]]([[TEMP]]) : $@convention(thin) (@in_guaranteed S) -> @out S
+@backDeployed(before: macOS 52.1)
+public func hasClosureCapturingResilientStruct(_ s: S) {
+  _ = { s }
+}
+
+// -- The nested function takes `s` by address because `S` is address-only in
+// -- the serialized nested function.
+// CHECK-RESILIENT-LABEL: sil shared [serialized] [closure] [ossa] @$s11back_deploy37hasNestedFuncCapturingResilientStructyyAA1SVF6nestedL_ADyF : $@convention(thin) (@in_guaranteed S) -> @out S
+
+// -- Original definition of hasNestedFuncCapturingResilientStruct() can load
+// -- `s`, so it stores `s` to a temporary to pass it to the nested function.
+// CHECK-RESILIENT-LABEL: sil [available 52.1] [ossa] @$s11back_deploy37hasNestedFuncCapturingResilientStructyyAA1SVF : $@convention(thin) (@in_guaranteed S) -> ()
+// CHECK-RESILIENT:       bb0([[ARG:%.*]] : $*S):
+// CHECK-RESILIENT:         [[VALUE:%.*]] = load [trivial] [[ARG]] : $*S
+// CHECK-RESILIENT:         [[TEMP:%.*]] = alloc_stack $S
+// CHECK-RESILIENT:         store [[VALUE]] to [trivial] [[TEMP]] : $*S
+// CHECK-RESILIENT:         [[NESTEDFN:%.*]] = function_ref @$s11back_deploy37hasNestedFuncCapturingResilientStructyyAA1SVF6nestedL_ADyF : $@convention(thin) (@in_guaranteed S) -> @out S
+// CHECK-RESILIENT:         apply [[NESTEDFN]]({{%.*}}, [[TEMP]]) : $@convention(thin) (@in_guaranteed S) -> @out S
+@backDeployed(before: macOS 52.1)
+public func hasNestedFuncCapturingResilientStruct(_ s: S) {
+  func nested() -> S { s }
+  _ = nested()
+}
+
+public struct NC: ~Copyable {}
+
+public func borrowNC(_ nc: borrowing NC) {}
+
+// -- Original definition of hasNestedFuncCapturingBorrowedNoncopyable() borrows
+// -- `nc` into a temporary, so the nested function doesn't consume it.
+// CHECK-RESILIENT-LABEL: sil [available 52.1] [ossa] @$s11back_deploy41hasNestedFuncCapturingBorrowedNoncopyableyyAA2NCVF : $@convention(thin) (@in_guaranteed NC) -> ()
+// CHECK-RESILIENT:         [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] {{%.*}} : $NC
+// CHECK-RESILIENT:         [[TEMP:%.*]] = alloc_stack $NC
+// CHECK-RESILIENT:         [[BORROW:%.*]] = begin_borrow [[MARK]] : $NC
+// CHECK-RESILIENT:         [[STORED:%.*]] = store_borrow [[BORROW]] to [[TEMP]] : $*NC
+// CHECK-RESILIENT:         [[NESTEDFN:%.*]] = function_ref @$s11back_deploy41hasNestedFuncCapturingBorrowedNoncopyableyyAA2NCVF6nestedL_yyF : $@convention(thin) (@in_guaranteed NC) -> ()
+// CHECK-RESILIENT:         apply [[NESTEDFN]]([[STORED]]) : $@convention(thin) (@in_guaranteed NC) -> ()
+// CHECK-RESILIENT:         end_borrow [[STORED]] : $*NC
+@backDeployed(before: macOS 52.1)
+public func hasNestedFuncCapturingBorrowedNoncopyable(_ nc: borrowing NC) {
+  func nested() { borrowNC(nc) }
+  nested()
 }
 
 // CHECK-LABEL: sil hidden [ossa] @$s11back_deploy6calleryyF : $@convention(thin) () -> ()

@@ -2914,57 +2914,18 @@ std::optional<StringRef> SectionForDeclRequest::evaluate(
 std::optional<SubstitutionMap>
 UniqueUnderlyingTypeSubstitutionsRequest::evaluate(
     Evaluator &evaluator, const OpaqueTypeDecl *decl) const {
-  // Typechecking the body of a function that is associated with the naming
-  // declaration of an opaque type declaration will have the side-effect of
-  // setting UniqueUnderlyingType on the opaque type declaration.
-  auto typecheckBodyIfNeeded = [](AbstractFunctionDecl *afd) {
-    auto shouldTypecheckFunctionBody = [](AbstractFunctionDecl *afd) -> bool {
-      auto mod = afd->getModuleContext();
-      if (!mod->isMainModule())
-        return true;
-
-      // If the main module has no primary source files then the compilation is
-      // a whole module build and all source files can be typechecked.
-      if (mod->getPrimarySourceFiles().size() == 0)
-        return true;
-
-      auto sf = afd->getParentSourceFile();
-      if (!sf)
-        return true;
-
-      if (sf->isPrimary())
-        return true;
-
-      switch (sf->Kind) {
-      case SourceFileKind::Interface:
-      case SourceFileKind::MacroExpansion:
-      case SourceFileKind::DefaultArgument:
-      case SourceFileKind::SIL:
-      case SourceFileKind::SyntheticMacro:
-        return true;
-      case SourceFileKind::Main:
-      case SourceFileKind::Library:
-        // Don't typecheck bodies in auxiliary source files.
-        return false;
-      }
-
-      llvm_unreachable("bad SourceFileKind");
-    };
-
-    if (shouldTypecheckFunctionBody(afd))
-      (void)afd->getTypecheckedBody();
-  };
-
   auto namingDecl = decl->getNamingDecl();
   if (auto afd = dyn_cast<AbstractFunctionDecl>(namingDecl)) {
-    typecheckBodyIfNeeded(afd);
-
+    // Typechecking the body of a function that is associated with the naming
+    // declaration of an opaque type declaration will have the side-effect of
+    // setting UniqueUnderlyingType on the opaque type declaration.
+    (void)afd->getTypecheckedBody();
     return decl->UniqueUnderlyingType;
   }
 
   if (auto asd = dyn_cast<AbstractStorageDecl>(namingDecl)) {
     asd->visitParsedAccessors([&](AccessorDecl *accessor) {
-      typecheckBodyIfNeeded(accessor);
+      (void)accessor->getTypecheckedBody();
     });
 
     return decl->UniqueUnderlyingType;

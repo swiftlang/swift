@@ -336,8 +336,7 @@ extension ASTGenVisitor {
     if node.hasError {
       return nil
     }
-    guard case .argumentList(let args) = node.arguments, !args.isEmpty else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScope("_scoped")) else {
       return nil
     }
     if let trailingComma = args.last?.trailingComma {
@@ -428,8 +427,9 @@ extension ASTGenVisitor {
     if node.hasError {
       return nil
     }
-    guard case .argumentList(let args) = node.arguments, let arg = args.first else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScope("_accessScope")),
+      let arg = args.first
+    else {
       return nil
     }
     guard args.count == 1, arg.label == nil, arg.trailingComma == nil,
@@ -464,14 +464,41 @@ extension ASTGenVisitor {
     )
   }
 
+  /// The argument list of a `@_scoped`, `@_accessScope`, or `@_scopeParams`
+  /// attribute, or nil after diagnosing it as missing or empty.
+  ///
+  /// The diagnostics match the C++ parser, which points at the token where it
+  /// expected the '(' when the argument clause is missing, and reports
+  /// `emptyDiagnostic` at the ')' when it's empty.
+  func generateScopeAttrArguments(
+    _ node: AttributeSyntax,
+    ifEmpty emptyDiagnostic: CompilerDiagnostic
+  ) -> LabeledExprListSyntax? {
+    switch node.arguments {
+    case nil:
+      self.diagnoseExpectedAttributeLParen(
+        node,
+        at: self.generateSourceLoc(node.attributeName.nextToken(viewMode: .sourceAccurate))
+      )
+      return nil
+    case .argumentList(let args) where args.isEmpty:
+      self.diagnose(emptyDiagnostic, at: self.generateSourceLoc(node.rightParen))
+      return nil
+    case .argumentList(let args):
+      return args
+    default:
+      self.diagnose(.expectedArgumentsInAttribute(node))
+      return nil
+    }
+  }
+
   /// The arguments of the `@_scopeParams` decl and type attributes.
   func generateScopeParams(attribute node: AttributeSyntax) -> [BridgedLocatedIdentifier]? {
     // SwiftParser has already diagnosed it.
     if node.hasError {
       return nil
     }
-    guard case .argumentList(let args) = node.arguments, !args.isEmpty else {
-      self.diagnose(.expectedArgumentsInAttribute(node))
+    guard let args = self.generateScopeAttrArguments(node, ifEmpty: .expectedScopeParam) else {
       return nil
     }
     if let trailingComma = args.last?.trailingComma {

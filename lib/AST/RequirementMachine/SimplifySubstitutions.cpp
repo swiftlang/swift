@@ -384,7 +384,8 @@ std::optional<unsigned> RewriteSystem::simplifySubstitutions(
 /// During completion, \p map will be null. After completion, the property map
 /// is built, and a final simplification pass is performed with \p map set to
 /// the new property map.
-void RewriteSystem::simplifyLeftHandSideSubstitutions(const PropertyMap *map) {
+void RewriteSystem::simplifyLeftHandSideSubstitutions(const PropertyMap *map,
+                                                      unsigned maxTypeDifferences) {
   for (unsigned ruleID = FirstLocalRule, e = Rules.size(); ruleID < e; ++ruleID) {
     auto &rule = getRule(ruleID);
     if (rule.isSubstitutionSimplified())
@@ -399,6 +400,10 @@ void RewriteSystem::simplifyLeftHandSideSubstitutions(const PropertyMap *map) {
     auto differenceID = simplifySubstitutions(rule.getRHS(), symbol, map);
     if (!differenceID)
       continue;
+
+    // The caller will check the limit again and report an error.
+    if (differenceID > maxTypeDifferences)
+      break;
 
     auto difference = getTypeDifference(*differenceID);
     ASSERT(difference.LHS == symbol);

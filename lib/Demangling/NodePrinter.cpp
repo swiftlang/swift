@@ -861,12 +861,6 @@ void NodePrinter::printFunctionType(NodePointer LabelList, NodePointer node,
   case Node::Kind::UncurriedFunctionType:
   case Node::Kind::NoEscapeFunctionType:
     break;
-  case Node::Kind::CalledOnceFunctionType:
-    Printer << "@once ";
-    break;
-  case Node::Kind::CalledAtMostOnceFunctionType:
-    Printer << "@callable(once) ";
-    break;
   case Node::Kind::AutoClosureType:
   case Node::Kind::EscapingAutoClosureType:
     Printer << "@autoclosure ";
@@ -893,6 +887,11 @@ void NodePrinter::printFunctionType(NodePointer LabelList, NodePointer node,
   auto diffKind = MangledDifferentiabilityKind::NonDifferentiable;
   if (node->getChild(startIndex)->getKind() == Node::Kind::ClangType) {
     // handled earlier
+    ++startIndex;
+  }
+
+  if (isFunctionExecutionSemantics(node->getChild(startIndex))) {
+    print(node->getChild(startIndex), depth + 1);
     ++startIndex;
   }
 
@@ -1434,8 +1433,6 @@ static bool needSpaceBeforeType(NodePointer Type) {
     case Node::Kind::FunctionType:
     case Node::Kind::NoEscapeFunctionType:
     case Node::Kind::UncurriedFunctionType:
-    case Node::Kind::CalledOnceFunctionType:
-    case Node::Kind::CalledAtMostOnceFunctionType:
     case Node::Kind::DependentGenericType:
       return false;
     default:
@@ -1775,8 +1772,6 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
   case Node::Kind::FunctionType:
   case Node::Kind::UncurriedFunctionType:
   case Node::Kind::NoEscapeFunctionType:
-  case Node::Kind::CalledOnceFunctionType:
-  case Node::Kind::CalledAtMostOnceFunctionType:
   case Node::Kind::AutoClosureType:
   case Node::Kind::EscapingAutoClosureType:
   case Node::Kind::ThinFunctionType:
@@ -2379,6 +2374,12 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     auto resultIndices = Node->getChild(currentIndex--);
     auto paramIndices = Node->getChild(currentIndex--);
     auto kind = Node->getChild(currentIndex--);
+    NodePointer optionalGenSig = Node->getChild(currentIndex);
+    if (optionalGenSig->getKind() == Node::Kind::DependentGenericSignature) {
+      currentIndex--;
+    } else {
+      optionalGenSig = nullptr;
+    }
     print(kind, depth + 1);
     Printer << " from ";
     // Print the "from" thing.
@@ -2396,6 +2397,10 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
     print(resultIndices, depth + 1);
     Printer << " to parameters ";
     print(toParamIndices, depth + 1);
+    if (optionalGenSig && Options.DisplayWhereClauses) {
+      Printer << " with ";
+      print(optionalGenSig, depth + 1);
+    }
     if (currentIndex > 0) {
       Printer << " of type ";
       print(Node->getChild(currentIndex), depth + 1); // "to" type
@@ -3227,6 +3232,12 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
   case Node::Kind::ConcurrentFunctionType:
     Printer << "@Sendable ";
     return nullptr;
+  case Node::Kind::CalledOnceFunctionType:
+    Printer << "@once ";
+    return nullptr;
+  case Node::Kind::CalledAtMostOnceFunctionType:
+    Printer << "@callable(once) ";
+    return nullptr;
   case Node::Kind::DifferentiableFunctionType: {
     Printer << "@differentiable";
     auto kind = (MangledDifferentiabilityKind)Node->getIndex();
@@ -3724,9 +3735,7 @@ NodePointer NodePrinter::printEntity(NodePointer Entity, unsigned depth,
           t->getKind() != Node::Kind::NoEscapeFunctionType &&
           t->getKind() != Node::Kind::UncurriedFunctionType &&
           t->getKind() != Node::Kind::CFunctionPointer &&
-          t->getKind() != Node::Kind::ThinFunctionType &&
-          t->getKind() != Node::Kind::CalledOnceFunctionType &&
-          t->getKind() != Node::Kind::CalledAtMostOnceFunctionType) {
+          t->getKind() != Node::Kind::ThinFunctionType) {
         TypePr = TypePrinting::WithColon;
       }
     }

@@ -29,7 +29,7 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/TypeDifferenceVisitor.h"
+#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/LLVMExtras.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -127,6 +127,17 @@ static bool hasSingletonMetatype(CanType instanceType) {
   return HasSingletonMetatype().visit(instanceType);
 }
 
+bool Lowering::isNoncopyableBoundAsValue(const VarDecl *var) {
+  // The context of a non-escaping noncopyable closure borrows its captures, and
+  // their lifetimes can only be followed through the closure's uses, so the
+  // closure must never be stored to memory.
+  if (!var->isNonEscapingFunction())
+    return false;
+  return var->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
+
 CaptureKind
 TypeConverter::getDeclCaptureKind(CapturedValue capture,
                                   TypeExpansionContext expansion) {
@@ -155,6 +166,10 @@ TypeConverter::getDeclCaptureKind(CapturedValue capture,
   auto props = getTypeProperties(
       contextTy, TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
                           expansion.getResilienceExpansion()));
+
+  // A noncopyable variable that's bound as a value is captured by value.
+  if (isNoncopyableBoundAsValue(var))
+    return CaptureKind::Constant;
 
   // If this is a noncopyable 'let' constant that is not a shared paramdecl or
   // used by a noescape capture, then we know it is boxed and want to pass it in
@@ -5506,46 +5521,26 @@ TypeConverter::checkForABIDifferences(SILModule &M,
 
 namespace {
 class HaveDifferentAbstractStructure
-    : public CanTypeDifferenceVisitor<HaveDifferentAbstractStructure> {
+    : public TypeMatcher<HaveDifferentAbstractStructure> {
 public:
   // Treat any sort of abstract type as equivalent.
-  static bool isAbstract(CanType type) {
-    return (isa<SubstitutableType>(type) || isa<DependentMemberType>(type));
+  static bool isAbstract(Type type) {
+    return type->is<SubstitutableType>() || type->is<DependentMemberType>();
   };
 
-  // We can fast-path some of these checks by providing these two overrides:
-  bool visitSubstitutableType(CanSubstitutableType type1,
-                              CanSubstitutableType type2) {
-    return false;
-  }
-  bool visitDependentMemberType(CanDependentMemberType type1,
-                                CanDependentMemberType type2) {
-    return false;
-  }
-  bool visitPackElementType(CanPackElementType type1,
-                            CanPackElementType type2) {
-    return false;
-  }
-
-  // We also need to handle the general case where we have different
-  // kinds of substitutable types.
-  bool visitDifferentComponentTypes(CanType type1, CanType type2) {
-    // This is a difference only if both types aren't abstract.
-    return !(isAbstract(type1) && isAbstract(type2));
+  bool mismatch(TypeBase *firstType, TypeBase *secondType,
+                Type sugaredFirstType) {
+    return (isAbstract(firstType) && isAbstract(secondType));
   }
 
   // Change the rules used for SIL function types to only consider
   // the basic structure, not any substitutions.
-  bool visitSILFunctionType(CanSILFunctionType type1,
-                            CanSILFunctionType type2) {
-    return visitSILFunctionTypeStructure(type1, type2)
-        || visitSILFunctionTypeComponents(type1, type2);
-  }
+  bool considerSILFunctionTypeSubstitutions() const { return false; }
 };
 }
 
 static bool haveDifferentAbstractStructure(CanType type1, CanType type2) {
-  return HaveDifferentAbstractStructure().visit(type1, type2);
+  return !HaveDifferentAbstractStructure().match(type1, type2);
 }
 
 static TypeConverter::ABIDifference
@@ -5878,7 +5873,7 @@ CanSILBoxType TypeConverter::getBoxTypeForEnumElement(
   }
 
   // Use the enum's signature for the box type.
-  auto boundEnum = enumType.getRawASTType();
+  auto boundEnum = enumType.getASTType();
 
   // Lower the enum element's argument in the box's context.
   auto eltIntfTy = elt->getPayloadInterfaceType();

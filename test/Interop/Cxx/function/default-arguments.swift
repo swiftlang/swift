@@ -122,6 +122,37 @@ DefaultArgTestSuite.test("derived method with integer parameter") {
   expectTrue(z3)
 }
 
+DefaultArgTestSuite.test("virtual method of a foreign reference type") {
+  let s = getFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(102, s.sum(1, 2))
+  expectEqual(42, s.getValue())
+  expectNil(s.getStr())
+  expectEqual(105, s.nonVirtualSum(1))
+  expectEqual(1, s.overridden())
+}
+
+DefaultArgTestSuite.test("derived virtual method of a foreign reference type") {
+  let s = getDerivedFromFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(42, s.getValue())
+  expectEqual(1002, s.overridden())
+
+  let b = getDerivedFromFRTWithVirtualMethodAsBase()!
+  expectEqual(1001, b.overridden())
+}
+
+DefaultArgTestSuite.test("virtual method of a templated foreign reference type") {
+  let s = getTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, s.dependent())
+  expectEqual(3, s.dependent(3))
+  expectEqual(7, s.nonDependent())
+
+  let d = getDerivedFromTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, d.dependent())
+  expectEqual(7, d.nonDependent())
+}
+
 DefaultArgTestSuite.test("derived method from a templated class") {
   let s = DerivedFromTemplatedHasMethodWithDefaultArgFloat()
   let z0 = s.isZero()

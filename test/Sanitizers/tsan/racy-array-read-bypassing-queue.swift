@@ -30,12 +30,15 @@ final class MyClass: @unchecked Sendable {
   }
 }
 
+@_optimize(none)
+func blackHole<T>(_: T) {}
+
 @main struct Test {
   static func main() {
     swift_tsan_invisible_barrier_init(2)
     let a = MyClass()
     DispatchQueue.global().async {
-      print(a.array[0])  // not through the queue
+      blackHole(a.array[0])  // not through the queue
       swift_tsan_invisible_barrier_wait()
     }
     swift_tsan_invisible_barrier_wait()

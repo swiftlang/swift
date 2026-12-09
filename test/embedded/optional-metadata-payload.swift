@@ -11,7 +11,7 @@
 protocol P: ~Copyable { }
 struct S: P, ~Copyable { }
 
-// CHECK: @"$e4main1P_pRi_s_XPSgMf" = {{.*}} <{ ptr @"$e4main1P_pRi_s_XPSgWV", i64 514, ptr {{.*}}@"$e4main1P_pRi_s_XPMf"
+// CHECK: @"$e4main1P_pRi_s_XPSgMf" = {{.*}} <{ ptr @"$e4main1P_pRi_s_XPSgWV{{[^"]*}}", i64 514, ptr {{.*}}@"$e4main1P_pRi_s_XPMf"
 // CHECK-LABEL: define {{.*}} @"$e4main3isSySbAA1P_pRi_s_XPSgF"
 // CHECK: call {{.*}} @swift_dynamicCastTest(ptr {{.*}}, ptr {{.*}}@"$e4main1P_pRi_s_XPSgMf"
 @inline(never) func isS(_ o: borrowing (any P & ~Copyable)?) -> Bool {

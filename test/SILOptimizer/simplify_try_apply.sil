@@ -33,6 +33,99 @@ protocol CP : AnyObject {
 final class C : CP {
 }
 
+sil @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+
+// CHECK-LABEL: sil [ossa] @thick_to_thin :
+// CHECK:         [[F:%.*]] = function_ref @throwing_cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         try_apply [[F]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb2
+// CHECK:       } // end sil function 'thick_to_thin'
+sil [ossa] @thick_to_thin : $@convention(thin) () -> (Int, @error any Error) {
+bb0:
+  %0 = function_ref @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (Int, @error any Error)
+  try_apply %1() : $@callee_guaranteed () -> (Int, @error any Error), normal bb1, error bb2
+
+bb1(%3 : $Int):
+  return %3
+
+bb2(%5 : @owned $any Error):
+  throw %5
+}
+
+// A consumed non-escaping callee has no context.
+// CHECK-LABEL: sil [ossa] @thick_to_thin_noescape_once :
+// CHECK:         [[F:%.*]] = function_ref @throwing_cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         try_apply [[F]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb2
+// CHECK:       } // end sil function 'thick_to_thin_noescape_once'
+sil [ossa] @thick_to_thin_noescape_once : $@convention(thin) () -> (Int, @error any Error) {
+bb0:
+  %0 = function_ref @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@noescape @once @callee_owned () -> (Int, @error any Error)
+  try_apply %1() : $@noescape @once @callee_owned () -> (Int, @error any Error), normal bb1, error bb2
+
+bb1(%3 : $Int):
+  return %3
+
+bb2(%5 : @owned $any Error):
+  throw %5
+}
+
+// A noncopyable callee can't have a retain that the call balances.
+// CHECK-LABEL: sil [ossa] @thick_to_thin_once :
+// CHECK:         [[F:%.*]] = function_ref @throwing_cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         try_apply [[F]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb2
+// CHECK:       } // end sil function 'thick_to_thin_once'
+sil [ossa] @thick_to_thin_once : $@convention(thin) () -> (Int, @error any Error) {
+bb0:
+  %0 = function_ref @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@once @callee_owned () -> (Int, @error any Error)
+  try_apply %1() : $@once @callee_owned () -> (Int, @error any Error), normal bb1, error bb2
+
+bb1(%3 : $Int):
+  return %3
+
+bb2(%5 : @owned $any Error):
+  throw %5
+}
+
+// CHECK-LABEL: sil @thick_to_thin_at_most_once_non_ossa :
+// CHECK:         [[F:%.*]] = function_ref @throwing_cl
+// CHECK-NOT:     thin_to_thick_function
+// CHECK:         try_apply [[F]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb2
+// CHECK:       } // end sil function 'thick_to_thin_at_most_once_non_ossa'
+sil @thick_to_thin_at_most_once_non_ossa : $@convention(thin) () -> (Int, @error any Error) {
+bb0:
+  %0 = function_ref @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@callable(once) @callee_owned () -> (Int, @error any Error)
+  try_apply %1() : $@callable(once) @callee_owned () -> (Int, @error any Error), normal bb1, error bb2
+
+bb1(%3 : $Int):
+  return %3
+
+bb2(%5 : $any Error):
+  throw %5
+}
+
+// CHECK-LABEL: sil [ossa] @dont_thick_to_thin_consumed :
+// CHECK:         [[T:%.*]] = thin_to_thick_function
+// CHECK:         try_apply [[T]]() : $@callee_owned
+// CHECK:       } // end sil function 'dont_thick_to_thin_consumed'
+sil [ossa] @dont_thick_to_thin_consumed : $@convention(thin) () -> (Int, @error any Error) {
+bb0:
+  %0 = function_ref @throwing_cl : $@convention(thin) () -> (Int, @error any Error)
+  %1 = thin_to_thick_function %0 to $@callee_owned () -> (Int, @error any Error)
+  try_apply %1() : $@callee_owned () -> (Int, @error any Error), normal bb1, error bb2
+
+bb1(%3 : $Int):
+  return %3
+
+bb2(%5 : @owned $any Error):
+  throw %5
+}
+
 // CHECK-LABEL: sil @devirt_class_method :
 // CHECK:         [[F:%.*]] = function_ref @bar_foo
 // CHECK:         try_apply [[F]]

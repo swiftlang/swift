@@ -58,7 +58,8 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
                                         unsigned componentIndex,
                                         CleanupHandle componentCleanup,
                                         Initialization *expansionInit,
-                                        bool isInit) {
+                                        bool isInit,
+                                        bool copyFromBorrow = false) {
   auto expansionTy = tupleAddr->getType().getTupleElementType(componentIndex);
   assert(expansionTy.is<PackExpansionType>());
 
@@ -84,6 +85,14 @@ static void copyOrInitPackExpansionInto(SILGenFunction &SGF,
       // Project the current tuple element.
       auto eltAddr =
         SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, eltTy);
+
+      if (copyFromBorrow) {
+        auto eltCopy = SGF.B.createLoadCopy(
+            loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+        eltInit->copyOrInitValueInto(SGF, loc, eltCopy, /*isInit=*/true);
+        eltInit->finishInitialization(SGF);
+        return;
+      }
 
       SILValue elt = eltAddr;
       if (!eltTy.isAddressOnly(SGF.F)) {
@@ -144,6 +153,36 @@ void TupleInitialization::copyOrInitValueInto(SILGenFunction &SGF,
   // all cleanups are setup on all tuple elements before a potential
   // early exit.
   SmallVector<ManagedValue, 8> destructuredValues;
+
+  // With opaque values, a tuple containing a pack expansion is an object, but
+  // SILGen projects pack elements only from an address. Copy them out of the
+  // tuple's own storage and leave the tuple to its cleanup.
+  // FIXME: Project them with tuple_pack_extract, and drop copyFromBorrow, once
+  // packs are opaque values.
+  if (value.getType().isObject() && containsPackExpansion) {
+    SILValue tupleBuf = SGF.emitTemporaryAllocation(loc, value.getType());
+    SILValue tupleAddr =
+        SGF.emitManagedStoreBorrow(loc, value.getValue(), tupleBuf).getValue();
+    for (auto i : range(sourceType->getNumElements())) {
+      SILType fieldTy = tupleAddr->getType().getTupleElementType(i);
+      if (fieldTy.is<PackExpansionType>()) {
+        copyOrInitPackExpansionInto(SGF, loc, tupleAddr, formalPackType, i,
+                                    CleanupHandle::invalid(),
+                                    SubInitializations[i].get(), isInit,
+                                    /*copyFromBorrow=*/true);
+        continue;
+      }
+      auto packIndex = SGF.B.createScalarPackIndex(loc, i, formalPackType);
+      SILValue eltAddr =
+          SGF.B.createTuplePackElementAddr(loc, packIndex, tupleAddr, fieldTy);
+      auto eltCopy = SGF.B.createLoadCopy(
+          loc, ManagedValue::forBorrowedAddressRValue(eltAddr));
+      SubInitializations[i]->copyOrInitValueInto(SGF, loc, eltCopy,
+                                                 /*isInit=*/true);
+      SubInitializations[i]->finishInitialization(SGF);
+    }
+    return;
+  }
 
   // In the object case, destructure the tuple.
   if (value.getType().isObject()) {
@@ -789,10 +828,12 @@ public:
       // If this is a let with an initializer or bound value, we only need a
       // buffer if the type is address only or is noncopyable.
       //
-      // For noncopyable types, we always need to box them.
+      // For noncopyable types, we always need to box them, unless they're
+      // bound as a value.
       needsTemporaryBuffer =
           !lowering->isLoadableOrOpaque(SGF.F) ||
-              lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false);
+          (lowering->getLoweredType().isMoveOnly(/*orWrapped=*/false) &&
+           !isNoncopyableBoundAsValue(vd));
     }
 
     // Make sure that we have a non-address only type when binding a
@@ -945,8 +986,15 @@ public:
     if (value->getType().isAddress())
       address = value;
 
-    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule()))
-      value = getValueForLexicalLifetimeBinding(SGF, loc, value, wasPlusOne);
+    if (SGF.getASTContext().SILOpts.supportsLexicalLifetimes(SGF.getModule())) {
+      // Diagnostics about a noncopyable variable that's bound as a value should
+      // point at the variable, like those about a boxed one.
+      SILLocation bindingLoc = loc;
+      if (isNoncopyableBoundAsValue(vd))
+        bindingLoc = RegularLocation(vd);
+      value =
+          getValueForLexicalLifetimeBinding(SGF, bindingLoc, value, wasPlusOne);
+    }
 
     SGF.VarLocs[vd] = SILGenFunction::VarLoc(value,
                                              SILAccessEnforcement::Unknown);
@@ -1941,8 +1989,10 @@ SILGenFunction::emitInitializationForVarDecl(VarDecl *vd, bool forceImmutable,
 
   // If this is a 'let' initialization for a copyable non-global, set up a let
   // binding, which stores the initialization value into VarLocs directly.
+  // So does a noncopyable 'let' that's bound as a value.
   if (forceImmutable && vd->getDeclContext()->isLocalContext() &&
-      !isa<ReferenceStorageType>(varType) && varType->isCopyable())
+      !isa<ReferenceStorageType>(varType) &&
+      (varType->isCopyable() || isNoncopyableBoundAsValue(vd)))
     return InitializationPtr(new LetValueInitialization(vd, *this));
 
   // If the variable has no initial value, emit a mark_uninitialized instruction

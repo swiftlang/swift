@@ -2060,7 +2060,7 @@ swift::getDisallowedOriginKind(const Decl *decl,
                                const ExportContext &where,
                                DowngradeToWarning &downgradeToWarning) {
   downgradeToWarning = DowngradeToWarning::No;
-  ModuleDecl *M = decl->getModuleContext();
+  ModuleDecl *M = decl->getModuleContextForImportAccess();
   auto *SF = where.getDeclContext()->getParentSourceFile();
   auto &Context = M->getASTContext();
 
@@ -2659,7 +2659,7 @@ void swift::recordRequiredImportAccessLevelForDecl(
   while (auto *enclosing = sf->getEnclosingSourceFile())
     sf = enclosing;
 
-  auto definingModule = decl->getModuleContext();
+  auto definingModule = decl->getModuleContextForImportAccess();
   if (definingModule == dc->getParentModule())
     return;
 
@@ -2696,7 +2696,7 @@ void swift::recordRequiredImportAccessLevelForDecl(const ValueDecl *decl,
         SourceLoc diagLoc =
             loc.isValid() ? loc : extractNearestSourceLoc(dc);
         ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = decl->getModuleContext();
+                   *sourceModule = decl->getModuleContextForImportAccess();
         dc->getASTContext().Diags.diagnose(
             diagLoc, diag::module_api_import, decl, importedVia, sourceModule,
             importedVia == sourceModule, loc.isInvalid());

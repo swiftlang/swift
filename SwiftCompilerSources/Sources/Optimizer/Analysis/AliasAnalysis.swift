@@ -111,6 +111,38 @@ struct AliasAnalysis {
     return getMemoryEffect(of: inst, onLocation: .addressWithAccessPath(address))
   }
 
+  /// Like `getMemoryEffect(of:on:)` for an `end_borrow` of a `load_borrow`, but without the effects on the
+  /// memory location from where the `load_borrow` loads.
+  ///
+  /// `getMemoryEffect` conservatively models such an `end_borrow` as a write to the loaded memory location to
+  /// prevent optimizations from moving stores into the borrow scope. But the `end_borrow` does not physically
+  /// access memory. Its only "real" effect is that it ends the lifetime of the borrowed value, which can
+  /// invalidate interior pointers of the borrowed value. Those effects are still returned:
+  /// ```
+  ///   %1 = load_borrow %0
+  ///   %2 = ref_element_addr %1, #C.field   // interior pointer of %1
+  ///   end_borrow %1                        // "writes" to %2, but not to %0
+  /// ```
+  func getMemoryEffectIgnoringLoadedLocation(ofEndBorrow endBorrow: EndBorrowInst,
+                                             on address: AddressWithAccessPath) -> SideEffects.Memory
+  {
+    precondition(endBorrow.borrow is LoadBorrowInst, "expected end_borrow of a load_borrow")
+    let memLoc = MemoryLocation.addressWithAccessPath(address)
+    if endBorrow.endsBorrowOfOtherwiseTrivialNonEscapable {
+      // Except for the address result of a borrow or mutate accessor, which is only valid within the
+      // borrow scope of the accessor's `self` (see `getMemoryEffect(of:onLocation:)`).
+      if memLoc.isAddressResultOfBorrowMutateAccessorWithObjectSelf {
+        return .worstEffects
+      }
+      return .noEffects
+    }
+    var result = getBorrowEffects(of: endBorrow, on: memLoc)
+    if result.write && isImmutable(instruction: endBorrow, inScopeOf: address.value) {
+      result.write = false
+    }
+    return result
+  }
+
   /// Returns true if `v1` and `v2` do or may alias.
   ///
   /// Usually `v1` and `v2` are addresses and in this case the return value is true if both addresses
@@ -384,8 +416,7 @@ struct AliasAnalysis {
       return getBuiltinEffect(of: builtin, on: memLoc)
 
     case let endBorrow as EndBorrowInst:
-      let type = endBorrow.borrow.type
-      if type.isNonTrivialOnlyBecauseNonEscapable(in: endBorrow.parentFunction) {
+      if endBorrow.endsBorrowOfOtherwiseTrivialNonEscapable {
         // Ending a borrow of a non-Escapable type that is otherwise trivial can
         // be considered to have no effects.
         // Except for the address result of a borrow or mutate accessor, which is only valid within the
@@ -1251,6 +1282,13 @@ let memoryEffectsTest = FunctionTest("memory_effects") {
     }
   }
   print()
+}
+
+private extension EndBorrowInst {
+  /// Ending a borrow of a non-Escapable type that is otherwise trivial has no effects.
+  var endsBorrowOfOtherwiseTrivialNonEscapable: Bool {
+    self.borrow.type.isNonTrivialOnlyBecauseNonEscapable(in: parentFunction)
+  }
 }
 
 private extension Instruction {

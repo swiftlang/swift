@@ -51,6 +51,8 @@ extension SIMDMask where Storage == ${Vector} {
   ///   result[i] = !a[i]
   /// }
   /// ```
+  ///
+  /// - Parameter a: The operand.
   @export(implementation)
   public static prefix func .!(a: Self) -> Self {
     a .^ .allTrue
@@ -68,6 +70,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///
   /// Note that unlike the scalar `&&` operator, the SIMD `.&` operator
   /// always fully evaluates both arguments.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .&(a: Self, b: Self) -> Self {
     Self(${Vector}(Builtin.and_${Builtin}(
@@ -84,6 +90,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   a[i] = a[i] && b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .&=(a: inout Self, b: Self) {
     a = a .& b
@@ -98,6 +108,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   result[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .^(a: Self, b: Self) -> Self {
     Self(${Vector}(Builtin.xor_${Builtin}(
@@ -114,6 +128,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   a[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .^=(a: inout Self, b: Self) {
     a = a .^ b
@@ -131,6 +149,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///
   /// Note that unlike the scalar `||` operator, the SIMD `.|` operator
   /// always fully evaluates both arguments.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .|(a: Self, b: Self) -> Self {
     Self(${Vector}(Builtin.or_${Builtin}(
@@ -147,6 +169,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   a[i] = a[i] || b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .|=(a: inout Self, b: Self) {
     a = a .| b
@@ -161,6 +187,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   result[i] = a[i] == b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .==(a: Self, b: Self) -> Self {
     .!(a .^ b)
@@ -175,6 +205,10 @@ extension SIMDMask where Storage == ${Vector} {
   ///   result[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @export(implementation)
   public static func .!=(a: Self, b: Self) -> Self {
     a .^ b

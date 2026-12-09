@@ -6072,13 +6072,6 @@ public:
   /// variable as optimized away.
   void stripDeref(unsigned operandIdx);
 
-  /// Validates the type chain of the DIExpr.
-  /// Starting from VarType, narrows through fragments (outermost first)
-  /// and checks that the result matches the SSA operand type, and that there
-  /// is the right amount of op_deref.
-  /// Returns false if the type chain is invalid, true otherwise.
-  bool isExprTypeValid() const;
-
   /// Returns the optional debug basic block attached to this instruction.
   /// The debug BB contains reconstruction instructions for the debug value.
   /// If this debug value does not have a reconstruction block, this returns
@@ -11166,10 +11159,17 @@ public:
   /// resumed in an error state, or `nullptr` if the continuation does not support
   /// failure.
   ///
-  /// This basic block should take an argument of Error type.
+  /// This basic block should take an argument of Error type, unless the
+  /// continuation is a split continuation, which delivers the error into a
+  /// buffer.
   SILBasicBlock *getErrorBB() const {
     return Successors[1].getBB();
   }
+
+  /// Whether the continuation is a split continuation, bound to this function
+  /// by a `getSplitContinuationAddr` builtin. It delivers both the value and
+  /// the error into buffers, so neither successor takes an argument.
+  bool isSplitContinuation() const;
 
   SuccessorListTy getSuccessors() {
     if (getErrorBB())

@@ -155,6 +155,36 @@ areAccessorsOverrideCompatible(const AbstractStorageDecl *storage,
   return true;
 }
 
+static bool areOverrideCompatibleGeneric(const ValueDecl *decl,
+                                         const ValueDecl *parentDecl) {
+  // If their genericity is different, they aren't compatible.
+  if (auto genDecl = decl->getAsGenericContext()) {
+    auto genParentDecl = parentDecl->getAsGenericContext();
+    if (genDecl->hasGenericParamList() !=
+          genParentDecl->hasGenericParamList())
+      return false;
+
+    // We must have the same number of generic parameters, and they must
+    // have the same kind.
+    if (genDecl->hasGenericParamList()) {
+      auto *declGP = genDecl->getGenericParams();
+      auto *parentGP = genParentDecl->getGenericParams();
+      if (declGP->size() != parentGP->size()) {
+        return false;
+      }
+
+      for (unsigned i = 0, e = parentGP->size(); i < e; ++i) {
+        if (declGP->getParams()[i]->getParamKind() !=
+              parentGP->getParams()[i]->getParamKind()) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 bool swift::isOverrideBasedOnType(const ValueDecl *decl, Type declTy,
                                   const ValueDecl *parentDecl) {
   auto genericSig =
@@ -184,14 +214,7 @@ bool swift::isOverrideBasedOnType(const ValueDecl *decl, Type declTy,
         declCtx->hasGenericParamList())
       return false;
 
-    auto *parentCtx = parentDecl->getAsGenericContext();
-
-    if (declCtx->hasGenericParamList() != parentCtx->hasGenericParamList())
-      return false;
-
-    if (declCtx->hasGenericParamList() &&
-        (declCtx->getGenericParams()->size() !=
-         parentCtx->getGenericParams()->size()))
+    if (!areOverrideCompatibleGeneric(decl, parentDecl))
       return false;
 
     auto &ctx = decl->getASTContext();
@@ -321,16 +344,8 @@ static bool areOverrideCompatibleSimple(ValueDecl *decl,
     return false;
 
   // If their genericity is different, they aren't compatible.
-  if (auto genDecl = decl->getAsGenericContext()) {
-    auto genParentDecl = parentDecl->getAsGenericContext();
-    if (genDecl->hasGenericParamList() != genParentDecl->hasGenericParamList())
-      return false;
-
-    if (genDecl->hasGenericParamList() &&
-        (genDecl->getGenericParams()->size() !=
-         genParentDecl->getGenericParams()->size()))
-      return false;
-  }
+  if (!areOverrideCompatibleGeneric(decl, parentDecl))
+    return false;
 
   // Factory initializers cannot be overridden.
   if (auto parentCtor = dyn_cast<ConstructorDecl>(parentDecl))

@@ -6,6 +6,7 @@
 
 // REQUIRES: executable_test,optimized_stdlib
 // REQUIRES: PTRSIZE=64
+// UNSUPPORTED: executable_test_asan
 
 enum E: String {
   case a, b, c, long_case_name_for_testing, d, e

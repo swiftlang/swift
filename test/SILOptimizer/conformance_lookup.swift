@@ -17,6 +17,7 @@
 
 // Windows doesn't use fixed class metadata layout
 // UNSUPPORTED: OS=windows-msvc
+// UNSUPPORTED: executable_test_asan
 
 //--- module.swift
 

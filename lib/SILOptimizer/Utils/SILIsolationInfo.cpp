@@ -1016,9 +1016,9 @@ SILIsolationInfo SILIsolationInfo::get(SILArgument *arg) {
             isClosureCapturedNonisolatedUnsafe);
       }
 
-      // The captures of non-escaping at-most-once closures that are inferred
-      // to be `sending` are disconnected.
-      if (isInferredSendingClosureCapture(fArg))
+      // The captures of non-escaping noncopyable closures that can be
+      // inferred to be `sending` are disconnected.
+      if (canInferSendingForClosureCapture(fArg))
         return SILIsolationInfo::getDisconnected(
             isClosureCapturedNonisolatedUnsafe);
     }
@@ -1798,7 +1798,7 @@ SILIsolationInfo SILIsolationInfo::getFunctionIsolation(SILFunction *fn) {
   return {};
 }
 
-bool SILIsolationInfo::isInferredSendingClosureCapture(
+bool SILIsolationInfo::canInferSendingForClosureCapture(
     SILFunctionArgument *arg) {
   if (!arg->isClosureCapture() || arg->isSending())
     return false;
@@ -1807,13 +1807,22 @@ bool SILIsolationInfo::isInferredSendingClosureCapture(
   if (!declRef)
     return false;
 
-  auto *closure = declRef.getClosureExpr();
+  auto *closure = declRef.getAbstractClosureExpr();
   if (!closure || !closure->hasCalledAtMostOnceSemantics())
     return false;
 
   auto *closureTy = closure->getType()->castTo<FunctionType>();
   if (!closureTy->getExtInfo().isNoEscape())
     return false;
+
+  // FIXME: An isolated closure that sends a capture which shares its isolation
+  // isn't diagnosed, so don't extend the inference to isolated autoclosures
+  // (rdar://194590724).
+  if (isa<AutoClosureExpr>(closure)) {
+    auto isolation = closure->getActorIsolation();
+    if (isolation.isActorIsolated() || isolation.isNonisolatedNonsending())
+      return false;
+  }
 
   // Listing a value in a capture list without `sending` opts it out of the
   // inference, like in a regular closure. This includes the capture list of an

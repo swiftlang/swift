@@ -11,8 +11,6 @@
 // REQUIRES: swift_feature_Embedded
 // REQUIRES: optimized_stdlib
 
-// REQUIRES: rdar189403868
-
 // In Embedded Swift the distributed thunks of a '@Resolvable' stub '$Greeter'
 // only keep the remote branch and trap with 'fatalError()' if the stub is
 // local, so they do not call the stub body or suspend on a local call
@@ -143,8 +141,8 @@ public func callGreet(_ greeter: any Greeter) async throws -> String {
 // SIL: } // end sil function '$e4main7GreeterPAA11Distributed01_C9ActorStubRzrlE4pingyyYaKFTE{{.*}}'
 
 // Nothing refers to the stub bodies anymore, so they are dead stripped
-// IR-DAG: @"$e4main7GreeterPAA11Distributed01_C9ActorStubRzrlE5greet4nameS2S_tF" = alias void (), ptr @_swift_dead_method_stub
-// IR-DAG: @"$e4main7GreeterPAA11Distributed01_C9ActorStubRzrlE4pingyyF" = alias void (), ptr @_swift_dead_method_stub
+// IR-NOT: @"$e4main7GreeterPAA11Distributed01_C9ActorStubRzrlE5greet4nameS2S_tF"
+// IR-NOT: @"$e4main7GreeterPAA11Distributed01_C9ActorStubRzrlE4pingyyF"
 
 // ==== ------------------------------------------------------------------------
 // MARK: Regular distributed actor thunks keep the local branch

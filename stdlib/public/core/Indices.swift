@@ -50,6 +50,10 @@ extension DefaultIndices: Collection {
     return _endIndex
   }
 
+  /// Accesses the index at the specified position.
+  ///
+  /// - Parameter i: The position of the index to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   @inlinable
   public subscript(i: Index) -> Elements.Index {
     // FIXME: swift-3-indexing-model: range check.

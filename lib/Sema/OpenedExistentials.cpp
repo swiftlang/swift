@@ -677,6 +677,9 @@ swift::canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
                       typeVar->getAs<TypeVariableType>(), bindingTy);
   }();
 
+  if (!bindingTy->isExistentialType())
+    return std::nullopt;
+
   // The should have reached a type variable and corresponding generic
   // parameter.
   if (!typeVar || !genericParam)
@@ -686,11 +689,8 @@ swift::canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
   // conformance checks and to build an opened existential signature. If the
   // instance type is not an existential type, i.e., the metatype is nested,
   // bail out.
-  const Type existentialTy = bindingTy->getMetatypeInstanceType();
-  if (!existentialTy->isExistentialType())
-    return std::nullopt;
 
-  if (!canOpenExistentialAt(callee, paramIdx, genericParam, existentialTy))
+  if (!canOpenExistentialAt(callee, paramIdx, genericParam, bindingTy))
     return std::nullopt;
 
   return std::pair(typeVar, bindingTy);

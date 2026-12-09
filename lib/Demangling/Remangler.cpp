@@ -363,6 +363,14 @@ class Remangler : public RemanglerBase {
     return mangleChildNodesReversed(FuncType, depth);
   }
 
+  /// Mangles a Swift function type with the given function kind operator. The
+  /// execution semantics are the first child, but they follow the operator.
+  /// If the function type has execution semantics, \p semanticsKindOp
+  /// replaces \p kindOp when it isn't empty.
+  ManglingError mangleSwiftFunctionType(Node *FuncType, StringRef kindOp,
+                                        unsigned depth,
+                                        StringRef semanticsKindOp = "");
+
   ManglingError mangleAttachedMacro(Node *node, unsigned depth,
                                     StringRef mangledChar);
 
@@ -826,42 +834,51 @@ ManglingError Remangler::mangleBaseWitnessTableAccessor(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleSwiftFunctionType(Node *FuncType,
+                                                 StringRef kindOp,
+                                                 unsigned depth,
+                                                 StringRef semanticsKindOp) {
+  NodePointer semantics = nullptr;
+  if (FuncType->getNumChildren() > 0 &&
+      isFunctionExecutionSemantics(FuncType->getFirstChild()))
+    semantics = FuncType->getFirstChild();
+
+  // argument tuple, result type, and the other function signature components
+  for (size_t Idx = FuncType->getNumChildren(); Idx > (semantics ? 1 : 0);
+       --Idx)
+    RETURN_IF_ERROR(mangleChildNode(FuncType, Idx - 1, depth + 1));
+
+  if (!semantics) {
+    Buffer << kindOp;
+    return ManglingError::Success;
+  }
+  Buffer << (semanticsKindOp.empty() ? kindOp : semanticsKindOp);
+  return mangle(semantics, depth + 1);
+}
+
 ManglingError Remangler::mangleAutoClosureType(Node *node, unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XK";
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "XK", depth);
 }
 
 ManglingError Remangler::mangleEscapingAutoClosureType(Node *node,
                                                        unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XA";
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "XA", depth);
 }
 
 ManglingError Remangler::mangleNoEscapeFunctionType(Node *node,
                                                     unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XE";
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "XE", depth);
 }
 
 ManglingError Remangler::mangleCalledOnceFunctionType(Node *node,
                                                       unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XO";
+  Buffer << "O";
   return ManglingError::Success;
 }
 
 ManglingError Remangler::mangleCalledAtMostOnceFunctionType(Node *node,
                                                             unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XOo";
+  Buffer << "Oo";
   return ManglingError::Success;
 }
 
@@ -1733,9 +1750,7 @@ Remangler::mangleFunctionSignatureSpecializationParamPayload(Node *node,
 }
 
 ManglingError Remangler::mangleFunctionType(Node *node, unsigned depth) {
-  RETURN_IF_ERROR(mangleFunctionSignature(node, depth + 1));
-  Buffer << 'c';
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "c", depth, /*semanticsKindOp=*/"X");
 }
 
 ManglingError Remangler::mangleGenericProtocolWitnessTable(Node *node,

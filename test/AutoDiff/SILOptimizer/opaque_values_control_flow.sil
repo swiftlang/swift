@@ -148,9 +148,9 @@ sil_differentiability_witness [reverse] [parameters 0] [results 0] <T where T : 
 // Replaces a value through the yield of a coroutine. The pullback of the call
 // calls the pullback of the coroutine, itself a coroutine, with the adjoint of
 // the value as the buffer that it modifies in place.
-// CHECK-LABEL: sil private [ossa] @viaModify{{.*}}TJp{{.*}} : $@convention(thin) <τ_0_0 where τ_0_0 : Differentiable> (@in_guaranteed τ_0_0.TangentVector, @owned @callee_guaranteed @substituted <τ_0_0> (@inout τ_0_0) -> () for <τ_0_0.TangentVector>) -> (@out τ_0_0.TangentVector, @out τ_0_0.TangentVector) {
+// CHECK-LABEL: sil private [ossa] @viaModify{{.*}}TJp{{.*}} : $@convention(thin) <τ_0_0 where τ_0_0 : Differentiable> (@in_guaranteed τ_0_0.TangentVector, @owned @yield_once_2 @callee_guaranteed @substituted <τ_0_0, τ_0_1> (@inout τ_0_0) -> @yields @inout τ_0_1 for <τ_0_0.TangentVector, τ_0_0.TangentVector>) -> (@out τ_0_0.TangentVector, @out τ_0_0.TangentVector) {
 // CHECK:         #AdditiveArithmetic."+="
-// CHECK:         [[COROUTINE:%.*]] = convert_function {{%.*}} : $@callee_guaranteed (@inout τ_0_0.TangentVector) -> () to $@yield_once @callee_guaranteed (@inout τ_0_0.TangentVector) -> @yields @inout τ_0_0.TangentVector
+// CHECK:         [[COROUTINE:%.*]] = convert_function {{%.*}} : $@yield_once_2 @callee_guaranteed (@inout τ_0_0.TangentVector) -> @yields @inout τ_0_0.TangentVector to $@yield_once @callee_guaranteed (@inout τ_0_0.TangentVector) -> @yields @inout τ_0_0.TangentVector
 // CHECK:         ({{%.*}}, [[TOKEN:%.*]]) = begin_apply [[COROUTINE]]({{%.*}})
 // CHECK:         end_apply [[TOKEN]] as $()
 // CHECK-NOT:     #AdditiveArithmetic."+="

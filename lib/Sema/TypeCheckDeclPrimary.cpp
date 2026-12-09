@@ -2738,6 +2738,7 @@ public:
     (void) VD->getPropertyWrapperInitializerInfo();
     (void) VD->getImplInfo();
     checkGlobalIsolation(VD);
+    checkStorageScopes(VD);
 
     // Visit auxiliary decls first
     VD->visitAuxiliaryVars(/*forNameLookup*/ false, [&](VarDecl *var) {
@@ -3050,6 +3051,12 @@ public:
         if (DC->isModuleScopeContext()) {
           switch (SF->Kind) {
           case SourceFileKind::Main:
+            // A main source file should diagnose missing initializers if
+            // script mode was disabled.
+            if (SF->isScriptMode()) {
+              return;
+            }
+            break;
           case SourceFileKind::Interface:
           case SourceFileKind::SIL:
             return;
@@ -3170,6 +3177,7 @@ public:
 
     // Force requests that can emit diagnostics.
     (void) SD->getInterfaceType();
+    checkStorageScopes(SD);
 
     if (!SD->isInvalid()) {
       TypeChecker::checkReferencedGenericParams(SD);

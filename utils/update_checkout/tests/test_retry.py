@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, call, patch
 
 from . import scheme_mock
 from update_checkout.git_command import GitException
-from update_checkout.retry import exponential_retry
+from update_checkout.retry import NonRetryableError, exponential_retry
 from update_checkout.update_checkout import main
 
 
@@ -80,6 +80,16 @@ class ExponentialRetryTestCase(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             _quietly(exponential_retry(max_retries=0)(fn))
+
+        fn.assert_called_once_with()
+        mock_time.sleep.assert_not_called()
+
+    @patch("update_checkout.retry.time")
+    def test_non_retryable_error_propagates_without_retrying(self, mock_time):
+        fn = MagicMock(side_effect=NonRetryableError("dirty working tree"))
+
+        with self.assertRaisesRegex(NonRetryableError, "dirty working tree"):
+            _quietly(exponential_retry(max_retries=3)(fn))
 
         fn.assert_called_once_with()
         mock_time.sleep.assert_not_called()

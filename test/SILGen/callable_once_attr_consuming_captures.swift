@@ -345,11 +345,11 @@ struct UsableResource: ~Copyable, Usable {
 // CHECK:  [[X_PROJ:%.*]] = project_box {{.*}} : ${ var Resource }, 0
 // CHECK:  [[X_TAKE_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[X_PROJ]] : $*Resource
 // CHECK:  [[X_VALUE:%.*]] = load [take] [[X_TAKE_ADDR]] : $*Resource
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEOofU_
 // CHECK:  apply [[CLOSURE]]([[X_VALUE]]) : $@convention(thin) (@owned Resource) -> @owned Resource
 // CHECK: } // end sil function '$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnF'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEfU_ : $@convention(thin) (@owned Resource) -> @owned Resource {
+// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEOofU_ : $@convention(thin) (@owned Resource) -> @owned Resource {
 // CHECK: bb0([[X_CAPTURE:%.*]] : @closureCapture @owned $Resource):
 // CHECK:  [[X_STACK:%.*]] = alloc_stack $Resource, var, name "x"
 // CHECK:  [[X_ADDR:%.*]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[X_STACK]] : $*Resource
@@ -360,7 +360,7 @@ struct UsableResource: ~Copyable, Usable {
 // CHECK:  end_access [[X_READ_ACCESS]] : $*Resource
 // CHECK:  destroy_addr [[X_ADDR_2]] : $*Resource
 // CHECK:  return [[X_FAKE_COPY]] : $Resource
-// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEfU_'
+// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures16testIdentityCastyAA8ResourceVADnFADyXEOofU_'
 func testIdentityCast(_ x: consuming Resource) -> Resource {
   { @callable(once) in x as Resource }()
 }
@@ -423,13 +423,13 @@ func calledAtMostOnce(_ fn: @callable(once) () -> Void) { fn() }
 // CHECK: bb0([[R:%.*]] : @guaranteed $Resource):
 // CHECK:  [[R_COPY:%.*]] = copy_value [[R]] : $Resource
 // CHECK:  [[R_MARKED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[R_COPY]] : $Resource
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEOofU_
 // CHECK:  [[R_ARG_COPY:%.*]] = copy_value [[R_MARKED]] : $Resource
 // CHECK:  [[PA:%.*]] = partial_apply [called_at_most_once] [[CLOSURE]]([[R_ARG_COPY]]) : $@convention(thin) (@guaranteed Resource) -> ()
 // CHECK:  {{%.*}} = convert_escape_to_noescape [[PA]] : $@callable(once) @callee_owned () -> () to $@noescape @callable(once) @callee_owned () -> ()
 // CHECK: } // end sil function '$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVF'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> () {
 // CHECK: bb0([[R_CAPTURE:%.*]] : @closureCapture @guaranteed $Resource):
 // CHECK:  [[R_COPY:%.*]] = copy_value [[R_CAPTURE]] : $Resource
 // CHECK:  [[R_MARKED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[R_COPY]] : $Resource
@@ -437,7 +437,7 @@ func calledAtMostOnce(_ fn: @callable(once) () -> Void) { fn() }
 // CHECK:  [[PEEK:%.*]] = function_ref @$s37callable_once_attr_consuming_captures8ResourceV4peekyyF
 // CHECK:  apply [[PEEK]]([[R_BORROW]]) : $@convention(method) (@guaranteed Resource) -> ()
 // CHECK:  end_borrow [[R_BORROW]] : $Resource
-// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEfU_'
+// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures42testBorrowingParameterCaptureIsNotConsumedyyAA8ResourceVFyyXEOofU_'
 func testBorrowingParameterCaptureIsNotConsumed(_ r: borrowing Resource) {
   calledAtMostOnce {
     r.peek()
@@ -450,14 +450,14 @@ func testBorrowingParameterCaptureIsNotConsumed(_ r: borrowing Resource) {
 // CHECK: [[R_BOX:%.*]] = alloc_box ${ let Resource }, let, name "r"
 // CHECK: [[R_LEXICAL:%.*]] = begin_borrow [lexical] [var_decl] [[R_BOX]] : ${ let Resource }
 // CHECK: [[R_PROJ:%.*]] = project_box [[R_LEXICAL]] : ${ let Resource }, 0
-// CHECK: [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEfU_
+// CHECK: [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEOofU_
 // CHECK: [[R_MARKED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[R_PROJ]] : $*Resource
 // CHECK: [[R_VALUE:%.*]] = load [copy] [[R_MARKED]] : $*Resource
 // CHECK: [[PA:%.*]] = partial_apply [called_at_most_once] [[CLOSURE]]([[R_VALUE]]) : $@convention(thin) (@guaranteed Resource) -> ()
 // CHECK: {{%.*}} = convert_escape_to_noescape [[PA]] : $@callable(once) @callee_owned () -> () to $@noescape @callable(once) @callee_owned () -> ()
 // CHECK: } // end sil function '$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyF'
 
-// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEfU_ : $@convention(thin) (@guaranteed Resource) -> () {
+// CHECK-LABEL: sil private [closure] [ossa] @$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEOofU_ : $@convention(thin) (@guaranteed Resource) -> () {
 // CHECK: bb0([[R_CAPTURE:%.*]] : @closureCapture @guaranteed $Resource):
 // CHECK:  [[R_COPY:%.*]] = copy_value [[R_CAPTURE]] : $Resource
 // CHECK:  [[R_MARKED:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[R_COPY]] : $Resource
@@ -465,7 +465,7 @@ func testBorrowingParameterCaptureIsNotConsumed(_ r: borrowing Resource) {
 // CHECK:  [[PEEK:%.*]] = function_ref @$s37callable_once_attr_consuming_captures8ResourceV4peekyyF
 // CHECK:  apply [[PEEK]]([[R_BORROW]]) : $@convention(method) (@guaranteed Resource) -> ()
 // CHECK:  end_borrow [[R_BORROW]] : $Resource
-// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEfU_'
+// CHECK: } // end sil function '$s37callable_once_attr_consuming_captures32testLocalLetCaptureIsNotConsumedyyFyyXEOofU_'
 func testLocalLetCaptureIsNotConsumed() {
   let r = Resource()
   calledAtMostOnce {
@@ -481,7 +481,7 @@ func testLocalLetCaptureIsNotConsumed() {
 // CHECK: bb1([[PAYLOAD:%.*]] : @guaranteed $Resource):
 // CHECK:  [[PAYLOAD_COPY:%.*]] = copy_value [[PAYLOAD]] : $Resource
 // CHECK:  [[R:%.*]] = mark_unresolved_non_copyable_value [strict] [no_consume_or_assign] [[PAYLOAD_COPY]] : $Resource
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures40testBorrowedSwitchBindingCaptureIsCopiedyyAA8ResourceVSgFyyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures40testBorrowedSwitchBindingCaptureIsCopiedyyAA8ResourceVSgFyyXEOofU_
 // CHECK:  [[R_COPY:%.*]] = copy_value [[R]] : $Resource
 // CHECK:  partial_apply [called_at_most_once] [[CLOSURE]]([[R_COPY]]) : $@convention(thin) (@owned Resource) -> ()
 // CHECK: } // end sil function '$s37callable_once_attr_consuming_captures40testBorrowedSwitchBindingCaptureIsCopiedyyAA8ResourceVSgF'
@@ -503,7 +503,7 @@ func consumeValue<T: ~Copyable>(_ t: consuming T) {}
 // CHECK:  [[PAYLOAD:%.*]] = unchecked_inplace_enum_data_addr {{%.*}} : $*Optional<T>, #Optional.some!enumelt
 // CHECK:  [[ACCESS:%.*]] = begin_access [read] [static] [no_nested_conflict] [[PAYLOAD]] : $*T
 // CHECK:  [[T:%.*]] = mark_unresolved_non_copyable_value [strict] [no_consume_or_assign] [[ACCESS]] : $*T
-// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures51testBorrowedAddressOnlySwitchBindingCaptureIsCopiedyyxSgRi_zlFyyXEfU_
+// CHECK:  [[CLOSURE:%.*]] = function_ref @$s37callable_once_attr_consuming_captures51testBorrowedAddressOnlySwitchBindingCaptureIsCopiedyyxSgRi_zlFyyXEOofU_
 // CHECK:  [[T_COPY:%.*]] = alloc_stack $T
 // CHECK:  copy_addr [[T]] to [init] [[T_COPY]] : $*T
 // CHECK:  partial_apply [called_at_most_once] [[CLOSURE]]<T>([[T_COPY]]) : $@convention(thin) <τ_0_0 where τ_0_0 : ~Copyable> (@in τ_0_0) -> ()

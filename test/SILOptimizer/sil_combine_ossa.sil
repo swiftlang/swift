@@ -3790,6 +3790,98 @@ bb2:
   unreachable
 }
 
+// The cast is not reached on all paths from the boxed value's definition. The
+// lifetime extending copy must be destroyed on the path which doesn't reach the
+// cast (https://github.com/swiftlang/swift/issues/94770).
+//
+// CHECK-LABEL: sil [ossa] @conditional_existential_box_cast_not_postdominating :
+// CHECK:      bb0([[ERROR:%.*]] : @owned $TestError):
+// CHECK:        [[COPY:%.*]] = copy_value [[ERROR]]
+// CHECK-NEXT:   store [[COPY]] to [init]
+// CHECK:        cond_br undef, bb1, bb2
+// CHECK:      bb1:
+// CHECK-NEXT:   destroy_value [[ERROR]]
+// CHECK:      bb2:
+// CHECK:        destroy_addr
+// CHECK-NEXT:   store [[ERROR]] to [init]
+// CHECK-NOT:    checked_cast_addr_br
+// CHECK:   } // end sil function 'conditional_existential_box_cast_not_postdominating'
+sil [ossa] @conditional_existential_box_cast_not_postdominating : $@convention(thin) (@owned TestError) -> () {
+bb0(%0 : @owned $TestError):
+  %1 = alloc_existential_box $Error, $TestError
+  %2 = project_existential_box $TestError in %1 : $Error
+  store %0 to [init] %2 : $*TestError
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $Error
+  br bb6
+
+bb2:
+  %5 = alloc_stack $Error
+  %1a = copy_value %1 : $Error
+  store %1a to [init] %5 : $*Error
+  %7 = alloc_stack $TestError
+  checked_cast_addr_br take_always Error in %5 : $*Error to TestError in %7 : $*TestError, bb3, bb4
+
+bb3:
+  destroy_addr %7 : $*TestError
+  dealloc_stack %7 : $*TestError
+  dealloc_stack %5 : $*Error
+  destroy_value %1 : $Error
+  br bb6
+
+bb4:
+  %20 = integer_literal $Builtin.Int1, -1
+  cond_fail %20 : $Builtin.Int1
+  destroy_value [dead_end] %1
+  unreachable
+
+bb6:
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @unconditional_existential_box_cast_not_postdominating :
+// CHECK:      bb0([[ERROR:%.*]] : @owned $TestError):
+// CHECK:        [[COPY:%.*]] = copy_value [[ERROR]]
+// CHECK-NEXT:   store [[COPY]] to [init]
+// CHECK:        cond_br undef, bb1, bb2
+// CHECK:      bb1:
+// CHECK-NEXT:   destroy_value [[ERROR]]
+// CHECK:      bb2:
+// CHECK:        destroy_addr
+// CHECK-NEXT:   store [[ERROR]] to [init]
+// CHECK-NOT:    unconditional_checked_cast_addr
+// CHECK:   } // end sil function 'unconditional_existential_box_cast_not_postdominating'
+sil [ossa] @unconditional_existential_box_cast_not_postdominating : $@convention(thin) (@owned TestError) -> () {
+bb0(%0 : @owned $TestError):
+  %1 = alloc_existential_box $Error, $TestError
+  %2 = project_existential_box $TestError in %1 : $Error
+  store %0 to [init] %2 : $*TestError
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1 : $Error
+  br bb3
+
+bb2:
+  %5 = alloc_stack $Error
+  %1a = copy_value %1 : $Error
+  store %1a to [init] %5 : $*Error
+  %7 = alloc_stack $TestError
+  unconditional_checked_cast_addr Error in %5 : $*Error to TestError in %7 : $*TestError
+  destroy_addr %7 : $*TestError
+  dealloc_stack %7 : $*TestError
+  dealloc_stack %5 : $*Error
+  destroy_value %1 : $Error
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
 sil [reabstraction_thunk] @_TTRXFo_oSS_dSb_XFo_iSS_iSb_ : $@convention(thin) (@in String, @owned @callee_owned (@owned String) -> Bool) -> @out Bool
 sil [reabstraction_thunk] @_TTRXFo_iSS_iSb_XFo_oSS_dSb_ : $@convention(thin) (@owned String, @owned @callee_owned (@in String) -> @out Bool) -> Bool
 

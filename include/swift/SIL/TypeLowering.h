@@ -515,6 +515,10 @@ struct SILConstantInfo {
   }
 };
 
+/// Whether SILGen binds the noncopyable variable \p var as a value, rather than
+/// storing it in a box.
+bool isNoncopyableBoundAsValue(const VarDecl *var);
+
 /// Different ways in which a function can capture context.
 enum class CaptureKind {
   /// A local value captured as a mutable box.

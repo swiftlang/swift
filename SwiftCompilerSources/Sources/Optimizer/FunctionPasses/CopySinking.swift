@@ -174,6 +174,8 @@ import SIL
 ///
 /// Unlike case 3, this also works for casts which don't preserve reference counts, e.g. casts
 /// from `AnyObject`.
+/// This is not done if a scope of the owned value, e.g. a borrow scope, is still alive at the cast,
+/// because after the transformation the cast ends the lifetime of the owned value.
 ///
 /// The optimization can be done if:
 /// * The `copy_value` or `load [copy]` has a single use.
@@ -526,34 +528,54 @@ private func tryRemoveCopyOfOwnedValue(consumedBy cast: CheckedCastBranchInst,
   defer { otherUseBlocks.deinitialize() }
   otherUseBlocks.insert(cast.parentBlock)
 
-  for use in ownedValue.uses where use.instruction != copy {
+  // Visits the uses of the owned value and - for uses which begin a scope, e.g. a `begin_borrow` or an
+  // interior pointer - the end points of the scope (e.g. the `end_borrow`s). After the transformation the
+  // owned value is consumed by the cast, so such a scope must already end before the cast.
+  // Debug uses are not visited. They don't need to be within the lifetime of the owned value.
+  var walker = InteriorUseWalker(definingValue: ownedValue, ignoreEscape: false, visitInnerUses: false, context) {
+    use in
     let user = use.instruction
+    if user == copy {
+      return .continueWalk
+    }
     if user.parentBlock == cast.parentBlock {
       // There must not be any uses between the copy and the cast.
-      guard user.strictlyDominatesInBlock(copy) else {
-        return false
-      }
-    } else if cast.successBlock.dominates(user.parentBlock, domTree) {
+      return user.strictlyDominatesInBlock(copy) ? .continueWalk : .abortWalk
+    }
+    if cast.successBlock.dominates(user.parentBlock, domTree) {
       // The lifetime of the owned value must end in the success block - with a single `destroy_value`.
       guard successDestroy == nil,
+            use.value == ownedValue,
             let destroy = user as? DestroyValueInst,
             destroy.parentBlock == cast.successBlock
       else {
-        return false
+        return .abortWalk
       }
       successDestroy = destroy
-    } else if cast.failureBlock.dominates(user.parentBlock, domTree) {
-      failureUses.append(use)
-    } else {
-      otherUseBlocks.insert(user.parentBlock)
+      return .continueWalk
     }
+    if cast.failureBlock.dominates(user.parentBlock, domTree) {
+      // Uses in the failure block are rewritten to use the failure argument. This is not needed for the
+      // end points of scopes.
+      if use.value == ownedValue {
+        failureUses.append(use)
+      }
+      return .continueWalk
+    }
+    otherUseBlocks.insert(user.parentBlock)
+    return .continueWalk
+  }
+  defer { walker.deinitialize() }
+  if walker.visitUses() == .abortWalk {
+    return false
   }
   guard let successDestroy else {
     return false
   }
 
   // After the transformation the owned value is consumed by the cast. Therefore none of its other uses
-  // (including the cast itself) must be reachable from the failure block, e.g. via a loop back-edge.
+  // (including the cast itself and the ends of scopes) must be reachable from the failure block, e.g. via a
+  // loop back-edge.
   var worklist = BasicBlockWorklist(context)
   defer { worklist.deinitialize() }
   worklist.pushIfNotVisited(cast.failureBlock)

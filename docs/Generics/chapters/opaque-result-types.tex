@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{12}
+
 \chapter{Opaque Result Types}\label{chap:opaque result types}
 
 \lettrine{O}{paque result types} introduce a new form of abstraction that cannot be expressed with the other language features we've described so far. Despite this conceptual leap, we will see that opaque result types are assembled from existing building blocks: generic signatures (\ChapRef{chap:generic signatures}), substitution maps (\ChapRef{chap:substitution maps}), and abstract conformances (\SecRef{abstract conformances}). We will begin with an intuitive overview, look at the concrete syntax, and finally, detail the semantics.
@@ -35,7 +37,7 @@ If the owner declaration is not actually generic, all new generic parameters hav
 
 \item For each new generic parameter, we also add a requirement with this generic parameter on the left-hand side, and the constraint type on the right-hand side.
 
-When the constraint type is a \index{protocol type!opaque result type}protocol type, a \index{protocol composition type!opaque result type}protocol composition type, or a \index{parameterized protocol type!opaque result type}parameterized protocol type, this will be a \index{conformance requirement!opaque result type}conformance requirement. When we have a protocol composition or parameterized protocol type, the request will \index{requirement decomposition!opaque result type}decompose the requirement into simpler requirements automatically (\SecRef{requirement desugaring}).
+When the constraint type is a \index{protocol type!opaque result type}protocol type, a \index{protocol composition type!opaque result type}protocol composition type, or a \index{parameterized protocol type!opaque result type}parameterized protocol type, this will be a \index{conformance requirement!opaque result type}conformance requirement. When we have a protocol composition or parameterized protocol type, the request will \index{requirement decomposition!opaque result type}decompose the requirement into simpler requirements automatically (\SecRef{sec:requirement desugaring}).
 
 Otherwise, the constraint type must be a \index{class type!opaque result type}class type, and we add a \index{superclass requirement!opaque result type}superclass requirement instead.
 
@@ -565,7 +567,7 @@ This one could be resolved with relatively little effort.
 \end{example}
 
 \begin{example}
-Unlike ordinary ``input'' type parameters, opaque result types are not \index{limitation!opaque result type}considered by \index{requirement inference!opaque result type}requirement inference (\SecRef{requirementinference}):
+Unlike ordinary ``input'' type parameters, opaque result types are not \index{limitation!opaque result type}considered by \index{requirement inference!opaque result type}requirement inference (\SecRef{sec:requirement inference}):
 \begin{Verbatim}
 func goodInference(_: Set<some Any>) {}  // actually Hashable
 func badInference() -> Set<some Any> {}  // error

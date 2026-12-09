@@ -44,6 +44,8 @@ class ClangNode;
 class ConcreteDeclRef;
 class ConstructorDecl;
 class Decl;
+class AbstractFunctionDecl;
+class DeclName;
 class FuncDecl;
 class NominalTypeDecl;
 class VarDecl;
@@ -360,9 +362,12 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) = 0;
 
+  /// Instantiate and import the C++ function template \p decl with \p subst.
+  /// Failures are diagnosed at \p loc, the reference that needs the
+  /// specialization.
   virtual ConcreteDeclRef
-  getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
-                                       ValueDecl *decl) = 0;
+  getCXXFunctionTemplateSpecialization(SubstitutionMap subst, ValueDecl *decl,
+                                       SourceLoc loc) = 0;
 
   /// Try to parse the string as a Clang function type.
   ///
@@ -414,10 +419,12 @@ public:
   virtual SerializableInfo isSerializable(const clang::Type *type,
                                           bool checkCanonical) const = 0;
 
+  /// Instantiate the C++ function template \p func with \p subst. Failures
+  /// are diagnosed at \p loc, the reference that needs the specialization.
   virtual clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) = 0;
+                                 SubstitutionMap subst, SourceLoc loc) = 0;
 
   virtual bool isCXXMethodMutating(const clang::CXXMethodDecl *method) = 0;
 
@@ -457,6 +464,17 @@ public:
   /// type, which wraps around a Swift closure along with its context.
   virtual bool isSwiftFunctionWrapper(const clang::RecordDecl *decl) const = 0;
   virtual bool isDeconstructedSwiftClosure(const clang::Type* type) const = 0;
+
+  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl
+  /// (whose matched imported C declaration carries bounds/lifetime info to
+  /// invert), synthesize and attach an implicit `@_AddSafeFFImplPeer` peer
+  /// macro that expands to the C-callable bridge. \p introducedPeerName is the
+  /// compound name of the C interface the generated peer exposes.
+  ///
+  /// The caller must have already established that a corresponding
+  /// `_SwiftifyImport` peer exists on the imported decl.
+  virtual void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                         DeclName introducedPeerName) = 0;
 
   /// Given a functional C++ type, e.g. std::function, determine the
   /// corresponding C++ closure type.

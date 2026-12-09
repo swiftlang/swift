@@ -2,6 +2,8 @@
 
 \begin{document}
 
+\setcounter{chapter}{2}
+
 \chapter{Types}\label{chap:types}
 
 \lettrine{R}{easoning about types} is a central concern in the implementation of a statically typed language. In Swift, various syntactic forms such as \texttt{Int}, \texttt{Array<String>}, and \texttt{(Bool) -> ()} denote references to types. A \index{type representation}\emph{type representation} is the syntactic form of a type annotation written in source, as constructed by the parser. A \IndexDefinition{type}\emph{type} is a higher-level semantic object. Types are constructed from type representations by \emph{type resolution}. Types can also be built and taken apart directly.
@@ -173,7 +175,7 @@ var y: Optional<Int>
 print(y)  // error: use of uninitialized variable `y'
 \end{Verbatim}
 
-Another exception is \index{requirement inference}requirement inference with a \index{generic type alias}generic type alias (\SecRef{requirementinference}).
+Another exception is \index{requirement inference}requirement inference with a \index{generic type alias}generic type alias (\SecRef{sec:requirement inference}).
 
 \paragraph{Type equality.} Types are uniquely allocated, which is made possible by them being immutable. So, the type \texttt{(Int) -> ()} has a unique identity within a compilation, and in the tuple type \texttt{((Int) -> (), (Int) -> ())}, both element types have the same pointer value in memory. From this, three levels of equality are defined on types:
 \begin{enumerate}
@@ -360,7 +362,7 @@ If \tT\ is the base type, \texttt{P} is a protocol, and \texttt{A} is an associa
 
 A \IndexDefinition{type parameter}\emph{type parameter} is a generic parameter type or dependent member type (whose base is then another type parameter). An \index{interface type}\emph{interface type} is a \index{type!containing type parameters}type that might contain type parameters, but is not necessarily a type parameter itself. A significant portion of this book is devoted to understanding type parameters. Key topics include:
 \begin{itemize}
-\item Semantic validity of type parameters (\SecRef{derived req}, \SecRef{valid type params}).
+\item Semantic validity of type parameters (\SecRef{sec:derived requirements}, \SecRef{valid type params}).
 \item Generic signature queries (\SecRef{sec:queries}).
 \item Dependent member type substitution (\SecRef{abstract conformances}, \ChapRef{chap:conformance paths}).
 \item Type resolution with bound and unbound type parameters (\ChapRef{chap:type resolution}).
@@ -388,7 +390,7 @@ P & AnyObject
 SomeClass<Int> & P
 \end{verbatim}
 \end{quote}
-The \index{empty protocol composition|see{\texttt{Any}}}empty protocol composition is spelled \texttt{Any}. If the right-hand side of a conformance requirement is a \IndexDefinition{protocol composition type}protocol composition type, we generate a series of simpler requirements, one for each member of the composition (\SecRef{requirement desugaring}). \IndexSwift{2.2}Swift~2.2 and prior used the syntax ``\verb|protocol<P, Q>|''; \IndexSwift{3.0}Swift~3 introduced the modern spelling~\cite{se0095}. So now \texttt{Any} is a special case, but of course it used to be \IndexDefinition{Any@\texttt{Any}}``\verb|typealias Any = protocol<>|''.
+The \index{empty protocol composition|see{\texttt{Any}}}empty protocol composition is spelled \texttt{Any}. If the right-hand side of a conformance requirement is a \IndexDefinition{protocol composition type}protocol composition type, we generate a series of simpler requirements, one for each member of the composition (\SecRef{sec:requirement desugaring}). \IndexSwift{2.2}Swift~2.2 and prior used the syntax ``\verb|protocol<P, Q>|''; \IndexSwift{3.0}Swift~3 introduced the modern spelling~\cite{se0095}. So now \texttt{Any} is a special case, but of course it used to be \IndexDefinition{Any@\texttt{Any}}``\verb|typealias Any = protocol<>|''.
 
 \paragraph{Parameterized protocol types.}
 A \index{constrained protocol type|see{parameterized protocol type}}\IndexDefinition{parameterized protocol type}parameterized protocol type stores a protocol type together with a list of generic arguments. As a constraint type, it expands into a conformance requirement together with one or more same-type requirements, for each of the protocol's \emph{primary associated types} (\SecRef{protocols}). The written representation looks just like a generic nominal type, except the named declaration is a protocol, for example, \texttt{Sequence<Int>}. Parameterized protocol types were introduced in \IndexSwift{5.7}Swift 5.7~\cite{se0346} (the evolution proposal calls them ``constrained protocol types'').
@@ -491,7 +493,7 @@ An unlabeled one-element tuple type cannot be formed at all; \texttt{(T)} resolv
 
 \paragraph{Function types.} A \IndexDefinition{function type}function type is the type of the callee in a \index{call expression}call expression. It contains a parameter list, a return type, and non-type attributes. The attributes include the function's effect, lifetime, and calling convention. The effects are \texttt{throws} and \texttt{async} (the latter is from the \IndexSwift{5.5}Swift~5.5 concurrency model \cite{se0296}). Values of function type with \index{non-escaping function type}non-escaping lifetime are second-class; they can only be passed to another function, captured by a non-escaping closure, or called. \index{escaping function type}Escaping functions can also be returned, or stored inside other values, as usual. The four calling conventions are:
 \begin{itemize}
-\item The default \IndexDefinition{thick function}``thick'' convention: The value is a pair, consisting of a function pointer and a \index{reference count}reference-counted \index{closure context}closure context to store captures (\SecRef{sec:functions}).
+\item The default \IndexDefinition{thick function}``thick'' convention: The value is a pair, consisting of a function pointer and a \index{reference counting}reference-counted \index{closure context}closure context to store captures (\SecRef{sec:functions}).
 \item \texttt{@convention(thin)}: The value is a single function pointer using the Swift calling convention, \IndexDefinition{thin function}without a closure context. Thin functions cannot have \index{captured value}captures.
 \item \texttt{@convention(c)}: The value is a single function pointer, and the parameter and return types must be representable in C. Once again, captures are not permitted.
 \item \texttt{@convention(block)}: The value is an \index{Objective-C}Objective-C block. Captures are permitted, but the parameter and return types must be representable in Objective-C.
@@ -573,7 +575,7 @@ Note that while \index{metatype}metatypes, \index{tuple type}tuple types, and \i
 
 To end this section, let's take a closer look at sugared types. Sugared generic parameter types were already described in \SecRef{fundamental types}. Of the remaining kinds of \index{sugared type}sugared types, type alias types can be defined by the user, while the other three are built-in.
 
-\paragraph{Type alias types.} A \IndexDefinition{type alias type}type alias type represents a reference to a type alias declaration. It consists of an optional parent type, a list of generic arguments, and the substituted \IndexDefinition{underlying type!of type alias type}underlying type. The canonical type of a type alias type is the substituted underlying type. The parent type is only present if the type alias declaration is a member of another type declaration, and the generic arguments are only present if the type alias is generic (\SecRef{identtyperepr}). The parent type and generic arguments are preserved by type resolution so that the type alias type can be printed faithfully, and also for requirement inference (\SecRef{requirementinference}).
+\paragraph{Type alias types.} A \IndexDefinition{type alias type}type alias type represents a reference to a type alias declaration. It consists of an optional parent type, a list of generic arguments, and the substituted \IndexDefinition{underlying type!of type alias type}underlying type. The canonical type of a type alias type is the substituted underlying type. The parent type is only present if the type alias declaration is a member of another type declaration, and the generic arguments are only present if the type alias is generic (\SecRef{identtyperepr}). The parent type and generic arguments are preserved by type resolution so that the type alias type can be printed faithfully, and also for requirement inference (\SecRef{sec:requirement inference}).
 
 \paragraph{Optional types.} The \IndexDefinition{optional sugared type}optional type is written as \texttt{T?} for some \IndexDefinition{payload type of optional}payload type \tT; its canonical type is \texttt{Optional<T>}.
 
@@ -737,7 +739,7 @@ The root of the type kind hierarchy. Its instances are always uniqued and alloca
 \item \texttt{ClassType},
 \item \texttt{ProtocolType}.
 \end{itemize}
-\item \texttt{GenericTypeParamType}, \texttt{DependentMemberType}, the two type parameter types.
+\item \texttt{GenericTypeParamType}, \texttt{DependentMemberType}, the two \IndexSource{type parameter}type parameter types.
 \item \texttt{ArchetypeType}, and its three subclasses:
 \begin{itemize}
 \item \texttt{PrimaryArchetypeType},
@@ -871,7 +873,7 @@ The \texttt{TypeVisitor} preserves information if it receives a sugared type; fo
 \item \texttt{hasTypeVariable()} answers whether the type was allocated in the \IndexSource{permanent arena}permanent arena or the \IndexSource{constraint solver arena}constraint solver arena.
 \item \texttt{hasPrimaryArchetype()}, \texttt{hasOpaqueArchetype()}, \texttt{hasOpenedExistential()}\\
 answer if the type contains archetypes of various kinds (\ChapRef{chap:archetypes}).
-\item \texttt{hasTypeParameter()} answers if this type contains a \IndexSource{type parameter type}type parameter type.
+\item \texttt{hasTypeParameter()} answers if this type contains a \IndexSource{type parameter}type parameter.
 \item \texttt{hasUnboundGenericType()}, \texttt{hasDynamicSelf()}, \texttt{hasPlaceholder()}.
 \item \texttt{hasLValueType()}.
 \end{itemize}

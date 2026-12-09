@@ -742,6 +742,13 @@ bool ConjunctionStep::attempt(const ConjunctionElement &element) {
   // subsequent elements.
   CS.solverState->BestScore.reset();
 
+  // The number of unavailable declarations referenced by
+  // the previous element(s). Solutions of a non-isolated
+  // conjunction are not merged back into the outer score, so
+  // the first element has to inherit it from the outer context.
+  unsigned numUnavailable =
+      Conjunction->isIsolated() ? 0 : CS.CurrentScore.Data[SK_Unavailable];
+
   // Apply solution inferred for all the previous elements
   // because this element could reference declarations
   // established in previous element(s).
@@ -750,13 +757,20 @@ bool ConjunctionStep::attempt(const ConjunctionElement &element) {
     // Note that solution is removed here. This is done
     // because we want build a single complete solution
     // incrementally.
-    CS.replaySolution(Solutions.pop_back_val(),
-                      /*shouldIncrementScore=*/false);
+    auto solution = Solutions.pop_back_val();
+    numUnavailable = solution.getFixedScore().Data[SK_Unavailable];
+    CS.replaySolution(solution, /*shouldIncrementScore=*/false);
   }
 
   // Make sure that element is solved in isolation
   // by dropping all scoring information.
   CS.clearScore();
+
+  // Use of unavailable declarations cannot be affected by
+  // the context, so let's transfer it to the current element
+  // to make sure that it gets accumulated into the score
+  // of the conjunction instead of being lost here.
+  CS.increaseScore(SK_Unavailable, numUnavailable);
 
   // Reset the scope and trail counters to avoid "too complex"
   // failures when closure has a lot of elements in the body.

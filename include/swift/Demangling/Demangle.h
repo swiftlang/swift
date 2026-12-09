@@ -403,6 +403,13 @@ int getManglingPrefixLength(llvm::StringRef mangledName);
 /// Returns true if \p SymbolName is a mangled swift name.
 ///
 /// This does not include the old (<= swift 3.x) mangling prefix "_T".
+/// Returns true if \p node represents the execution semantics of a function
+/// type. Such a node is the first child of the function type node.
+inline bool isFunctionExecutionSemantics(NodePointer node) {
+  return node->getKind() == Node::Kind::CalledOnceFunctionType ||
+         node->getKind() == Node::Kind::CalledAtMostOnceFunctionType;
+}
+
 inline bool isMangledName(llvm::StringRef mangledName) {
   return getManglingPrefixLength(mangledName) != 0;
 }

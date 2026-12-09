@@ -4,9 +4,8 @@
 // is instantiated. Swift maps them to the optionality of the imported generic
 // signature.
 
-// expected-error@+1 {{could not substitute parameters for C++ function template 'nullableResult': optional type 'UnsafeMutablePointer<CInt>?' cannot replace template parameter 'T', which is declared with a nullability specifier}}
 template <class T>
-T _Nullable nullableResult(T x) {
+T _Nullable nullableResult(T x) { // expected-note {{C++ function template 'nullableResult' declared here}}
   return x;
 }
 

@@ -1063,6 +1063,14 @@ public:
   void
   getModuleContextsForNameLookup(SmallVectorImpl<ModuleDecl *> &modules) const;
 
+  /// Retrieve the module whose import governs access to this declaration.
+  ///
+  /// Members of a Cxx `namespace` reside in the Clang header module, but are
+  /// governed by the import of the Clang module that declares them. A Cxx
+  /// `namespace` can span several Clang modules, so no single import governs
+  /// it, and the result for it is `getModuleContext()`.
+  ModuleDecl *getModuleContextForImportAccess() const;
+
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
@@ -1191,9 +1199,14 @@ public:
   /// will also visit the top-level extensions for any expanded extension
   /// macros. Use this with care since in an ASTWalker it would cause a
   /// non-source-order walk.
+  ///
+  /// When \p recursive is true (`false` by default), the auxiliary
+  /// declarations of each visited auxiliary declaration are visited as well,
+  /// immediately after the auxiliary declaration itself.
   void visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                            bool visitFreestandingExpanded = true,
-                           bool visitExtensions = false) const;
+                           bool visitExtensions = false,
+                           bool recursive = false) const;
 
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 
@@ -1201,6 +1214,15 @@ public:
   /// given callback with each macro custom attribute and corresponding macro
   /// declaration.
   void forEachAttachedMacro(MacroRole role, MacroCallback) const;
+
+  /// Attach a compiler-synthesized \p macro to this declaration via an implicit
+  /// custom attribute.
+  ///
+  /// Unlike a source-written macro attribute, the attribute is bound directly
+  /// to \p macro (which is typically not discoverable by name lookup), and the
+  /// names \p macro introduces for the given \p role are registered so that
+  /// unqualified lookup finds its expansion.
+  void attachInternalMacro(MacroDecl *macro, MacroRole role);
 
   /// Retrieve the discriminator for the given custom attribute that names
   /// an attached macro.
@@ -3760,6 +3782,13 @@ public:
     return D->getKind() >= DeclKind::First_GenericTypeDecl &&
            D->getKind() <= DeclKind::Last_GenericTypeDecl;
   }
+
+  /// Whether this type has a generic parameter list, or acts like one,
+  /// because it is a TypeAliasDecl whose underlying type is an
+  /// UnboundGenericType.
+  ///
+  /// FIXME: Remove this annoying special case.
+  bool isGenericOrUnboundTypeAlias() const;
 };
 
 /// OpaqueTypeDecl - This is a declaration of an opaque type. The opaque type
@@ -5863,7 +5892,7 @@ public:
   using FunctionList = TinyPtrVector<AbstractFunctionDecl *>;
 
 private:
-  using MethodKey = std::pair<ObjCSelector, char>;
+  using MethodKey = std::tuple<ObjCSelector, char, CArrayProjection>;
   llvm::SmallDenseMap<MethodKey, FunctionList, 4> storage;
 
   static MethodKey getObjCMethodKey(AbstractFunctionDecl *func);
@@ -8898,6 +8927,30 @@ public:
 
   void setYields(YieldList *Yields);
 
+  /// Whether any of this function's parameter types is a standard-library type
+  /// that `@_SwiftifyImport` generates for a safe wrapper: a `*Span` or a
+  /// `Unsafe*BufferPointer`. Such a signature marks an `@c @implementation`
+  /// function as a safe implementation of an imported C function whose unsafe
+  /// C entry point is provided by a synthesized `@_AddSafeFFImplPeer` peer.
+  ///
+  /// Only parameter types participate; a safe-interop result type is not yet
+  /// supported and is diagnosed separately (see `hasSafeInteropResultType`).
+  bool hasSafeInteropSignature() const;
+
+  /// Whether this function's result type is a "safe interop" standard-library
+  /// type. The inverse transform emits no result conversion, so such a result
+  /// is currently unsupported for a safe `@c @implementation`.
+  bool hasSafeInteropResultType() const;
+
+  /// Whether this is a Safe Foreign Function Implementation (SafeFFImpl): an
+  /// `@implementation` of an imported C function whose parameter types include
+  /// a safe-interop type (see `hasSafeInteropSignature`). Such a function is
+  /// Swift-only; the C function's entry point is a separate
+  /// `@_AddSafeFFImplPeer` peer function that the compiler generates from it.
+  ///
+  /// Note: This does not check whether the peer function exists.
+  bool isSafeFFImpl() const;
+
   bool hasImplicitSelfDecl() const {
     return Bits.AbstractFunctionDecl.HasImplicitSelfDecl;
   }
@@ -10492,6 +10545,8 @@ public:
   static bool classof(const Decl *D) {
     return D->getKind() == DeclKind::Macro;
   }
+
+  bool isSafeFFImplMacro() const;
 
   using DeclContext::operator new;
   using DeclContext::operator delete;

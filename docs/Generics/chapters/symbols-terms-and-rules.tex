@@ -2,10 +2,13 @@
 
 \begin{document}
 
+\setcounter{chapter}{16}
+
 \chapter{Symbols, Terms, and Rules}\label{chap:symbols terms rules}
 
 \lettrine{O}{ur motivation} for translating a \index{monoid presentation}monoid presentation into a generic signature was to establish the theoretical limits of what we can accept. The other direction, where we translate a generic signature into a monoid presentation, is a practical matter---it is the basis of our decision procedure. We begin by translating the core model of Swift generics: \index{unbound type parameter!in requirement machine}\index{unbound dependent member type!in requirement machine}unbound type parameters, conformance requirements, and same-type requirements between type parameters. We prove a correctness result, and then extend our encoding to bound type parameters, as well as the other requirement kinds. Finally, we discuss an efficient implementation of the normal form algorithm using a trie.
 
+\IndexDefinition{core model}
 \paragraph{Core model.}
 Let $G$ be a \index{generic signature!requirement machine}generic signature. We recall from \SecRef{protocol component} that if~\tP\ is some protocol, then $G\prec\tP$ means that $G$ \index{protocol dependency set}depends on~\tP. We now introduce a certain \index{monoid presentation!of requirement machine}monoid presentation~$\AR$, called the \IndexDefinition{requirement machine!monoid presentation}\emph{requirement machine} for~$G$.
 
@@ -63,7 +66,7 @@ Let $G$ be the generic signature below:
                     τ_0_0.Element == τ_0_1.Element>
 \end{verbatim}
 \end{quote}
-We met this signature in \ExRef{motivating derived reqs} and then studied it in \SecRef{derived req} and \SecRef{valid type params}. We will now construct its requirement machine.
+We met this signature in \ExRef{motivating derived reqs} and then studied it in \SecRef{sec:derived requirements} and \SecRef{valid type params}. We will now construct its requirement machine.
 
 Our generic signature depends on \IndexProto{Sequence}\tSequence, \IndexProto{IteratorProtocol}\texttt{IteratorProtocol}, and \IndexProto{Equatable}\texttt{Equatable}. The first two declare an associated type named \nElement, and \tSequence\ also declares an associated type named ``\nIterator''. Our alphabet has seven symbols:
 \begin{ceqn}
@@ -144,7 +147,7 @@ Once again, we can show the intermediate terms in our path:
 
 We saw some examples of encoding \index{derived requirement!in requirement machine}derived requirements as word problems. We now make this precise. We prove two theorems, to establish that we can translate derivations into \index{rewrite path!in requirement machine}rewrite paths, and vice versa. We use the algebra of rewriting from \SecRef{sec:rewriting}.
 
-We begin with a preliminary result. In \SecRef{derived req}, we defined the \IndexStep{AssocConf}\textsc{AssocConf} and \IndexStep{AssocConf}\textsc{AssocSame} inference rules via formal substitution: if \tT\ is some type parameter of~$G$ known to conform to some protocol~\tP, and \SelfU\ is some type parameter of~$\GP$, then \texttt{T.U} denotes the replacement of \tSelf\ with \tT\ in \SelfU. We can relate this to the requirement machine \index{monoid operation!in requirement machine}monoid operation.
+We begin with a preliminary result. In \SecRef{sec:derived requirements}, we defined the \IndexStep{AssocConf}\textsc{AssocConf} and \IndexStep{AssocConf}\textsc{AssocSame} inference rules via formal substitution: if \tT\ is some type parameter of~$G$ known to conform to some protocol~\tP, and \SelfU\ is some type parameter of~$\GP$, then \texttt{T.U} denotes the replacement of \tSelf\ with \tT\ in \SelfU. We can relate this to the requirement machine \index{monoid operation!in requirement machine}monoid operation.
 
 \begin{lemma}\label{type param composition lemma}
 Let $G$ be a generic signature, and let $\AR$ be the requirement machine for~$G$. Further, suppose that:
@@ -198,7 +201,7 @@ Note that $\Rule\,\TU=(\Term(\tT),\,\Term(\tU))\in R$. The path is a single rewr
 
 A \IndexStep{Reflex}\textsc{Reflex} step derives a trivial same-type requirement from a valid type parameter:
 \[\ReflexStepDef\]
-We don't need the fact that $G\vdash\tT$ at all, because in a finitely-presented monoid, every term is already equivalent to itself via the \index{empty rewrite path}empty rewrite path, so we let $t := \Term(\tT)$, and we set:
+We don't need the fact that $G\vdash\tT$ at all, because in a finitely-presented monoid, every word is already equivalent to itself via the \index{empty rewrite path}empty rewrite path, so we let $t := \Term(\tT)$, and we set:
 \[\Path \SameReq{T}{T} := 1_t\]
 
 \InductiveStep In each case, the ``$\mathsf{path}$'' of the conclusion is defined from the ``$\mathsf{path}$'' of the step's assumptions. For an \IndexStep{AssocConf}\textsc{AssocConf} step, the induction hypothesis gives us $p_1 := \Path\TP$, so $\Src(p_1)=\Term(\tT)\cdot\pP$ and $\Dst(p_1)=\Term(\tT)$:
@@ -238,7 +241,7 @@ We rewrite $\Term(\tT)\cdot\pP$ into $\Term(\tU)\cdot\pP$ using $p_2$, delete $\
 \Path \TP := (p_2 \WR \pP) \circ p_1 \circ p_2^{-1}
 \]
 
-For a \IndexStep{SameName}\textsc{SameName} step, the induction hypothesis gives us $p_1 := \Path \ConfReq{U}{P}$, and $p_2 := \TU$:
+For a \IndexStep{SameName}\textsc{SameName} step, the induction hypothesis gives us $p_1 := \Path \ConfReq{U}{P}$, and $p_2 := \Path \TU$:
 \[\SameNameStepDef\]
 We only need $p_2$ to construct our new rewrite path, by \index{rewrite path whiskering!in requirement machine}whiskering:
 \[
@@ -350,7 +353,7 @@ However, this means that if we start from the empty rewrite path at a ``nonsensi
 
 That is, if we have an equivalent pair of terms $\Term(\tT) \Eq \Term(\tU)$, and \nA\ is any name symbol, it is \emph{always} the case that $\Term(\tT)\cdot \nA \Eq \Term(\tU)\cdot \nA$ in the monoid.
 
-However, we may not be able to derive $G\vdash\SameReq{T.A}{U.A}$, because \tT\ might not conform any protocol with an associated type named ``\nA''. By the same reasoning, we might not even be able to derive $G\vdash\TU$.
+However, we may not be able to derive $G\vdash\SameReq{T.A}{U.A}$, because \tT\ might not conform to any protocol with an associated type named ``\nA''. By the same reasoning, we might not even be able to derive $G\vdash\TU$.
 \end{enumerate}
 
 Thus, not every equivalence class of $\Eq_R$ corresponds to a \index{valid type parameter!in requirement machine}valid type parameter of our generic signature~$G$. Before we can see how to translate a specific rewrite path into a derivation, we need to understand which rewrite paths are meaningful to us. We begin by describing the equivalence class of $\Term(\tT)$ for a type parameter~\tT.
@@ -365,16 +368,17 @@ Let $t\in A^*$ be a term.
 \end{definition}
 
 \begin{lemma}
-Some consequences of the above:
+Some immediate consequences of the above:
 \begin{enumerate}
-\item Every standard term is $\Term(\tT)$ for some \index{unbound type parameter!in requirement machine}unbound type parameter~\tT.
-\item Every standard term is an admissible term.
+\item Every standard term has the form $\Term(\tT)$ for some \index{unbound type parameter!in requirement machine}unbound type parameter~\tT.
+\item Every standard term is also an admissible term.
 \item If $(u,v)$ is a rewrite rule output by ``$\Rule$'', both $u$ and $v$ are admissible terms.
 \item If $t\in A^*$ is an admissible term and $u\in A^*$ is a combination of name and protocol symbols (possibly empty), then $tu$ is an admissible term.
 \end{enumerate}
 \end{lemma}
 
-The next lemma states that admissibility is preserved by rewriting. In particular, this means that rewriting a standard term always outputs an admissible term.
+The next lemma states that admissibility is preserved by rewriting. In particular, this means that the equivalence class of a standard term only contains admissible terms.
+
 \begin{lemma}\label{rewriting admissible term}
 Let $G$ be a generic signature, and let $\AR$ be the requirement machine for $G$. Let $t\in A^*$ be an admissible term. If $t\Eq z$ for some other term $z\in A^*$, then $z$ is an admissible term.
 \end{lemma}
@@ -389,7 +393,7 @@ By the induction hypothesis, $\Dst(p')=\Src(s)=xuy$ is an admissible term. Becau
 
 If the rule applied by $s$ is the ``$\Rule$'' for an explicit requirement, then the left \index{whiskering}whisker~$x$ is empty, because $u$ starts with a generic parameter symbol. Furthermore, $v$ is an admissible term. We see that $\Dst(s)=vy$ is an admissible term.
 
-If this rule applied by $s$ is the ``$\RuleP{P}$'' for an associated requirement, then the left whisker~$x$ is non-empty, and furthermore an admissible term, and $u$ and $v$ must contain only name and protocol symbols. We see that $\Dst(s)=xvy$ is an admissible term.
+If the rule applied by $s$ is the ``$\RuleP{P}$'' for an associated requirement, then the left whisker~$x$ is non-empty, and furthermore an admissible term, and $u$ and $v$ must contain only name and protocol symbols. We see that $\Dst(s)=xvy$ is an admissible term.
 \end{proof}
 
 \newcommand{\Chart}{\mathsf{chart}}
@@ -397,7 +401,7 @@ If this rule applied by $s$ is the ``$\RuleP{P}$'' for an associated requirement
 Just like a standard term describes an unbound type parameter, an admissible term more generally describes a type parameter and \textsl{a list of conformance requirements}.
 
 \begin{definition}
-The ``$\Type$'' function maps each admissible term to an unbound \index{type parameter!in requirement machine}type parameter, by ignoring protocol symbols, and translating generic parameter symbols and name symbols into generic parameter types and \index{dependent member type!in requirement machine}dependent member types:
+The ``$\Type$'' function maps each admissible term to an unbound \index{type parameter!in requirement machine}type parameter, by ignoring protocol symbols, and translating generic parameter and name symbols into generic parameter and \index{dependent member type!in requirement machine}dependent member types, respectively:
 \[
 \begin{array}{l@{\ :=\ }l}
 \Type(\ttgp{d}{i})&\ttgp{d}{i} \\
@@ -563,7 +567,7 @@ We now use the assumption that $G$ is well-formed. Because $\Type(u\cdot y)$ app
 \[ \AnyStep{\Type(u\cdot y)}{2} \]
 Next, we derive $\SameReq{$\Type(u)$}{$\Type(v)$}$ with a \IndexStep{Same}\textsc{Same} elementary statement:
 \[ \SameStep{$\Type(u)$}{$\Type(v)$}{3} \]
-Furthermore, $\Type(u)$ is a prefix of $\Type(u\cdot y)$. We apply \LemmaRef{general member type} to $G\vdash\texttt{$\Type(v\cdot y)$}$ and $G\vdash\SameReq{$\Type(u)$}{$\Type(v)$}$ to derive $G\vdash\SameReq{$\Type(u\cdot y)$}{$\Type(v\cdot y)$}$, or in other words, $\SameReq{$\Type(z')$}{$\Type(z)$}$:
+Furthermore, $\Type(u)$ is a prefix of $\Type(u\cdot y)$. We apply \LemmaRef{general member type} to $G\vdash\texttt{$\Type(u\cdot y)$}$ and $G\vdash\SameReq{$\Type(u)$}{$\Type(v)$}$ to derive $G\vdash\SameReq{$\Type(u\cdot y)$}{$\Type(v\cdot y)$}$, or in other words, $\SameReq{$\Type(z')$}{$\Type(z)$}$:
 \[
 \AnyStep{\SameReq{$\Type(z')$}{$\Type(z)$}}{4}
 \]
@@ -581,12 +585,12 @@ At each occurrence of a protocol symbol in~$y$, we split up $y$ into a pair of t
 \ConfReq{$\Type(v\cdot y_1)$}{P}\in\Chart(z)
 \end{gather*}
 
-For each $\ConfReq{$\Type(u\cdot y_1)$}{P}\in\Chart(z')$, we know that $\Type(u\cdot y_1)$ is a prefix of $\Type(z')$. Because $G$ is well-formed, \PropRef{prefix prop} says that $G\vdash\Type(u\cdot y_1)$. Then, $\Type(u)$ is also a prefix of $\Type(u\cdot y_1)$, so \LemmaRef{general member type} says that $G\vdash\SameReq{$\Type(u\cdot y_1)$}{$\Type(v\cdot y_1)$}$. Finally, we flip this requirement with \IndexStep{Sym}\textsc{Sym}, and apply \IndexStep{SameConf}\textsc{SameConf} to derive the desired conformance requirement in $\Chart(z)$:
+For each $\ConfReq{$\Type(u\cdot y_1)$}{P}\in\Chart(z')$, we know that $\Type(u\cdot y_1)$ is a prefix of $\Type(z')$. Because $G$ is well-formed, \PropRef{prefix prop} says that $G\vdash\Type(u\cdot y_1)$. Then, $\Type(u)$ is also a prefix of $\Type(u\cdot y_1)$, and since $G \vdash \SameReq{$\Type(u)$}{$\Type(v)$}$, \LemmaRef{general member type} gives us $G\vdash\SameReq{$\Type(u\cdot y_1)$}{$\Type(v\cdot y_1)$}$. Finally, we flip this requirement with \IndexStep{Sym}\textsc{Sym}, and apply \IndexStep{SameConf}\textsc{SameConf} to derive the desired requirement $\ConfReq{$\Type(v\cdot y_1)$}{P} \in \Chart(z)$:
 \begin{gather*}
 \AnyStep{\SameReq{$\Type(u\cdot y_1)$}{$\Type(v\cdot y_1)$}}{1}\\
 \AnyStep{\ConfReq{$\Type(u\cdot y_1)$}{P}}{2}\\
 \SymStep{1}{$\Type(v\cdot y_1)$}{$\Type(u\cdot y_1)$}{3}\\
-\SameConfStep{3}{1}{$\Type(u\cdot y_1)$}{P}{4}
+\SameConfStep{2}{3}{$\Type(v\cdot y_1)$}{P}{4}
 \end{gather*}
 
 \Case{6} A negative rewrite step for an explicit same-type requirement has the following general form, where $(u,v)\in R$ for standard terms $u$~and~$v$, the left whisker is empty, and the right whisker~$y$ is a combination of name and protocol symbols:
@@ -606,17 +610,17 @@ The rewrite step replaces $\pP\cdot u$ with $\pP\cdot v$ in the middle of the te
 z'=\Src(s)=x\cdot\pP\cdot u\cdot y\\
 z=\Dst(s)=x\cdot\pP\cdot v\cdot y
 \end{gather*}
-Note that $\ConfReq{$\Type(x)$}{P}\in\Chart(z')$, which we can derive by the induction hypothesis. Also, observe that $\Type(x\cdot\pP\cdot u)=\Type(x\cdot u)$. We derive $\SameReq{$\Type(x\cdot u)$}{$\Type(x\cdot v$)}$ from $\ConfReq{$\Type(x)$}{P}$ via the \IndexStep{AssocSame}\textsc{AssocSame} inference rule:
+The induction hypothesis gives us a same-type requirement, together with a conformance requirement, since $\ConfReq{$\Type(x)$}{P}\in\Chart(z')$. Observe that $\Type(x\cdot\pP\cdot u)=\Type(x\cdot u)$. We derive $\SameReq{$\Type(x\cdot u)$}{$\Type(x\cdot v)$}$ from the conformance requirement via \IndexStep{AssocSame}\textsc{AssocSame}:
 \begin{gather*}
-\AnyStep{\ConfReq{$\Type(x)$}{P}}{1}\\
-\AssocSameStep{1}{$\Type(x\cdot u)$}{$\Type(x\cdot v)$}{2}
+\AnyStep{\SameReq{$\Type(t)$}{$\Type(z')$}}{1}\\
+\AnyStep{\ConfReq{$\Type(x)$}{P}}{2}\\
+\AssocSameStep{2}{$\Type(x\cdot u)$}{$\Type(x\cdot v)$}{3}
 \end{gather*}
-
 We then apply \LemmaRef{general member type} to $G\vdash\texttt{$\Type(x\cdot u\cdot y)$}$ and $G\vdash\SameReq{$\Type(x\cdot u)$}{$\Type(x\cdot v)$}$ to derive $G\vdash\SameReq{$\Type(x\cdot u\cdot y)$}{$\Type(x\cdot v\cdot y)$}$, or in other words, $\SameReq{$\Type(z')$}{$\Type(z)$}$:
 \[
 \AnyStep{\SameReq{$\Type(z')$}{$\Type(z)$}}{4}
 \]
-Finally, we apply the \IndexStep{Trans}\textsc{Trans} inference rule to compose the above requirement with the same-type requirement given to us by the induction hypothesis:
+Finally, we apply the \IndexStep{Trans}\textsc{Trans} inference rule to get the desired same-type requirement:
 \[
 \TransStep{1}{4}{$\Type(t)$}{$\Type(z)$}{5}
 \]
@@ -627,7 +631,7 @@ We must also update the conformance chart. Both $x$ and $y$ may contain occurren
 the right whisker $y\in A^*$ is a combination of name and protocol symbols:
 \[x\WL(\pP\cdot v\Red\pP\cdot u)\WR y\]
 
-We proceed as in Case~7, except we must flip the same-type requirement around via \textsc{Sym} as in Case~6.
+We proceed as in Case~7, except we flip the same-type requirement via \textsc{Sym} as in Case~6.
 \end{proof}
 
 The specific statement we are looking for falls out from the preceding theorem:
@@ -659,12 +663,12 @@ Translating our rewrite path gives us $G\vdash\TU$ which we keep, together with 
 
 \paragraph{The decision procedure.} Recall the four basic generic signature queries that describe the equivalence class structure of a generic signature, from \SecRef{sec:queries}. We saw the first two are fundamental from a theoretical standpoint.
 
-Taken together, \CorollaryRef{complete decidable}, \ThmRef{derivation to path swift}, and \CorollaryRef{path to derivation swift} say that if we have a well-formed generic signature~$G$ presented by a \index{complete presentation}\index{finite complete presentation}finite complete rewriting system~$\AR$, and the given type parameters are \index{valid type parameter!generic signature query}valid, then:
+Taken together, \CorollaryRef{complete decidable}, \ThmRef{derivation to path swift}, and \CorollaryRef{path to derivation swift} tell us that if we have a well-formed generic signature~$G$ presented by a \index{complete presentation}\index{finite complete presentation}finite complete rewriting system~$\AR$, and \tT\ and \tU\ are \index{valid type parameter!generic signature query}valid type parameters of $G$, then:
 \begin{enumerate}
 \item $G\vdash\TP$ \textbf{if and only if} $\Term(\tT)\cdot\pP$ has the same normal form as $\Term(\tT)$.
 \item $G\vdash\TU$ \textbf{if and only if} $\Term(\tT)$ has the same normal form as $\Term(\tU)$.
 \end{enumerate}
-Also, crucially, the preconditions here are all things we can \emph{check}, and we can compute the normal form of a term using \AlgRef{alg:normal form}. As we now quite clearly can see:
+Also, crucially, the preconditions are decidable, and we can compute the normal form of a term using \AlgRef{alg:normal form}. As we now quite clearly can see:
 
 \begin{mdframed}[leftline=false,rightline=false,linecolor=black,linewidth=2pt]
 When implemented as below, the two basic generic signature queries always output the correct answer in a finite number of steps.
@@ -681,7 +685,7 @@ Apply the normal form algorithm to $\Term(\tT)$ and $\Term(\tU)$ and check if we
 
 \section{Symbols}\label{sec:rqm symbols}
 
-We've now described how the core model of Swift generics translates requirements into rewrite rules. We defined these rules over an alphabet of generic parameter, name, and protocol symbols. The remainder of this chapter describes the full model of Swift generics as it is actually implemented. Going forward, there is less mathematical rigor than before, and more of a focus on practical concerns.
+We've now described how the core model of Swift generics translates requirements into rewrite rules. We defined these rules over an alphabet of generic parameter, name, and protocol symbols. The remainder of this chapter describes the \IndexDefinition{full model}full model of Swift generics as it is actually implemented. Going forward, there is less mathematical rigor than before, and more of a focus on practical concerns.
 
 We begin by expanding our alphabet with a few more symbol kinds, to encode both bound type parameters, and the other requirement kinds. While our correctness results only relied on the symmetric \index{monoid congruence!in requirement machine}monoid congruence relation, in the implementation we use the \index{normal form algorithm}normal form algorithm to get something computable, so we will define a reduction order on our alphabet as well.
 
@@ -696,9 +700,9 @@ A \IndexDefinition{symbol!in requirement machine}\emph{symbol} in the Requiremen
 \item A \IndexDefinition{protocol symbol}\textbf{protocol symbol} \pP, where \tP\ is a reference to a \index{protocol declaration!in protocol symbol}protocol declaration.
 \item An \IndexDefinition{associated type symbol}\textbf{associated type symbol} $\aPA$, where \tP\ is some protocol, and \nA\ is the name of an associated type declaration.
 \item A \IndexDefinition{layout symbol}\textbf{layout symbol} $\layoutsym{L}$, where \texttt{L} is a \index{layout constraint}layout constraint, either \Index{AnyObject@\texttt{AnyObject}}\texttt{AnyObject} or \verb|_NativeClass|.
-\item A \IndexDefinition{superclass symbol}\textbf{superclass symbol} $\supersym{\tC;\,t_0,\ldots,t_n}$ where \tC\ is an \index{canonical type!in requirement machine}interface type, called the \index{pattern type}\emph{pattern type} of the symbol, and the $t_i$ are terms, called \index{substitution term}\emph{substitution terms}. In a superclass symbol, the pattern type is a class or generic class type.
-\item A \IndexDefinition{concrete type symbol}\textbf{concrete type symbol} $\concretesym{\tX;\,t_0,\ldots,t_n}$ where the pattern type~\tX\ is now any interface type that is not a type parameter, and the $t_i$ are substitution terms.
-\item A \IndexDefinition{concrete conformance symbol}\textbf{concrete conformance symbol} $\concretesym{\tX\colon\tP;\,t_0,\ldots,t_n}$ where \tX\ is any interface type that is not a type parameter, the $t_i$ are substitution terms, and \tP\ is a reference to a protocol declaration.
+\item A \IndexDefinition{superclass symbol}\textbf{superclass symbol} $\supersubstsym{C}{t_0,\ldots,t_n}$ where \tC\ is an \index{canonical type!in requirement machine}interface type, called the \index{pattern type}\emph{pattern type} of the symbol, and the $t_i$ are terms, called \index{substitution term}\emph{substitution terms}. In a superclass symbol, the pattern type is a class or generic class type.
+\item A \IndexDefinition{concrete type symbol}\textbf{concrete type symbol} $\concretesubstsym{X}{t_0,\ldots,t_n}$ where the pattern type~\tX\ is now any interface type that is not a type parameter, and the $t_i$ are substitution terms.
+\item A \IndexDefinition{concrete conformance symbol}\textbf{concrete conformance symbol} $\concreteconfsubstsym{X}{P}{\,t_0,\ldots,t_n}$ where \tX\ is any interface type that is not a type parameter, the $t_i$ are substitution terms, and \tP\ is a reference to a protocol declaration.
 \end{itemize}
 \end{definition}
 
@@ -744,7 +748,7 @@ The protocol inheritance relationships above define this graph:
   \draw [arrow] (RandomAccessCollection) -- (BidirectionalCollection);
 \end{tikzpicture}
 \end{center}
-The corresponding protocol symbols are ordered as follows---notice how deeper protocols precede shallower protocols:
+The corresponding protocol symbols are ordered as follows---deeper protocols precede shallower protocols, while $\protosym{BidirectionalCollection}$ and $\protosym{MutableCollection}$ have the same depth, so they are ordered lexicographically:
 \begin{gather*}
 \protosym{RandomAccessCollection}\\
 {} < \protosym{BidirectionalCollection}<\protosym{MutableCollection}\\
@@ -780,18 +784,18 @@ We continue \ExRef{protocol reduction order example}. The \tSequence\ protocol d
 \begin{gather*}
 \assocsym{RandomAccessCollection}{Element}\\
 {} < \assocsym{BidirectionalCollection}{Element}\\
-{} < \assocsym{Collection}{Element}\\
 {} < \assocsym{MutableCollection}{Element}\\
+{} < \assocsym{Collection}{Element}\\
 {} < \assocsym{Sequence}{Element}
 \end{gather*}
-We will see \emph{why} the order must respect protocol inheritance in \SecRef{sec:recursive conformances redux}.
+We will see \emph{why} the associated type reduction order must take protocol inheritance into account in \SecRef{sec:recursive conformances redux}.
 \end{example}
 
 \medskip
 
 The next three symbol kinds appear when we build rewrite rules for \index{layout requirement!in requirement machine}layout, \index{superclass requirement!in requirement machine}superclass, and \index{same-type requirement!in requirement machine}concrete type requirements. Just like a \index{conformance requirement!in requirement machine}conformance requirement $\TP$ defines a rewrite rule $\Term(\tT)\cdot\pP\Eq\Term(\tT)$, these other requirement kinds define \index{rewrite rule!in requirement machine}rewrite rules of the form $\Term(\tT)\cdot s\Eq\Term(\tT)$, where \tT\ is the requirement's subject type, and $s$ is a layout, superclass, or concrete type symbol.
 
-\paragraph{Layout symbols.} The $\layoutsym{AnyObject}$ \index{layout symbol}layout symbol represents the \texttt{AnyObject} layout constraint we introduced in \DefRef{requirement def}. It appears when we translate a layout requirement $\ConfReq{T}{AnyObject}$ into a rule $\Term(\tT)\cdot\layoutsym{AnyObject} \Eq \Term(\tT)$.
+\paragraph{Layout symbols.} The $\layoutsym{AnyObject}$ \index{layout symbol}layout symbol represents the \texttt{AnyObject} layout constraint introduced in \DefRef{requirement def}. It appears when we translate a layout requirement $\ConfReq{T}{AnyObject}$ into a rule $\Term(\tT)\cdot\layoutsym{AnyObject} \Eq \Term(\tT)$.
 
 We also mentioned the \verb|_NativeClass| layout constraint in \SecRef{sec:queries}. This constraint cannot be stated directly by the user, but it is implied by a superclass requirement to a Swift-native class. These two \index{layout symbol!reduction order}layout symbols are ordered as follows:
 \[\layoutsym{AnyObject} < \layoutsym{\char`_NativeClass}\]
@@ -822,11 +826,11 @@ Given the explicit requirement $\SameReq{\rT}{Array<\rU.Element>}$, we decompose
 \begin{ceqn}
 \[\texttt{Array<\rU.Element>} = \texttt{Array<\rT>} + \{\rU\cdot\nElement\}\]
 \end{ceqn}
-We can then form the concrete type symbol $\concretesym{\texttt{Array<\rT>};\, \rU\cdot\nElement}$ from the pattern type \texttt{Array<\rT>} and list of substitution terms $\{\rU\cdot\nElement\}$.
+We can then form the concrete type symbol $\concretesubstsym{Array<\rT>}{\rU\cdot\nElement}$ from the pattern type \texttt{Array<\rT>} and list of substitution terms $\{\rU\cdot\nElement\}$.
 \end{example}
 
 \begin{example}
-If we have a \index{fully-concrete type}fully concrete type that does not contain type parameters, then our list of substitution terms will be empty. For example, the right-hand side of the superclass requirement $\ConfReq{Self}{NSObject}$ defines the symbol $\supersym{\texttt{NSObject}}$.
+If we have a \index{fully-concrete type}fully concrete type that does not contain type parameters, then our list of substitution terms will be empty. For example, the right-hand side of the superclass requirement $\ConfReq{Self}{NSObject}$ defines the symbol $\supersym{NSObject}$.
 \end{example}
 
 \begin{example}
@@ -864,7 +868,7 @@ Takes two \IndexDefinition{superclass symbol!reduction order}superclass or \Inde
 While superclass and concrete type symbols may contain terms, those terms cannot themselves contain superclass and concrete type symbols, because terms corresponding to type parameters only contain generic parameter, name, protocol, and associated type symbols.
 
 \paragraph{Concrete conformance symbols.} The notation for a \index{concrete conformance symbol}concrete conformance symbol looks like a concrete type symbol, but it also stores a protocol declaration. We will see in \SecRef{sec:concrete conformances} that when a type parameter \tT\ is subject to the combination of a \index{conformance requirement!concrete conformance}conformance requirement $\TP$ and a concrete \index{same-type requirement!concrete conformance}same-type requirement $\TX$, we introduce a rewrite rule containing a concrete conformance symbol:
-\[\Term(\tT)\cdot\concretesym{\tX\colon\texttt{P};\,\ldots} \Eq \Term(\tT)\]
+\[\Term(\tT)\cdot\concreteconfsubstsym{X}{P}{\ldots} \Eq \Term(\tT)\]
 To compare two concrete conformance symbols, we first compare their protocol, then we compare their pattern type and substitution terms.
 \begin{algorithm}[Concrete conformance reduction order]\label{concrete conformance reduction order}
 Takes two \IndexDefinition{concrete conformance symbol!reduction order}concrete conformance symbols $s_1$ and $s_2$ as input. Returns one of ``$<$'', ``$>$'', ``$=$'' or \index{$\bot$}``$\bot$'' as output.
@@ -925,7 +929,7 @@ We now describe a pair of algorithms for translating type parameters to mutable 
 \end{tabular}
 \end{center}
 
-A \index{type parameter!in requirement machine}type parameter is a \index{linked list}single-linked list where each interior node is a \index{dependent member type!in requirement machine}dependent member type, and the tail of the list is a generic parameter type. The head of the list is the \emph{outermost} member type, so ``\texttt{B}'' in \texttt{\rT.A.B}, and the base type of each dependent member type is the ``next'' pointer.
+A \index{type parameter!in requirement machine}type parameter is a \index{linked list}singly-linked list where each interior node is a \index{dependent member type!in requirement machine}dependent member type, and the tail of the list is a generic parameter type. The head of the list is the \emph{outermost} member type, so ``\texttt{B}'' in \texttt{\rT.A.B}, and the base type of each dependent member type is the ``next'' pointer.
 
 The below is an instance of the classical algorithm for converting a linked list into an array. We traverse the list from head to tail, at each step adding a symbol at the end of the term; this leaves us with a term where the \emph{last} element is the generic parameter symbol. We then reverse the order of symbols to get the final result.
 
@@ -953,7 +957,7 @@ An alternative valid implementation of \AlgRef{build term generic} would instead
 
 \smallskip
 
-Next, consider the ``$\TermP{P}$'' mapping, used for building terms in a \index{protocol machine}\textbf{protocol machine} or \index{protocol minimization machine}\textbf{protocol minimization machine}. In the core model, ``$\TermP{P}$'' maps an unbound type parameter of $\GP$ to a term that starts with a protocol symbol, followed by a series of name symbols. We extend this to bound type parameters as follows: we drop the protocol symbol, and translate each dependent member type to an associated type symbol:
+Next, consider the ``$\TermP{P}$'' mapping, used for building terms in a \index{protocol machine}\textbf{protocol machine} or \index{protocol minimization machine}\textbf{protocol minimization machine}. In the \index{core model}core model, ``$\TermP{P}$'' maps an unbound type parameter of $\GP$ to a term that starts with a protocol symbol, followed by a series of name symbols. We extend this to bound type parameters as follows: we drop the protocol symbol, and translate each dependent member type to an associated type symbol:
 \begin{center}
 \begin{tabular}{ll}
 \toprule
@@ -1013,30 +1017,30 @@ These type parameters map to these terms in each of the three protocol machines:
 \end{example}
 
 \paragraph{Reduction order.}
-In the previous section, we defined a partial order on symbols. We now extend this to a partial order on terms. Recall the discussion of reduction orders from \SecRef{sec:normal form algorithm}.
+We now extend our partial order on symbols to a partial order on terms. Recall the discussion of reduction orders from \SecRef{sec:normal form algorithm}.
 
-We start with the standard shortlex order from \AlgRef{shortlex}, but add an additional check to ensure that terms containing name symbols are always ordered after terms without name symbols, even if the term with name symbols is shorter. This is an instance of a \emph{weighted shortlex order}, where our chosen weight function counts the number of name symbols appearing in a term. In \SecRef{sec:protocol type aliases}, we will see that the weighted shortlex order is necessary to get the correct behavior with \index{rewrite rule!protocol type alias}protocol type aliases.
-
-\begin{definition}
-Let $A$ be any set. We say that $w\colon A^*\rightarrow\NN$ is a \IndexDefinition{weight function}\emph{weight function} if it satisfies $w(xy)=w(x)+w(y)$ for all $x$, $y\in A^*$. That is, $w$ is a \index{monoid homomorphism}monoid homomorphism from $A^*$~to~$\NN$, where the latter is viewed as a monoid under addition.
-\end{definition}
-
-\begin{algorithm}[Weighted shortlex order]\label{rqm reduction order}
-Takes two words $t$ and $u$ as input, and returns one of ``$<$'', ``$>$'', ``$=$'' or \index{$\bot$}``$\bot$'' as output.
+\begin{algorithm}[Requirement Machine reduction order]\label{rqm reduction order}
+Takes two terms $t$ and $u$ as input, and returns one of ``$<$'', ``$>$'', ``$=$'' or \index{$\bot$}``$\bot$'' as output.
 \begin{enumerate}
-\item (Weight) Compute $w(t)$ and $w(u)$.
+\item (Weight) Let $w(t)$ and $w(u)$ denote the number of \index{name symbol!reduction order}name symbols appearing in $t$ and $u$, respectively.
 \item (Less) If $w(t)<w(u)$, return ``$<$''.
 \item (More) If $w(t)>w(u)$, return ``$>$''.
-\item (Shortlex) Otherwise $w(t)=w(u)$, so we compare the terms using \AlgRef{shortlex} and return the result.
+\item (Shortlex) Otherwise if $w(t)=w(u)$, compare $t$ and $u$ using \AlgRef{shortlex} with the order on symbols given by \AlgRef{symbol reduction order}, and return the result.
 \end{enumerate}
 \end{algorithm}
 
-The weighted shortlex order is a suitable reduction order under \DefRef{reduction order def}.
+Notice how terms with name symbols are always ordered after terms without name symbols, even if the term with name symbols is shorter. This is an instance of a \emph{weighted shortlex order}, where our chosen weight function $w(t)$ counts the number of name symbols appearing in a term. In \SecRef{sec:protocol type aliases}, we will see that this is required for correct behavior with \index{rewrite rule!protocol type alias}protocol type aliases. We now briefly describe the general construction.
+
+\begin{definition}
+Let $A$ be any set. We say that $w\colon A^*\rightarrow\NN$ is a \IndexDefinition{weight function}\emph{weight function} if it satisfies $w(\varepsilon)=0$, and $w(xy)=w(x)+w(y)$ for all $x$, $y\in A^*$. That is, $w$ is a \index{monoid homomorphism}monoid homomorphism from $A^*$~to~\index{natural numbers}$(\NN,\,+,\,0)$.
+\end{definition}
+
+We claim that \AlgRef{rqm reduction order} yields a reduction order for any suitable choice of $w$.
 
 \begin{proposition} Let \index{natural numbers!linear order}$w\colon A^*\rightarrow\NN$ be a weight function. Then the weighted shortlex order induced by $w$ is \index{translation-invariant relation}translation-invariant and \index{well-founded order}well-founded.
 \end{proposition}
 \begin{proof}
-Let $<$ be the standard shortlex order on $A^*$, and let $<_w$ be the weighted shortlex order induced by~$w$.
+Let $<$ be the shortlex order on $A^*$ for some fixed ordering of the alphabet $A$, and let $<_w$ be the weighted shortlex order induced by~$w$.
 
 We prove translation invariance first. We're given $x$, $y$, $z\in A^*$ with $x<_w y$. We will show that $zx<_w zy$; the proof that $xz<_w yz$ is similar. Since $x<_w y$, by definition we either have $w(x)<w(y)$, or $w(x)=w(y)$ and $x<y$. We consider each case:
 \begin{enumerate}
@@ -1045,7 +1049,7 @@ We prove translation invariance first. We're given $x$, $y$, $z\in A^*$ with $x<
 \end{enumerate}
 Now, we demonstrate that $<_w$ is well-founded, by contradiction. Assume we have an infinite descending chain:
 \[ t_1 >_w t_2 >_w t_3 >_w \cdots \]
-If we apply the weight function $w$ to each term $t_i$ in this chain, we see that:
+If we apply the weight function $w$ to each word $t_i$ in this chain, we see that:
 \[ w(t_1) \geq w(t_2) \geq w(t_3) \geq \cdots \]
 Since $w(t_i)\in\NN$, we can only ``step down'' finitely many times. So there exists some index~$i$ such that for all $j>i$, $w(t_j)=w(t_i)$. Together with $t_j <_w t_i$, we conclude that actually, $t_j < t_i$. Thus, we get an infinite descending chain for the \emph{standard} shortlex order~$<$:
 \[ t_i > t_{i+1} > t_{i+2} > \cdots \]
@@ -1055,19 +1059,19 @@ We now dispose of the notation $<_w$. We will denote the reduction order on term
 
 \section{Rules}\label{sec:rqm rules}
 
-We now describe a pair of algorithms implementing the ``$\Rule$'' and ``$\RuleP{P}$'' mappings. We start with the ``$\Rule$'' mapping, which defines the local rules of a \index{query machine}\textbf{query machine} or \index{minimization machine}\textbf{minimization machine}. We can assume the input requirement is desugared already (\SecRef{requirement desugaring}), so the left-hand side is always a type parameter. We use \AlgRef{build term generic}, denoted ``$\Term$'', to translate type parameters to terms.
+We now describe a pair of algorithms implementing the ``$\Rule$'' and ``$\RuleP{P}$'' mappings. We start with the ``$\Rule$'' mapping, which defines the local rules of a \index{query machine}\textbf{query machine} or \index{minimization machine}\textbf{minimization machine}. We can assume the input requirement is desugared already (\SecRef{sec:requirement desugaring}), so the left-hand side is always a type parameter. We use \AlgRef{build term generic}, denoted ``$\Term$'', to translate type parameters to terms.
 
-Our core model only supported conformance requirements and same-type requirements between type parameters. We saw that conformance requirements $\ConfReq{T}{P}$ translate to rewrite rules $(\Term(\tT) \cdot \pP,\, \Term(\tT))$. This is a special case of a \IndexDefinition{property rule}\emph{property rule}, which is a rule of the form $(t \cdot s, t)$ where $s$ is a protocol, layout, superclass, or concrete type symbol. In the full model, the other requirement kinds also translate to property rules, while same-type requirements between type parameters remain distinct:
+Our \index{core model}core model only supported conformance requirements and same-type requirements between type parameters. We saw that conformance requirements $\ConfReq{T}{P}$ translate to rewrite rules $(\Term(\tT) \cdot \pP,\, \Term(\tT))$. This is a special case of a \IndexDefinition{property rule}\emph{property rule}, which is a rule of the form $(u \cdot p, u)$ where $p$ is a protocol, layout, superclass, or concrete type symbol. (Likewise, we say that $p$ is a \emph{property symbol} if it has one of these kinds.) The remaining requirement kinds supported by the \index{full model}full model translate to property rules:
 \begin{center}
 \begin{tabular}{lll}
 \toprule
 &\textbf{Property rules:}&\\
-&$\ConfRule{\Term(\tT)}{s}$&\\
+&$\ConfRule{\Term(\tT)}{p}$&\\
 \midrule
-$\Rule\, \TP$ & $s=\pP$&protocol symbol\\
-$\Rule\, \TAnyObject$ & $s=\layoutsym{AnyObject}$&layout symbol\\
-$\Rule\, \TC$ & $s=\supersym{\tC;\, \ldots}$&superclass symbol\\
-$\Rule\, \TX$ & $s=\concretesym{\tX;\, \ldots}$&concrete type symbol\\
+$\Rule\, \TP$ & $p=\pP$&protocol symbol\\
+$\Rule\, \TAnyObject$ & $p=\layoutsym{AnyObject}$&layout symbol\\
+$\Rule\, \TC$ & $p=\supersubstsym{C}{\ldots}$&superclass symbol\\
+$\Rule\, \TX$ & $p=\concretesubstsym{X}{\ldots}$&concrete type symbol\\
 \midrule
 &\textbf{Same-type rules:}&\\
 $\Rule\, \TU$ & $\Term(\tT)\Eq\Term(\tU)$&\\
@@ -1080,10 +1084,10 @@ $\Rule\, \TU$ & $\Term(\tT)\Eq\Term(\tU)$&\\
 \begin{algorithm}[Build rule for explicit requirement]\label{build rule}
 Takes a desugared requirement as input, and outputs a pair of terms.
 \begin{enumerate}
-\item For a \index{conformance requirement!in requirement machine}\textbf{conformance requirement} $\TP$, return the pair $(\Term(\tT)\cdot s,\,\Term(\tT))$ where~$s$ is the \index{protocol symbol}protocol symbol $\pP$.
-\item For a \index{layout requirement!in requirement machine}\textbf{layout requirement} $\TAnyObject$, return the pair $(\Term(\tT)\cdot s,\,\Term(\tT))$ where~$s$ is the \index{layout symbol}layout symbol $\layoutsym{AnyObject}$.
-\item For a \index{superclass requirement!in requirement machine}\textbf{superclass requirement} $\TC$, return the pair $(\Term(\tT)\cdot s,\,\Term(\tT))$ where~$s$ is the \index{superclass symbol}superclass symbol from \AlgRef{concretesymbolcons} applied to \tC.
-\item For a \index{same-type requirement!in requirement machine}\textbf{same-type requirement} $\TX$ with \tX\ a \textbf{concrete type}, return the pair $(\Term(\tT)\cdot s,\,\Term(\tT))$ where~$s$ is the \index{concrete type symbol}concrete type symbol from \AlgRef{concretesymbolcons} applied to \tX.
+\item For a \index{conformance requirement!in requirement machine}\textbf{conformance requirement} $\TP$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{protocol symbol}protocol symbol $\pP$.
+\item For a \index{layout requirement!in requirement machine}\textbf{layout requirement} $\TAnyObject$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{layout symbol}layout symbol $\layoutsym{AnyObject}$.
+\item For a \index{superclass requirement!in requirement machine}\textbf{superclass requirement} $\TC$, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{superclass symbol}superclass symbol obtained by applying \AlgRef{concretesymbolcons} to \tC.
+\item For a \index{same-type requirement!in requirement machine}\textbf{same-type requirement} $\TX$ with \tX\ a \textbf{concrete type}, return the pair $(\Term(\tT)\cdot p,\,\Term(\tT))$ where~$p$ is the \index{concrete type symbol}concrete type symbol obtained by applying \AlgRef{concretesymbolcons} to \tX.
 \item For a \textbf{same-type requirement} $\TU$ with \tU\ a \textbf{type parameter}, return the pair $(\Term(\tT),\,\Term(\tU))$.
 \end{enumerate}
 \end{algorithm}
@@ -1094,12 +1098,12 @@ In a \index{protocol machine}\textbf{protocol machine} or \index{protocol minimi
 \begin{tabular}{lll}
 \toprule
 &\textbf{Property rules:}&\\
-&\multicolumn{2}{l}{$\ConfRule{\TermP{P}(\SelfU)}{s}$}\\
+&\multicolumn{2}{l}{$\ConfRule{\TermP{P}(\SelfU)}{p}$}\\
 \midrule
-$\RuleP{P}\, \AssocConfReq{Self.U}{Q}{P}$ & $s = \pQ$&protocol symbol\\
-$\RuleP{P}\, \AssocConfReq{Self.U}{AnyObject}{P}$ & $s = \layoutsym{AnyObject}$&layout symbol\\
-$\RuleP{P}\, \AssocConfReq{Self.U}{C}{P}$ & $s = \supersym{\tC;\,\ldots}$&superclass symbol\\
-$\RuleP{P}\, \AssocSameReq{Self.U}{X}{P}$ & $s = \concretesym{\tX;\,\ldots}$&concrete type symbol\\
+$\RuleP{P}\, \AssocConfReq{Self.U}{Q}{P}$ & $p = \pQ$&protocol symbol\\
+$\RuleP{P}\, \AssocConfReq{Self.U}{AnyObject}{P}$ & $p = \layoutsym{AnyObject}$&layout symbol\\
+$\RuleP{P}\, \AssocConfReq{Self.U}{C}{P}$ & $p = \supersubstsym{\tC}{\ldots}$&superclass symbol\\
+$\RuleP{P}\, \AssocSameReq{Self.U}{X}{P}$ & $p = \concretesubstsym{X}{\ldots}$&concrete type symbol\\
 \midrule
 &\textbf{Same-type rules:}&\\
 $\RuleP{P}\, \AssocSameReq{Self.U}{Self.V}{P}$ & \multicolumn{2}{l}{$\TermP{P}(\SelfU)\Eq\TermP{P}(\texttt{Self.V})$}\\
@@ -1112,15 +1116,15 @@ $\RuleP{P}\, \AssocSameReq{Self.U}{Self.V}{P}$ & \multicolumn{2}{l}{$\TermP{P}(\
 \begin{algorithm}[Build rule for associated requirement]\label{build rule protocol}
 Takes a desugared requirement and a protocol declaration~\tP\ as input, and outputs a pair of terms.
 \begin{enumerate}
-\item For an \index{conformance requirement!in requirement machine}\textbf{associated conformance requirement} $\AssocConfReq{Self.U}{Q}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot s,\,\TermP{P}(\SelfU))$ where $s$ is the protocol symbol $\pP$.
-\item For an \index{layout requirement!in requirement machine}\textbf{associated layout requirement} $\AssocConfReq{Self.U}{AnyObject}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot s,\,\TermP{P}(\SelfU))$ where $s$ is the symbol $\layoutsym{AnyObject}$.
-\item For an \index{superclass requirement!in requirement machine}\textbf{associated superclass requirement} $\AssocConfReq{Self.U}{C}{P}$, return the pair of $(\TermP{P}(\SelfU)\cdot s,\,\TermP{P}(\SelfU))$ where $s$ is the superclass symbol from \AlgRef{concretesymbolcons} applied to \tC.
-\item For an \index{same-type requirement!in requirement machine}\textbf{associated same-type requirement} $\AssocSameReq{Self.U}{X}{P}$ with \tX\ a \textbf{concrete type}, return the pair $(\TermP{P}(\SelfU)\cdot s,\,\TermP{P}(\SelfU))$ where $s$ is the concrete type symbol from \AlgRef{concretesymbolcons} applied to \tX.
-\item For a \textbf{associated same-type requirement} $\AssocSameReq{Self.U}{Self.V}{P}$ with \texttt{Self.V} a \textbf{type parameter}, return the pair $(\TermP{P}(\SelfU)),\, \TermP{P}(\texttt{Self.V}))$.
+\item For an \index{conformance requirement!in requirement machine}\textbf{associated conformance requirement} $\AssocConfReq{Self.U}{Q}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the protocol symbol $\pQ$.
+\item For an \index{layout requirement!in requirement machine}\textbf{associated layout requirement} $\AssocConfReq{Self.U}{AnyObject}{P}$, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the symbol $\layoutsym{AnyObject}$.
+\item For an \index{superclass requirement!in requirement machine}\textbf{associated superclass requirement} $\AssocConfReq{Self.U}{C}{P}$, return the pair of $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the superclass symbol obtained by applying \AlgRef{concretesymbolcons} to \tC.
+\item For an \index{same-type requirement!in requirement machine}\textbf{associated same-type requirement} $\AssocSameReq{Self.U}{X}{P}$ with \tX\ a \textbf{concrete type}, return the pair $(\TermP{P}(\SelfU)\cdot p,\,\TermP{P}(\SelfU))$ where $p$ is the concrete type symbol obtained by applying \AlgRef{concretesymbolcons} to \tX.
+\item For an \textbf{associated same-type requirement} $\AssocSameReq{Self.U}{Self.V}{P}$ with \texttt{Self.V} a \textbf{type parameter}, return the pair $(\TermP{P}(\SelfU),\, \TermP{P}(\texttt{Self.V}))$.
 \end{enumerate}
 \end{algorithm}
 
-\paragraph{Additional rules.} Unlike generic signatures, protocols can also have a few rules that do not correspond to associated requirements:
+\paragraph{Additional rules.} In the \index{full model}full model, protocols also have a few rules that do not correspond to associated requirements:
 \begin{center}
 \begin{tabular}{lll}
 \toprule
@@ -1129,19 +1133,19 @@ Takes a desugared requirement and a protocol declaration~\tP\ as input, and outp
 \midrule
 \multicolumn{3}{c}{\textbf{Protocol type alias rules:}}\\
 \verb|typealias A = Self.U|&& $\pP\cdot\nA \Eq \TermP{P}(\SelfU)$\\
-\verb|typealias A = X|&& $\ConfRule{\pP\cdot\nA}{\concretesym{\tX;\, \ldots}}$\\
+\verb|typealias A = X|&& $\ConfRule{\pP\cdot\nA}{\concretesubstsym{X}{\ldots}}$\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-Recall that in the core model, a protocol without any associated requirements does not contribute any rewrite rules to the monoid presentation. In the full model, we see that associated types and type aliases generate rules as well.
+Recall that in the \index{core model}core model, a protocol without any associated requirements does not contribute any rewrite rules to the monoid presentation. In the full model, we see that associated types and type aliases generate rules as well.
 
-First, we collect the names of the protocol's own \index{associated type declaration!in requirement machine}associated type declarations and those of all \index{inherited protocol!associated types}inherited protocols, and for each distinct name \nA, we add an \IndexDefinition{associated type rule}\emph{associated type rule} $\pP\cdot\nA \Eq \aPA$. This states that $\TermP{P}(\texttt{Self.A})$ is equivalent to $\TermP{P}(\texttt{Self.[P]A})$, so these rules encode the \IndexStep{AssocBind}\textsc{AssocBind} inference rule in the derived requirements formalism. Repeated application of these rules allow us to rewrite a term for a bound type parameter into one for an unbound type parameter, and vice versa. We will say more about this in \SecRef{sec:associated types}.
+First, we collect the names of the protocol's own \index{associated type declaration!in requirement machine}associated type declarations and those of all \index{inherited protocol!associated types}inherited protocols, and for each distinct name \nA, we add an \IndexDefinition{associated type rule}\emph{associated type rule} $\pP\cdot\nA \Eq \aPA$. This states that $\TermP{P}(\texttt{Self.A})$ is equivalent to $\TermP{P}(\texttt{Self.[P]A})$, so these rules encode the \IndexStep{AssocBind}\textsc{AssocBind} inference rule from our derived requirements formalism. Repeated application of these rules allows us to rewrite a term for a bound type parameter into a term for an unbound type parameter, and vice versa. We will say more about this in \SecRef{sec:associated types}.
 
 Finally, we add a \emph{protocol type alias rule} for each type alias declaration that appears in the protocol. This allows protocol type aliases to be subject to requirements, an extension of the core model. We will discuss protocol type aliases in the next section. We end this section by demonstrating how associated type rules work in practice.
 
 \begin{example}
-In the core model, the \tSequence\ protocol was completely described by the two rewrite rules for its associated requirements. In the full model, these rules change form when we pass from unbound to bound type parameters, and we also add a few additional rules.
+In the core model, the \tSequence\ protocol was completely described by the two rewrite rules for its associated requirements. In the \index{full model}full model, these rules change form when we pass from unbound to bound type parameters, and we also add a few additional rules.
 
 First, consider what happens when we compile the \index{standard library}standard library itself. We type check the protocol declarations from source, so we must build the requirement signatures of \tIterator\ and \tSequence, in that order, because of the protocol dependency.
 
@@ -1170,11 +1174,11 @@ We have 5 local rules in total. The next step is \index{completion}completion, w
 \ConfRule{\assocsym{Sequence}{Iterator}}{\pIterator} \tag{$\CRule{4}$} \\
 \SameRule{\assocsym{Sequence}{Element}}{\assocsym{Sequence}{Iterator}\cdot\assocsym{IteratorProtocol}{Element}} \tag{$\CRule{5}$}
 \end{gather*}
-If we consider rules 1 through 5, we see that replacing 4~and~5 with $\CRule{4}$~and~$\CRule{5}$ does not change the monoid congruence. Indeed, the two sides of $\CRule{4}$ are already equivalent via this rewrite path once we have 4~and~5,
+If we consider rules 1 through 5, we see that replacing 4~and~5 with $\CRule{4}$~and~$\CRule{5}$ does not change the monoid congruence. Indeed, the two sides of $\CRule{4}$ are already equivalent via this rewrite path once we have 3~and~4,
 \begin{gather*}
 (\assocsym{Sequence}{Iterator} \Red \pSequence\cdot\nIterator) \WR \pIterator\\
 {} \circ (\pSequence\cdot\nIterator\cdot\pIterator \Red \pSequence\cdot\nIterator)\\
-{} \circ (\assocsym{Sequence}{Iterator} \Red \pSequence\cdot\nIterator)
+{} \circ (\pSequence\cdot\nIterator \Red \assocsym{Sequence}{Iterator})
 \end{gather*}
 and conversely, here is a rewrite path for 4 using 3~and~$\CRule{4}$:
 \begin{gather*}
@@ -1188,7 +1192,7 @@ Similarly, rules 5 and $\CRule{5}$ are interchangeable via a pair of rewrite pat
 [\texttt{Self.[Sequence]Element ==}\\
 \qquad\qquad\texttt{Self.[Sequence]Iterator.[IteratorProtocol]Element}]_\tSequence
 \end{gather*}
-At the end of the rule minimization process, we translate rules $\CRule{4}$~and~$\CRule{5}$ back into requirements, and we get exactly the two requirements above (we will address this reverse translation in \SecRef{sec:build requirements}). This gives us the requirement signature of \tSequence. We serialize this representation inside the \index{binary module}binary module for the \index{standard library}standard library.
+After completion, we translate rules $\CRule{4}$~and~$\CRule{5}$ back into requirements, and we get exactly the two requirements above (we will discuss the translation of rules back to requirements in \SecRef{sec:build requirements}). This gives us the requirement signature of \tSequence. We serialize this representation inside the \index{binary module}binary module for the \index{standard library}standard library.
 \end{example}
 
 \begin{example}
@@ -1230,24 +1234,24 @@ We can also write the source and destination of this rewrite path as the applica
 \ConfStep{\rT}{Sequence}{1}\\
 \AssocBindStep{1}{\rT.[Sequence]Element}{\rT.Element}{2}
 \end{gather*}
-Similarly, we have an equivalence of terms $\rU\cdot\assocsym{Sequence}{Element} \Eq \rU\cdot\nElement$ via a rewrite path involving rules 2 and 8. For this reason, completion and rule minimization replace rules 9 and 10 with $\CRule{9}$ and $\CRule{10}$ below:
+Similarly, we have an equivalence of terms $\rU\cdot\assocsym{Sequence}{Element} \Eq \rU\cdot\nElement$ via a rewrite path involving rules 2 and 8. For this reason, completion replaces rules 9 and 10 with $\CRule{9}$ and $\CRule{10}$ below:
 \begin{gather*}
 \ConfRule{\rT\cdot\assocsym{Sequence}{Element}}{\protosym{Equatable}}\tag{$\CRule{9}$}\\
 \SameRule{\rT\cdot\assocsym{Sequence}{Element}}{\rU\cdot\assocsym{Sequence}{Element}}\tag{$\CRule{10}$}
 \end{gather*}
-Rules 1~through~8 together with 9~and~10, generate the same monoid congruence relation as rules 1~through~8 together with $\CRule{9}$~and~$\CRule{10}$.
+Rules 1~through~10 happen to generate the same monoid congruence relation as rules 1~through~8 together with $\CRule{9}$~and~$\CRule{10}$.
 
 To recap, here are the input requirements corresponding to rules 9 and 10:
 \begin{gather*}
 \ConfReq{\rT.Element}{Equatable}\\
 \SameReq{\rT.Element}{\rU.Element}
 \end{gather*}
-Here are the requirements corresponding to $\CRule{9}$ and $\CRule{10}$ that we get at the end of minimization:
+Here are the requirements corresponding to $\CRule{9}$ and $\CRule{10}$ that we after completion:
 \begin{gather*}
 \ConfReq{\rT.[Sequence]Element}{Equatable}\\
 \SameReq{\rT.[Sequence]Element}{\rU.[Sequence]Element}
 \end{gather*}
-According to \PropRef{equiv generic signatures}, our user-written requirements generate the same theory as the requirements output by minimization. We get this generic signature:
+According to \PropRef{equiv generic signatures}, our user-written requirements generate the same theory as those requirements output by minimization. We get this generic signature:
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_0_1 where τ_0_0: Sequence, τ_0_1: Sequence,
@@ -1263,11 +1267,11 @@ If we subsequently build a \textbf{query machine} for this generic signature, pe
 
 Recall that \index{protocol type alias}protocol type aliases appear as member types of type parameters, alongside associated type declarations (\SecRef{member type repr}). If a type parameter \tT\ conforms to a protocol \tP\ that declares a type alias \nA, the user can state the \index{member type representation!protocol type alias}member type representation \texttt{T.A}.
 
-In the \index{interface resolution stage!protocol type alias}interface resolution stage, we already have a generic signature, and we can issue generic signature queries against the type parameter~\tT\ to find the declaration of \texttt{A}. We then substitute \tSelf\ with \tT\ in the \index{underlying type!in requirement machine}underlying type of \nA. However, protocol type aliases can also appear in the requirements of a \Index{where clause@\texttt{where} clause!protocol type alias}\texttt{where} clause, which we resolve in the structural resolution stage, \emph{while} we're building the current context's generic signature.
+In the \index{interface resolution stage!protocol type alias}interface resolution stage, we already have a generic signature, and we can issue generic signature queries against the type parameter~\tT\ to find the declaration of \texttt{A}. We can then substitute \tSelf\ with \tT\ in the \index{underlying type!in requirement machine}underlying type of \nA\ to get the final resolved type. However, protocol type aliases can also appear in the requirements of a \Index{where clause@\texttt{where} clause!protocol type alias}\texttt{where} clause, which we resolve in the structural resolution stage, \emph{while} we're building the current context's generic signature.
 
-In this case, type resolution don't know anything about \tT\ yet, so the resolved type is always an unbound dependent member type \texttt{T.A}. Therefore, in a source program with protocol type aliases, an \index{unbound dependent member type!protocol type alias}unbound dependent member type may refer to the name of a \emph{type alias} declaration, and not just an associated type declaration. This gives us a new behavior that is \index{limitation!of derived requirements}not part of the \index{derived requirement!protocol type alias}derived requirements formalism. Instead, we just describe how it is implemented at the level of rewrite rules here.
+In the structural resolution stage, type resolution doesn't know anything about \tT\ yet, so the resolved type is just an unbound dependent member type \texttt{T.A}. Therefore, in a source program with protocol type aliases, an \index{unbound dependent member type!protocol type alias}unbound dependent member type may refer to the name of a \emph{type alias} declaration, and not just an associated type declaration. This gives us a new behavior that is \index{limitation!of derived requirements}not part of the \index{derived requirement!protocol type alias}derived requirements formalism. Instead, we will describe how it is implemented at the level of rewrite rules here.
 
-Each protocol type alias \nA\ in a protocol~\tP\ defines a \IndexDefinition{protocol type alias rule}\emph{protocol type alias rule} in the protocol machine for \tP\ as follows. We imagine an associated \index{associated same-type requirement!protocol type alias}same-type requirement that equates the unbound dependent member type \texttt{Self.A} on the left-hand side, with the \index{underlying type!in requirement machine}underlying type of~\nA\  on the right-hand side. Then, the protocol type alias rule for~\nA\ is precisely the rule we would get if we applied ``$\RuleP{P}$'' to our imaginary requirement.
+Each protocol type alias \nA\ in a protocol~\tP\ defines a \IndexDefinition{protocol type alias rule}\emph{protocol type alias rule} in the protocol machine for \tP, as follows. We imagine an associated \index{associated same-type requirement!protocol type alias}same-type requirement that equates the unbound dependent member type \texttt{Self.A} on the left-hand side, with the \index{underlying type!in requirement machine}underlying type of~\nA\  on the right-hand side. Then, the protocol type alias rule for~\nA\ is precisely the rule we would get if we applied ``$\RuleP{P}$'' to our imaginary requirement.
 
 \begin{algorithm}[Build rule for protocol type alias]\label{build rule alias}
 Takes a protocol \tP, and a type alias declaration \nA, understood to be a member of \tP, as input. Returns a pair of terms $(u,\,v)$ as output.
@@ -1279,7 +1283,7 @@ Takes a protocol \tP, and a type alias declaration \nA, understood to be a membe
 \item If this is a \index{protocol machine}\textbf{protocol machine}, we already have a \index{requirement signature}requirement signature for the protocol. Look up the underlying type for~\nA\ in the protocol's requirement signature.
 \end{itemize}
 \item If the underlying type of \nA\ is some concrete type \tX, use \AlgRef{concretesymbolcons} to build a concrete type symbol, and return this pair representing a property rule:
-\[(\pP \cdot \nA \cdot \concretesym{\tX;\,\ldots},\, \pP \cdot \nA)\]
+\[(\pP \cdot \nA \cdot \concretesubstsym{X}{\ldots},\, \pP \cdot \nA)\]
 \item If the underlying type of \nA\ is some other type parameter \SelfU, use \AlgRef{build term protocol} to translate it into a term, and return this pair representing a same-type rule:
 \[(\pP \cdot \nA,\, \TermP{P}(\SelfU))\]
 \end{enumerate}
@@ -1304,8 +1308,8 @@ protocol Pair {
 protocol Graph {
   associatedtype Edge: Pair, Hashable
 
-  typealias Vertex  = Self.Edge.Elt  // Type parameter
-  typealias Edges = Set<Self.Edge>   // Concrete type
+  typealias Vertex = Self.Edge.Elt  // Type parameter
+  typealias Edges = Set<Self.Edge>  // Concrete type
 }
 \end{Verbatim}
 \end{listing}
@@ -1321,12 +1325,12 @@ The \texttt{Graph} protocol shown in \ListingRef{listing:graph proto} declares t
 To get the protocol type alias rules for \nV\ and \nES, we resolve their underlying types and write down an imaginary associated same-type requirement for each:
 \begin{gather*}
 \AssocSameReq{Self.Vertex}{Self.Edge.Elt}{Graph}\\
-\AssocSameReq{Self.Edges}{Array<Self.Edge>}{Graph}
+\AssocSameReq{Self.Edges}{Set<Self.Edge>}{Graph}
 \end{gather*}
 If we translate these requirements into rewrite rules we see that we get a same-type rule for \nV, and a property rule for \nES:
 \begin{gather*}
 \SameRule{\pGraph \cdot \nV}{\pGraph \cdot \nEd \cdot \nEl}\tag{4}\\
-\ConfRule{\pGraph \cdot \nES}{\concretesym{\texttt{Set<\rT>};\, \pGraph\cdot\nEd}}\tag{5}
+\ConfRule{\pGraph \cdot \nES}{\concretesubstsym{Set<\rT>}{\pGraph\cdot\nEd}}\tag{5}
 \end{gather*}
 
 Next, we're going to see what happens to rule 4. Completion makes use of rule~2 to simplify rule 3, replacing it with $\CRule{3}$:
@@ -1346,7 +1350,7 @@ Completion discovers this fact and uses it to simplify rule 4, replacing it with
 The name symbol \nV\ remains on the left-hand side, and cannot be eliminated. The right-hand side translates to the bound type parameter \texttt{Self.[Graph]Edge.[Pair]Elt}. This becomes the underlying type we serialize as part of the protocol's requirement signature. If we subsequently build a protocol machine for \texttt{Graph}, we immediately get the rewrite rule $\CRule{4}$, and not 4.
 \end{example}
 
-\begin{example}
+\begin{example}\label{ex:graph proto 2}
 We can now state a declaration with a \texttt{where} clause that refers to our type alias \nV:
 \begin{Verbatim}
 func walk<E, G: Graph>(_: G, _: (G.Vertex) -> E)
@@ -1370,7 +1374,7 @@ Notice that $\rU\cdot\nV$ is equivalent to $\rU\cdot\aEd\cdot\aEl$:
 \end{gather*}
 The reduction order in \AlgRef{rqm reduction order} now becomes important. Essentially, we want the \index{normal form algorithm!protocol type alias}normal form algorithm to eliminate name symbols ``as much as possible'' when reducing a term. This is why we used a \index{weighted shortlex order}weighted shortlex order, to compare the number of name symbols in both terms \emph{before} comparing length; that is:
 \[\rU\cdot\aEd\cdot\aEl < \rU\cdot\nV\]
-This must be so in our example, because the unbound type parameter \texttt{\rU.Vertex} is shorter than any bound type parameter in its equivalence class. In fact, the reduced type parameter here is \texttt{\rU.[Graph]Edge.[Pair]Elt}. (In the derived requirements formalism, which does not describe protocol type aliases, this cannot happen, as we showed in \ThmRef{bound and unbound equiv}.)
+This must be so in our example, because the unbound type parameter \texttt{\rU.Vertex} is shorter than any bound type parameter in its equivalence class. In fact, the reduced type parameter here is \texttt{\rU.[Graph]Edge.[Pair]Elt}. (In the derived requirements formalism, which does not describe protocol type aliases, the reduced type parameter cannot be longer than any other type parameter in its equivalence class, as we showed in \ThmRef{bound and unbound equiv}.)
 
 All of this is to say, that completion simplifies rule 7 and replaces it with $\CRule{7}$:
 \begin{gather*}
@@ -1383,25 +1387,26 @@ We translate this rule into this conformance requirement, which becomes part of 
 \end{example}
 
 \begin{example}\label{ex:gsb legacy type alias}
-The \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} would lazily intertwine the processing of requirements with name lookup, and a \texttt{where} clause could refer to a type alias declared in a protocol extension without restriction. On the other hand, the Requirement Machine collects all of the rewrite rules for a protocol upfront. To avoid an expensive walk over all members of all protocol extensions while collecting rewrite rules, only type aliases declared \index{protocol extension!type alias member}directly inside the \index{limitation!type alias in protocol extension}protocol participate in rewriting today.
+The \IndexGSB\texttt{GenericSignatureBuilder} would lazily intertwine the processing of requirements with name lookup, and a \texttt{where} clause could refer to a type alias declared in a protocol extension without restriction. On the other hand, the Requirement Machine collects all of the rewrite rules for a protocol upfront. To avoid an expensive walk over all members of all protocol extensions while collecting rewrite rules, only type aliases declared \index{protocol extension!type alias member}directly inside the \index{limitation!type alias in protocol extension}protocol participate in rewriting today.
 
 This means that a type alias in a protocol extension can only be found when a type representation is resolved in the \index{interface resolution stage!protocol type alias}interface resolution stage. In the \index{structural resolution stage!protocol type alias}structural resolution stage, we instead get an unbound type parameter that is not equivalent to anything else, because no rewrite rule exists to reduce it further. In particular, it is not valid to refer to such a type alias from a \texttt{where} clause.
 
-If we change our previous example to refer to type alias in a protocol extension, we see the compiler diagnoses an error:
+If we change \ListingRef{listing:graph proto} by moving the \texttt{Vertex} type alias into a protocol extension, we see that the compiler now rejects the declaration of \texttt{walk()} from \ExRef{ex:graph proto 2}:
 \begin{Verbatim}
 extension Graph {
-  typealias Bad = Self.Edge.Elt
+  typealias Vertex = Self.Edge.Elt
 }
 
-func walk<G: Graph>(_: G) where G.Bad: Equatable {}
-// error: `Bad' was defined in extension of protocol `Graph'
+func walk<E, G: Graph>(_: G, _: (G.Vertex) -> E)
+    where G.Vertex: Equatable {}
+// error: `Vertex was defined in extension of protocol `Graph'
 // and cannot be referenced from a `where' clause
 \end{Verbatim}
-We diagnose the error via the same mechanism as for rejecting requirements which are not \index{well-formed requirement}well-formed (\SecRef{generic signature validity}). Recall that once we have a generic signature, we revisit each type representation in the \texttt{where} clause, and resolve it again in the interface resolution stage, to diagnose any invalid type parameters. Now, we see there is another condition to check here---if the type representation does resolve, but the resolved type declaration was a type alias in a protocol extension, we must reject the program.
+We diagnose the error via the same mechanism as used for rejecting requirements which are not \index{well-formed requirement}well-formed (\SecRef{generic signature validity}). Recall that once we have a generic signature, we revisit each type representation in the \texttt{where} clause, and resolve it again in the interface resolution stage, to diagnose any invalid type parameters. Now, we see there is another condition to check here---if the type representation does resolve, but the resolved type declaration was a type alias in a protocol extension, we must reject the program.
 \end{example}
 
 \begin{example}
-Another \Index{GenericSignatureBuilder@\texttt{GenericSignatureBuilder}}\texttt{GenericSignatureBuilder} oddity is that a protocol type alias could appear on the \emph{right-hand side} of a conformance requirement. The Requirement Machine implements a narrow form of this for backward compatibility.
+Another \IndexGSB\texttt{GenericSignatureBuilder} oddity is that a protocol type alias could appear on the \emph{right-hand side} of a conformance requirement. The Requirement Machine implements a narrow form of this for backward compatibility.
 
 Specifically, if a protocol declares a protocol type alias \texttt{A} whose underlying type is a \index{constraint type}constraint type, we allow the dependent member type \texttt{Self.A} to appear on the right-hand side of a conformance requirement, either in the protocol itself or an extension. More general type parameters cannot appear. For example:
 \begin{Verbatim}
@@ -1412,7 +1417,7 @@ protocol Holder {
   associatedtype Contents: Self.Wrapper
 }
 \end{Verbatim}
-We handle this in \index{requirement decomposition}requirement decomposition (\SecRef{requirement desugaring}). In the above, the user-written requirement is $\AssocConfReq{Self.Contents}{Self.Wrapper}{Holder}$. We look up the protocol type alias \texttt{Wrapper} appearing on the right-hand side, and then proceed as if the user wrote \verb|Box & Equatable| instead. This decomposes to yield $\AssocConfReq{Self.Contents}{Box}{Holder}$ and $\AssocConfReq{Self.Contents}{Equatable}{Holder}$.
+We handle this in \index{requirement decomposition}requirement decomposition (\SecRef{sec:requirement desugaring}). In the above, the user-written requirement is $\AssocConfReq{Self.Contents}{Self.Wrapper}{Holder}$. We look up the protocol type alias \texttt{Wrapper} appearing on the right-hand side, and then proceed as if the user wrote \verb|Box & Equatable| instead. This decomposes to yield $\AssocConfReq{Self.Contents}{Box}{Holder}$ and $\AssocConfReq{Self.Contents}{Equatable}{Holder}$.
 \end{example}
 
 The next algorithm for building the local rules of a protocol ties everything together.
@@ -1429,7 +1434,7 @@ Takes a protocol declaration \tP\ as input, and outputs a list of rules, represe
 \end{enumerate}
 \end{algorithm}
 
-We've completely described how we get the initial list of rewrite rules for each of the four kinds of requirement machine. We always start by collecting imported rules with \AlgRef{importing rules}. Then, to get the local rules in a query or minimization machine, we apply \AlgRef{build rule} to each explicit requirement of our generic signature. To get the local rules in a protocol or protocol minimization machine, we apply \AlgRef{rules for protocol algo} to each protocol in the component.
+We've completely described how we get the initial list of rewrite rules for each of the four kinds of requirement machine. We always start by collecting imported rules with \AlgRef{alg:importing rules}. Then, to get the local rules in a query or minimization machine, we apply \AlgRef{build rule} to each explicit requirement of our generic signature. To get the local rules in a protocol or protocol minimization machine, we apply \AlgRef{rules for protocol algo} to each protocol in the component.
 
 \paragraph{The rule array.}
 \index{local rule}%
@@ -1453,9 +1458,9 @@ In this section, we revisit the \index{normal form algorithm}normal form algorit
 
 \item If the number of rewrite rules is large, representing them as a list of pairs is inefficient, because we find ourselves comparing every factor of our original term with the left-hand side of every rewrite rule.
 \end{enumerate}
-Regarding the first issue, we know that completion gives us a \index{confluent reduction relation}confluent reduction relation, where the normal form of a term does not depend on any choice of rewrite steps. As a practical matter though, we still something deterministic. We do this by always choosing the rewrite step with the shortest \index{left whisker}left \index{whiskering}whisker; in other words, we scan the original term from left to right and rewrite the \emph{left-most} matching factor, if there is one, and repeat. To resolve the second issue, we must \emph{find} these matching factors efficiently. We do this with the aid of an auxiliary data structure.
+Regarding the first issue, we know that with a \index{confluent reduction relation}confluent reduction relation, the normal form of a term does not depend on any choices we make. As a practical matter though, we still need something deterministic, so the Requirement Machine always uses the \emph{leftmost reduction strategy}, by scanning the term from left to right and rewriting the first matching factor. (However, we will find a use for the \emph{rightmost} reduction strategy later, in \SecRef{sec:event horizon}.) To resolve the second issue, we also need to \emph{find} these matching factors efficiently. We do this with the aid of an auxiliary data structure.
 
-\paragraph{The rule trie.} A \IndexDefinition{trie}\emph{trie} represents a mapping from keys to values, where the keys are strings (so, elements of a free monoid). The lookup operation finds the shortest \emph{prefix} of an input string that is equal to some key, in \index{asymptotic complexity}linear time proportional to the length of the key. Each requirement machine has its own \IndexDefinition{rule trie}trie where the keys are the left-hand sides of rewrite rules, and the values are the indices of those rules in the array.
+\paragraph{The rule trie.} A \IndexDefinition{trie}\emph{trie} represents a mapping from keys to values, where the keys are strings (so, elements of a free monoid). The lookup operation finds the shortest \emph{prefix} of an input string that is equal to some key, in \index{asymptotic complexity}linear time proportional to the length of the key. Each requirement machine has a \IndexDefinition{rule trie}\emph{rule trie} whose keys are the left-hand sides of rewrite rules, and the values are the indices of those rules in the array.
 
 Concretely, a trie is a collection of \emph{nodes}, organized as a \index{tree}tree. Each node represents a unique string that is a prefix of one or more keys stored in the trie.  We denote this for a node~$n$ by $\TKey{n}$. If $\TKey{n}$ is the \emph{entire} key, then $n$ stores the value associated with this key, denoted $\TValue{n}$. Otherwise, $\TValue{n}$ is null.
 
@@ -1505,9 +1510,9 @@ To implement the trie lookup operation, we start from the root and follow the se
 \begin{algorithm}[Lookup in rule trie]\label{trie lookup algo}
 Takes a word $t$ and an offset $i$ such that $0\leq i<|t|$. If there exists a word $x$ with $|x|=i$ and a rewrite rule $(u,v)$ such that $t=xuy$, returns the index of this rule $(u,v)$ in the \index{rule array}array of rules. Otherwise, returns null.
 \begin{enumerate}
-\item (Initialize) Let $N$ be the root node of the rule trie. Let $i := 0$.
+\item (Initialize) Let $N$ be the root node of the rule trie.
 \item (End) If $i=|t|$, we've reached the end of our word. Return null.
-\item (Child) Let $M := \TChild{n}{t[i]}$, where $t[i]$ is the $i$th symbol in $t$. If $M$ is null, there are no more keys left to check. Return null.
+\item (Child) Let $M := \TChild{N}{t[i]}$, where $t[i]$ is the $i$th symbol in $t$. If $M$ is null, there are no more keys left to check. Return null.
 \item (Value) Otherwise, if $\TValue{M}$ is set, return $\TValue{M}$.
 \item (Advance) Otherwise, set $N \leftarrow M$ and $i \leftarrow i+1$. Go back to Step~2.
 \end{enumerate}
@@ -1529,7 +1534,7 @@ Takes a word $t$ as input. Returns its normal form $\Lambda(t)$, and a \index{po
 After adding a new rewrite rule to the \index{rule array}array of rules, we must update the rule trie. If the new rule is $(u,v)$, we consider the left-hand side~$u$. We again begin at the root and follow successive edges labeled by each symbol, but now, we create new nodes if necessary. Once we reach the node for~$u$, we store the new rule's index in this node.
 
 \begin{algorithm}[Insert rule in rule trie]\label{trie insert algo}
-Takes the index of a rewrite rule $(u,v)$ as input. Has side effects.
+Takes the index of a rewrite rule $(u,v)$ in the rule array, together with its left-hand side $u$, as input. Has side effects.
 \begin{enumerate}
 \item (Initialize) Let $N$ be the root node of the rule trie. Let $i:=0$.
 \item (End) If $i=|u|$, set $\TValue{N}$ to the index of $(u,v)$, and return.
@@ -1538,7 +1543,7 @@ Takes the index of a rewrite rule $(u,v)$ as input. Has side effects.
 \end{enumerate}
 \end{algorithm}
 
-Once we collect the rewrite rules for a requirement machine, we use the below algorithm to record them. We first apply the normal form algorithm to reduce both sides with all rules added so far. If both sides already have the same normal form, we discard the rule. Otherwise, we orient the pair with the reduction order before adding it to the array and updating the trie.
+We use the below algorithm to add \index{local rules}local rules to a requirement machine. We first apply the normal form algorithm to reduce both sides with all rules added so far. If both sides already have the same normal form, we discard the rule. Otherwise, we orient the pair with the reduction order before adding it to the array and updating the trie. For imported rules, we can skip computing normal forms or orienting the rules, since they are already reduced and oriented. For adding rules during completion, we use a different algorithm, described later in \AlgRef{add rule derived algo}.
 
 \begin{algorithm}[Record rule]\label{add rewrite rule}
 Takes a pair of words $(u,v)$ as input. Returns a flag indicating if a new rule was actually recorded.
@@ -1552,7 +1557,7 @@ Takes a pair of words $(u,v)$ as input. Returns a flag indicating if a new rule 
 \item (Trie) Invoke \AlgRef{trie insert algo} to update the rule trie. Return true.
 \end{enumerate}
 \end{algorithm}
-While we include it for completeness, the error condition described in Step~4 cannot happen in our implementation, because of how we defined ``$\Rule$'' and ``$\RuleP{P}$''. Indeed, if two terms are incomparable, they must have the same length, and an occurrence of a superclass, concrete type, or concrete conformance symbol at the same position. However, these symbols only appear in rules of the form $(t\cdot s,t)$, so we always have $|t\cdot s|>|t|$ and thus $t\cdot s>t$.
+While we include it for completeness, the error condition described in Step~4 cannot happen in our implementation, because of how we defined ``$\Rule$'' and ``$\RuleP{P}$''. Indeed, if two terms are incomparable, they must have the same length, with an occurrence of a superclass, concrete type, or concrete conformance symbol at the same position. However, these symbols only appear in rules of the form $(u\cdot p,u)$, so we always have $|u\cdot p|>|u|$ and thus $u\cdot p>u$.
 
 \pagebreak
 
@@ -1602,12 +1607,13 @@ Key source files:
 \end{itemize}
 
 \apiref{rewriting::Symbol::Kind}{enum class}
-The symbol kind. The order of the cases is significant; it is from the reduction order on symbols (\AlgRef{symbol reduction order}).
+The symbol kind. The order of the cases is significant; it encodes the reduction order on symbols (\AlgRef{symbol reduction order}).
 \begin{itemize}
 \item \texttt{ConcreteConformance}
 \item \texttt{Protocol}
 \item \texttt{AssociatedType}
 \item \texttt{GenericParam}
+\item \texttt{Name}
 \item \texttt{Layout}
 \item \texttt{Superclass}
 \item \texttt{ConcreteType}
@@ -1635,7 +1641,7 @@ The last three methods take the pattern type as a \texttt{CanType} and the subst
 \item \texttt{getKind()} returns the \texttt{Symbol::Kind}. This determines which of the remaining accessors may be called.
 \item \texttt{getName()} returns the \texttt{Identifier} stored in a name or associated type symbol.
 \item \texttt{getProtocol()} returns the \texttt{ProtocolDecl *} stored in a protocol, associated type, or concrete conformance symbol.
-\item \texttt{getGenericParam()} returns the \texttt{GenericTypeParamDecl *} stored in a generic parameter symbol.
+\item \texttt{getGenericParam()} returns the \texttt{GenericTypeParamType *} stored in a generic parameter symbol.
 \item \texttt{getLayoutConstraint()} returns the \texttt{LayoutConstraint} stored in a layout symbol.
 \item \texttt{getConcreteType()} returns the pattern type stored in a superclass, concrete type or concrete conformance symbol.
 \item \texttt{getSubstitutions()} returns the substitution terms stored in a superclass, concrete type, or concrete conformance symbol.
@@ -1754,7 +1760,7 @@ A \IndexSource{rewrite rule!in requirement machine}rewrite rule, represented by 
 \end{itemize}
 Some utility methods for recognizing common kinds of rules:
 \begin{itemize}
-\item \texttt{isPropertyRule()} checks if this is a \IndexSource{property rule}property rule; that is, $(t\cdot s,\,t)$ where $s$ is a property symbol. If so, returns $s$, otherwise \texttt{std::nullopt}.
+\item \texttt{isPropertyRule()} checks if this is a \IndexSource{property rule}property rule; that is, $(u\cdot p,\,u)$ where $p$ is a \IndexSource{property symbol}property symbol. If so, returns $p$, otherwise \texttt{std::nullopt}.
 \item \texttt{isProtocolConformanceRule()} checks if this is a \IndexSource{conformance rule}protocol conformance rule; that is, $(t\cdot\pP,\,t)$, or in other words a property rule with a \IndexSource{protocol symbol}protocol symbol.
 \item \texttt{isAnyConformanceRule()} checks if this is a protocol conformance rule, or a property rule with a \IndexSource{concrete conformance symbol}concrete conformance symbol.
 \item \texttt{isProtocolTypeAliasRule()} checks if this rule looks like a \IndexSource{protocol type alias rule}protocol type alias rule; that is, either a same-type rule where the left-hand side is $\pP\cdot\nA$ for some protocol $\pP$ and name symbol \nA, or a property rule where the right-hand side is $\pP\cdot\nA$, and the property symbol is a concrete type symbol.
@@ -1767,7 +1773,7 @@ We defined the flags in \SecRef{sec:protocol type aliases}:
 \item \texttt{isLHSSimplified()} and \texttt{markLHSSimplified()} test and set the \IndexSource{left-simplified rule}\textbf{left-simplified} flag.
 \item \texttt{isRHSSimplified()} and \texttt{markRHSSimplified()} test and set the \IndexSource{right-simplified rule}\textbf{right-simplified} flag.
 \item \texttt{isSubstitutionSimplified()} and \texttt{markSubstitutionSimplified()} test and set the \IndexSource{substitution-simplified rule}\textbf{substitution-simplified} flag.
-\item \texttt{isConfliciting()} and \texttt{markConflicting()} test and set the \IndexSource{conflicting rule}\textbf{conflicting} flag.
+\item \texttt{isConflicting()} and \texttt{markConflicting()} test and set the \IndexSource{conflicting rule}\textbf{conflicting} flag.
 \item \texttt{isRecursive()} and \texttt{markRecursive()} test and set the \IndexSource{recursive rule}\textbf{recursive} flag.
 \item \texttt{isFrozen()} and \texttt{freeze()} test and set the \IndexSource{frozen rule}\textbf{frozen} flag.
 \item \texttt{isRedundant()} and \texttt{markRedundant()} test and set the \IndexSource{redundant rule}\textbf{redundant} flag.
@@ -1801,7 +1807,7 @@ A utility class to collect the imported and local rules of a requirement machine
 \end{itemize}
 The above share some common logic:
 \begin{itemize}
-\item \texttt{collectRulesFromReferencedProtocols()} implements \AlgRef{importing rules} from the previous chapter.
+\item \texttt{collectRulesFromReferencedProtocols()} implements \AlgRef{alg:importing rules}.
 \item \texttt{addRequirement()} implements \AlgRef{build rule} and \AlgRef{build rule protocol}.
 \item \texttt{addTypeAlias()} implements \AlgRef{build rule alias}.
 \item \texttt{addPermanentProtocolRules()} implements \AlgRef{rules for protocol algo}.
@@ -1820,11 +1826,11 @@ The \texttt{RewriteStep::Kind::Rule} kind represents the application of a rewrit
 \apiref{rewriting::RewriteStep}{struct}
 A compact encoding of a \IndexSource{rewrite step!in requirement machine}rewrite step.
 \begin{itemize}
-\item \texttt{Kind} is a \texttt{RewriteStep::Kind}.
-\item \texttt{Inverse} is flag that encodes whether this is a \IndexSource{positive rewrite step!in requirement machine}positive rewrite step, or a \IndexSource{negative rewrite step!in requirement machine}negative rewrite step. For \texttt{Rule}, this specifies whether $(u,v)\in R$ or $(v,u)\in R$.
+\item \texttt{Kind} is a \texttt{RewriteStep::Kind}. If the \texttt{Kind} is \texttt{Rule}, this represents a monoid rewrite step $x(u \Red v)y$. See \SecRef{src:property map} for a summary of the other step kinds.
+\item \texttt{Inverse} is a flag that encodes whether this is a \IndexSource{positive rewrite step!in requirement machine}positive rewrite step (so $(u, v) \in R$), or a \IndexSource{negative rewrite step!in requirement machine}negative rewrite step (so $(v, u) \in R$).
 \item \texttt{StartOffset} is the length of the \IndexSource{left whisker}left whisker $|x|$.
-\item \texttt{EndOffset} is the length of the \IndexSource{right whisker}left whisker $|y|$.
-\item \texttt{Arg} depends on kind; for \texttt{Rule}, it is the index of the rewrite rule being applied by this step in the \texttt{RewriteSystem}'s \index{rule array}array of rules.
+\item \texttt{EndOffset} is the length of the \IndexSource{right whisker}right whisker $|y|$.
+\item \texttt{Arg} depends on kind; for \texttt{Rule}, it is the index of the rule $(u, v)$ or $(u, v)$ in the \texttt{RewriteSystem}'s \index{rule array}array of rules.
 \item \texttt{getRuleID()} is a getter method that returns the above after asserting that the kind is \texttt{Rule}.
 \end{itemize}
 
@@ -1839,6 +1845,6 @@ A \IndexSource{rewrite path!in requirement machine}rewrite path, stored as a \te
 \end{itemize}
 
 \apiref{rewriting::RewritePathEvaluator}{class}
-A utility class to \IndexSource{rewrite path evaluator}evaluate a rewrite path starting from a source term. This covers each intermediate term in the path from the compact encoding described above. Among other things, this is used to implement \texttt{RewritePath::dump()}.
+A utility class to \IndexSource{rewrite path evaluator}evaluate a rewrite path starting from a source term. This recovers each intermediate term visited by the path from the compact encoding described above. Among other things, this is used to implement \texttt{RewritePath::dump()}.
 
 \end{document}

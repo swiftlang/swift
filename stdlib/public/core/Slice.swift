@@ -159,6 +159,11 @@ extension Slice: Collection {
     return _endIndex
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable // generic-performance
   public subscript(index: Index) -> Base.Element {
     get {
@@ -191,12 +196,32 @@ extension Slice: Collection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable // generic-performance
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // FIXME: swift-3-indexing-model: range check.
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable // generic-performance
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -267,6 +292,11 @@ extension Slice: BidirectionalCollection where Base: BidirectionalCollection {
 
 
 extension Slice: MutableCollection where Base: MutableCollection {
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable // generic-performance
   public subscript(index: Index) -> Base.Element {
     get {

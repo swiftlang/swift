@@ -23,7 +23,7 @@ final class Tracker {
 // CHECK: [[CLOSURE_FN:%.*]] = extractvalue { ptr, ptr } [[CLOSURE]], 0
 // CHECK: [[CLOSURE_CTX:%.*]] = extractvalue { ptr, ptr } [[CLOSURE]], 1
 // CHECK: call void @swift_release(ptr [[TRACKER]])
-// CHECK: call swiftcc void @"$s4test26callAtMostOnceThroughThunkyyySiXEnF"(ptr [[CLOSURE_FN]], ptr [[CLOSURE_CTX]])
+// CHECK: call swiftcc void @"$s4test26callAtMostOnceThroughThunkyyySiXEOonF"(ptr [[CLOSURE_FN]], ptr [[CLOSURE_CTX]])
 // CHECK: call void @swift_release(ptr [[TRACKER]])
 // CHECK: ret void
 public func calledThroughThunkReleasesCapture() {
@@ -38,7 +38,7 @@ public func calledThroughThunkReleasesCapture() {
 // CHECK: [[CLOSURE_FN:%.*]] = extractvalue { ptr, ptr } [[CLOSURE]], 0
 // CHECK: [[CLOSURE_CTX:%.*]] = extractvalue { ptr, ptr } [[CLOSURE]], 1
 // CHECK: call void @swift_release(ptr [[TRACKER]])
-// CHECK: call swiftcc void @"$s4test30dontCallAtMostOnceThroughThunkyyySiXEnF"(ptr [[CLOSURE_FN]], ptr [[CLOSURE_CTX]])
+// CHECK: call swiftcc void @"$s4test30dontCallAtMostOnceThroughThunkyyySiXEOonF"(ptr [[CLOSURE_FN]], ptr [[CLOSURE_CTX]])
 // CHECK: call void @swift_release(ptr [[TRACKER]])
 // CHECK: ret void
 public func neverCalledThroughThunkReleasesCapture() {

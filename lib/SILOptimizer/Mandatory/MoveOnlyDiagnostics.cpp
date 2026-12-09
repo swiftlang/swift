@@ -95,11 +95,14 @@ static FullApplySite getCallOfCallee(SILValue value) {
   return apply;
 }
 
-/// If \p user consumes a function value by calling it, return the type of the
-/// function that it calls. Looks through a copy or a load whose only use is the
-/// callee of the call, and through a destructure, which the object checker
-/// forms to call a stored function value of a borrowed aggregate.
-static CanSILFunctionType getConsumingCalleeType(SILInstruction *user) {
+/// If \p user consumes \p markedValue, or a function value projected from it,
+/// by calling it, return the type of the function that it calls. Looks through
+/// a copy or a load whose only use is the callee of the call, and through a
+/// destructure, which the object checker forms to call a stored function value
+/// of a borrowed aggregate.
+static CanSILFunctionType
+getConsumingCalleeType(MarkUnresolvedNonCopyableValueInst *markedValue,
+                       SILInstruction *user) {
   FullApplySite apply;
   if (isa<CopyValueInst, LoadInst>(user)) {
     apply = getCallOfCallee(cast<SingleValueInstruction>(user));
@@ -120,10 +123,17 @@ static CanSILFunctionType getConsumingCalleeType(SILInstruction *user) {
         return CanSILFunctionType();
     }
   } else if ((apply = FullApplySite::isa(user))) {
-    // The consumed value must be the callee, which it is only if no argument
-    // is consumed.
+    // The consumed value must be the callee. If the callee is the marked
+    // value, a consumed argument must be some other value. Otherwise, the call
+    // only consumes the callee if it consumes no argument.
+    auto isMarkedValue = [&](SILValue value) {
+      return lookThroughOwnershipInsts(value) == markedValue;
+    };
+    bool calleeIsMarkedValue = isMarkedValue(apply.getCallee());
     for (auto &op : apply.getArgumentOperands()) {
-      if (apply.getArgumentConvention(op).isOwnedConventionInCaller())
+      if (!apply.getArgumentConvention(op).isOwnedConventionInCaller())
+        continue;
+      if (!calleeIsMarkedValue || isMarkedValue(op.get()))
         return CanSILFunctionType();
     }
   }
@@ -136,26 +146,71 @@ static CanSILFunctionType getConsumingCalleeType(SILInstruction *user) {
   return calleeTy;
 }
 
-/// Emit a note at \p user, which consumes a value that it isn't allowed to.
-static void diagnoseConsumingUse(ASTContext &context, SILInstruction *user) {
-  if (auto calleeTy = getConsumingCalleeType(user)) {
+/// Emit \p note at \p user, which consumes \p markedValue. If \p user consumes
+/// it by calling a function, emit \p callNote instead, which explains that
+/// the call consumes the function.
+static void diagnoseConsumingUse(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    SILInstruction *user,
+    Diag<> note = diag::sil_movechecking_consuming_use_here,
+    Diag<StringRef> callNote = diag::sil_movechecking_consumed_by_call_here) {
+  if (auto calleeTy = getConsumingCalleeType(markedValue, user)) {
     diagnose(
-        context, user, diag::sil_movechecking_consumed_by_call_here,
+        context, user, callNote,
         getExecutionSemanticsAttrSpelling(*calleeTy->getExecutionSemantics()));
     return;
   }
-  diagnose(context, user, diag::sil_movechecking_consuming_use_here);
+  diagnose(context, user, note);
 }
 
 /// Returns true if \p user consumes \p markedValue itself by calling it, as
 /// opposed to consuming a value that is projected from it.
 static bool isCallOfMarkedValue(MarkUnresolvedNonCopyableValueInst *markedValue,
                                 SILInstruction *user) {
-  auto calleeTy = getConsumingCalleeType(user);
+  auto calleeTy = getConsumingCalleeType(markedValue, user);
   if (!calleeTy)
     return false;
   auto markedTy = markedValue->getType().getObjectType();
   return markedTy.getASTType() == calleeTy;
+}
+
+/// Emit an error that \p markedValue is consumed by both \p firstUser and
+/// \p secondUser. If both of them call \p markedValue, say that it is called
+/// more than once instead.
+static void diagnoseConsumedMoreThanOnce(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    StringRef varName, SILInstruction *firstUser, SILInstruction *secondUser) {
+  if (isCallOfMarkedValue(markedValue, firstUser) &&
+      isCallOfMarkedValue(markedValue, secondUser)) {
+    diagnose(context, markedValue,
+             diag::sil_movechecking_value_called_more_than_once, varName);
+    diagnose(context, firstUser, diag::sil_movechecking_called_here);
+    diagnose(context, secondUser, diag::sil_movechecking_called_again_here);
+    return;
+  }
+
+  diagnose(context, markedValue,
+           diag::sil_movechecking_owned_value_consumed_more_than_once, varName);
+  diagnoseConsumingUse(context, markedValue, firstUser);
+  diagnoseConsumingUse(context, markedValue, secondUser,
+                       diag::sil_movechecking_consumed_again_here,
+                       diag::sil_movechecking_consumed_again_by_call_here);
+}
+
+/// Emit an error that \p markedValue is consumed by \p user in a loop, with
+/// \p consumedNote at \p user if \p user doesn't call \p markedValue.
+static void diagnoseConsumedInALoop(
+    ASTContext &context, MarkUnresolvedNonCopyableValueInst *markedValue,
+    StringRef varName, SILInstruction *user, Diag<> consumedNote) {
+  if (isCallOfMarkedValue(markedValue, user)) {
+    diagnose(context, markedValue,
+             diag::sil_movechecking_value_called_in_a_loop, varName);
+    diagnose(context, user, diag::sil_movechecking_called_in_loop_here);
+    return;
+  }
+  diagnose(context, markedValue,
+           diag::sil_movechecking_value_consumed_in_a_loop, varName);
+  diagnose(context, user, consumedNote);
 }
 
 static void getVariableNameForValue(MarkUnresolvedNonCopyableValueInst *mmci,
@@ -363,7 +418,7 @@ void DiagnosticEmitter::emitObjectGuaranteedDiagnostic(
                diag::sil_movechecking_capture_consumed,
                varName);
       emitObjectDiagnosticsForGuaranteedUses(
-          true /*ignore partial apply uses*/);
+          markedValue, true /*ignore partial apply uses*/);
       registerDiagnosticEmitted(markedValue);
       return;
     }
@@ -383,7 +438,8 @@ void DiagnosticEmitter::emitObjectGuaranteedDiagnostic(
              diag::sil_movechecking_guaranteed_value_consumed, varName);
   }
 
-  emitObjectDiagnosticsForGuaranteedUses(true /*ignore partial apply uses*/);
+  emitObjectDiagnosticsForGuaranteedUses(markedValue,
+                                         true /*ignore partial apply uses*/);
 }
 
 void DiagnosticEmitter::emitObjectOwnedDiagnostic(
@@ -429,13 +485,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
          ii != ie; ++ii) {
       if (consumingUserSet.contains(&*ii)) {
         foundSingleBlockError = true;
-        diagnose(astContext, markedValue,
-                 diag::sil_movechecking_owned_value_consumed_more_than_once,
-                 varName);
-        diagnose(astContext, user,
-                 diag::sil_movechecking_consuming_use_here);
-        diagnose(astContext, &*ii,
-                 diag::sil_movechecking_consumed_again_here);
+        diagnoseConsumedMoreThanOnce(astContext, markedValue, varName, user,
+                                     &*ii);
         break;
       }
 
@@ -443,8 +494,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
         foundSingleBlockError = true;
         diagnose(astContext, markedValue,
                  diag::sil_movechecking_value_used_after_consume, varName);
-        diagnose(astContext, user,
-                 diag::sil_movechecking_consuming_use_here);
+        diagnoseConsumingUse(astContext, markedValue, user);
         diagnose(astContext, &*ii,
                  diag::sil_movechecking_nonconsuming_use_here);
         break;
@@ -464,11 +514,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
       // First, check if we are visiting the same block as our user block. In
       // such a case, we found a consuming use within a loop.
       if (nextBlock == user->getParent()) {
-        diagnose(astContext, markedValue,
-                 diag::sil_movechecking_value_consumed_in_a_loop, varName);
-        auto d =
-            diag::sil_movechecking_consumed_in_loop_here;
-        diagnose(astContext, user, d);
+        diagnoseConsumedInALoop(astContext, markedValue, varName, user,
+                                diag::sil_movechecking_consumed_in_loop_here);
         break;
       }
 
@@ -476,14 +523,8 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
         auto iter = consumingBlockToUserMap.find(nextBlock);
         if (iter != consumingBlockToUserMap.end()) {
           // We found it... emit the error and break.
-          diagnose(
-              astContext, markedValue,
-              diag::sil_movechecking_owned_value_consumed_more_than_once,
-              varName);
-          diagnose(astContext, user,
-                   diag::sil_movechecking_consuming_use_here);
-          diagnose(astContext, iter->second,
-                   diag::sil_movechecking_consumed_again_here);
+          diagnoseConsumedMoreThanOnce(astContext, markedValue, varName, user,
+                                       iter->second);
           break;
         }
       }
@@ -494,8 +535,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
           // We found it... emit the error and break.
           diagnose(astContext, markedValue,
                    diag::sil_movechecking_value_used_after_consume, varName);
-          diagnose(astContext, user,
-                   diag::sil_movechecking_consuming_use_here);
+          diagnoseConsumingUse(astContext, markedValue, user);
           diagnose(astContext, iter->second,
                    diag::sil_movechecking_nonconsuming_use_here);
           break;
@@ -511,6 +551,7 @@ void DiagnosticEmitter::emitObjectOwnedDiagnostic(
 }
 
 void DiagnosticEmitter::emitObjectDiagnosticsForGuaranteedUses(
+    MarkUnresolvedNonCopyableValueInst *markedValue,
     bool ignorePartialApplyUses) const {
   auto &astContext = fn->getASTContext();
 
@@ -518,14 +559,14 @@ void DiagnosticEmitter::emitObjectDiagnosticsForGuaranteedUses(
     if (ignorePartialApplyUses &&
         OSSACanonicalizer::isPartialApplyUser(consumingUser))
       continue;
-    diagnoseConsumingUse(astContext, consumingUser);
+    diagnoseConsumingUse(astContext, markedValue, consumingUser);
   }
 
   for (auto *user : getCanonicalizer().consumingBoundaryUsers) {
     if (ignorePartialApplyUses && OSSACanonicalizer::isPartialApplyUser(user))
       continue;
 
-    diagnoseConsumingUse(astContext, user);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 }
 
@@ -616,10 +657,8 @@ void DiagnosticEmitter::emitAddressDiagnostic(
   // If our liveness use is the same as our violating use, then we know that we
   // had a loop. Give a better diagnostic.
   if (lastLiveUser == violatingUser) {
-    diagnose(astContext, markedValue,
-             diag::sil_movechecking_value_consumed_in_a_loop, varName);
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumedInALoop(astContext, markedValue, varName, violatingUser,
+                            diag::sil_movechecking_consuming_use_here);
     return;
   }
 
@@ -641,8 +680,7 @@ void DiagnosticEmitter::emitAddressDiagnostic(
                varName, isClosureCapture(markedValue));
       break;
     }
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, violatingUser);
     return;
   }
 
@@ -668,21 +706,15 @@ void DiagnosticEmitter::emitAddressDiagnostic(
 
   // First if we are consuming emit an error for no implicit copy semantics.
   if (isUseConsuming) {
-    diagnose(astContext, markedValue,
-             diag::sil_movechecking_owned_value_consumed_more_than_once,
-             varName);
-    diagnose(astContext, violatingUser,
-             diag::sil_movechecking_consuming_use_here);
-    diagnose(astContext, lastLiveUser,
-             diag::sil_movechecking_consumed_again_here);
+    diagnoseConsumedMoreThanOnce(astContext, markedValue, varName,
+                                 violatingUser, lastLiveUser);
     return;
   }
 
   // Otherwise, use the "used after consuming use" error.
   diagnose(astContext, markedValue,
            diag::sil_movechecking_value_used_after_consume, varName);
-  diagnose(astContext, violatingUser,
-           diag::sil_movechecking_consuming_use_here);
+  diagnoseConsumingUse(astContext, markedValue, violatingUser);
   diagnose(astContext, lastLiveUser,
            diag::sil_movechecking_nonconsuming_use_here);
 }
@@ -713,8 +745,7 @@ void DiagnosticEmitter::emitInOutEndOfFunctionDiagnostic(
       astContext, markedValue,
       diag::sil_movechecking_not_reinitialized_before_end_of_function,
       varName, isClosureCapture(markedValue));
-  diagnose(astContext, violatingUser,
-           diag::sil_movechecking_consuming_use_here);
+  diagnoseConsumingUse(astContext, markedValue, violatingUser);
 }
 
 void DiagnosticEmitter::emitAddressDiagnosticNoCopy(
@@ -738,7 +769,7 @@ void DiagnosticEmitter::emitAddressDiagnosticNoCopy(
                ? diag::sil_movechecking_guaranteed_value_called
                : diag::sil_movechecking_guaranteed_value_consumed,
            varName);
-  diagnoseConsumingUse(astContext, consumingUser);
+  diagnoseConsumingUse(astContext, markedValue, consumingUser);
   registerDiagnosticEmitted(markedValue);
 }
 
@@ -909,11 +940,11 @@ void DiagnosticEmitter::emitPromotedBoxArgumentError(
 
   // Now for each consuming use that needs a copy...
   for (auto *user : getCanonicalizer().consumingUsesNeedingCopy) {
-    diagnose(astContext, user, diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 
   for (auto *user : getCanonicalizer().consumingBoundaryUsers) {
-    diagnose(astContext, user, diag::sil_movechecking_consuming_use_here);
+    diagnoseConsumingUse(astContext, markedValue, user);
   }
 }
 

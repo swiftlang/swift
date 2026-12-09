@@ -106,6 +106,16 @@ getFirstNonLocalDecl(const clang::Decl *D);
 const clang::FunctionDecl *
 mostRefinedFunctionRedecl(const clang::FunctionDecl *fn);
 
+/// If \p D is instantiated from a template, returns the declaration it is
+/// instantiated from: the templated declaration for a specialization, or the
+/// member of the class template for a member of a specialization. Returns
+/// \c nullptr otherwise.
+///
+/// Unlike \c getTemplateInstantiationPattern() on the individual declaration
+/// kinds, this also handles class template specializations that are not
+/// instantiated yet and function templates that are not defined.
+const clang::Decl *getTemplateInstantiationPattern(const clang::Decl *D);
+
 /// Returns the module \p D comes from, or \c None if \p D does not have
 /// a valid associated module.
 ///

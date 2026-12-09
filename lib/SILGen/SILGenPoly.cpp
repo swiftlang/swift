@@ -7822,7 +7822,16 @@ void SILGenFunction::emitProtocolWitness(
         auto globalActor = reqtIsolation.getGlobalActor()->getCanonicalType();
         return emitGlobalActorIsolation(loc, globalActor).getValue();
       }
-      case ActorIsolation::ActorInstance:
+      case ActorIsolation::ActorInstance: {
+        // Copy rather than borrow because the witness might consume the
+        // isolated parameter.
+        auto isolatedArg = F.maybeGetIsolatedArgument();
+        ASSERT(isolatedArg);
+        auto actor = emitManagedCopy(loc, isolatedArg);
+        return emitActorInstanceIsolation(loc, actor,
+                                          actor.getType().getASTType())
+            .getValue();
+      }
       case ActorIsolation::NonisolatedNonsending: {
         auto witnessIsolation = getWitnessIsolation();
         switch (witnessIsolation) {

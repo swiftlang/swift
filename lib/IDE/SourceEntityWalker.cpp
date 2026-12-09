@@ -384,7 +384,8 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
   if (!isa<InOutExpr>(E) && !isa<LoadExpr>(E) && !isa<OpenExistentialExpr>(E) &&
       !isa<MakeTemporarilyEscapableExpr>(E) &&
       !isa<CollectionUpcastConversionExpr>(E) && !isa<OpaqueValueExpr>(E) &&
-      !isa<SubscriptExpr>(E) && !isa<KeyPathExpr>(E) && !isa<LiteralExpr>(E) &&
+      !isa<SubscriptExpr>(E) && !isa<DynamicSubscriptExpr>(E) &&
+      !isa<KeyPathExpr>(E) && !isa<LiteralExpr>(E) &&
       !isa<CollectionExpr>(E) && !isa<DeclRefExpr>(E) && !isa<MemberRefExpr>(E) &&
       E->isImplicit())
     return Action::Continue(E);
@@ -497,6 +498,37 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
         return Action::Stop();
     } else {
       if (!SE->getArgs()->walk(*this))
+        return Action::Stop();
+    }
+
+    if (SubscrD) {
+      if (!passSubscriptReference(SubscrD, E->getEndLoc(), data, false))
+        return Action::Stop();
+    }
+
+    // We already visited the children.
+    return Action::SkipChildren(E);
+
+  } else if (auto *DSE = dyn_cast<DynamicSubscriptExpr>(E)) {
+    // Visit in source order.
+    if (!DSE->getBase()->walk(*this))
+      return Action::Stop();
+
+    ValueDecl *SubscrD = DSE->getMember().getDecl();
+
+    ReferenceMetaData data(SemaReferenceKind::SubscriptRef, OpAccess,
+                           DSE->isImplicit());
+
+    if (SubscrD) {
+      if (!passSubscriptReference(SubscrD, E->getLoc(), data, true))
+        return Action::Stop();
+    }
+
+    // The index expressions are always read.
+    {
+      llvm::SaveAndRestore<std::optional<AccessKind>> C(this->OpAccess,
+                                                        std::nullopt);
+      if (!DSE->getArgs()->walk(*this))
         return Action::Stop();
     }
 

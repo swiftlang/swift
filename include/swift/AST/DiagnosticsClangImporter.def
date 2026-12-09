@@ -142,6 +142,31 @@ GROUPED_WARNING(nonmutating_without_const, ClangDeclarationImport, none,
 GROUPED_WARNING(nonmutating_without_mutable_fields, ClangDeclarationImport, none,
         "attribute 'nonmutating' has no effect without any mutable fields", ())
 
+GROUPED_WARNING(noescape_on_invalid_decl, ClangDeclarationImport, none,
+        "SWIFT_NOESCAPE is ignored on %0; it only applies to function "
+        "parameters%select{|, and 'this' is already treated as "
+        "non-escaping}1",
+        (const clang::NamedDecl *, bool))
+GROUPED_WARNING(noescape_on_param_type, ClangDeclarationImport, none,
+        "SWIFT_NOESCAPE is ignored on the type of "
+        "%select{parameter #%1|parameter '%2'}0; write it "
+        "%select{after the parameter name|between the parenthesized type and "
+        "the parameter name}3 instead",
+        (bool, unsigned, StringRef, bool))
+GROUPED_WARNING(noescape_on_reference_param, ClangDeclarationImport, none,
+        "SWIFT_NOESCAPE is ignored on %select{parameter #%1|parameter '%2'}0; "
+        "C++ references are already treated as non-escaping",
+        (bool, unsigned, StringRef))
+GROUPED_WARNING(noescape_on_invalid_param_type, ClangDeclarationImport, none,
+        "SWIFT_NOESCAPE is ignored on %select{parameter #%1|parameter '%2'}0; "
+        "it only applies to a pointer, class, struct, or union "
+        "(%3 is invalid)",
+        (bool, unsigned, StringRef, const clang::Type *))
+GROUPED_WARNING(noescape_conflicts_with_lifetime, ClangDeclarationImport, none,
+        "SWIFT_NOESCAPE on %select{parameter #%1|parameter '%2'}0 "
+        "contradicts '%3', which lets it escape",
+        (bool, unsigned, StringRef, StringRef))
+
 ERROR(module_map_not_found, none, "module map file '%0' not found", (StringRef))
 WARNING(module_map_ignored, none, "module map file '%0' will be ignored", (StringRef))
 

@@ -420,8 +420,9 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) override;
 
-  ConcreteDeclRef getCXXFunctionTemplateSpecialization(
-          SubstitutionMap subst, ValueDecl *decl) override;
+  ConcreteDeclRef getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
+                                                       ValueDecl *decl,
+                                                       SourceLoc loc) override;
 
   /// Returns the operator that was synthesized from \p decl , or \c nullptr if
   /// there is none. \p decl is not an operator itself; it is the regular
@@ -766,7 +767,7 @@ public:
   clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) override;
+                                 SubstitutionMap subst, SourceLoc loc) override;
 
   bool isSynthesizedAndVisibleFromAllModules(const clang::Decl *decl);
 
@@ -788,6 +789,16 @@ public:
       const clang::CXXRecordDecl *recordDecl) const override;
 
   bool isSwiftFunctionWrapper(const clang::RecordDecl *decl) const override;
+
+  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl,
+  /// synthesize and attach an `@_AddSafeFFImplPeer` peer macro invocation that
+  /// will expand to a C-callable bridge exposing \p introducedPeerName.
+  ///
+  /// The caller must have already established that the corresponding clang decl
+  /// carries bounds/lifetime info to invert (a `_SwiftifyImport` peer exists).
+  void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                 DeclName introducedPeerName) override;
+
   bool isDeconstructedSwiftClosure(const clang::Type *type) const override;
 
   const clang::FunctionType *extractCXXFunctionType(

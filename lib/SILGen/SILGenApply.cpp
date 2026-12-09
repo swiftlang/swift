@@ -2356,29 +2356,6 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   return args;
 }
 
-/// Returns the source location in the outermost source file
-/// for the given source location.
-///
-/// If the given source loc is in a macro expansion buffer, this
-/// method walks up the macro expansion buffer tree to the outermost
-/// source file. Otherwise, the method returns the given loc.
-SourceLoc
-SILGenFunction::getLocInOutermostSourceFile(SourceLoc loc) {
-  auto &sourceManager = getSourceManager();
-  auto outermostLoc = loc;
-  auto bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-
-  // Walk up the macro expansion buffer tree to the outermost
-  // source file.
-  while (auto generated = sourceManager.getGeneratedSourceInfo(bufferID)) {
-    auto node = ASTNode::getFromOpaqueValue(generated->astNode);
-    outermostLoc = node.getStartLoc();
-    bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-  }
-
-  return outermostLoc;
-}
-
 static inline PreparedArguments
 buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
                         MagicIdentifierLiteralExpr *magicLiteral) {
@@ -2410,7 +2387,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   case MagicIdentifierLiteralExpr::Column: {
     unsigned Value = 0;
     if (auto Loc = magicLiteral->getStartLoc()) {
-      Loc = SGF.getLocInOutermostSourceFile(Loc);
+      Loc = getLocInOutermostSourceFile(ctx.SourceMgr, Loc);
       if (Loc.isValid()) {
         Value = magicLiteral->getKind() == MagicIdentifierLiteralExpr::Line
                     ? ctx.SourceMgr.getPresumedLineAndColumnForLoc(Loc).first
@@ -5598,6 +5575,8 @@ private:
 
   RValue applyNormalCall(SGFContext C);
 
+  RValue applySingleYieldCall();
+
   RValue applyFirstLevelCallee(SGFContext C);
 };
 
@@ -5920,7 +5899,49 @@ RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
     return applyEnumElementConstructor(C);
   }
 
+  if (auto *fn = callee.getMethodName().getFuncDecl()) {
+    if (fn->isSingleYieldFunction()) {
+      return applySingleYieldCall();
+    }
+  }
+
   return applyNormalCall(C);
+}
+
+RValue CallEmission::applySingleYieldCall() {
+  auto loc = callSite->Loc;
+
+  // The yield is in the type of the function that `self` is applied to.
+  auto origFormalType = callee.getOrigFormalType();
+  auto substFormalType = callee.getSubstFormalType();
+  if (selfArg) {
+    origFormalType = origFormalType.getFunctionResultType();
+    substFormalType = cast<FunctionType>(substFormalType.getResult());
+  }
+  auto origYieldType = origFormalType.getFunctionYieldType(0);
+  auto substYieldType = substFormalType.getYields()[0].getType();
+
+  SmallVector<ManagedValue, 1> yields;
+  auto endApply = applyCoroutine(yields);
+  ASSERT(yields.size() == 1);
+  ManagedValue value = yields[0];
+
+  bool isOwned = value.hasCleanup();
+  if (value.getType().isAddress()) {
+    // A value yielded at an address is in the coroutine's storage, so take an
+    // owned value out and copy any other before the coroutine resumes.
+    auto &lowering = SGF.getTypeLowering(value.getType());
+    SILValue address = isOwned ? value.forward(SGF) : value.getValue();
+    value = SGF.emitLoad(loc, address, lowering, SGFContext(),
+                         isOwned ? IsTake : IsNotTake);
+  } else if (!isOwned) {
+    // A non-owned value cannot outlive the coroutine, so copy it.
+    value = value.copy(SGF, loc);
+  }
+  value = SGF.emitOrigToSubstValue(loc, value, origYieldType, substYieldType);
+
+  SGF.Cleanups.popAndEmitCleanup(endApply, CleanupLocation(loc), NotForUnwind);
+  return RValue(SGF, loc, substYieldType, value);
 }
 
 RValue CallEmission::applyNormalCall(SGFContext C) {
@@ -7026,11 +7047,16 @@ void SILGenFunction::emitRawYield(SILLocation loc,
                                   JumpDest unwindDest,
                                   bool isUniqueYield) {
   SmallVector<SILValue, 4> yieldValues;
-  for (auto arg : yieldArgs) {
-    auto value = arg.getValue();
+  auto yieldInfos = F.getLoweredFunctionType()->getYields();
+  for (auto i : indices(yieldArgs)) {
+    bool isOwned = yieldInfos[i].isConsumedInCallee();
+    auto value =
+        isOwned ? yieldArgs[i].forward(*this) : yieldArgs[i].getValue();
     if (value->getType().isMoveOnlyWrapped()) {
       if (value->getType().isAddress()) {
         value = B.createMoveOnlyWrapperToCopyableAddr(loc, value);
+      } else if (isOwned) {
+        value = B.createOwnedMoveOnlyWrapperToCopyableValue(loc, value);
       } else {
         value = B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, value);
       }
@@ -7403,7 +7429,7 @@ StringRef SILGenFunction::getMagicFunctionString() {
 
 StringRef SILGenFunction::getMagicFilePathString(SourceLoc loc) {
   assert(loc.isValid());
-  auto outermostLoc = getLocInOutermostSourceFile(loc);
+  auto outermostLoc = getLocInOutermostSourceFile(getSourceManager(), loc);
 
   return getSourceManager().getDisplayNameForLoc(outermostLoc);
 }

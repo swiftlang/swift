@@ -49,7 +49,6 @@
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeLoc.h"
-#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/TypeResolutionStage.h"
 #include "swift/AST/TypeWalker.h"
@@ -427,50 +426,29 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
   // context is a protocol type, in which case we might have
   // to use the existential type or superclass bound as a
   // parent type instead.
-  Type selfType;
-  if (isa<NominalTypeDecl>(typeDecl) &&
-      typeDecl->getDeclContext()->getSelfProtocolDecl()) {
-    // When looking up a nominal type declaration inside of a
-    // protocol extension, always use the nominal type and
-    // not the protocol 'Self' type. This is invalid and will
-    // be diagnosed anyway, but we want to avoid an invariant
-    // violation from trying to construct a nominal type with
-    // a generic parameter as its parent type.
-    selfType = foundDC->getDeclaredInterfaceType();
-  } else {
-    // Otherwise, we want the protocol 'Self' type for
-    // substituting into alias types and associated types.
-    selfType = foundDC->getSelfInterfaceType();
-
-    if (selfType->is<GenericTypeParamType>()) {
-      if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
-        if (getStage() == TypeResolutionStage::Structural) {
-          return DependentMemberType::get(selfType, typeDecl->getName());
-        }
-
-        typeDecl = assocType->getAssociatedTypeAnchor();
-      } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
-        if (typeDecl->getDeclContext()->getSelfProtocolDecl() &&
-            getStage() == TypeResolutionStage::Structural &&
-            !aliasDecl->hasGenericParamList()) {
-          return adjustAliasType(aliasDecl->getStructuralType());
-        }
+  Type selfType = foundDC->getSelfInterfaceType();
+  if (selfType->is<GenericTypeParamType>()) {
+    if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
+      if (getStage() == TypeResolutionStage::Structural) {
+        return DependentMemberType::get(selfType, typeDecl->getName());
       }
 
-      if (typeDecl->getDeclContext()->getSelfClassDecl()) {
-        // We found a member of a class from a protocol or protocol
-        // extension.
-        //
-        // Get the superclass of the 'Self' type parameter.
-        auto sig = foundDC->getGenericSignatureOfContext();
-        if (!sig)
-          return ErrorType::get(ctx);
-        auto superclassType = sig->getSuperclassBound(selfType);
-        if (!superclassType)
-          return ErrorType::get(ctx);
-
-        selfType = superclassType;
+      typeDecl = assocType->getAssociatedTypeAnchor();
+    } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
+      if (typeDecl->getDeclContext()->getSelfProtocolDecl() &&
+          getStage() == TypeResolutionStage::Structural &&
+          !aliasDecl->hasGenericParamList()) {
+        return adjustAliasType(aliasDecl->getStructuralType());
       }
+    }
+
+    if (!typeDecl->getDeclContext()->getSelfProtocolDecl()) {
+      // We found a member of a concrete type from a protocol or protocol
+      // extension.
+      auto genericSig = foundDC->getGenericSignatureOfContext();
+      selfType = genericSig->getSuperclassBound(selfType);
+      if (!selfType)
+        return ErrorType::get(ctx);
     }
   }
 
@@ -1007,6 +985,14 @@ TypeResolver::resolveDependentMemberType(Type baseTy,
   if (!genericSig)
     return ErrorType::get(baseTy);
 
+  // Ad-hoc circularity check.
+  if (ctx.isRecursivelyConstructingRequirementMachine(
+        genericSig.getCanonicalSignature())) {
+    // FIXME: Terrible diagnostic.
+    diagnose(repr->getLoc(), diag::circular_reference);
+    return ErrorType::get(baseTy);
+  }
+
   // Look for a nested type with the given name.
   if (auto nestedType = genericSig->lookupNestedType(baseTy, refIdentifier)) {
     if (options.isGenericRequirement()) {
@@ -1294,87 +1280,91 @@ void swift::diagnoseInvalidGenericArguments(SourceLoc loc,
   decl->diagnose(diag::decl_declared_here_with_kind, decl);
 }
 
-namespace {
-  /// Visits a generic parameter and the type attempting to substitute for it
-  /// to see if it's a valid parameter for integer arguments or other value
-  /// generic parameters.
-  class ValueMatchVisitor : public TypeMatcher<ValueMatchVisitor> {
-    ValueMatchVisitor() {}
-
-  public:
-    static bool check(ASTContext &ctx, Type paramTy, Type argTy,
-                      SourceLoc loc) {
-      auto matcher = ValueMatchVisitor();
-      if (argTy->hasError() || matcher.match(paramTy, argTy))
-        return false;
-
-      // If the parameter is a value, then we're trying to substitute a
-      // non-value type like 'Int' or 'T' to our value.
-      if (paramTy->isValueParameter()) {
-        ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
-                           argTy, paramTy);
-      } else {
-        // Otherwise, we're trying to use a value type (either an integer
-        // directly or another generic value parameter) for a non-value
-        // parameter.
-        ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
-                           argTy, paramTy);
-      }
-      return true;
-    }
-
-    bool mismatch(TypeBase *firstType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      return true;
-    }
-
-    bool mismatch(GenericTypeParamType *paramType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      if (paramType->isValue()) {
-        if (secondType->is<IntegerType>())
-          return true;
-
-        if (secondType->is<PlaceholderType>())
-          return true;
-
-        // For type variable substitutions, the constraint system should
-        // handle any mismatches (currently this only happens for unbound
-        // opening though).
-        if (secondType->isTypeVariableOrMember())
-          return true;
-
-        return false;
-      }
-
-      if (secondType->is<IntegerType>())
-        return false;
-
-      return true;
-    }
-
-    bool mismatch(GenericTypeParamType *paramType,
-                  GenericTypeParamType *secondType, Type sugaredFirstType) {
-      // If either of these is a value parameter and the other is not, bail.
-      if (paramType->isValue() != secondType->isValue())
-        return false;
-
-      // If both of these aren't values then we're good.
-      if (!paramType->isValue())
+/// Returns true if this generic argument is not valid for the given
+/// parameter type.
+static bool checkValueGenericArgument(GenericTypeParamType *paramType, Type argType) {
+  if (paramType->isValue()) {
+    if (auto *secondType = argType->getAs<GenericTypeParamType>()) {
+      // If we're substituting a non-value generic parameter for a value generic
+      // parameter, we have an error.
+      if (!secondType->isValue())
         return true;
 
-      // If either value type has an error, we've already diagnosed the issue.
-      auto paramValueTy = paramType->getValueType();
-      auto secondValueTy = secondType->getValueType();
-      if (paramValueTy->hasError() || secondValueTy->hasError())
-        return true;
+      // Both are value parameters.
 
-      // Otherwise, these are both value parameters and check that both their
-      // value types are the same.
-      return paramValueTy->isEqual(secondValueTy);
+      // If either value parameter has an error, we've already diagnosed the issue.
+      if (paramType->getValueType()->hasError() ||
+          secondType->getValueType()->hasError())
+        return false;
+
+      // If we have two value parameters with distinct value types, we have
+      // an error.
+      return !paramType->getValueType()->isEqual(secondType->getValueType());
     }
 
-    bool alwaysMismatchTypeParameters() const { return true; }
-  };
+    // The argument type must be an integer, placeholder, or type variable.
+    //
+    // For type variable substitutions, the constraint system should
+    // handle any mismatches (currently this only happens for unbound
+    // opening though).
+    if (argType->is<IntegerType>() ||
+        argType->is<PlaceholderType>() ||
+        argType->isTypeVariableOrMember()) {
+      return false;
+    }
+
+    // Anything else is an error.
+    return true;
+  }
+
+  // We have a non-value parameter. If the argument is another value parameter
+  // or an integer, we have an error.
+  if (argType->isValueParameter() ||
+      argType->is<IntegerType>())
+    return true;
+
+  // All good.
+  return false;
+}
+
+static bool diagnoseValueGenericArgument(ASTContext &ctx,
+                                         GenericTypeParamType *paramType,
+                                         Type argType, SourceLoc loc) {
+  if (argType->hasError())
+    return false;
+
+  // For parameter packs, check each element in the pack individually.
+  if (auto *packType = argType->getAs<PackType>()) {
+    bool hadError = false;
+
+    for (auto eltType : packType->getElementTypes()) {
+      // Look through pack expansions to the pattern type.
+      if (auto *expType = eltType->getAs<PackExpansionType>())
+        eltType = expType->getPatternType();
+      if (diagnoseValueGenericArgument(ctx, paramType, eltType, loc))
+        hadError = true;
+    }
+
+    return hadError;
+  }
+
+  if (!checkValueGenericArgument(paramType, argType))
+    return false;
+
+  // If the parameter is a value, then we're trying to substitute a
+  // non-value type like 'Int' or 'T' to our value.
+  if (paramType->isValueParameter()) {
+    ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
+                       argType, paramType);
+  } else {
+    // Otherwise, we're trying to use a value type (either an integer
+    // directly or another generic value parameter) for a non-value
+    // parameter.
+    ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
+                       argType, paramType);
+  }
+
+  return true;
 }
 
 bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
@@ -1843,30 +1833,15 @@ Type TypeResolution::applyUnboundGenericArguments(
   // substitution map.
   auto innerParams = decl->getGenericParams()->getParams();
   for (unsigned i : indices(innerParams)) {
-    auto origTy = innerParams[i]->getDeclaredInterfaceType();
-    auto paramTy = origTy->getCanonicalType()->castTo<GenericTypeParamType>();
+    auto origTy = innerParams[i]->getDeclaredInterfaceType()
+        ->castTo<GenericTypeParamType>();
+    auto paramTy = origTy->getCanonicalType()
+        ->castTo<GenericTypeParamType>();
 
     auto substTy = genericArgs[i];
 
-    // For parameter packs, check each element in the pack individually.
-    if (innerParams[i]->isParameterPack() &&
-        isa<PackType>(substTy.getPointer())) {
-      auto *packTy = substTy->castTo<PackType>();
-      bool hadError = false;
-      for (auto eltTy : packTy->getElementTypes()) {
-        // Look through pack expansions to the pattern type.
-        if (auto *expTy = eltTy->getAs<PackExpansionType>())
-          eltTy = expTy->getPatternType();
-        if (ValueMatchVisitor::check(ctx, origTy, eltTy, loc))
-          hadError = true;
-      }
-      if (hadError) {
-        substTy = ErrorType::get(ctx);
-      }
-    } else {
-      if (ValueMatchVisitor::check(ctx, origTy, substTy, loc))
-        substTy = ErrorType::get(ctx);
-    }
+    if (diagnoseValueGenericArgument(ctx, origTy, substTy, loc))
+      substTy = ErrorType::get(ctx);
 
     // Enter the substitution.
     subs[paramTy] = substTy;
@@ -2372,9 +2347,8 @@ static void diagnoseExperimentalStdlibTypes(TypeDecl *typeDecl, SourceLoc loc,
                        featureName);
   };
 
-  if (nameString == "Cell" ||
-      nameString == "ConstCell" ||
-      nameString == "Volatile") {
+  if (nameString == "Cell" || nameString == "MutableCell" ||
+      nameString == "ConstCell") {
     if (ctx.LangOpts.hasFeature(Feature::Cells))
       return;
 
@@ -2809,12 +2783,19 @@ static bool validateAutoClosureAttributeUse(DiagnosticEngine &Diags,
   if (!TR || TR->isInvalid())
     return false;
 
-  // If is a parameter declaration marked as @autoclosure.
+  // Check if is a parameter declaration marked as @autoclosure.
   if (options.is(TypeResolverContext::FunctionInput)) {
-    if (auto *ATR = dyn_cast<AttributedTypeRepr>(TR)) {
+    auto *nestedTR = TR;
+
+    if (auto *STR = dyn_cast<SpecifierTypeRepr>(nestedTR))
+      nestedTR = STR->getBase();
+
+    while (auto *ATR = dyn_cast<AttributedTypeRepr>(nestedTR)) {
       const auto attrLoc = ATR->getAttrLoc(TypeAttrKind::Autoclosure);
       if (attrLoc.isValid())
         return validateAutoClosureAttr(Diags, attrLoc, type);
+
+      nestedTR = ATR->getTypeRepr();
     }
   }
 
@@ -2912,7 +2893,7 @@ static Type evaluateTypeResolution(const TypeResolution *resolution,
   if (result->hasError()) {
     if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
       TyR->setInvalid();
-    return result;
+    return ErrorType::get(ctx);
   }
 
   auto loc = TyR->getLoc();
@@ -4563,20 +4544,12 @@ TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
     bool hadError = false;
     for (auto [paramTy, argTy] :
          llvm::zip(genericSig.getGenericParams(), args)) {
-      // For parameter packs, check each element in the pack individually.
-      if (auto *packTy = argTy->getAs<PackType>()) {
-        for (auto eltTy : packTy->getElementTypes()) {
-          // Look through pack expansions to the pattern type.
-          if (auto *expTy = eltTy->getAs<PackExpansionType>())
-            eltTy = expTy->getPatternType();
-          if (ValueMatchVisitor::check(getASTContext(), paramTy, eltTy, loc))
-            hadError = true;
-        }
-      } else if (ValueMatchVisitor::check(getASTContext(), paramTy, argTy,
-                                          loc)) {
+      if (diagnoseValueGenericArgument(getASTContext(), paramTy, argTy,
+                                       loc)) {
         hadError = true;
       }
     }
+
     if (hadError)
       return ErrorType::get(getASTContext());
 
@@ -5055,6 +5028,17 @@ NeverNullType TypeResolver::resolveASTFunctionType(
 
   auto const lifetimeAttributes = claim<LifetimeTypeAttr>(attrs);
 
+  if (scopeRestrictionsEnabled(getDeclContext())) {
+    for (auto *attr : lifetimeAttributes) {
+      if (!attr->isInvalid()) {
+        diagnose(attr->getAttrLoc(), diag::scoped_lifetime_attr_unsupported,
+                 attr->getAttrName());
+        attr->setInvalid();
+      }
+    }
+    return aft;
+  }
+
   // Lifetime dependence inference has to map parameter and result types into
   // the generic environment of the DeclContext, so it must request the generic
   // signature of the type. In order to prevent cycles in request evaluation, we
@@ -5070,8 +5054,6 @@ NeverNullType TypeResolver::resolveASTFunctionType(
   }
 
   if (inStage(TypeResolutionStage::Interface)) {
-    // FIXME: With scope restrictions, this infers lifetime dependencies that
-    // conflict with the scopes written in the function type.
     if (auto const resolvedLifetimeDependence =
             LifetimeDependenceInfo::getFromAST(
                 repr, aft, lifetimeAttributes, getDeclContext(),
