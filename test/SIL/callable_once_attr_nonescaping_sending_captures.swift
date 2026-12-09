@@ -239,14 +239,16 @@ func testLocalSentByAutoclosureWithoutOnce() {
   // expected-note@-1 {{'ns' is passed as a 'sending' parameter; Uses in callee may race with code in the current isolation context}}
 }
 
-// FIXME: The captures of an isolated autoclosure aren't inferred to be
-// `sending`, because an isolated closure that sends a capture which shares its
-// isolation isn't diagnosed (rdar://194590724).
 @MainActor func testLocalSentByMainActorAutoclosure() {
   let ns = NS()
+  checkAtMostOnce(sendAndCheck(ns)) // Ok
+}
+
+@MainActor func testLocalUsedAfterSentByMainActorAutoclosure() {
+  let ns = NS()
   checkAtMostOnce(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
-  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
-  useValue(ns)
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
 }
 
 actor AutoclosureActor {
@@ -258,6 +260,129 @@ actor AutoclosureActor {
     checkAtMostOnce(sendAndCheck(ns) && flag) // expected-error {{sending 'ns' risks causing data races}}
     // expected-note@-1 {{'self'-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later 'self'-isolated uses}}
   }
+}
+
+// The body of an isolated closure treats the captures that it sends as
+// disconnected, even if they share the closure's isolation. So they're sent
+// like `sending` arguments.
+
+func checkClosure(_ condition: @callable(once) () -> Bool) { _ = condition() }
+
+@MainActor func testLocalSentByMainActorClosure() {
+  let ns = NS()
+  checkClosure { sendAndCheck(ns) } // Ok
+}
+
+@MainActor func testLocalUsedAfterSentByMainActorClosure() {
+  let ns = NS()
+  checkClosure { sendAndCheck(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+@MainActor func testLocalUsedAfterReadByMainActorClosure() {
+  let ns = NS()
+  checkClosure { useValue(ns); return true }
+  useValue(ns) // Ok (the closure doesn't send 'ns')
+}
+
+@MainActor func testParameterSentByMainActorClosure(_ ns: NS) {
+  checkClosure { sendAndCheck(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+}
+
+@MainActor enum MainActorStorage {
+  static var ns = NS()
+}
+
+@MainActor func testStaticPropertySentByMainActorClosure() {
+  let ns = MainActorStorage.ns
+  checkClosure { sendAndCheck(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{main actor-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later main actor-isolated uses}}
+}
+
+actor ClosureActor {
+  var field = NS()
+  var flag = true
+
+  func testLocalUsedAfterSentByActorIsolatedClosure() {
+    let ns = NS()
+    checkClosure { sendAndCheck(ns) && self.flag } // expected-error {{sending 'ns' risks causing data races}}
+    // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+    useValue(ns) // expected-note {{access can happen concurrently}}
+  }
+
+  func testFieldSentByActorIsolatedClosure() {
+    let ns = field
+    checkClosure { sendAndCheck(ns) && self.flag } // expected-error {{sending 'ns' risks causing data races}}
+    // expected-note@-1 {{'self'-isolated 'ns' is passed as a 'sending' parameter; Uses in callee may race with later 'self'-isolated uses}}
+  }
+}
+
+// A capture that the body only sends to the closure's own isolation domain
+// isn't sent outside of the caller's isolation domain.
+
+func runClosure(_ f: @callable(once) () -> Void) { f() }
+func checkCopyableClosure(_ condition: () -> Bool) { _ = condition() }
+
+@MainActor func testLocalUsedAfterReadByNestedMainActorClosure() {
+  let ns = NS()
+  checkClosure { { useValue(ns); return true }() }
+  checkClosure { checkCopyableClosure { useValue(ns); return true }; return true }
+  useValue(ns) // Ok
+}
+
+@MainActor func testLocalUsedAfterMergedIntoMainActorRegionByClosure() {
+  let ns = NS()
+  runClosure { MainActorStorage.ns = ns }
+  useValue(ns) // Ok
+}
+
+@MainActor func testParameterMergedIntoMainActorRegionByClosure(_ ns: NS) {
+  runClosure { MainActorStorage.ns = ns } // Ok
+}
+
+// But a `sending` argument can be sent anywhere, even if the callee shares the
+// closure's isolation. So can a capture that a nested closure with the same
+// isolation sends outside of that isolation.
+
+@MainActor func sendOnMainActor(_ ns: sending NS) -> Bool { true }
+
+@MainActor func testLocalUsedAfterSentToMainActorByClosure() {
+  let ns = NS()
+  checkClosure { sendOnMainActor(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+@MainActor func testLocalUsedAfterSentByNestedMainActorClosure() {
+  let ns = NS()
+  checkClosure { checkClosure { sendAndCheck(ns) }; return true } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+nonisolated(nonsending) func checkNonsendingAutoclosure(
+  _ condition: nonisolated(nonsending) @autoclosure @callable(once) () async -> Bool
+) async {
+  _ = await condition()
+}
+
+nonisolated(nonsending) func testLocalSentByNonsendingAutoclosure() async {
+  let ns = NS()
+  await checkNonsendingAutoclosure(sendAndCheck(ns)) // Ok
+}
+
+nonisolated(nonsending) func testLocalUsedAfterSentByNonsendingAutoclosure() async {
+  let ns = NS()
+  await checkNonsendingAutoclosure(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' used after being passed as a 'sending' parameter; Later uses could race}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+nonisolated(nonsending) func testParameterSentByNonsendingAutoclosure(_ ns: NS) async {
+  await checkNonsendingAutoclosure(sendAndCheck(ns)) // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a caller isolation inheriting-isolated closure. caller isolation inheriting-isolated uses in closure may race against code in the current isolation context}}
 }
 
 extension NS {
@@ -493,6 +618,18 @@ func testCaptureReadOnMainActor() async {
   let ns = NS()
   await runOnMainActor { print(ns) }
   useValue(ns) // Ok (the closure doesn't merge 'ns' into the main actor's region)
+}
+
+func testCaptureSentOnMainActor() async {
+  let ns = NS()
+  await runOnMainActor { _ = sendAndCheck(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a main actor-isolated closure. main actor-isolated uses in closure may race against later nonisolated uses}}
+  useValue(ns) // expected-note {{access can happen concurrently}}
+}
+
+func testParameterSentOnMainActor(_ ns: NS) async {
+  await runOnMainActor { _ = sendAndCheck(ns) } // expected-error {{sending 'ns' risks causing data races}}
+  // expected-note@-1 {{'ns' is captured by a main actor-isolated closure. main actor-isolated uses in closure may race against code in the current isolation context}}
 }
 
 actor StateActor {
