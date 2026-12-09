@@ -537,12 +537,8 @@ func testEraseAsyncActorIsolatedPartialApplication(a: MyActor) {
 /*-- Isolation extraction --*/
 
 // CHECK-LABEL: sil hidden [ossa] @$s4test16extractIsolation2fnScA_pSgyyYbYAc_tF
-// CHECK: [[FN:%.*]] = copy_value %0 : $@isolated(any) @Sendable @callee_guaranteed () -> ()
-// CHECK-NEXT: [[FN_BORROW:%.*]] = begin_borrow [[FN]] : $@isolated(any) @Sendable @callee_guaranteed () -> ()
-// CHECK-NEXT: [[ISOLATION:%.*]] = function_extract_isolation [[FN_BORROW]] : $@isolated(any) @Sendable @callee_guaranteed () -> ()
+// CHECK: [[ISOLATION:%.*]] = function_extract_isolation %0 : $@isolated(any) @Sendable @callee_guaranteed () -> ()
 // CHECK-NEXT: [[RESULT:%.*]] = copy_value [[ISOLATION]] : $Optional<any Actor>
-// CHECK-NEXT: end_borrow [[FN_BORROW]] : $@isolated(any) @Sendable @callee_guaranteed () -> ()
-// CHECK-NEXT: destroy_value [[FN]] : $@isolated(any) @Sendable @callee_guaranteed () -> ()
 // CHECK-NEXT: end_formal_scope
 // CHECK-NEXT: return [[RESULT]] : $Optional<any Actor>
 func extractIsolation(fn: @escaping @isolated(any) @Sendable () -> Void) -> (any Actor)? {
@@ -560,13 +556,30 @@ final class HasIsolatedAnyStorage {
 // CHECK-LABEL: sil hidden [ossa] @$s4test30extractIsolationFromMutableVar1cScA_pSgAA21HasIsolatedAnyStorageC_tF
 // CHECK:         [[ADDR:%.*]] = ref_element_addr %0 : $HasIsolatedAnyStorage, #HasIsolatedAnyStorage.fn
 // CHECK-NEXT:    [[ACCESS:%.*]] = begin_access [read] [dynamic] [[ADDR]]
-// CHECK-NEXT:    [[FN:%.*]] = load [copy] [[ACCESS]]
-// CHECK-NEXT:    end_access [[ACCESS]]
-// CHECK-NEXT:    [[FN_BORROW:%.*]] = begin_borrow [[FN]]
-// CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN_BORROW]]
+// CHECK-NEXT:    [[FN:%.*]] = load_borrow [[ACCESS]]
+// CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN]]
 // CHECK-NEXT:    [[RESULT:%.*]] = copy_value [[ISOLATION]] : $Optional<any Actor>
+// CHECK-NEXT:    end_borrow [[FN]]
+// CHECK-NEXT:    end_access [[ACCESS]]
 func extractIsolationFromMutableVar(c: HasIsolatedAnyStorage) -> (any Actor)? {
   c.fn.isolation
+}
+
+func useIsolation(_: (any Actor)?) {}
+
+// The access to the function ends as soon as its isolation is copied.
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test27bindIsolationFromMutableVar1cyAA21HasIsolatedAnyStorageC_tF
+// CHECK:         [[ACCESS:%.*]] = begin_access [read] [dynamic]
+// CHECK-NEXT:    [[FN:%.*]] = load_borrow [[ACCESS]]
+// CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN]]
+// CHECK-NEXT:    [[COPY:%.*]] = copy_value [[ISOLATION]] : $Optional<any Actor>
+// CHECK-NEXT:    end_borrow [[FN]]
+// CHECK-NEXT:    end_access [[ACCESS]]
+// CHECK-NEXT:    move_value [lexical] [var_decl] [[COPY]]
+func bindIsolationFromMutableVar(c: HasIsolatedAnyStorage) {
+  let isolation = c.fn.isolation
+  useIsolation(isolation)
 }
 
 // CHECK-LABEL: sil hidden [ossa] @$s4test36extractIsolationThroughOptionalChain1cScA_pSgAA21HasIsolatedAnyStorageC_tF
@@ -581,4 +594,29 @@ func extractIsolationFromLocalVar() -> (any Actor)? {
   var local: (@isolated(any) @Sendable () -> Void)? = nil
   defer { local = nil }
   return local?.isolation ?? nil
+}
+
+// The copy of a tuple parameter outlives the borrow of the copy.
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test32extractIsolationFromTupleElement4pairScA_pSgyyYbYAc_Sit_tF
+// CHECK:         [[BORROW:%.*]] = begin_borrow [[PAIR:%[0-9]+]] : $(@isolated(any) @Sendable @callee_guaranteed () -> (), Int)
+// CHECK-NEXT:    [[FN:%.*]] = tuple_extract [[BORROW]] : {{.*}}, 0
+// CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN]]
+// CHECK-NEXT:    [[RESULT:%.*]] = copy_value [[ISOLATION]] : $Optional<any Actor>
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[PAIR]]
+func extractIsolationFromTupleElement(pair: (@isolated(any) @Sendable () -> Void, Int)) -> (any Actor)? {
+  pair.0.isolation
+}
+
+// The isolation is extracted from the unwrapped copyable function.
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test34extractIsolationFromBorrowingParam2fnScA_pSgyyYbYAc_tF
+// CHECK:         [[BORROW:%.*]] = begin_borrow {{%.*}} : $@moveOnly @isolated(any) @Sendable @callee_guaranteed () -> ()
+// CHECK-NEXT:    [[FN:%.*]] = moveonlywrapper_to_copyable [guaranteed] [[BORROW]]
+// CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN]] : $@isolated(any) @Sendable @callee_guaranteed () -> ()
+// CHECK-NEXT:    copy_value [[ISOLATION]] : $Optional<any Actor>
+// CHECK-NEXT:    end_borrow [[BORROW]]
+func extractIsolationFromBorrowingParam(fn: borrowing @escaping @isolated(any) @Sendable () -> Void) -> (any Actor)? {
+  fn.isolation
 }

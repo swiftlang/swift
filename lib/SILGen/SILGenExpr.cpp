@@ -2770,9 +2770,8 @@ RValue RValueEmitter::visitActorIsolationErasureExpr(ActorIsolationErasureExpr *
 
 RValue RValueEmitter::visitExtractFunctionIsolationExpr(
     ExtractFunctionIsolationExpr *E, SGFContext C) {
-  auto arg = SGF.emitRValue(E->getFunctionExpr());
   auto result = SGF.emitExtractFunctionIsolation(
-      E, ArgumentSource(E, std::move(arg)), C);
+      E, ArgumentSource(E->getFunctionExpr()), C);
   return RValue(SGF, E, result);
 }
 
@@ -8347,6 +8346,21 @@ ManagedValue
 SILGenFunction::emitExtractFunctionIsolation(SILLocation loc,
                                              ArgumentSource &&fnSource,
                                              SGFContext C) {
+  // Borrow a function in storage in place instead of loading a copy of it.
+  if (auto *storage =
+          std::move(fnSource).findStorageReferenceExprForBorrow(SGM.M)) {
+    FormalEvaluationScope formalScope(*this);
+    LValue lv = emitLValue(storage, SGFAccessKind::BorrowedObjectRead);
+    auto fn = emitBorrowedLValue(storage, std::move(lv));
+    if (fn.getType().isAddress())
+      fn = B.createFormalAccessLoadBorrow(loc, fn);
+    if (fn.getType().isMoveOnlyWrapped())
+      fn = B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, fn);
+    SILValue isolation = B.createFunctionExtractIsolation(loc, fn.getValue());
+    return B.createCopyValue(loc,
+                             ManagedValue::forBorrowedObjectRValue(isolation));
+  }
+
   std::optional<Scope> scope;
 
   // Emit the function value in its own scope unless we're going

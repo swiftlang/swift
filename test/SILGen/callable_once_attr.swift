@@ -184,6 +184,26 @@ func borrowedIsolation(
   f.isolation
 }
 
+// The isolation of a consuming parameter is extracted from a borrow of its
+// storage, not from a copy.
+// CHECK-LABEL: sil hidden [ossa] @$s18callable_once_attr18consumingIsolationyScA_pSgyyYAXOonF : $@convention(thin) (@owned @isolated(any) @callable(once) @callee_owned () -> ()) -> @owned Optional<any Actor> {
+// CHECK-NOT: load [copy]
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[MARK:%.*]] = mark_unresolved_non_copyable_value [no_consume_or_assign] [[ACCESS]]
+// CHECK-NOT: load [copy]
+// CHECK:   [[FN:%.*]] = load_borrow [[MARK]]
+// CHECK:   [[ISOLATION:%.*]] = function_extract_isolation [[FN]]
+// CHECK:   copy_value [[ISOLATION]]
+// CHECK:   end_borrow [[FN]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK-NOT: load [copy]
+// CHECK: } // end sil function '$s18callable_once_attr18consumingIsolationyScA_pSgyyYAXOonF'
+func consumingIsolation(
+  _ f: consuming @escaping @isolated(any) @callable(once) () -> Void
+) -> (any Actor)? {
+  f.isolation
+}
+
 func runAtMostOnce(_ body: @callable(once) () -> Void) { body() }
 
 // A parameter or constant that holds a non-escaping noncopyable function is
