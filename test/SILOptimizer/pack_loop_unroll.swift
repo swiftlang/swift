@@ -58,6 +58,9 @@ public struct A: Comparable {
   // CHECK-NEXT:    [[L_A_V:%[0-9]+]] = struct_extract [[L_A]], #Int16._value
   // CHECK-NEXT:    [[R_A:%[0-9]+]] = struct_extract [[RIGHT]], #A.a
   // CHECK-NEXT:    [[R_A_V:%[0-9]+]] = struct_extract [[R_A]], #Int16._value
+  // CHECK-NEXT:    debug_value undef : $(), let, name "path"
+  // CHECK-NEXT:    debug_value [[L_A_V]], let, name "a", argno 1, type $Int16, expr op_fragment:#Int16._value
+  // CHECK-NEXT:    debug_value [[R_A_V]], let, name "b", argno 2, type $Int16, expr op_fragment:#Int16._value
   // CHECK-NEXT:    [[LT_A:%[0-9]+]] = builtin "cmp_slt_Int16"([[L_A_V]], [[R_A_V]])
   // CHECK-NEXT:    cond_br [[LT_A]], [[LESS_A:bb[0-9]+]], [[NOT_LESS_A:bb[0-9]+]]
   // CHECK:       [[NOT_LESS_A]]:
@@ -65,15 +68,20 @@ public struct A: Comparable {
   // CHECK-NEXT:    cond_br [[GT_A]], [[GREATER_A:bb[0-9]+]], [[START_B:bb[0-9]+]]
   // CHECK:       [[LESS_A]]:
   // CHECK-NEXT:    [[ASC_A:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedAscending!enumelt
+  // CHECK-NEXT:    debug_value [[ASC_A]], let, name "x"
   // CHECK-NEXT:    br [[MERGE:bb[0-9]+]]([[ASC_A]])
   // CHECK:       [[GREATER_A]]:
   // CHECK-NEXT:    [[DESC_A:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedDescending!enumelt
+  // CHECK-NEXT:    debug_value [[DESC_A]], let, name "x"
   // CHECK-NEXT:    br [[MERGE]]([[DESC_A]])
   // CHECK:       [[START_B]]:
   // CHECK:         [[L_B:%[0-9]+]] = struct_extract [[LEFT]], #A.b
   // CHECK-NEXT:    [[L_B_V:%[0-9]+]] = struct_extract [[L_B]], #Int16._value
   // CHECK-NEXT:    [[R_B:%[0-9]+]] = struct_extract [[RIGHT]], #A.b
   // CHECK-NEXT:    [[R_B_V:%[0-9]+]] = struct_extract [[R_B]], #Int16._value
+  // CHECK-NEXT:    debug_value undef : $(), let, name "path"
+  // CHECK-NEXT:    debug_value [[L_B_V]], let, name "a", argno 1, type $Int16, expr op_fragment:#Int16._value
+  // CHECK-NEXT:    debug_value [[R_B_V]], let, name "b", argno 2, type $Int16, expr op_fragment:#Int16._value
   // CHECK-NEXT:    [[LT_B:%[0-9]+]] = builtin "cmp_slt_Int16"([[L_B_V]], [[R_B_V]])
   // CHECK-NEXT:    cond_br [[LT_B]], [[LESS_B:bb[0-9]+]], [[NOT_LESS_B:bb[0-9]+]]
   // CHECK:       [[NOT_LESS_B]]:
@@ -81,15 +89,20 @@ public struct A: Comparable {
   // CHECK-NEXT:    cond_br [[GT_B]], [[GREATER_B:bb[0-9]+]], [[START_C:bb[0-9]+]]
   // CHECK:       [[LESS_B]]:
   // CHECK-NEXT:    [[ASC_B:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedAscending!enumelt
+  // CHECK-NEXT:    debug_value [[ASC_B]], let, name "x"
   // CHECK-NEXT:    br [[MERGE]]([[ASC_B]])
   // CHECK:       [[GREATER_B]]:
   // CHECK-NEXT:    [[DESC_B:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedDescending!enumelt
+  // CHECK-NEXT:    debug_value [[DESC_B]], let, name "x"
   // CHECK-NEXT:    br [[MERGE]]([[DESC_B]])
   // CHECK:       [[START_C]]:
   // CHECK:         [[L_C:%[0-9]+]] = struct_extract [[LEFT]], #A.c
   // CHECK-NEXT:    [[L_C_V:%[0-9]+]] = struct_extract [[L_C]], #Int16._value
   // CHECK-NEXT:    [[R_C:%[0-9]+]] = struct_extract [[RIGHT]], #A.c
   // CHECK-NEXT:    [[R_C_V:%[0-9]+]] = struct_extract [[R_C]], #Int16._value
+  // CHECK-NEXT:    debug_value undef : $(), let, name "path"
+  // CHECK-NEXT:    debug_value [[L_C_V]], let, name "a", argno 1, type $Int16, expr op_fragment:#Int16._value
+  // CHECK-NEXT:    debug_value [[R_C_V]], let, name "b", argno 2, type $Int16, expr op_fragment:#Int16._value
   // CHECK-NEXT:    [[LT_C:%[0-9]+]] = builtin "cmp_slt_Int16"([[L_C_V]], [[R_C_V]])
   // CHECK-NEXT:    cond_br [[LT_C]], [[LESS_C:bb[0-9]+]], [[NOT_LESS_C:bb[0-9]+]]
   // CHECK:       [[NOT_LESS_C]]:
@@ -97,9 +110,11 @@ public struct A: Comparable {
   // CHECK-NEXT:    cond_br [[GT_C]], [[GREATER_C:bb[0-9]+]], [[SAME:bb[0-9]+]]
   // CHECK:       [[LESS_C]]:
   // CHECK-NEXT:    [[ASC_C:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedAscending!enumelt
+  // CHECK-NEXT:    debug_value [[ASC_C]], let, name "x"
   // CHECK-NEXT:    br [[MERGE]]([[ASC_C]])
   // CHECK:       [[GREATER_C]]:
   // CHECK-NEXT:    [[DESC_C:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedDescending!enumelt
+  // CHECK-NEXT:    debug_value [[DESC_C]], let, name "x"
   // CHECK-NEXT:    br [[MERGE]]([[DESC_C]])
   // CHECK:       [[SAME]]:
   // CHECK-NEXT:    [[SAME_V:%[0-9]+]] = enum $ComparisonResult, #ComparisonResult.orderedSame!enumelt
