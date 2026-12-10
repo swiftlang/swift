@@ -200,6 +200,18 @@ StringRef printAttr(DeclAttribute *attr,
   return str;
 }
 
+/// Returns true if \p attr affects only the ABI of the decl it's attached to.
+/// The ABI-only counterpart in an \c @abi attribute determines the ABI of the
+/// decl, so such an attribute has no effect on the API decl.
+bool affectsOnlyABI(DeclAttribute *attr) {
+  switch (attr->getKind()) {
+  case DeclAttrKind::PreInverseGenerics:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// Emit \c diag::attr_abi_matching_attr_here in the best available location.
 void noteAttrHere(DeclAttribute *attr, Decl *decl, bool isMatch = false) {
   auto &ctx = decl->getASTContext();
@@ -861,7 +873,10 @@ public:
       LLVM_FALLTHROUGH;
 
     case DeclAttribute::UnconstrainedInABIAttr:
-      // No checking required.
+      // Warn if the attribute is on the API decl but has no effect there. The
+      // decls can still have different attributes, so there's no mismatch.
+      if (api && affectsOnlyABI(api))
+        diagnoseUnusedAPIAttr(api, abi, abiDecl);
       return false;
 
     case DeclAttribute::ForbiddenInABIAttr:
@@ -922,6 +937,33 @@ public:
     }
 
     llvm_unreachable("unknown InABIAttrMask behavior");
+  }
+
+  /// Warn that \p api has no effect on the API decl. If the ABI decl doesn't
+  /// have the attribute (that is, \p abi is \c nullptr ), offer to move it
+  /// there; otherwise, offer to remove it.
+  void diagnoseUnusedAPIAttr(DeclAttribute *api, DeclAttribute *abi,
+                             Decl *abiDecl) {
+    auto diag = swift::diagnoseAttrWithRemovalFixIt(
+        diagnoseOnDecl, api, diag::attr_abi_unused_attr_on_api, api,
+        /*abiHasAttr=*/abi != nullptr);
+    if (abi)
+      return;
+
+    // Move the attribute as written, so that the fix-it preserves its spelling
+    // (the printer may choose a different but equivalent one).
+    SmallString<64> scratch;
+    auto range = api->getRangeWithAt();
+    if (range.isValid()) {
+      auto &SM = ctx.SourceMgr;
+      scratch =
+          SM.extractText(Lexer::getCharSourceRangeFromSourceRange(SM, range));
+      scratch.push_back(' ');
+    } else {
+      printAttr(api, diagnoseOnDecl, scratch, /*toInsert=*/true);
+    }
+    diag.fixItInsert(abiDecl->getAttributeInsertionLoc(api->isDeclModifier()),
+                     scratch);
   }
 
   // MARK: @abi checking - types

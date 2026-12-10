@@ -105,7 +105,7 @@ bool ASTMangler::tryMangleSubstitution(const Decl *decl) {
   return Mangler::tryMangleSubstitution(decl);
 }
 
-InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) {
+InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) const {
   if (!decl)
     return InvertibleProtocolSet::allKnown();
 
@@ -113,13 +113,19 @@ InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) {
     if (auto *storage = accessor->getStorage())
       decl = storage;
 
+  // The ABI-only decl determines the mangling, so honor the attribute on it
+  // rather than on its API counterpart.
+  if (auto *abiDecl = getABIDecl(decl))
+    decl = abiDecl;
+
   if (auto *attr = decl->getAttrs().getAttribute<PreInverseGenericsAttr>())
     return attr->getAllowedInverses(decl);
 
   return InvertibleProtocolSet::allKnown();
 }
 
-InvertibleProtocolSet ASTMangler::inversesAllowedIn(const DeclContext *ctx) {
+InvertibleProtocolSet
+ASTMangler::inversesAllowedIn(const DeclContext *ctx) const {
   assert(ctx);
   return inversesAllowed(ctx->getInnermostDeclarationDeclContext());
 }

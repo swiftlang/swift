@@ -66,6 +66,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:unnecessary-unsafe>
 - <doc:unsupported-scoped-import>
 - <doc:untyped-throws>
+- <doc:unused-attribute-outside-abi>
 - <doc:unused-import-access>
 - <doc:no-use-throwing-unstructured-task>
 - <doc:no-usage>
@@ -148,6 +149,7 @@ Or upgrade all warnings except deprecated declaration to errors:
 - <doc:mutable-global-variable>
 - <doc:unsupported-scoped-import>
 - <doc:untyped-throws>
+- <doc:unused-attribute-outside-abi>
 - <doc:unused-import-access>
 - <doc:no-use-throwing-unstructured-task>
 - <doc:no-usage>
