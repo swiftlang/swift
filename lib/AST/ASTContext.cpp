@@ -3397,18 +3397,39 @@ ASTContext::getSelfConformance(ProtocolDecl *protocol) {
   return entry;
 }
 
+BuiltinProtocolConformance *
+BuiltinProtocolConformance::get(Type type, ProtocolDecl *protocol,
+                                BuiltinConformanceKind kind,
+                                ArrayRef<Requirement> condReqs) {
+  auto &ctx = type->getASTContext();
+
+  AllocationArena arena = getArena(type->getRecursiveProperties());
+  auto size = totalSizeToAlloc<Requirement>(condReqs.size());
+  auto mem = ctx.Allocate(size, alignof(BuiltinProtocolConformance), arena);
+
+  return new (mem) BuiltinProtocolConformance(type, protocol,
+                                              kind, condReqs);
+}
+
 /// Produce the builtin conformance for some non-nominal to some protocol.
 BuiltinProtocolConformance *
 ASTContext::getBuiltinConformance(Type type, ProtocolDecl *protocol,
-                                  BuiltinConformanceKind kind) {
+                                  BuiltinConformanceKind kind,
+                                  ArrayRef<Requirement> condReqs) {
+  // The conditional requirements are not part of the key, because they're
+  // derived from the conforming type.
+  //
+  // FIXME: If this ever changes, make them part of the key.
   auto key = std::make_pair(type, protocol);
   AllocationArena arena = getArena(type->getRecursiveProperties());
   auto &builtinConformances = getImpl().getArena(arena).BuiltinConformances;
 
   auto &entry = builtinConformances[key];
   if (!entry) {
-    entry = new (*this) BuiltinProtocolConformance(type, protocol, kind);
+    entry = BuiltinProtocolConformance::get(type, protocol,
+                                            kind, condReqs);
   }
+
   return entry;
 }
 
