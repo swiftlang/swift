@@ -3364,9 +3364,8 @@ SPIGroupsRequest::evaluate(Evaluator &evaluator, const Decl *decl) const {
           isa<ExtensionDecl>(decl));
 
   // ABI decls share the SPI groups of their API decl.
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getSPIGroups();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart())
+    return api->getSPIGroups();
 
   // First, look for local attributes.
   llvm::SetVector<Identifier> spiGroups;

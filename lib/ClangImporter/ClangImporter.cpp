@@ -8161,10 +8161,8 @@ llvm::TinyPtrVector<Decl *> Decl::getAllImplementedObjCDecls() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto interfaceDecls =
-        abiRole.getCounterpart()->getAllImplementedObjCDecls();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto interfaceDecls = api->getAllImplementedObjCDecls();
 
     // Map the APIs back to their ABI counterparts (often a no-op)
     for (auto &interfaceDecl : interfaceDecls) {
@@ -8202,9 +8200,8 @@ Decl *Decl::getObjCImplementationDecl() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto implDecl = abiRole.getCounterpart()->getObjCImplementationDecl();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto implDecl = api->getObjCImplementationDecl();
     return ABIRoleInfo(implDecl).getCounterpart();
   }
 

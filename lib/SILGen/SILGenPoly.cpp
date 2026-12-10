@@ -5713,17 +5713,15 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
       // If we're converting between @isolated(any) types, the isolation
       // value we captured for the output will be what we dug out of the
       // input function.
-      ManagedValue inputErasedIsolation;
       if (outputErasedIsolation) {
-        inputErasedIsolation = outputErasedIsolation;
+        SGF.B.createHopToExecutor(loc, outputErasedIsolation.getValue(),
+                                  /*mandatory*/false);
 
       // Otherwise, if we're statically erasing `@isolated(any)`, we'll need
       // to dig the input isolation out.
       } else {
-        inputErasedIsolation = SGF.emitLoadErasedIsolation(loc, fnValue);
+        (void)SGF.emitHopToErasedIsolation(loc, fnValue);
       }
-      SGF.B.createHopToExecutor(loc, inputErasedIsolation.getValue(),
-                                /*mandatory*/false);
       break;
     }
   }
