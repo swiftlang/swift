@@ -77,6 +77,9 @@ struct Base {
   @_lifetime(&self)
   mutating func makeMutableView() -> View { View(mutating: &self) }
 
+  @_lifetime(borrow self)
+  borrowing func makeView(_ n: Int) -> View { View(self) }
+
   var view: View {
     @_lifetime(borrow self)
     borrowing get { View(self) }
@@ -274,10 +277,30 @@ func mutatingConflict(_ b: inout Base?) {
   f(v)
 }
 
-// A parenthesized argument is borrowed in place, not copied, so the view holds a
-// read access to the base.
+func mutateBase(_ b: inout Base?) -> Int { 0 }
+
+// The chain holds a read access to the base while its arguments are evaluated.
+func argumentConflict(_ b: inout Base?) {
+  f(b?.makeView(mutateBase(&b))) // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  // expected-note @-1 {{conflicting access is here}}
+}
+
+func escapableResultArgumentConflict(_ b: inout Base?) -> Int? {
+  b?.makeView(mutateBase(&b)).p // expected-error {{overlapping accesses to 'b', but modification requires exclusive access}}
+  // expected-note @-1 {{conflicting access is here}}
+}
+
+// A parenthesized argument is borrowed in place.
 func parenthesizedConflict(_ b: inout Base) {
   let v = View((b)) // expected-note {{conflicting access is here}}
+  b.id = "" // expected-error {{overlapping accesses to 'b.id', but modification requires exclusive access}}
+  f(v)
+}
+
+// A variable wrapped in `try` is borrowed in place.
+func tryConflict(_ b: inout Base) throws {
+  let v = (try b).view // expected-warning {{no calls to throwing functions occur within 'try' expression}}
+  // expected-note @-1 {{conflicting access is here}}
   b.id = "" // expected-error {{overlapping accesses to 'b.id', but modification requires exclusive access}}
   f(v)
 }
