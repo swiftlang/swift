@@ -1001,8 +1001,10 @@ ProtocolConformanceDeserializer::readBuiltinProtocolConformance(
   TypeID conformingTypeID;
   DeclID protoID;
   unsigned builtinConformanceKind;
+  ArrayRef<uint64_t> rawCondReqs;
   BuiltinProtocolConformanceLayout::readRecord(scratch, conformingTypeID,
-                                               protoID, builtinConformanceKind);
+                                               protoID, builtinConformanceKind,
+                                               rawCondReqs);
 
   auto conformingType = MF.getTypeChecked(conformingTypeID);
   if (!conformingType)
@@ -1014,9 +1016,19 @@ ProtocolConformanceDeserializer::readBuiltinProtocolConformance(
 
   auto proto = cast<ProtocolDecl>(decl.get());
 
+  SmallVector<Requirement, 1> condReqs;
+  unsigned nextIndex = 0;
+  if (auto error = MF.deserializeGenericRequirementsChecked(
+          rawCondReqs, nextIndex, condReqs)) {
+    return std::move(error);
+  }
+
+  ASSERT(nextIndex == rawCondReqs.size());
+
   auto conformance = ctx.getBuiltinConformance(
       conformingType.get(), proto,
-      static_cast<BuiltinConformanceKind>(builtinConformanceKind));
+      static_cast<BuiltinConformanceKind>(builtinConformanceKind),
+      condReqs);
   return conformance;
 }
 
