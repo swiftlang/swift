@@ -367,6 +367,49 @@ void importer::forEachCXXNamespaceMember(
   }
 }
 
+/// Look up the static member functions of \a cxxRecordDecl, a foreign reference
+/// type, that are imported as its initializers, adding them to \a collector.
+///
+/// An FRT's C++ constructors are not imported as initializers directly (though
+/// its initializers are static factories synthesized from them).
+static void
+lookupUserProvidedFRTFactories(ClangImporter::Implementation &Impl,
+                               const clang::CXXRecordDecl *cxxRecordDecl,
+                               bool skipIfNonPublic,
+                               CollectLookupResults &collector) {
+  for (const auto *member : cxxRecordDecl->decls()) {
+    if (isa<clang::FriendDecl>(member))
+      // SWIFT_NAME("init(...)") on a friend function is not supported
+      continue;
+
+    const auto *asWritten = member;
+    // Look through member function template at the underlying function decl
+    if (const auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(member))
+      asWritten = ftd->getTemplatedDecl();
+
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(asWritten);
+    if (!method || !method->isStatic())
+      continue;
+
+    // Check that this member really is imported as an initializer
+    auto importedName = Impl.importFullName(method, Impl.CurrentVersion);
+    if (!importedName.getDeclName().getBaseName().isConstructor())
+      continue;
+
+    auto nonPublic = method->getAccess() == clang::AS_private ||
+                     method->getAccess() == clang::AS_protected;
+    if (skipIfNonPublic && nonPublic)
+      continue;
+
+    if (method->isInvalidDecl())
+      continue;
+
+    if (auto *imported = cast_or_null<ValueDecl>(Impl.importDecl(
+            cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
+      collector.add(imported);
+  }
+}
+
 /// Look up the initializers of \a recordDecl, i.e., the members that are
 /// imported under the base name 'init', including constructors of value types
 /// and static factory functions of foreign reference types.
@@ -392,7 +435,13 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
   if (!cxxRecordDecl)
     return result;
 
-  bool isForeignReference = isa<ClassDecl>(recordDecl);
+  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl)) {
+    lookupUserProvidedFRTFactories(Impl, cxxRecordDecl, skipIfNonPublic,
+                                   collector);
+    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
+      collector.add(factory);
+    return result;
+  }
 
   for (const auto *member : cxxRecordDecl->decls()) {
     if (isa<clang::FriendDecl>(member))
@@ -411,10 +460,6 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
       continue;
 
     if (auto *ctor = dyn_cast<clang::CXXConstructorDecl>(method)) {
-      if (isForeignReference)
-        // An FRT's C++ constructors are not imported as initializers directly
-        // (though its initializers are static factories synthesized from them).
-        continue;
       if (ctor->isCopyOrMoveConstructor())
         // Copy and move constructors are reflected in the value witness table
         // rather than imported as initializers
@@ -449,10 +494,6 @@ lookupClangConstructors(ClangImporter::Implementation &Impl,
             cast<clang::NamedDecl>(member), Impl.CurrentVersion)))
       collector.add(imported);
   }
-
-  if (auto *classDecl = dyn_cast<ClassDecl>(recordDecl))
-    for (auto *factory : Impl.lookupAndImportSynthesizedFactories(classDecl))
-      collector.add(factory);
 
   return result;
 }
