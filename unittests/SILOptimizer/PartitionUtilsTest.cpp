@@ -776,6 +776,69 @@ TEST(PartitionUtilsTest, TestUndoTransfer) {
               PartitionOp::Require(Element(0), instSingletons[0])});
 }
 
+// Returns the set of \p ops, which must be distinct.
+static Partition::SendingOperandSet *
+getOperandSet(Partition::SendingOperandSetFactory &factory,
+              SmallVector<Operand *, 4> ops) {
+  llvm::sort(ops);
+  return factory.get(ops);
+}
+
+// Undoing the sends by some operands leaves each region sent by the others.
+TEST(PartitionUtilsTest, TestUndoSendByOperands) {
+  llvm::BumpPtrAllocator allocator;
+  Partition::SendingOperandSetFactory factory(allocator);
+  IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+  SendingOperandToStateMap sendingOpToStateMap(historyFactory);
+
+  Partition p(historyFactory.get());
+  MockedPartitionOpEvaluator eval(p, factory, sendingOpToStateMap);
+  Operand **ops = operandSingletons;
+  eval.apply(
+      {PartitionOp::AssignFresh(Element(0)),
+       PartitionOp::AssignFresh(Element(1)),
+       PartitionOp::Send(Element(0), ops[0]),
+       PartitionOp::Send(Element(0), ops[1]),
+       PartitionOp::Send(Element(0), ops[2]),
+       PartitionOp::Send(Element(1), ops[3]),
+       PartitionOp::UndoSendByOperands(getOperandSet(factory, {ops[1], ops[3]}),
+                                       instSingletons[0])});
+  auto *remaining = getOperandSet(factory, {ops[0], ops[2]});
+  EXPECT_EQ(p.getSentOperandSet(Element(0)), remaining);
+  EXPECT_FALSE(p.isSent(Element(1)));
+
+  // Undoing the sends by operands that didn't send a region does nothing.
+  eval.apply(PartitionOp::UndoSendByOperands(getOperandSet(factory, {ops[1]}),
+                                             instSingletons[0]));
+  EXPECT_EQ(p.getSentOperandSet(Element(0)), remaining);
+
+  eval.apply(PartitionOp::UndoSendByOperands(remaining, instSingletons[0]));
+  EXPECT_FALSE(p.isSent(Element(0)));
+  p.validateRegionToSendingOpMapRegions();
+}
+
+// Merging two sent regions keeps the operands that sent either of them.
+TEST(PartitionUtilsTest, TestMergeOfSentRegionsKeepsAllSendingOperands) {
+  llvm::BumpPtrAllocator allocator;
+  Partition::SendingOperandSetFactory factory(allocator);
+  IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+  SendingOperandToStateMap sendingOpToStateMap(historyFactory);
+
+  Partition p(historyFactory.get());
+  MockedPartitionOpEvaluator eval(p, factory, sendingOpToStateMap);
+  Operand **ops = operandSingletons;
+  eval.apply(
+      {PartitionOp::AssignFresh(Element(0)),
+       PartitionOp::AssignFresh(Element(1)),
+       PartitionOp::Send(Element(0), ops[0]),
+       PartitionOp::Send(Element(1), ops[1]),
+       PartitionOp::Merge(Element(0), Element(1), RegionMergeReason::Unknown),
+       PartitionOp::UndoSendByOperands(getOperandSet(factory, {ops[0]}),
+                                       instSingletons[0])});
+  EXPECT_EQ(p.getSentOperandSet(Element(1)), factory.get(ops[1]));
+  p.validateRegionToSendingOpMapRegions();
+}
+
 TEST(PartitionUtilsTest, TestLastEltInTransferredRegion) {
   llvm::BumpPtrAllocator allocator;
   Partition::SendingOperandSetFactory factory(allocator);
