@@ -322,13 +322,10 @@ static void buildMethodDescriptorFields(IRGenModule &IGM,
   if (func->shouldUseObjCDispatch())
     flags = flags.withIsDynamic(true);
 
-  auto *accessor = dyn_cast<AccessorDecl>(func);
-
   // Include the pointer-auth discriminator.
   if (auto &schema =
           func->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods) {
     auto discriminator =
@@ -4799,15 +4796,13 @@ namespace {
                                          NotForDefinition);
         }
       } else {
-        auto *accessor = dyn_cast<AccessorDecl>(afd);
         // The method is removed by dead method elimination.
         // It should be never called. We add a pointer to an error function.
         if (afd->hasAsync()) {
           ptr = llvm::ConstantExpr::getBitCast(
               IGM.getOrCreateDeadAsyncMethodErrorFunctionPointer(),
               IGM.FunctionPtrTy);
-        } else if (accessor && requiresFeatureCoroutineAccessors(
-                                   accessor->getAccessorKind())) {
+        } else if (fn.isCalleeAllocatedCoroutine()) {
           ptr = llvm::ConstantExpr::getBitCast(
               IGM.getDeletedCalleeAllocatedCoroutineMethodErrorCoroFunctionPointer(),
               IGM.FunctionPtrTy);
@@ -4822,11 +4817,9 @@ namespace {
         VTableEntriesForVFE.push_back(std::pair<Size, SILDeclRef>(offset, fn));
       }
 
-      auto *accessor = dyn_cast<AccessorDecl>(afd);
       PointerAuthSchema schema =
           afd->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods;
       B.addSignedPointer(ptr, schema, fn);

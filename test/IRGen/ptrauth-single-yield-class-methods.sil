@@ -1,0 +1,60 @@
+// RUN: %swift -target arm64e-apple-macos15.0 -parse-stdlib -parse-as-library -enable-experimental-feature SingleYieldFunctions %s -emit-ir -module-name test | %FileCheck %s
+
+// REQUIRES: CODEGENERATOR=AArch64
+// REQUIRES: OS=macosx
+// REQUIRES: swift_feature_SingleYieldFunctions
+
+// A single-yield method is a callee-allocated coroutine. Its vtable entry
+// holds a coro function pointer, which is signed with the data key, like the
+// class_method that authenticates it.
+
+sil_stage canonical
+
+import Builtin
+
+public struct Payload {
+  var n: Builtin.Int64
+}
+
+open class Base {
+  open func borrowedBox() -> yield borrow Payload
+  open func deleted() -> yield borrow Payload
+}
+
+open class Derived : Base {
+  override open func borrowedBox() -> yield borrow Payload
+}
+
+sil @Base_borrowedBox : $@yield_once_2 @convention(method) (@guaranteed Base) -> @yields Payload
+sil @Derived_borrowedBox : $@yield_once_2 @convention(method) (@guaranteed Derived) -> @yields Payload
+
+// CHECK: @Base_borrowedBoxTwc.ptrauth = private constant { ptr, i32, i64, i64 } { ptr @Base_borrowedBoxTwc, i32 2, i64 ptrtoint (ptr getelementptr inbounds (i8, ptr @"$s4test4BaseCMf", i64 {{[0-9]+}}) to i64), i64 [[DISC:[0-9]+]] }, section "llvm.ptrauth", align 8
+// CHECK: @_swift_dead_method_coro_stub.ptrauth = private constant { ptr, i32, i64, i64 } { ptr @_swift_dead_method_coro_stub, i32 2, i64 ptrtoint (ptr getelementptr inbounds (i8, ptr @"$s4test4BaseCMf", i64 {{[0-9]+}}) to i64), i64 {{[0-9]+}} }, section "llvm.ptrauth", align 8
+// CHECK: @"$s4test4BaseCMf" = internal global {{.*}}, ptr @Base_borrowedBoxTwc.ptrauth, ptr @_swift_dead_method_coro_stub.ptrauth,
+sil_vtable Base {
+  #Base.borrowedBox: @Base_borrowedBox
+}
+
+// CHECK: @Derived_borrowedBoxTwc.ptrauth = private constant { ptr, i32, i64, i64 } { ptr @Derived_borrowedBoxTwc, i32 2, i64 ptrtoint (ptr getelementptr inbounds (i8, ptr @"$s4test7DerivedCMf", i64 {{[0-9]+}}) to i64), i64 [[DISC]] }, section "llvm.ptrauth", align 8
+// CHECK: @"$s4test7DerivedCMf" = internal global {{.*}}, ptr @Derived_borrowedBoxTwc.ptrauth, ptr @_swift_dead_method_coro_stub.ptrauth.{{[0-9]+}},
+sil_vtable Derived {
+  #Base.borrowedBox: @Derived_borrowedBox [override]
+}
+
+// CHECK-LABEL: define swiftcc i64 @test_call_base(ptr %0)
+// CHECK-NEXT: entry:
+// CHECK-NEXT:   [[META:%.*]] = load ptr, ptr %0, align 8
+// CHECK-NEXT:   [[SLOT:%.*]] = getelementptr inbounds ptr, ptr [[META]], i64 {{[0-9]+}}
+// CHECK-NEXT:   [[FN:%.*]] = load ptr, ptr [[SLOT]], align 8
+// CHECK-NEXT:   [[SLOT_BITS:%.*]] = ptrtoint ptr [[SLOT]] to i64
+// CHECK-NEXT:   [[BLEND:%.*]] = call i64 @llvm.ptrauth.blend(i64 [[SLOT_BITS]], i64 [[DISC]])
+// CHECK-NEXT:   [[FN_BITS:%.*]] = ptrtoint ptr [[FN]] to i64
+// CHECK-NEXT:   {{%.*}} = call i64 @llvm.ptrauth.auth(i64 [[FN_BITS]], i32 2, i64 [[BLEND]])
+sil @test_call_base : $@convention(thin) (@guaranteed Base) -> Payload {
+bb0(%0 : $Base):
+  %1 = class_method %0, #Base.borrowedBox, $@yield_once_2 @convention(method) (@guaranteed Base) -> @yields Payload
+  (%2, %3, %4) = begin_apply %1(%0) : $@yield_once_2 @convention(method) (@guaranteed Base) -> @yields Payload
+  %5 = end_apply %3 as $()
+  dealloc_stack %4
+  return %2
+}
