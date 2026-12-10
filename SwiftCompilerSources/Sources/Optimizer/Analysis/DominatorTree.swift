@@ -28,7 +28,7 @@ struct DominatorTree {
   /// Returns the sub-dominator-tree of `startBlock` in dominance order.
   ///
   /// Blocks - including their sub-tree - are only included if `filter` returns true.
-  func getDominanceOrder(startingAt startBlock: BasicBlock, filter: (BasicBlock) -> Bool) -> [BasicBlock] {
+  func getDominanceOrder(startingAt startBlock: BasicBlock, filter: (BasicBlock) -> Bool = { _ in true }) -> [BasicBlock] {
     guard filter(startBlock) else {
       return []
     }
