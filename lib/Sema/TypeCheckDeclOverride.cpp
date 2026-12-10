@@ -2602,9 +2602,8 @@ computeOverriddenDecls(ValueDecl *decl, bool ignoreMissingImports) {
 
 llvm::TinyPtrVector<ValueDecl *>
 OverriddenDeclsRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto apiOverriddenDecls = abiRole.getCounterpart()->getOverriddenDecls();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart()) {
+    auto apiOverriddenDecls = api->getOverriddenDecls();
 
     TinyPtrVector<ValueDecl *> abiOverriddenDecls;
     for (auto apiOverriddenDecl : apiOverriddenDecls) {
