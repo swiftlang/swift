@@ -4891,7 +4891,8 @@ NominalType *NominalType::get(NominalTypeDecl *D,
           C.getImpl().getArena(arena).NominalTypes.lookup(ID, insertToken))
     return existingType;
 
-  ASSERT((scopeArgs.empty() || scopeArgs.size() == getNumScopeParams(D)) &&
+  ASSERT((scopeArgs.empty() ||
+          scopeArgs.size() == D->getScopeSignature().getNumParams()) &&
          "a scoped type must be saturated");
 
   bool isCanonical = !parent || parent->isCanonical();

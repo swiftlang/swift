@@ -15,6 +15,7 @@
 #include "swift/AST/Attr.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
+#include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -72,23 +73,11 @@ bool swift::scopeRestrictionsEnabled(const DeclContext *dc) {
          dc->getParentModule()->isMainModule();
 }
 
-unsigned swift::getNumScopeParams(const NominalTypeDecl *decl) {
-  if (!scopeRestrictionsEnabled(decl))
-    return 0;
-  if (!isa<StructDecl>(decl) && !isa<EnumDecl>(decl))
-    return 0;
-  // FIXME: Support scope parameters on generic types. Code that rebuilds a
-  // nominal type with new generic arguments drops its scopes (e.g.
-  // `stripConcurrency`, `TypeOfReference`, `SILTypeSubstitution`).
-  if (decl->isGenericContext())
-    return 0;
-  // A conditionally non-escapable type is restricted by the scopes of its
-  // generic arguments instead.
-  if (decl->canBeEscapable() != TypeDecl::CanBeInvertible::Never)
-    return 0;
-  // TODO: Give a type one scope parameter per independently scoped stored
-  // property.
-  return 1;
+ScopeSignature NominalTypeDecl::getScopeSignature() const {
+  return evaluateOrDefault(
+      getASTContext().evaluator,
+      NominalScopeSignatureRequest{const_cast<NominalTypeDecl *>(this)},
+      ScopeSignature());
 }
 
 bool swift::hasScopeUnsaturatedType(Type ty) {
@@ -96,7 +85,7 @@ bool swift::hasScopeUnsaturatedType(Type ty) {
   return ty->getCanonicalType().findIf([](Type ty) {
     auto *nominal = dyn_cast<NominalType>(ty.getPointer());
     return nominal && !nominal->hasScopeArgs() &&
-           getNumScopeParams(nominal->getDecl()) != 0;
+           !nominal->getDecl()->getScopeSignature().empty();
   });
 }
 

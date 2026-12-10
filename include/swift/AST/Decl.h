@@ -656,7 +656,7 @@ protected:
     IsDebuggerAlias : 1
   );
 
-  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1+1,
     /// Whether we have already added implicitly-defined initializers
     /// to this declaration.
     AddedImplicitInitializers : 1,
@@ -674,7 +674,10 @@ protected:
     HasDestructor : 1,
 
     /// Whether this type exposes a foreign type that Swift code must not use.
-    NoExposedUnusableForeignTypes : 1
+    NoExposedUnusableForeignTypes : 1,
+
+    /// Whether this type is known to have no scope parameters.
+    NoScopeParams : 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ProtocolDecl, NominalTypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+8,
@@ -4739,6 +4742,10 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   /// kind of type cannot have Objective-C methods.
   bool createObjCMethodLookup();
 
+  bool hasNoScopeParams() const { return Bits.NominalTypeDecl.NoScopeParams; }
+
+  void setHasNoScopeParams() { Bits.NominalTypeDecl.NoScopeParams = true; }
+
   friend class ASTContext;
   friend class MemberLookupTable;
   friend class ConformanceLookupTable;
@@ -4747,6 +4754,7 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   friend class IterableDeclContext;
   friend class DirectLookupRequest;
   friend class LookupAllConformancesInContextRequest;
+  friend class NominalScopeSignatureRequest;
   friend ArrayRef<ValueDecl *>
   ValueDecl::getSatisfiedProtocolRequirements(bool Sorted,
                                               NominalTypeDecl *) const;
@@ -4768,6 +4776,7 @@ protected:
     Bits.NominalTypeDecl.HasDestructorComputed = false;
     Bits.NominalTypeDecl.HasDestructor = false;
     Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = false;
+    Bits.NominalTypeDecl.NoScopeParams = false;
     ExtensionGeneration = 0;
   }
 
@@ -5160,6 +5169,9 @@ public:
   /// If you need a more precise answer, ask this Decl's corresponding
   /// Type if it `isEscapable` instead of using this.
   CanBeInvertible::Result canBeEscapable() const;
+
+  /// Get the scope parameters that restrict the values of this type.
+  ScopeSignature getScopeSignature() const;
 
   bool suppressesConformance(KnownProtocolKind kp) const;
 
