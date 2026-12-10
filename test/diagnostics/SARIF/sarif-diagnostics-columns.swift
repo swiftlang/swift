@@ -1,7 +1,7 @@
 // Columns are UTF-16 code units, not UTF-8 bytes.
 
 // RUN: %empty-directory(%t)
-// RUN: %target-swift-frontend -typecheck -serialize-diagnostics=sarif -serialize-diagnostics-path %t/diags.sarif %s
+// RUN: %target-swift-frontend -typecheck -serialize-diagnostics-sarif-path %t/diags.sarif %s
 // RUN: %sarif-diff %S/Inputs/expected-sarif/sarif-diagnostics-columns.sarif < %t/diags.sarif
 
 // REQUIRES: swift_sarif

@@ -805,8 +805,8 @@ IRGenModule::~IRGenModule() {
   // llvm::remarks::RemarkStreamer's destructor asserts has happened. This is
   // the last chance to do so for pipelines that install a remark streamer but
   // never reach performLLVM, such as sil-opt running a command-line-selected
-  // pass pipeline with -save-optimization-record. Note that RemarkStream, the
-  // file the serializer writes to, is a member and thus still alive here.
+  // pass pipeline with -save-optimization-record. The file the serializer
+  // writes to is owned by the caller of the pipeline, so it is still open here.
   if (LLVMContext && LLVMContext->getMainRemarkStreamer())
     llvm::finalizeLLVMOptimizationRemarks(*LLVMContext);
 
@@ -1665,7 +1665,7 @@ GeneratedModule IRGenModule::intoGeneratedModule() && {
   return GeneratedModule{
       std::move(LLVMContext),
       std::unique_ptr<llvm::Module>{ClangCodeGen->ReleaseModule()},
-      std::move(TargetMachine), std::move(RemarkStream)};
+      std::move(TargetMachine)};
 }
 
 bool IRGenerator::canEmitWitnessTableLazily(SILWitnessTable *wt) {

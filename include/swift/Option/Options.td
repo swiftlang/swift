@@ -537,13 +537,11 @@ def embed_tbd_for_module : Separate<["-"], "embed-tbd-for-module">,
 def serialize_diagnostics : Flag<["-"], "serialize-diagnostics">,
   Flags<[FrontendOption, NoInteractiveOption, SupplementaryOutput, CacheInvariant]>,
   HelpText<"Serialize diagnostics in a binary format">;
-def serialize_diagnostics_EQ
-    : Joined<["-"], "serialize-diagnostics=">,
+def serialize_diagnostics_sarif
+    : Flag<["-"], "serialize-diagnostics-sarif">,
       Flags<[FrontendOption, NoInteractiveOption, SupplementaryOutput,
-             CacheInvariant]>,
-      HelpText<"Serialize diagnostics in a specific format: 'dia', a binary "
-               "format (the default), or 'sarif'">,
-      MetaVarName<"<format>">;
+             CacheInvariant, NewDriverOnlyOption]>,
+      HelpText<"Serialize diagnostics in the SARIF format">;
 def serialize_diagnostics_path : Separate<["-"], "serialize-diagnostics-path">,
   Flags<[FrontendOption, SwiftAPIDigesterOption, NoBatchOption,
          ArgumentIsPath, SupplementaryOutput, CacheInvariant]>,
@@ -553,6 +551,17 @@ def serialize_diagnostics_path_EQ: Joined<["-"], "serialize-diagnostics-path=">,
   Flags<[FrontendOption, SwiftAPIDigesterOption, NoBatchOption,
          ArgumentIsPath, SupplementaryOutput, CacheInvariant]>,
   Alias<serialize_diagnostics_path>;
+def serialize_diagnostics_sarif_path
+    : Separate<["-"], "serialize-diagnostics-sarif-path">,
+      Flags<[FrontendOption, NoBatchOption, ArgumentIsPath, SupplementaryOutput,
+             CacheInvariant, NewDriverOnlyOption]>,
+      HelpText<"Emit a SARIF diagnostics file to <path>">,
+      MetaVarName<"<path>">;
+def serialize_diagnostics_sarif_path_EQ
+    : Joined<["-"], "serialize-diagnostics-sarif-path=">,
+      Flags<[FrontendOption, NoBatchOption, ArgumentIsPath, SupplementaryOutput,
+             CacheInvariant, NewDriverOnlyOption]>,
+      Alias<serialize_diagnostics_sarif_path>;
 def color_diagnostics : Flag<["-"], "color-diagnostics">,
   Flags<[FrontendOption, DoesNotAffectIncrementalBuild]>,
   HelpText<"Print diagnostics in color">;
@@ -2336,12 +2345,27 @@ def emit_module_serialize_diagnostics_path:
            "<path>">,
   MetaVarName<"<path>">;
 
+def emit_module_serialize_diagnostics_sarif_path
+    : Separate<["-"], "emit-module-serialize-diagnostics-sarif-path">,
+      Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
+      HelpText<
+          "Emit a SARIF diagnostics file for the emit-module task to <path>">,
+      MetaVarName<"<path>">;
+
 def dependency_scan_serialize_diagnostics_path:
   Separate<["-"], "dependency-scan-serialize-diagnostics-path">,
   Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
   HelpText<"Emit a serialized diagnostics file for the dependency scanning task to "
            "<path>">,
   MetaVarName<"<path>">;
+
+def dependency_scan_serialize_diagnostics_sarif_path
+    : Separate<["-"], "dependency-scan-serialize-diagnostics-sarif-path">,
+      Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
+      HelpText<
+          "Emit a SARIF diagnostics file for the dependency scanning task to "
+          "<path>">,
+      MetaVarName<"<path>">;
 
 def emit_module_dependencies_path:
   Separate<["-"], "emit-module-dependencies-path">,

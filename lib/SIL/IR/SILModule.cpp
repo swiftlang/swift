@@ -1065,9 +1065,10 @@ void SILModule::serialize() {
   setSerialized();
 }
 
-void SILModule::installSILRemarkStreamer() {
+void SILModule::installSILRemarkStreamer(
+    llvm::raw_ostream &stream, ArrayRef<llvm::raw_ostream *> auxStreams) {
   assert(!silRemarkStreamer && "SIL Remark Streamer is already installed!");
-  silRemarkStreamer = SILRemarkStreamer::create(*this);
+  silRemarkStreamer = SILRemarkStreamer::create(*this, stream, auxStreams);
 }
 
 void SILModule::promoteLinkages() {

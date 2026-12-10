@@ -870,7 +870,11 @@ public:
     return silRemarkStreamer.get();
   }
 
-  void installSILRemarkStreamer();
+  /// Installs a remark streamer that writes the optimization record to
+  /// \p stream, and gives IRGen \p auxStreams for the records of the other
+  /// LLVM modules in multi-threaded WMO. See SILRemarkStreamer::create().
+  void installSILRemarkStreamer(llvm::raw_ostream &stream,
+                                ArrayRef<llvm::raw_ostream *> auxStreams = {});
 
   // This is currently limited to VarDecl because the visibility of global
   // variables and class properties is straightforward, while the visibility of
