@@ -292,7 +292,10 @@ private func trySinkIntoSuccessor(load: LoadInst, _ context: FunctionPassContext
   let loadBlock = load.parentBlock
   guard let successorOfUses = getSuccessorWhichDominatesUses(of: load, context),
         load.hasDestroys(notDominatedBy: successorOfUses, context),
-        !mayWriteOrEndAccess(toAddressOf: load, before: loadBlock.terminator, context)
+        !mayWriteOrEndAccess(toAddressOf: load, before: loadBlock.terminator, context),
+        // Unlike in case 4, the terminator can be any terminator, e.g. a `try_apply`, which may write
+        // to the loaded address while the `load_borrow` is alive.
+        !loadBlock.terminator.mayWrite(toAddress: load.address, context.aliasAnalysis)
   else {
     return false
   }

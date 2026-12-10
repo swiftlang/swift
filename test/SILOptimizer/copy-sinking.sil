@@ -660,6 +660,25 @@ bb3(%8 : @owned $Optional<C>):
   return %8
 }
 
+// CHECK-LABEL: sil [ossa] @dont_sink_load_copy_if_terminator_writes_memory :
+// CHECK:         load [copy] %0
+// CHECK-NEXT:    try_apply
+// CHECK:       } // end sil function 'dont_sink_load_copy_if_terminator_writes_memory'
+sil [ossa] @dont_sink_load_copy_if_terminator_writes_memory : $@convention(thin) (@inout C, @guaranteed @noescape @callee_guaranteed (@inout C) -> @error any Error) -> @error any Error {
+bb0(%0 : $*C, %1 : @guaranteed $@noescape @callee_guaranteed (@inout C) -> @error any Error):
+  %2 = load [copy] %0
+  try_apply %1(%0) : $@noescape @callee_guaranteed (@inout C) -> @error any Error, normal bb1, error bb2
+
+bb1(%4 : $()):
+  destroy_value %2
+  %6 = tuple ()
+  return %6
+
+bb2(%8 : @owned $any Error):
+  store %2 to [assign] %0
+  throw %8
+}
+
 // CHECK-LABEL: sil [ossa] @dont_sink_copy_if_used_after_merge :
 // CHECK:       bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
 // CHECK-NEXT:    copy_value %0
