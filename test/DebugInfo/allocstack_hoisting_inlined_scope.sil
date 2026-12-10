@@ -17,7 +17,7 @@ sil @use : $@convention(thin) <T> (@in T) -> ()
 sil @callee : $@convention(thin) () -> ()
 
 sil_scope 1 { loc "a.swift":1:6 parent @hoist_inlined : $@convention(thin) <T> (@in T, Builtin.Int1) -> () }
-sil_scope 2 { loc "b.swift":1:6 parent @callee : $@convention(thin) () -> () }
+sil_scope 2 { loc "b.swift":1:6 parent @callee : $@convention(thin) () -> () inlined_at 1 }
 sil_scope 3 { loc "b.swift":2:3 parent 2 inlined_at 1 }
 
 // CHECK-SIL: sil_scope [[FN:[0-9]+]] { loc "a.swift":1:6 parent @hoist_inlined
@@ -62,7 +62,8 @@ bb3:
 // A variable with moveable debug info keeps it when it is split off the
 // hoisted alloc_stack.
 sil_scope 4 { loc "a.swift":7:6 parent @hoist_moved_inlined : $@convention(thin) <T> (@in T, Builtin.Int1) -> () }
-sil_scope 5 { loc "b.swift":2:3 parent 2 inlined_at 4 }
+sil_scope 5 { loc "b.swift":1:6 parent @callee : $@convention(thin) () -> () inlined_at 4 }
+sil_scope 6 { loc "b.swift":2:3 parent 5 inlined_at 4 }
 
 // CHECK-SIL: sil_scope [[FN:[0-9]+]] { loc "a.swift":7:6 parent @hoist_moved_inlined
 // CHECK-SIL: sil_scope [[INLINED:[0-9]+]] { loc "b.swift":2:3 parent {{[0-9]+}} inlined_at [[FN]] }
@@ -78,11 +79,11 @@ bb0(%0 : $*T, %1 : $Builtin.Int1):
   cond_br %1, bb1, bb2, loc "a.swift":8:3, scope 4
 
 bb1:
-  %2 = alloc_stack [moveable_value_debuginfo] $T, let, name "y", loc "b.swift":2:7, scope 5
-  copy_addr %0 to [init] %2 : $*T, loc "b.swift":2:7, scope 5
-  %3 = function_ref @use : $@convention(thin) <T> (@in T) -> (), loc "b.swift":3:3, scope 5
-  %4 = apply %3<T>(%2) : $@convention(thin) <T> (@in T) -> (), loc "b.swift":3:3, scope 5
-  dealloc_stack %2 : $*T, loc "b.swift":3:3, scope 5
+  %2 = alloc_stack [moveable_value_debuginfo] $T, let, name "y", loc "b.swift":2:7, scope 6
+  copy_addr %0 to [init] %2 : $*T, loc "b.swift":2:7, scope 6
+  %3 = function_ref @use : $@convention(thin) <T> (@in T) -> (), loc "b.swift":3:3, scope 6
+  %4 = apply %3<T>(%2) : $@convention(thin) <T> (@in T) -> (), loc "b.swift":3:3, scope 6
+  dealloc_stack %2 : $*T, loc "b.swift":3:3, scope 6
   br bb3, loc "a.swift":9:3, scope 4
 
 bb2:
