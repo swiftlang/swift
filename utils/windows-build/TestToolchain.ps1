@@ -568,8 +568,20 @@ function Test-Compilers([Hashtable] $Platform, [string[]] $Suites, [switch] $Bui
         }
       }
 
-      Invoke-CMakeProject $BuildConfig @BuildCMakeArgs -BuildTargets @("swift-test-stdlib")
-      Invoke-CMakeProject $BuildConfig @BuildCMakeArgs -BuildTargets @($Suites | ForEach-Object { $CompilerTestSuites[$_].Depends })
+      # The configuration is the same, so CMake does not run again. The suites
+      # other than swift only build C++ before they run, which does not load the
+      # stdlib DLLs, so it builds while the stdlib builds one module at a time.
+      $CMakeMode = $BuildConfig.CMakeMode
+      $BuildConfig.CMakeMode = "Build"
+      try {
+        $OtherDepends = @($Suites | Where-Object { $_ -ne "swift" } | ForEach-Object { $CompilerTestSuites[$_].Depends })
+        Invoke-CMakeProject $BuildConfig @BuildCMakeArgs -BuildTargets (@("swift-test-stdlib") + $OtherDepends)
+        if ($Suites -contains "swift") {
+          Invoke-CMakeProject $BuildConfig @BuildCMakeArgs -BuildTargets $CompilerTestSuites["swift"].Depends
+        }
+      } finally {
+        $BuildConfig.CMakeMode = $CMakeMode
+      }
     }
 
     if ($Run) {
@@ -855,6 +867,12 @@ function Test-SourceKitLSP {
     # The Windows build doesn't build the SourceKit plugins into the SwiftPM build directory (it builds them using CMake).
     # Tell the tests where to find the just-built plugins.
     $env:SOURCEKIT_LSP_TEST_PLUGIN_PATHS="$($HostPlatform.ToolchainInstallRoot)\usr\lib"
+
+    # The tests wait for the background indexing, which runs at the lowest
+    # priority, so they wait longer when other tests run at the same time.
+    if (-not $env:SOURCEKIT_LSP_TEST_TIMEOUT) {
+      $env:SOURCEKIT_LSP_TEST_TIMEOUT = "600"
+    }
 
     Build-SPMProject `
       -Action TestParallel `

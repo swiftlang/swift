@@ -9,23 +9,30 @@ Get-Dependencies pins. It runs BuildToolchain.ps1, FinishToolchain.ps1,
 BuildSDK.ps1, TestToolchain.ps1 and BuildInstaller.ps1 in separate processes,
 and runs the steps that do not depend on each other at the same time:
 
+- The early swift-driver builds while the tools that run during the build do,
+  before the Stage1 compilers.
 - After the Stage1 toolchain, the Windows SDKs of the other architectures and
   the Android SDK build in the background, while the SDK of the host and then
   the toolchain build. The other Windows SDKs install into build roots of their
   own, which are merged into the image when they are done.
+- The developer tools that only need the SDK, including swift-driver and
+  swift-build, build while the Stage2 compilers do. Then compiler-rt, the
+  macros, swift-format and what the tests of the compilers need build while
+  SwiftPM and SourceKit-LSP do.
 - The package tests run in the background. The test suites of the compilers
   build what they need once, then check-swift runs while the other tests run
   in the background.
+- The installer builds in the background while the tests run.
 
-The SDKs and the package tests build at a lower priority. The steps after
-Get-Dependencies log to <BinaryCache>\BuildMulti\<name>.log. This script
-prints the log of the step that it waits for as the step writes it, and the
-log of each background process in one piece once the process ended and that
-step is done, so that no log is split by another. When nothing was printed for
-a minute, it prints the last line that the processes that it waits for logged.
-After a failure, it also prints the logs of the processes that it stops. At the
-end, after the summary, it prints the lines of the logs of the processes that
-failed that report their failures, then the error.
+The background processes that nothing waits for soon run at a lower priority.
+The steps after Get-Dependencies log to <BinaryCache>\BuildMulti\<name>.log.
+This script prints the log of the step that it waits for as the step writes
+it, and the log of each background process in one piece once the process ended
+and that step is done, so that no log is split by another. When nothing was
+printed for a minute, it prints the last line that the processes that it waits
+for logged. After a failure, it also prints the logs of the processes that it
+stops. At the end, after the summary, it prints the lines of the logs of the
+processes that failed that report their failures, then the error.
 
 The scripts in this directory copy the build steps of build.ps1, which remains
 the way to build the toolchain. Changes only need to keep build.ps1 working:
@@ -567,13 +574,48 @@ if ($Clean) {
   Clear-BuildTree ($WindowsSDKBuilds + $AndroidSDKBuilds)
 }
 
-if ($Toolchain) {
-  Invoke-FollowedBuildScript "BuildToolchain-Stage1" BuildToolchain.ps1 @{
-    Mode = "Stage1";
-    WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
-    AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
+$ToolchainOverrides = @{
+  WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
+  AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
+}
+
+# Runs steps of a stage of BuildToolchain.ps1 and waits for them, or runs them
+# in the background with -Background. The projects of -ConfigureSteps are
+# configured first, and with -Configured, the projects of -Steps that are
+# configured are not configured again.
+function Invoke-ToolchainSteps([string] $Mode, [string[]] $Steps, [string[]] $ConfigureSteps = @(), [switch] $Configured, [switch] $Background) {
+  $Name = "BuildToolchain-$Mode$(if ($ConfigureSteps -and -not $Steps) { "-Configure-$($ConfigureSteps -join "-")" })$(if ($Steps) { "-$($Steps -join "-")" })"
+  $Overrides = $ToolchainOverrides + @{
+    Mode = $Mode;
+    Steps = $Steps;
+    ConfigureSteps = $ConfigureSteps;
+    Configured = $Configured;
   }
+  if ($Background) {
+    return Start-BuildJob $Name BuildToolchain.ps1 $Overrides
+  }
+  Invoke-FollowedBuildScript $Name BuildToolchain.ps1 $Overrides
+}
+
+if ($Toolchain) {
+  # The early swift-driver only needs the pinned toolchain.
+  $DriverJob = Invoke-ToolchainSteps Stage1 EarlySwiftDriver -Background
+  Invoke-ToolchainSteps Stage1 BuildTools
+  Wait-BuildJobs @($DriverJob)
+  Invoke-ToolchainSteps Stage1 Stage1
   Remove-InstalledSDKs $WindowsSDKBuilds
+}
+
+$CompilerTests = @()
+$PackageTests = @()
+$OtherTests = @()
+$TestBuildJob = $null
+if ($Test -and -not $IsCrossCompiling) {
+  $CompilerTests = @($Test | Where-Object { $_ -in "clang", "lld", "lldb", "lldb-swift", "llvm", "swift" })
+  $PackageTests = @($Test | Where-Object { $_ -in "foundation", "swift-format", "sourcekit-lsp", "swiftpm", "llbuild" })
+  # The xctest tests use the FileCheck that the compiler tests build, and the
+  # libdispatch that the dispatch tests rebuild.
+  $OtherTests = @($Test | Where-Object { $_ -notin $CompilerTests -and $_ -notin $PackageTests })
 }
 
 # The projects of the SDK install some files to the same paths for every
@@ -581,6 +623,32 @@ if ($Toolchain) {
 # of their own, merged into the image when they are done.
 $SDKJobs = @()
 $StagedBuildRoots = @()
+
+# Merges the SDKs of the other architectures into the image once they are
+# built. This rewrites files that the builds with the SDK of the host read, so
+# it happens while nothing else uses the image.
+function Merge-StagedBuildRoots {
+  Wait-BuildJobs $script:SDKJobs
+  $script:SDKJobs = @()
+  if ($script:StagedBuildRoots) {
+    Measure-OperationTime $BuildPlatform "Merge-SDKBuildRoots" {
+      foreach ($StagedBuildRoot in $script:StagedBuildRoots) {
+        # The SDK in the platform root, and the Windows runtime of its architecture.
+        foreach ($Directory in @(Get-ChildItem -Directory $StagedBuildRoot)) {
+          $Destination = Join-Path $BuildRoot $Directory.Name
+          Write-Host "Merging '$($Directory.FullName)' into '$Destination'"
+          & robocopy.exe $Directory.FullName $Destination /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          # robocopy reports copied files with exit codes below 8.
+          if ($LastExitCode -ge 8) {
+            throw "robocopy failed with exit code $LastExitCode"
+          }
+        }
+      }
+    }
+  }
+  $script:StagedBuildRoots = @()
+}
+
 foreach ($Architecture in $SelectedWindowsSDKArchitectures) {
   if ($Architecture -eq $HostSDKArchitecture) { continue }
   $StagedBuildRoot = "$BinaryCache\SDKStaging\$Architecture"
@@ -597,61 +665,103 @@ foreach ($Architecture in $SelectedWindowsSDKArchitectures) {
   $StagedBuildRoots += $StagedBuildRoot
 }
 
+$AndroidSDKJobs = @()
 if ($Android) {
-  $SDKJobs += Start-BuildJob "BuildSDK-Android" BuildSDK.ps1 -BelowNormal @{
+  $AndroidSDKJobs += Start-BuildJob "BuildSDK-Android" BuildSDK.ps1 -BelowNormal @{
     Platform = "Android";
     Architectures = $AndroidSDKArchitectures;
     LinkModes = $AndroidSDKLinkModes;
   }
 }
 
+$HostSDKOverrides = $null
 if ($SelectedWindowsSDKArchitectures -contains $HostSDKArchitecture) {
   # The toolchain builds against the dynamic SDK of the host.
-  Invoke-FollowedBuildScript "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 @{
+  $HostSDKOverrides = @{
     Platform = "Windows";
     Architectures = @($HostSDKArchitecture);
     SupportedArchitectures = $SelectedWindowsSDKArchitectures;
     LinkModes = @($WindowsSDKLinkModes) + @(if ($Toolchain -and $WindowsSDKLinkModes -notcontains "dynamic") { "dynamic" });
   }
 } elseif ($Toolchain) {
-  Invoke-FollowedBuildScript "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 @{
+  $HostSDKOverrides = @{
     Platform = "Windows";
     Architectures = @($HostSDKArchitecture);
     LinkModes = @("dynamic");
   }
 }
 
-if ($Toolchain) {
-  Invoke-FollowedBuildScript "BuildToolchain-Stage2" BuildToolchain.ps1 @{
-    Mode = "Stage2";
-    WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
-    AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
+# The Stage2 compilers only need the C libdispatch of the SDK of the host to be
+# configured, so they are configured while the rest of the SDK builds.
+$Stage2ConfigureJob = $null
+if ($HostSDKOverrides) {
+  if ($Toolchain) {
+    Invoke-FollowedBuildScript "BuildSDK-Windows-$HostSDKArchitecture-CDispatch" BuildSDK.ps1 ($HostSDKOverrides + @{
+      Steps = @("CDispatch");
+    })
+    Invoke-ToolchainSteps Stage2 CMark
+    $Stage2ConfigureJob = Invoke-ToolchainSteps Stage2 -ConfigureSteps Compilers -Background
   }
-  if ($IncludeNoAsserts) {
-    Invoke-FollowedBuildScript "BuildToolchain-Stage2NoAsserts" BuildToolchain.ps1 @{
-      Mode = "Stage2NoAsserts";
+  Invoke-FollowedBuildScript "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 $HostSDKOverrides
+}
+
+if ($Toolchain) {
+  # The developer tools that only need the SDK build while the Stage2 compilers
+  # build. They build at normal priority, as they mostly compile one Swift
+  # module at a time and would otherwise wait for the compilers.
+  #
+  # The macros only need the configuration of the Stage2 compilers, so the job
+  # of the tools also configures them, after the Stage2 compilers are
+  # configured. They then build without being configured again. The other
+  # tools need the projects that they use to be built: CMake checks that their
+  # module directories exist.
+  if ($Stage2ConfigureJob) {
+    Wait-BuildJobs @($Stage2ConfigureJob)
+  } else {
+    Invoke-ToolchainSteps Stage2 CMark
+    Invoke-ToolchainSteps Stage2 -ConfigureSteps Compilers
+  }
+  $ToolsJob = Invoke-ToolchainSteps Stage2 Tools -ConfigureSteps Macros -Configured -Background
+
+  # The Stage2 compilers have enough work to use all the processors, so they
+  # build at the lowest priority. Otherwise the tools and the SDKs, which build
+  # one project at a time, wait for processors and end well after them.
+  $ThisProcess = Get-Process -Id $PID
+  $ThisPriority = $ThisProcess.PriorityClass
+  $ThisProcess.PriorityClass = [Diagnostics.ProcessPriorityClass]::Idle
+  try {
+    Invoke-ToolchainSteps Stage2 Compilers -Configured
+  } finally {
+    $ThisProcess.PriorityClass = $ThisPriority
+  }
+
+  # Then, what uses the Stage2 build tree, with the longest chain of
+  # dependencies here. The Macros wait for the configuration of the tools.
+  $LateJobs = @(Invoke-ToolchainSteps Stage2 CompilerRuntime -Background)
+  Wait-BuildJobs @($ToolsJob)
+  Merge-StagedBuildRoots
+  $LateJobs += Invoke-ToolchainSteps Stage2 Macros -Configured -Background
+  $LateJobs += Invoke-ToolchainSteps Stage2 Format -Background
+  # The tests of the compilers only use the Stage2 build tree, so what they need
+  # builds now. It builds many files at the same time, so it does not take the
+  # processors from the tools, which build one project at a time.
+  if ($CompilerTests) {
+    $TestBuildJob = Start-BuildJob "TestToolchain-Build" TestToolchain.ps1 -BelowNormal @{
+      Test = $CompilerTests;
+      Steps = @("Build");
     }
+  }
+  Invoke-ToolchainSteps Stage2 PackageManager
+  Wait-BuildJobs $LateJobs
+
+  if ($IncludeNoAsserts) {
+    Invoke-ToolchainSteps Stage2NoAsserts
   }
   Invoke-FollowedBuildScript "FinishToolchain" FinishToolchain.ps1
 }
 
-Wait-BuildJobs $SDKJobs
-if ($StagedBuildRoots) {
-  Measure-OperationTime $BuildPlatform "Merge-SDKBuildRoots" {
-    foreach ($StagedBuildRoot in $StagedBuildRoots) {
-      # The SDK in the platform root, and the Windows runtime of its architecture.
-      foreach ($Directory in @(Get-ChildItem -Directory $StagedBuildRoot)) {
-        $Destination = Join-Path $BuildRoot $Directory.Name
-        Write-Host "Merging '$($Directory.FullName)' into '$Destination'"
-        & robocopy.exe $Directory.FullName $Destination /E /NFL /NDL /NJH /NJS /NP | Out-Null
-        # robocopy reports copied files with exit codes below 8.
-        if ($LastExitCode -ge 8) {
-          throw "robocopy failed with exit code $LastExitCode"
-        }
-      }
-    }
-  }
-}
+Merge-StagedBuildRoots
+Wait-BuildJobs $AndroidSDKJobs
 
 # The tests without -Toolchain use the toolchain in the image, which is bound to
 # the runtime again, as the SDK may have been built again since.
@@ -659,8 +769,10 @@ if ($Test -and -not $Toolchain -and -not $IsCrossCompiling) {
   Invoke-FollowedBuildScript "FinishToolchain" FinishToolchain.ps1
 }
 
+# The installer does not change the image, so it builds while the tests run.
+$InstallerJobs = @()
 if ($Package) {
-  Invoke-FollowedBuildScript "BuildInstaller" BuildInstaller.ps1 @{
+  $InstallerJobs += Start-BuildJob "BuildInstaller" BuildInstaller.ps1 -BelowNormal @{
     WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
     AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
   }
@@ -668,24 +780,23 @@ if ($Package) {
   Write-Warning "The SBoM is only generated with the installer, with -Package."
 }
 
+$TestJobs = @()
+$Failure = $null
 if ($Test -and -not $IsCrossCompiling) {
-  $CompilerTests = @($Test | Where-Object { $_ -in "clang", "lld", "lldb", "lldb-swift", "llvm", "swift" })
-  $PackageTests = @($Test | Where-Object { $_ -in "foundation", "swift-format", "sourcekit-lsp", "swiftpm", "llbuild" })
-  # The xctest tests use the FileCheck that the compiler tests build, and the
-  # libdispatch that the dispatch tests rebuild.
-  $OtherTests = @($Test | Where-Object { $_ -notin $CompilerTests -and $_ -notin $PackageTests })
-
   # The package tests build in their own trees, with the toolchain of the image.
-  $TestJobs = @()
+  # They run at the same priority as the tests of the compilers, as the tests of
+  # SourceKit-LSP time out when they wait for processors.
   if ($PackageTests) {
-    $TestJobs += Start-BuildJob "TestToolchain-Packages" TestToolchain.ps1 -BelowNormal @{
+    $TestJobs += Start-BuildJob "TestToolchain-Packages" TestToolchain.ps1 @{
       Test = $PackageTests;
     }
   }
 
   # The compiler suites build what they need in the same tree, so this happens
   # once before they run.
-  if ($CompilerTests) {
+  if ($TestBuildJob) {
+    Wait-BuildJobs @($TestBuildJob)
+  } elseif ($CompilerTests) {
     Invoke-FollowedBuildScript "TestToolchain-Build" TestToolchain.ps1 @{
       Test = $CompilerTests;
       Steps = @("Build");
@@ -700,9 +811,13 @@ if ($Test -and -not $IsCrossCompiling) {
     }
   }
 
-  # Run check-swift, the longest suite, here, and report all the failures.
-  $Failure = $null
+  # Run check-swift, the longest suite, here, and report all the failures. It
+  # runs many tests at the same time, so it runs at the lowest priority, as the
+  # background indexing of SourceKit-LSP does, which its tests wait for.
   if ($CompilerTests -contains "swift") {
+    $ThisProcess = Get-Process -Id $PID
+    $ThisPriority = $ThisProcess.PriorityClass
+    $ThisProcess.PriorityClass = [Diagnostics.ProcessPriorityClass]::Idle
     try {
       Invoke-FollowedBuildScript "TestToolchain-swift" TestToolchain.ps1 @{
         Test = @("swift");
@@ -710,11 +825,9 @@ if ($Test -and -not $IsCrossCompiling) {
       }
     } catch {
       $Failure = $_
+    } finally {
+      $ThisProcess.PriorityClass = $ThisPriority
     }
-  }
-  Wait-BuildJobs $TestJobs
-  if ($Failure) {
-    throw $Failure
   }
 
   # TODO: restore Android Swift runtime tests against the new Runtimes/* layout.
@@ -729,6 +842,11 @@ if ($Test -and -not $IsCrossCompiling) {
   if ($Test -contains "swift" -and $Android) {
     Write-Warning "Android Swift runtime tests are not currently wired up to the new SDK layout; skipping."
   }
+}
+
+Wait-BuildJobs ($TestJobs + $InstallerJobs)
+if ($Failure) {
+  throw $Failure
 }
 
 } catch {

@@ -470,7 +470,13 @@ function Extract-Toolchain {
 
     Invoke-Program subst.exe @("X:", $InstallRoot) -OutNull
     $DriveMapped = $true
-    Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | ForEach-Object {
+    # The build only uses the compilers with assertions, the SDKs and the
+    # runtime of the pinned toolchain. The extracted toolchain is shared by the
+    # builds that use this artifact cache, so it keeps the SDKs of all the
+    # platforms.
+    Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | Where-Object {
+      $_.Name -notmatch "noasserts|^(dbg|ide|python)\."
+    } | ForEach-Object {
       $LogFile = [System.IO.Path]::ChangeExtension($_.Name, "log")
       # Administrative installs do not run rtl.msi's SetDirectory actions.
       $TargetDirectory = if ($_.Name -eq "rtl.msi") { $RuntimeTarget } else { "X:\" }
