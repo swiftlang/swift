@@ -55,6 +55,23 @@ func testInAsync(x: X, plainClosure: () -> Void) async { // expected-note 2{{par
   unsafelyDoEverythingClosure(plainClosure) // expected-warning {{passing non-Sendable parameter 'plainClosure' to function expecting a '@Sendable' closure}}
 }
 
+func takeSendableFn(_: @Sendable () -> Void) { }
+
+struct Y {
+  @preconcurrency var plainVar: () -> Void
+}
+
+func testPreservedSendableSatisfiesRequirement(x: X) {
+  // A preserved `@Sendable` satisfies an `@Sendable` requirement in every
+  // mode instead of asserting in the constraint solver.
+  takeSendableFn(x.sendableVar)
+}
+
+func testPreservedPlainStillDiagnosed(y: Y) {
+  takeSendableFn(y.plainVar) // expected-swift5-warning {{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}}
+  // expected-swift6plus-error@-1 {{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}}
+}
+
 func testElsewhere(x: X) {
   let _: Int = unsafelySendableClosure // expected-minimal-targeted-error {{type '(@Sendable () -> Void) -> ()'}}
   // expected-complete-error @-1 {{type '(@Sendable () -> Void) -> ()'}}
