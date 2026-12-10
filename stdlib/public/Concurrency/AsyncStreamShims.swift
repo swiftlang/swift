@@ -43,12 +43,14 @@ internal final class OnTerminationBox<
 
 extension AsyncStream.Continuation.BufferingPolicy {
   func asStorageBufferingPolicy()
-  -> AsyncStream<Element>.Continuation.Storage.Continuation.BufferingPolicy {
+  -> AsyncStream<Element>.Storage.Continuation.BufferingPolicy {
     switch self {
     case .unbounded:
       return .unbounded
+
     case let .bufferingOldest(limit):
       return .bufferingOldest(limit)
+
     case let .bufferingNewest(limit):
       return .bufferingNewest(limit)
     }
@@ -58,12 +60,15 @@ extension AsyncStream.Continuation.BufferingPolicy {
 // TerminationHandler & Termination
 
 extension AsyncStream.Continuation {
+  internal typealias Storage = AsyncStream<Element>.Storage
+
   func asStreamTermination(
     _ terminationReason: Storage.Continuation.Termination
   ) -> Termination {
     switch terminationReason {
     case .finished:
       return .finished
+
     case .cancelled:
       return .cancelled
     }
@@ -92,8 +97,10 @@ extension _AsyncStreamStorage.Continuation.YieldResult {
     switch self {
     case let .enqueued(remaining):
       return .enqueued(remaining: remaining)
+
     case let .dropped(element):
       return .dropped(element)
+
     case .terminated:
       return .terminated
     }
@@ -106,12 +113,14 @@ extension _AsyncStreamStorage.Continuation.YieldResult {
 
 extension AsyncThrowingStream.Continuation.BufferingPolicy {
   func asStorageBufferingPolicy()
-  -> AsyncThrowingStream<Element, Failure>.Continuation.Storage.Continuation.BufferingPolicy {
+  -> AsyncThrowingStream<Element, Failure>.Storage.Continuation.BufferingPolicy {
     switch self {
     case .unbounded:
       return .unbounded
+
     case let .bufferingOldest(limit):
       return .bufferingOldest(limit)
+
     case let .bufferingNewest(limit):
       return .bufferingNewest(limit)
     }
@@ -121,12 +130,15 @@ extension AsyncThrowingStream.Continuation.BufferingPolicy {
 // TerminationHandler & Termination
 
 extension AsyncThrowingStream.Continuation {
+  internal typealias Storage = AsyncThrowingStream<Element, Failure>.Storage
+
   func asStreamTermination(
     _ terminationReason: Storage.Continuation.Termination
   ) -> Termination {
     switch terminationReason {
     case let .finished(failure):
       return .finished(failure)
+
     case .cancelled:
       return .cancelled
     }
@@ -155,8 +167,10 @@ extension _AsyncStreamStorage.Continuation.YieldResult {
     switch self {
     case let .enqueued(remaining):
       return .enqueued(remaining: remaining)
+
     case let .dropped(element):
       return .dropped(element)
+
     case .terminated:
       return .terminated
     }

@@ -98,6 +98,10 @@ import Swift
 ///
 @available(SwiftStdlib 5.1, *)
 public struct AsyncStream<Element> {
+  internal typealias Storage = _AsyncStreamStorage<
+    Element, Never, Continuation.Termination
+  >
+
   /// A mechanism to interface between synchronous code and an asynchronous
   /// stream.
   ///
@@ -181,8 +185,6 @@ public struct AsyncStream<Element> {
       case bufferingNewest(Int)
     }
 
-    internal typealias Storage = _AsyncStreamStorage<Element, Never, Termination>
-
     let storage: Storage
 
     /// Resume the task awaiting the next iteration point by having it return
@@ -240,11 +242,11 @@ public struct AsyncStream<Element> {
   }
 
   final class _Context {
-    let storage: Continuation.Storage?
+    let storage: Storage?
     let produce: () async -> Element?
 
     init(
-      storage: Continuation.Storage? = nil,
+      storage: Storage? = nil,
       produce: @escaping () async -> Element?
     ) {
       self.storage = storage
@@ -305,13 +307,12 @@ public struct AsyncStream<Element> {
     bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded,
     _ build: (Continuation) -> Void
   ) {
-    let storage: Continuation.Storage = .init(
+    let storage: Storage = .init(
       bufferingPolicy: limit.asStorageBufferingPolicy()
     )
     context = _Context(storage: storage, produce: storage.next)
     build(Continuation(storage: storage))
   }
-
   
   /// Constructs an asynchronous stream from a given element-producing
   /// closure, with an optional closure to handle cancellation.

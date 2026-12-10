@@ -117,6 +117,10 @@ import Swift
 ///
 @available(SwiftStdlib 5.1, *)
 public struct AsyncThrowingStream<Element, Failure: Error> {
+  internal typealias Storage = _AsyncStreamStorage<
+    Element, Failure, Continuation.Termination
+  >
+
   /// A mechanism to interface between synchronous code and an asynchronous
   /// stream.
   ///
@@ -205,8 +209,6 @@ public struct AsyncThrowingStream<Element, Failure: Error> {
       case bufferingNewest(Int)
     }
 
-    internal typealias Storage = _AsyncStreamStorage<Element, Failure, Termination>
-
     let storage: Storage
 
     /// Resume the task awaiting the next iteration point by having it return
@@ -266,11 +268,11 @@ public struct AsyncThrowingStream<Element, Failure: Error> {
   }
 
   final class _Context {
-    let storage: Continuation.Storage?
+    let storage: Storage?
     let produce: () async throws(Failure) -> Element?
 
     init(
-      storage: Continuation.Storage? = nil,
+      storage: Storage? = nil,
       produce: @escaping () async throws(Failure) -> Element?
     ) {
       self.storage = storage
@@ -343,7 +345,7 @@ public struct AsyncThrowingStream<Element, Failure: Error> {
     bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded,
     _ build: (Continuation) -> Void
   ) where Failure == Error {
-    let storage: Continuation.Storage = .init(
+    let storage: Storage = .init(
       bufferingPolicy: limit.asStorageBufferingPolicy()
     )
     context = _Context(storage: storage, produce: storage.next)
