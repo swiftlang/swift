@@ -724,6 +724,20 @@ void importer::getNormalInvocationArguments(
     }
   }
 
+  // The resource directory's parent module map declares the modules the
+  // standard library depends on (SwiftShims, SwiftPlatform, ...). Clang
+  // normally discovers it through the `-isystem <resource-dir>` above, but
+  // not when the client disables implicit modules/module map loading.
+  if (!ctx.CASOpts.HasImmutableFileSystem &&
+      !importerOpts.DirectClangCC1ModuleBuild &&
+      !importerOpts.DisableImplicitClangModules &&
+      implicitModuleMapsDisabled(importerOpts.ExtraArgs)) {
+    if (auto path = getResourceDirModuleMapPath(
+            searchPathOpts, *ctx.SourceMgr.getFileSystem())) {
+      invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
+    }
+  }
+
   // Set C language options.
   if (triple.isOSDarwin()) {
     llvm::append_values(invocationArgStrs,
