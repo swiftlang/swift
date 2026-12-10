@@ -2941,8 +2941,16 @@ public:
   CanType visitExistentialType(CanExistentialType exist,
                                AbstractionPattern pattern) {
     // Avoid walking into the constraint type if we can help it.
+    // This must also take the abstraction pattern into account. If the
+    // pattern contains type parameters, e.g. `any P<A, C>`, we must walk into
+    // the constraint type even if the substituted type is concrete, e.g.
+    // `any P<Int, Int>`. Otherwise lowering the concrete type would produce a
+    // different SIL type than substituting the lowered generic type.
+    CanType origType = pattern.getType();
     if (!exist->hasTypeParameter() && !exist->hasArchetype() &&
-        !exist->hasOpaqueArchetype()) {
+        !exist->hasOpaqueArchetype() &&
+        !origType->hasTypeParameter() && !origType->hasArchetype() &&
+        !origType->hasOpaqueArchetype()) {
       return CanType(exist);
     }
 
