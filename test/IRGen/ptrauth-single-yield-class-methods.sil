@@ -7,6 +7,11 @@
 // A single-yield method is a callee-allocated coroutine. Its vtable entry
 // holds a coro function pointer, which is signed with the data key, like the
 // class_method that authenticates it.
+//
+// When the runtime signs vtable entries and witnesses itself, it uses the data
+// key only for descriptors with the async bit. So the method descriptor and
+// protocol requirement of a single-yield method are encoded like a yielding
+// accessor: a coroutine kind with the async bit.
 
 sil_stage canonical
 
@@ -16,6 +21,11 @@ public struct Payload {
   var n: Builtin.Int64
 }
 
+// CHECK: @"$s4test4BaseCMn" = constant
+//   0x3ee10055: ReadCoroutine, instance, async bit. 0x3ee1 == 16097.
+// CHECK-SAME: %swift.method_descriptor { i32 1054933077, {{.*}} @Base_borrowedBoxTwc
+//   0x90e30055: ReadCoroutine, instance, async bit.
+// CHECK-SAME: %swift.method_descriptor { i32 -1864171435, i32 0 }
 open class Base {
   open func borrowedBox() -> yield borrow Payload
   open func deleted() -> yield borrow Payload
@@ -23,6 +33,12 @@ open class Base {
 
 open class Derived : Base {
   override open func borrowedBox() -> yield borrow Payload
+}
+
+public protocol P {
+  func borrowedBox() -> yield borrow Payload
+  func ownedBox() -> yield Payload
+  mutating func mutableBox() -> yield inout Payload
 }
 
 sil @Base_borrowedBox : $@yield_once_2 @convention(method) (@guaranteed Base) -> @yields Payload
@@ -40,6 +56,15 @@ sil_vtable Base {
 sil_vtable Derived {
   #Base.borrowedBox: @Derived_borrowedBox [override]
 }
+
+// The requirements of P.
+// CHECK: @"$s4test1PMp" = constant
+//   0x83f30035: ReadCoroutine, instance, async bit.
+// CHECK-SAME: %swift.protocol_requirement { i32 -2081226699, i32 0 }
+//   0x50020035: ReadCoroutine, instance, async bit.
+// CHECK-SAME: %swift.protocol_requirement { i32 1342308405, i32 0 }
+//   0x8ef90036: ModifyCoroutine, instance, async bit.
+// CHECK-SAME: %swift.protocol_requirement { i32 -1896284106, i32 0 }
 
 // CHECK-LABEL: define swiftcc i64 @test_call_base(ptr %0)
 // CHECK-NEXT: entry:

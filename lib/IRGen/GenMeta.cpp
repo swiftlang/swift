@@ -264,8 +264,19 @@ static Flags getMethodDescriptorFlags(ValueDecl *fn) {
   auto kindAndIsCalleeAllocatedCoroutine =
       [&]() -> std::pair<typename Flags::Kind, bool> {
     auto accessor = dyn_cast<AccessorDecl>(fn);
-    if (!accessor)
+    if (!accessor) {
+      // A single-yield function is described like the yielding accessor with
+      // the same kind of yield.
+      if (auto *func = dyn_cast<FuncDecl>(fn)) {
+        if (func->isSingleYieldFunction()) {
+          if (func->getSingleYieldType().isInOut()) {
+            return {Flags::Kind::ModifyCoroutine, true};
+          }
+          return {Flags::Kind::ReadCoroutine, true};
+        }
+      }
       return {Flags::Kind::Method, false};
+    }
     switch (accessor->getAccessorKind()) {
     case AccessorKind::Get:
       return {Flags::Kind::Getter, false};
