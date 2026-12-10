@@ -4369,6 +4369,13 @@ std::optional<Identifier> constraints::getOperatorName(Expr *expr) {
   return std::nullopt;
 }
 
+bool constraints::isOrCanBeLValueType(Type type) {
+  if (auto *typeVar = type->getAs<TypeVariableType>()) {
+    return typeVar->getImpl().canBindToLValue();
+  }
+  return type->is<LValueType>();
+}
+
 bool constraints::isPatternMatchingOperator(ASTNode node) {
   auto *expr = getAsExpr(node);
   if (!expr) return false;
