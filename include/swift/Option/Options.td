@@ -1432,12 +1432,14 @@ def disable_migrator_fixits: Flag<["-"], "disable-migrator-fixits">,
   HelpText<"Disable the Migrator phase which automatically applies fix-its">;
 
 def emit_remap_file_path: Separate<["-"], "emit-remap-file-path">,
-  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption, DoesNotAffectIncrementalBuild]>,
+  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption,
+         DoesNotAffectIncrementalBuild, ArgumentIsPath]>,
   HelpText<"Emit the replacement map describing Swift Migrator changes to <path>">,
   MetaVarName<"<path>">;
 
 def emit_migrated_file_path: Separate<["-"], "emit-migrated-file-path">,
-  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption, DoesNotAffectIncrementalBuild]>,
+  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption,
+         DoesNotAffectIncrementalBuild, ArgumentIsPath]>,
   HelpText<"Emit the migrated source file to <path>">,
   MetaVarName<"<path>">;
 
@@ -2478,11 +2480,11 @@ def write_output_hash_xattr:  Flag<["-"], "write-output-hash-xattr">,
   HelpText<"When caching, write the output file's hash (as determined by the CAS hashing schema) as a file extended attribute.">;
 
 def cas_path: Separate<["-"], "cas-path">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path to CAS">, MetaVarName<"<path>">;
 
 def cas_plugin_path: Separate<["-"], "cas-plugin-path">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path to CAS Plugin">, MetaVarName<"<path>">;
 
 def cas_plugin_option: Separate<["-"], "cas-plugin-option">,
@@ -2494,7 +2496,7 @@ def scanner_cas_fs: Separate<["-"], "scanner-cas-fs">,
   HelpText<"Configure the filesystem to read from the provided CAS tree during dep-scanning">;
 
 def cas_fs_escape: Separate<["-"], "cas-fs-escape">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path for using the underlying file system instead of CASFS">, MetaVarName<"<path>">;
 
 def clang_scanner_module_cache_path : Separate<["-"], "clang-scanner-module-cache-path">,
@@ -2515,11 +2517,11 @@ def scanner_prefix_map : Separate<["-"], "scanner-prefix-map">,
 
 def scanner_prefix_map_sdk : Separate<["-"], "scanner-prefix-map-sdk">,
   Flags<[NewDriverOnlyOption]>,
-  HelpText<"Remap paths within SDK reported by dependency scanner">, MetaVarName<"<path>">;
+  HelpText<"Remap paths within SDK reported by dependency scanner">, MetaVarName<"<replacement>">;
 
 def scanner_prefix_map_toolchain : Separate<["-"], "scanner-prefix-map-toolchain">,
   Flags<[NewDriverOnlyOption]>,
-  HelpText<"Remap paths within toolchain directory reported by dependency scanner">, MetaVarName<"<path>">;
+  HelpText<"Remap paths within toolchain directory reported by dependency scanner">, MetaVarName<"<replacement>">;
 
 def cache_replay_prefix_map: MultiArg<["-"], "cache-replay-prefix-map", 2>,
   Flags<[FrontendOption, NoDriverOption, CacheInvariant]>,
