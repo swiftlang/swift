@@ -111,8 +111,6 @@ struct Yielded {
 
 var global: Base? = nil
 
-let globalLet: Base? = nil // expected-note {{it depends on the lifetime of variable 'globalLet'}}
-
 struct GlobalOuter {
   var inner: Base?
 }
@@ -171,7 +169,6 @@ func classProperty(_ h: Holder) {
   // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
 }
 
-// Global storage isn't handled.
 func globalOperand() {
   f(global?.view) // expected-error {{lifetime-dependent value escapes its scope}}
   // expected-note @-1 {{it depends on this scoped access to variable 'global'}}
@@ -182,11 +179,6 @@ func globalMember() {
   f(globalOuter.inner?.view) // expected-error {{lifetime-dependent value escapes its scope}}
   // expected-note @-1 {{it depends on this scoped access to variable 'globalOuter'}}
   // expected-note @-2 {{this use of the lifetime-dependent value is out of scope}}
-}
-
-func globalLetOperand() {
-  f(globalLet?.view) // expected-error {{lifetime-dependent value escapes its scope}}
-  // expected-note @-1 {{this use of the lifetime-dependent value is out of scope}}
 }
 
 // A computed property produces a temporary value.

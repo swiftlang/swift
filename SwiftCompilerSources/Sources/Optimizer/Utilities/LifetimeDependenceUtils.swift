@@ -393,7 +393,11 @@ extension LifetimeDependence.Scope {
     case .global:
       // TODO: When AccessBase directly stores GlobalAccessBase, we don't need a check here and don't need to pass
       // 'address' in to this function.
-      if let ga = GlobalAccessBase(address: address) {
+      // 'address' may project a part of the global, such as a field or the wrapped value of an optional.
+      var rootWalker = ProjectionRootWalker()
+      _ = rootWalker.walkUp(address: address, path: UnusedWalkingPath())
+      let ga = rootWalker.root.flatMap({ GlobalAccessBase(address: $0) })
+      if let ga {
         self = .global(ga)
       } else {
         self = .unknown(accessBase.address ?? address)
@@ -1852,6 +1856,16 @@ let lifetimeDependenceRootTest = FunctionTest("lifetime_dependence_root") {
     print("root: \(root)")
   }
   walker.deinitialize()
+}
+
+// Finds the address at the root of a chain of projections.
+private struct ProjectionRootWalker: AddressUseDefWalker {
+  var root: Value?
+
+  mutating func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
+    root = address
+    return .continueWalk
+  }
 }
 
 // Finds an apply that takes an address (or its projection) as an addressable argument.
