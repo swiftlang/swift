@@ -276,6 +276,25 @@ function Get-LLVMDylibVersion([string] $LLVMBinaryCache) {
 
 ## Running programs.
 
+# Enter-VsDevShell runs VsDevCmd.bat, which starts many processes and takes
+# long when the processors are busy, so the changes that it makes to the
+# environment are reused for the next calls with the same arguments.
+$VsDevShellChanges = @{}
+
+# The scripts that this build starts reuse these changes too, through files in a
+# directory that the first script creates for the build.
+if (-not $env:SWIFT_BUILD_VSDEVSHELL_CACHE) {
+  $env:SWIFT_BUILD_VSDEVSHELL_CACHE = [IO.Path]::Combine([IO.Path]::GetTempPath(), "swift-vsdevshell-$([Guid]::NewGuid())")
+}
+
+function Get-EnvironmentVariables {
+  $Variables = @{}
+  foreach ($Variable in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+    $Variables[$Variable.Key] = $Variable.Value
+  }
+  return $Variables
+}
+
 function Invoke-VsDevShell([Hashtable] $BuildConfig, [Hashtable] $Platform) {
   $BuildPlatform = $BuildConfig.BuildPlatform
   $VSInstallRoot = $BuildConfig.VSInstallRoot
@@ -297,9 +316,62 @@ function Invoke-VsDevShell([Hashtable] $BuildConfig, [Hashtable] $Platform) {
     $DevCmdArguments += " -vcvars_ver=$($BuildConfig.VCToolsVersion)"
   }
 
-  # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
-  Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-  Enter-VsDevShell -VsInstallPath $VSInstallRoot -SkipAutomaticLocation -DevCmdArguments $DevCmdArguments
+  $CacheFile = [IO.Path]::Combine($env:SWIFT_BUILD_VSDEVSHELL_CACHE, "$($DevCmdArguments -replace '[^A-Za-z0-9.=]+', '_').json")
+  if (-not $script:VsDevShellChanges.Contains($DevCmdArguments) -and (Test-Path $CacheFile)) {
+    # Windows PowerShell does not enumerate the array that ConvertFrom-Json returns.
+    $Cached = Get-Content -Raw -ErrorAction Stop $CacheFile | ConvertFrom-Json
+    $script:VsDevShellChanges[$DevCmdArguments] = @(foreach ($Change in $Cached) {
+      @{ Name = $Change.Name; Value = $Change.Value; Prefix = $Change.Prefix; Suffix = $Change.Suffix }
+    })
+  }
+
+  if ($script:VsDevShellChanges.Contains($DevCmdArguments)) {
+    foreach ($Change in $script:VsDevShellChanges[$DevCmdArguments]) {
+      $Value = $Change.Value
+      if ($null -ne $Change.Prefix) {
+        $Value = $Change.Prefix + [Environment]::GetEnvironmentVariable($Change.Name) + $Change.Suffix
+      }
+      [Environment]::SetEnvironmentVariable($Change.Name, $Value)
+    }
+  } else {
+    $Before = Get-EnvironmentVariables
+
+    # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
+    Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+    Enter-VsDevShell -VsInstallPath $VSInstallRoot -SkipAutomaticLocation -DevCmdArguments $DevCmdArguments
+
+    # VsDevCmd.bat adds entries around the values of lists like PATH.
+    $After = Get-EnvironmentVariables
+    $Changes = @()
+    foreach ($Name in $After.Keys) {
+      $Old = $Before[$Name]
+      $New = $After[$Name]
+      if ($Old -ceq $New) { continue }
+      $Index = if ($Old -and $New.Contains(";")) { $New.IndexOf($Old, [StringComparison]::Ordinal) } else { -1 }
+      if ($Index -ge 0) {
+        $Changes += @{ Name = $Name; Value = $null; Prefix = $New.Substring(0, $Index); Suffix = $New.Substring($Index + $Old.Length) }
+      } else {
+        $Changes += @{ Name = $Name; Value = $New; Prefix = $null; Suffix = $null }
+      }
+    }
+    foreach ($Name in $Before.Keys) {
+      if (-not $After.Contains($Name)) {
+        $Changes += @{ Name = $Name; Value = $null; Prefix = $null; Suffix = $null }
+      }
+    }
+    $script:VsDevShellChanges[$DevCmdArguments] = $Changes
+
+    # Written to another file first, as other scripts may read it at any time.
+    # The first script to write it wins.
+    New-Item -ItemType Directory -Force $env:SWIFT_BUILD_VSDEVSHELL_CACHE | Out-Null
+    $TemporaryFile = "$CacheFile.$PID.tmp"
+    ConvertTo-Json -InputObject $Changes -Depth 3 | Set-Content -Path $TemporaryFile -Encoding UTF8
+    try {
+      Move-Item -ErrorAction Stop $TemporaryFile $CacheFile
+    } catch {
+      Remove-Item -ErrorAction Ignore $TemporaryFile
+    }
+  }
 
   if ($CustomWinSDKRoot) {
     # Using a non-installed Windows SDK. Setup environment variables manually.
@@ -1084,6 +1156,20 @@ function Invoke-CMakeBuild {
   Write-Host ""
 }
 
+# Records the time of a part of Invoke-CMakeProject as a step of the build, with
+# the Timing module that the script imported, if any.
+function Measure-CMakeOperationTime([Hashtable] $Platform, [string] $BuildStep, [string] $Project, [ScriptBlock] $ScriptBlock) {
+  $Timing = Get-Module Timing
+  if (-not $Timing) {
+    & $ScriptBlock
+    return
+  }
+  & $Timing {
+    param($Platform, $BuildStep, $Project, $ScriptBlock)
+    Measure-OperationTime $Platform $BuildStep -SummaryVariant $Project $ScriptBlock
+  } $Platform $BuildStep $Project $ScriptBlock
+}
+
 <#
 .SYNOPSIS
 Configures a CMake project with Invoke-CMakeConfigure, then builds it with
@@ -1129,14 +1215,31 @@ function Invoke-CMakeProject {
       $ConfigureParameters[$Parameter.Key] = $Parameter.Value
     }
   }
-  Invoke-CMakeConfigure @ConfigureParameters -Incremental:$IncrementalConfigure
+
+  # A tree that was configured ahead is not configured again: ninja
+  # configures it again if a file that CMake read changed.
+  $CMakeMode = $BuildConfig.CMakeMode
+  $Project = Split-Path -Leaf $Bin
+  if ($CMakeMode -ne "Build" -or -not (Test-Path "$Bin\CMakeCache.txt")) {
+    Measure-CMakeOperationTime $Platform "Configure" $Project {
+      Invoke-CMakeConfigure @ConfigureParameters -Incremental:$IncrementalConfigure
+    }
+  } else {
+    Write-Host "Using the configuration of '$Bin'"
+  }
+
+  if ($CMakeMode -eq "Configure") {
+    return
+  }
 
   $Targets = $BuildTargets
   if ($Targets.Length -eq 0 -and $InstallTo) {
     $Targets = @("install")
   }
   if ($Targets.Length -gt 0) {
-    Invoke-CMakeBuild $BuildConfig -Bin $Bin -Platform $Platform -BuildTargets $Targets
+    Measure-CMakeOperationTime $Platform "Build" $Project {
+      Invoke-CMakeBuild $BuildConfig -Bin $Bin -Platform $Platform -BuildTargets $Targets
+    }
   }
 }
 
@@ -1239,6 +1342,10 @@ function New-BuildConfig {
     AndroidAPILevel = $AndroidAPILevel
     DebugInfo = [bool] $DebugInfo
     EnableCaching = [bool] $EnableCaching
+    # What Invoke-CMakeProject does: "All" configures and builds the project,
+    # "Configure" only configures it, and "Build" builds it without configuring
+    # it again if it is configured, after a run with "Configure".
+    CMakeMode = "All"
     # Share Clang modules across build phases without using the per-user cache.
     ModuleCache = "$BinaryCache\ModuleCache"
   }
