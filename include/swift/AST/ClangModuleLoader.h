@@ -157,6 +157,16 @@ public:
   void dump(raw_ostream &os) const;
 };
 
+/// A parameter of the safe-interop signature of an imported function.
+struct SafeFFImplParam {
+  /// The index of the imported function's parameter it stands for: itself, or
+  /// the pointer of a pointer and its count.
+  unsigned importedIndex;
+  Type type;
+  /// Whether \c type is a safe-interop type replacing the imported one.
+  bool isTransformed;
+};
+
 class ClangModuleLoader : public ModuleLoader {
 private:
   virtual void anchor() override;
@@ -480,6 +490,13 @@ public:
   /// `_SwiftifyImport` peer exists on the imported decl.
   virtual void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
                                          DeclName introducedPeerName) = 0;
+
+  /// Derives the parameters of the safe-interop signature of the imported
+  /// function \p imported from its Clang declaration. Returns false if no
+  /// parameter is transformed.
+  virtual bool
+  deriveSafeFFImplParams(const AbstractFunctionDecl *imported,
+                         SmallVectorImpl<SafeFFImplParam> &params) = 0;
 
   /// Given a functional C++ type, e.g. std::function, determine the
   /// corresponding C++ closure type.

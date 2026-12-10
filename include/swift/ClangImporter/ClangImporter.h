@@ -799,6 +799,10 @@ public:
   void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
                                  DeclName introducedPeerName) override;
 
+  bool
+  deriveSafeFFImplParams(const AbstractFunctionDecl *imported,
+                         SmallVectorImpl<SafeFFImplParam> &params) override;
+
   bool isDeconstructedSwiftClosure(const clang::Type *type) const override;
 
   const clang::FunctionType *extractCXXFunctionType(

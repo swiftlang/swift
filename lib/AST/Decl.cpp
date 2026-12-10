@@ -2771,8 +2771,11 @@ bool Decl::hasOnlyCEntryPoint() const {
     }
   }
 
-  if (getAttrs().hasAttribute<CxxDeclAttr>())
-    return true;
+  if (getAttrs().hasAttribute<CxxDeclAttr>()) {
+    // As for `@c`, the peer of a SafeFFImpl provides the C++ entry point.
+    auto *AFD = dyn_cast<AbstractFunctionDecl>(this);
+    return !(AFD && AFD->isSafeFFImpl());
+  }
 
   // @objc global function with a C-compatible signature uses the @c model
   // (single C entry point, no Swift symbol or bridging thunk).
