@@ -7856,7 +7856,8 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   SourceLoc loc = func->getLoc(/*SerializedOK=*/false);
 
   // Also look up the C++ name if it differs from the Swift one, or, for a free
-  // operator, its Swift spelling.
+  // operator, its Swift spelling. A safe implementation does not have the
+  // parameters of the function it implements, so it needs that lookup too.
   DeclName foreignName;
   std::optional<clang::OverloadedOperatorKind> opKind;
   if (func->getAttrs().hasAttribute<CxxDeclAttr>()) {
@@ -7865,7 +7866,8 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
     if (opKind)
       foreignName =
           DeclName(ctx.getIdentifier(clang::getOperatorSpelling(*opKind)));
-    else if (cxxName != swiftName.getBaseName().userFacingName())
+    else if (cxxName != swiftName.getBaseName().userFacingName() ||
+             func->isSafeFFImpl())
       foreignName = DeclName(ctx.getIdentifier(cxxName));
   }
 
@@ -9431,6 +9433,12 @@ bool ClangImporter::Implementation::isSwiftFunctionWrapper(
 void ClangImporter::attachSafeFFImplPeerMacro(
     AbstractFunctionDecl *safeSwiftDecl, DeclName introducedPeerName) {
   Impl.attachSafeFFImplPeerMacro(safeSwiftDecl, introducedPeerName);
+}
+
+bool ClangImporter::deriveSafeFFImplParams(
+    const AbstractFunctionDecl *imported,
+    SmallVectorImpl<SafeFFImplParam> &params) {
+  return Impl.deriveSafeFFImplParams(imported, params);
 }
 
 bool ClangImporter::isDeconstructedSwiftClosure(const clang::Type *type) const {

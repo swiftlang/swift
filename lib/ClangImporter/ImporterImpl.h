@@ -2412,6 +2412,9 @@ public:
   void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
                                  DeclName introducedPeerName);
 
+  bool deriveSafeFFImplParams(const AbstractFunctionDecl *imported,
+                              SmallVectorImpl<SafeFFImplParam> &params);
+
   /// Create the internal _AddSafeFFImplPeer macro declaration for a single
   /// attachment, whose peer introduces a peer with \p introducedName.
   MacroDecl *createSafeFFImplMacroDecl(DeclName introducedName);
