@@ -3,7 +3,7 @@
 // RUN: %empty-directory(%t)
 
 // No source location: no locations, and no artifacts either.
-// RUN: not %target-swift-frontend -typecheck -serialize-diagnostics=sarif -serialize-diagnostics-path %t/nolocation.sarif %t/nonexistent.swift
+// RUN: not %target-swift-frontend -typecheck -serialize-diagnostics-sarif-path %t/nolocation.sarif %t/nonexistent.swift
 // RUN: %FileCheck --input-file=%t/nolocation.sarif %s -check-prefix=NO-LOCATION
 
 // NO-LOCATION: "runs" : [
@@ -16,7 +16,7 @@
 // NO-LOCATION: "ruleId" : "error_open_input_file"
 
 // A remark is informational: a kind, and no level.
-// RUN: %target-swift-frontend -typecheck -Rmodule-loading -module-cache-path %t/mcp -serialize-diagnostics=sarif -serialize-diagnostics-path %t/remark.sarif %s
+// RUN: %target-swift-frontend -typecheck -Rmodule-loading -module-cache-path %t/mcp -serialize-diagnostics-sarif-path %t/remark.sarif %s
 // RUN: %FileCheck --input-file=%t/remark.sarif %s -check-prefix=REMARK
 
 // REMARK: "kind" : "informational"
