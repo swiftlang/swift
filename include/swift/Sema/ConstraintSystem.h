@@ -4362,6 +4362,10 @@ bool isPatternMatchingOperator(ASTNode node);
 /// Whether \p type is an lvalue type or a type variable that can bind to one.
 bool isOrCanBeLValueType(Type type);
 
+/// The yielded type of \p fnType, as an lvalue if it yields `inout` and
+/// \p callExprType is an lvalue.
+Type getSingleYieldCallType(AnyFunctionType *fnType, Type callExprType);
+
 /// Determine whether the given AST node is a reference to a
 /// "standard" comparison operator such as "==", "!=", ">" etc.
 bool isStandardComparisonOperator(ASTNode node);

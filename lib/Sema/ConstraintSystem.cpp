@@ -4376,6 +4376,15 @@ bool constraints::isOrCanBeLValueType(Type type) {
   return type->is<LValueType>();
 }
 
+Type constraints::getSingleYieldCallType(AnyFunctionType *fnType,
+                                         Type callExprType) {
+  auto yield = fnType->getSingleYield();
+  if (yield.isInOut() && isOrCanBeLValueType(callExprType)) {
+    return LValueType::get(yield.getType());
+  }
+  return yield.getType();
+}
+
 bool constraints::isPatternMatchingOperator(ASTNode node) {
   auto *expr = getAsExpr(node);
   if (!expr) return false;
