@@ -4,8 +4,9 @@
 // DEFINE: %{pimpl} = -plugin-path %swift-plugin-dir -enable-experimental-feature PimplMacro
 // RUN: %target-swift-frontend %s %{pimpl} -emit-sil -verify -o /dev/null
 
-// The expansion compiles for each kind of Swift owner. Each `use` creates the
-// storage, modifies a property, frees the storage and copies another owner's.
+// The expansion compiles for each kind of Swift owner; C++ owners are in
+// test/Interop/Cxx/pimpl/owner-kinds.swift. Each `use` creates the storage,
+// modifies a property, frees the storage and copies another owner's.
 
 /// A final class.
 final class SwiftFinalClass {
