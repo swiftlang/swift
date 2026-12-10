@@ -71,3 +71,54 @@ struct MyView: View {
     }
   }
 }
+
+protocol IsolatedView {}
+
+@resultBuilder struct IsolatedViewBuilder {
+  static func buildExpression<Content: IsolatedView>(_ content: Content) -> Content { content }
+  static func buildBlock<each Content: IsolatedView>(_ content: repeat each Content) -> IsolatedTupleView<(repeat each Content)> { fatalError() }
+}
+
+struct IsolatedTupleView<T>: IsolatedView {}
+
+struct VStack<Content: IsolatedView>: IsolatedView {
+  init(@IsolatedViewBuilder content: () -> Content) {}
+}
+
+struct IsolatedText: IsolatedView {}
+
+protocol IsolatedToolbarContent {}
+
+@resultBuilder struct IsolatedToolbarContentBuilder {
+  static func buildBlock<C0: IsolatedToolbarContent, C1: IsolatedToolbarContent>(_ c0: C0, _ c1: C1) -> C0 { c0 }
+}
+
+struct IsolatedToolbarItem<Content: IsolatedView>: IsolatedToolbarContent {
+  init(@IsolatedViewBuilder content: () -> Content) {}
+}
+
+struct Visibility {}
+
+extension IsolatedView {
+  func toolbar(_ visibility: Visibility) -> some IsolatedView { self }
+  func toolbar<Content: IsolatedView>(@IsolatedViewBuilder content: () -> Content) -> some IsolatedView { self }
+  func toolbar<Content: IsolatedToolbarContent>(@IsolatedToolbarContentBuilder content: () -> Content) -> some IsolatedView { self }
+}
+
+final class ContentView: IsolatedView {
+  var showView = false
+  @IsolatedViewBuilder var body: some IsolatedView { // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+    VStack {
+      IsolatedText()
+    }
+    .toolbar {
+      IsolatedToolbarItem {
+        IsolatedText()
+      }
+      IsolatedToolbarItem {
+        IsolatedText()
+        showView = true
+      }
+    }
+  }
+}
