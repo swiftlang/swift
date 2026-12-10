@@ -129,6 +129,9 @@ extension _MutexHandle {
   @available(SwiftStdlib 6.0, *)
   @usableFromInline
   internal borrowing func _lockSlow() {
+    // Every return from this function has acquired the lock in code TSan can't see.
+    defer { storage._tsanAcquire() }
+
     // Before relinquishing control to the kernel to block this particular
     // thread, run a little spin lock to keep this thread busy in the scenario
     // where the current owner thread's critical section is somewhat quick. We
@@ -167,7 +170,6 @@ extension _MutexHandle {
           )
           if exchanged {
             // Locked!
-            storage._tsanAcquire()
             return
           }
           // CAS failed: another thread beat us to `locked`, or a thread in the kernel phase wrote `contended`.
@@ -203,7 +205,6 @@ extension _MutexHandle {
         if visibleToSpinners {
           _ = slowPathDepth.wrappingSubtract(1, ordering: .relaxed)
         }
-        storage._tsanAcquire()
         // Locked!
         return
       }
