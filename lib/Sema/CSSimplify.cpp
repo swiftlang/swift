@@ -2975,11 +2975,44 @@ ConstraintSystem::SolutionKind ConstraintSystem::matchFunctionSendability(
   auto func1Sendable = dep1 ? isSendableCapture(dep1) : func1->isSendable();
   auto func2Sendable = dep2 ? isSendableCapture(dep2) : func2->isSendable();
 
-  if (func1Sendable != func2Sendable) {
+  // Compatibility-marked sides compare as the old adjustment left them
+  // (stripped): preserved attributes must not manufacture a mismatch the
+  // old code never saw. Sides without the bit keep declared attributes,
+  // so genuine mismatches still fail.
+  bool fromSendable = func1->isPreconcurrency() ? false : func1Sendable;
+  bool toSendable = func2->isPreconcurrency() ? false : func2Sendable;
+
+  if (fromSendable != toSendable) {
     // A @Sendable function can be a subtype of a non-@Sendable function.
-    if (kind < ConstraintKind::Subtype || func2Sendable) {
+    if (kind < ConstraintKind::Subtype || toSendable) {
       if (AddSendableAttribute::attempt(*this, kind, func1, func2, locator))
         return SolutionKind::Error;
+    }
+    return SolutionKind::Solved;
+  }
+
+  // Stripped Sendable matches. Without the compatibility bit the declared
+  // attributes match as well and there is nothing more to do. A bit-carrying
+  // side still differs in preserved attributes: conversions bridge those
+  // through the general function-conversion machinery, but exact matches
+  // apply through the LValue-cast path, which requires a recorded
+  // DeepEquality restriction. Record it when the pair is otherwise
+  // identical (mirroring the apply-time check); otherwise keep the
+  // historical error so the solution cannot apply with an unbridgeable
+  // pair.
+  if (kind < ConstraintKind::Subtype && !func1->isEqual(func2) &&
+      (func1->isPreconcurrency() || func2->isPreconcurrency())) {
+    auto erased1 = func1->stripConcurrency(/*recurse=*/true,
+                                           /*dropGlobalActor=*/false);
+    auto erased2 = func2->stripConcurrency(/*recurse=*/true,
+                                           /*dropGlobalActor=*/false);
+    if (erased1->isEqual(erased2)) {
+      addConversionRestriction(func1, func2,
+                               ConversionRestrictionKind::DeepEquality);
+    } else if (func1Sendable != func2Sendable &&
+               AddSendableAttribute::attempt(*this, kind, func1, func2,
+                                             locator)) {
+      return SolutionKind::Error;
     }
   }
   return SolutionKind::Solved;

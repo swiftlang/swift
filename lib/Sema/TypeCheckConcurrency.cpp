@@ -2690,6 +2690,13 @@ namespace {
 
           if (auto fromActor = fromFnType->getGlobalActor()) {
             if (!toFnType->hasGlobalActor()) {
+              // A value whose type carries the `@preconcurrency`
+              // compatibility bit predates concurrency checking: the old
+              // adjustment stripped its attributes before this check, so
+              // dropping them in the conversion must not diagnose.
+              if (fromFnType->isPreconcurrency())
+                return;
+
               auto dc = const_cast<DeclContext *>(getDeclContext());
               // If it's unsafe to drop global actor attribute:
               //  - for Sendable types we are going to perform Sendability

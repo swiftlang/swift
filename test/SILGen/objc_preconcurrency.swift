@@ -99,7 +99,7 @@ func testOptionalAssignSetter2(_ oldWorld: OldWorld) {
 // CHECK:         = enum $Optional<@callee_guaranteed () -> ()>, #Optional.some!enumelt
 // CHECK:       } // end sil function '$s19objc_preconcurrency21testMainHandlerWritesyyAA8OldWorldCF'
 func testMainHandlerWrites(_ oldWorld: OldWorld) {
-  oldWorld.handler = oldWorld.mainHandler // expected-warning{{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}} // expected-warning{{converting function value of type '@MainActor () -> Void' to '@Sendable () -> Void' loses global actor 'MainActor'}}
+  oldWorld.handler = oldWorld.mainHandler
   oldWorld.mainHandler = oldWorld.handler
 }
 
@@ -108,7 +108,7 @@ func testMainHandlerWrites(_ oldWorld: OldWorld) {
 // CHECK:         = convert_function {{.*}} : $@Sendable @callee_guaranteed () -> () to $@callee_guaranteed () -> ()
 // CHECK:       } // end sil function '$s19objc_preconcurrency32testMainHandlerNonOptionalWritesyyAA8OldWorldCF'
 func testMainHandlerNonOptionalWrites(_ oldWorld: OldWorld) {
-  oldWorld.nonOptionalHandler = oldWorld.nonOptionalMainHandler // expected-warning{{converting non-Sendable function value to '@Sendable () -> Void' may introduce data races}} // expected-warning{{converting function value of type '@MainActor () -> Void' to '@Sendable () -> Void' loses global actor 'MainActor'}}
+  oldWorld.nonOptionalHandler = oldWorld.nonOptionalMainHandler
   oldWorld.nonOptionalMainHandler = oldWorld.nonOptionalHandler
 }
 
