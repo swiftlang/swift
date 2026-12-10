@@ -1658,3 +1658,88 @@ func testUseBeforeDecl() throws {
     0
   }
 }
+
+// https://github.com/swiftlang/swift/issues/93645 - A nested statement where
+// every branch throws does not need to produce a value.
+func testNestedAllThrow1(_ x: Int, _ b: Bool) throws -> Int {
+  if x > 0 {
+    x
+  } else {
+    if b {
+      throw Err()
+    } else {
+      throw Err()
+    }
+  }
+}
+
+func testNestedAllThrow2(_ x: Int, _ b: Bool) throws -> Int {
+  return if x > 0 {
+    x
+  } else {
+    if b { throw Err() } else { throw Err() }
+  }
+}
+
+func testNestedAllThrow3(_ x: Int, _ b: Bool) throws -> Int {
+  let y = if x > 0 {
+    if b { throw Err() } else if .random() { throw Err() } else { throw Err() }
+  } else if x < 0 {
+    if b {
+      if .random() { throw Err() } else { throw Err() }
+    } else {
+      switch b {
+      case true:
+        throw Err()
+      case false:
+        throw Err()
+      }
+    }
+  } else {
+    x
+  }
+  return y
+}
+
+func testNestedAllThrow4(_ b: Bool) throws -> Int {
+  let fn = { () throws -> Int in
+    if b {
+      if .random() { throw Err() } else { throw Err() }
+    } else {
+      0
+    }
+  }
+  return try fn()
+}
+
+func testNestedAllThrow5(_ b: Bool) throws {
+  // If no branch produces a value, the type is 'Void'.
+  let x = if b {
+    // expected-warning@-1 {{constant 'x' inferred to have type 'Void', which may be unexpected}}
+    // expected-note@-2 {{add an explicit type annotation to silence this warning}}
+    if .random() { throw Err() } else { throw Err() }
+  } else {
+    throw Err()
+  }
+  _ = x
+}
+
+func testNestedNotAllThrow1(_ b: Bool) throws -> Int {
+  // The nested 'if' isn't exhaustive, so the branch doesn't end in a 'throw'.
+  let x = if b {
+    if .random() { throw Err() }
+  } else { // expected-error {{non-expression branch of 'if' expression may only end with a 'throw'}}
+    0
+  }
+  return x
+}
+
+func testNestedNotAllThrow2(_ b: Bool) throws -> Int {
+  let x = if b {
+    if .random() { throw Err() } else { () }
+    // expected-error@-1 {{branches have mismatching types '()' and 'Int'}}
+  } else {
+    0
+  }
+  return x
+}
