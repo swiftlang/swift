@@ -1329,6 +1329,39 @@ bb2:
   return %11 : $()
 }
 
+// The closure, which its call consumes, is destroyed through a
+// convert_escape_to_noescape on the other path. The call is combined, and the
+// closure's capture is destroyed on that path instead.
+//
+// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_destroyed_through_noescape_conversion :
+// CHECK:         [[THUNK:%.*]] = function_ref @atMostOnceThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[THUNK]](%0, %3, %1)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %1
+// CHECK:       } // end sil function 'test_at_most_once_closure_destroyed_through_noescape_conversion'
+sil [ossa] @test_at_most_once_closure_destroyed_through_noescape_conversion : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Int) -> Int, Builtin.Int1, Int) -> @out Int {
+bb0(%0 : $*Int, %1 : @owned $@noescape @callable(once) @callee_owned (Int) -> Int, %2 : $Builtin.Int1, %3 : $Int):
+  %4 = function_ref @atMostOnceThunk : $@convention(thin) (Int, @owned @noescape @callable(once) @callee_owned (Int) -> Int) -> @out Int
+  %5 = partial_apply [called_at_most_once] %4(%1) : $@convention(thin) (Int, @owned @noescape @callable(once) @callee_owned (Int) -> Int) -> @out Int
+  cond_br %2, bb1, bb2
+
+bb1:
+  %7 = apply %5(%0, %3) : $@callable(once) @callee_owned (Int) -> @out Int
+  br bb3
+
+bb2:
+  %9 = convert_escape_to_noescape %5 to $@noescape @callable(once) @callee_owned (Int) -> @out Int
+  destroy_value %9
+  store %3 to [trivial] %0
+  br bb3
+
+bb3:
+  %13 = tuple ()
+  return %13 : $()
+}
+
 // The new apply would borrow the on-stack closure after the convert_function
 // consumes it, and the closure consumes an exactly-once value, which combining
 // the new apply with the partial_apply would have to copy.
