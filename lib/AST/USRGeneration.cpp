@@ -219,6 +219,26 @@ swift::ClangUSRGenerationRequest::evaluate(Evaluator &evaluator,
   }
 
   if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // Don't apply the rules below to a Safe Foreign Function Implementation
+    // (SafeFFImpl). For a safe function loaded from a module with a
+    // .swiftsourceinfo, e.g. by a client that calls it, they would cause a
+    // request cycle (#95191):
+    //
+    //   USR of func
+    //   -> getImplementedObjCDecl(), for the '@implementation' rule below
+    //   -> ObjCInterfaceAndImplementationRequest(func)
+    //   -> lookupRelatedFuncs(func)
+    //   -> func->getLoc(), which looks `func` up in the .swiftsourceinfo by USR
+    //   -> USR of func
+    //
+    // A safe function doesn't need those rules: it's a Swift function with a
+    // Swift signature. The C function is implemented by the peer that
+    // `_AddSafeFFImplPeer` generates, which gets its USR from the rules below.
+    // So give the safe function a Swift USR. isSafeFFImpl() doesn't use
+    // getImplementedObjCDecl(), so this check can't start the cycle.
+    if (AFD->isSafeFFImpl())
+      return std::nullopt;
+
     // An '@implementation' function shares the USR of the C-family function it
     // implements.
     if (AFD->isObjCImplementation()) {
