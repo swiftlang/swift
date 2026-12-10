@@ -27,7 +27,7 @@ bool RefactoringActionConvertGuardExprToIfLetExpr::isApplicable(
   GuardStmt *guardStmt = nullptr;
 
   if (Info.ContainedNodes.size() > 0) {
-    if (auto S = Info.ContainedNodes[0].dyn_cast<Stmt *>()) {
+    if (auto S = dyn_cast<Stmt *>(Info.ContainedNodes[0])) {
       guardStmt = dyn_cast<GuardStmt>(S);
     }
   }
@@ -50,7 +50,7 @@ bool RefactoringActionConvertGuardExprToIfLetExpr::isApplicable(
 bool RefactoringActionConvertGuardExprToIfLetExpr::performChange() {
 
   // Get guard stmt
-  auto S = RangeInfo.ContainedNodes[0].dyn_cast<Stmt *>();
+  auto S = dyn_cast<Stmt *>(RangeInfo.ContainedNodes[0]);
   GuardStmt *Guard = dyn_cast<GuardStmt>(S);
 
   // Get guard condition

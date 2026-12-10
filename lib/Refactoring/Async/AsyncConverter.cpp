@@ -29,7 +29,8 @@ static DeclBaseName getDeclName(const Decl *D) {
 bool AsyncConverter::convert() {
   assert(Buffer.empty() && "AsyncConverter can only be used once");
 
-  if (auto *FD = dyn_cast_or_null<FuncDecl>(StartNode.dyn_cast<Decl *>())) {
+  if (auto *FD =
+          dyn_cast_or_null<FuncDecl>(dyn_cast<Decl *>(StartNode))) {
     addFuncDecl(FD);
     if (FD->getBody()) {
       convertNode(FD->getBody());
@@ -122,7 +123,7 @@ void AsyncConverter::insertAfter(ASTNode Node,
 }
 
 bool AsyncConverter::canCreateLegacyBody() {
-  FuncDecl *FD = dyn_cast<FuncDecl>(StartNode.dyn_cast<Decl *>());
+  FuncDecl *FD = dyn_cast<FuncDecl>(dyn_cast<Decl *>(StartNode));
   if (!FD) {
     return false;
   }
@@ -487,7 +488,8 @@ bool AsyncConverter::walkToExprPre(Expr *E) {
       // to have the @available attribute or a completion-like name.
       auto HandlerDesc = AsyncHandlerParamDesc::find(
           getUnderlyingFunc(CE->getFn()),
-          /*RequireAttributeOrName=*/StartNode.dyn_cast<Expr *>() != CE);
+          /*RequireAttributeOrName=*/dyn_cast<Expr *>(StartNode) !=
+              CE);
       if (HandlerDesc.isValid()) {
         return addCustom(CE->getSourceRange(),
                          [&]() { addHoistedCallback(CE, HandlerDesc); });
@@ -1438,7 +1440,7 @@ void AsyncConverter::addAwaitCall(const CallExpr *CE,
     }
     // 'res =' or '(res1, res2, ...) ='
     addTupleOf(ToPrint, OS, [&](DeclOrPattern Elt) {
-      if (auto *P = Elt.dyn_cast<const Pattern *>()) {
+      if (auto *P = dyn_cast<const Pattern *>(Elt)) {
         convertPattern(P);
         return;
       }

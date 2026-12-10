@@ -653,7 +653,8 @@ public:
   DeclNameRef getName() const { return Name; }
 
   EnumElementDecl *getElementDecl() const {
-    return ElementDeclOrUnresolvedOriginalExpr.dyn_cast<EnumElementDecl*>();
+    return dyn_cast_if_present<EnumElementDecl *>(
+        ElementDeclOrUnresolvedOriginalExpr);
   }
   void setElementDecl(EnumElementDecl *d) {
     ElementDeclOrUnresolvedOriginalExpr = d;

@@ -406,7 +406,7 @@ static SILValue cleanupLoadedCalleeValue(SILValue calleeValue) {
   // source of the store and erase it.
   if (destroy) {
     if (calleeValue) {
-      if (auto *sri = destroy.dyn_cast<StrongReleaseInst *>()) {
+      if (auto *sri = dyn_cast<StrongReleaseInst *>(destroy)) {
         SILBuilderWithScope(sri).emitStrongReleaseAndFold(sri->getLoc(),
                                                           calleeValue);
         sri->eraseFromParent();

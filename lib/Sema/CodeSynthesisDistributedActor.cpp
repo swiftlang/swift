@@ -1747,7 +1747,7 @@ static bool canSynthesizeDistributedThunk(AbstractFunctionDecl *distributedTarge
 FuncDecl *GetDistributedThunkRequest::evaluate(Evaluator &evaluator,
                                                Originator originator) const {
   AbstractFunctionDecl *distributedTarget = nullptr;
-  if (auto *storage = originator.dyn_cast<AbstractStorageDecl *>()) {
+  if (auto *storage = dyn_cast<AbstractStorageDecl *>(originator)) {
     if (!storage->isDistributed())
       return nullptr;
 
@@ -1806,7 +1806,7 @@ FuncDecl *
 GetDistributedRecipientResolvableProxyAdapterThunkRequest::evaluate(
     Evaluator &evaluator, Originator originator) const {
   AbstractFunctionDecl *distributedTarget = nullptr;
-  if (auto *storage = originator.dyn_cast<AbstractStorageDecl *>()) {
+  if (auto *storage = dyn_cast<AbstractStorageDecl *>(originator)) {
     if (!storage->isDistributed())
       return nullptr;
 

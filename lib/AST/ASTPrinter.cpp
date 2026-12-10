@@ -502,7 +502,7 @@ TypeTransformContext::TypeTransformContext(Type T)
 
 TypeTransformContext::TypeTransformContext(TypeOrExtensionDecl D)
     : BaseType(nullptr), Decl(D) {
-  if (auto NTD = Decl.Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto NTD = dyn_cast<NominalTypeDecl *>(Decl.Decl))
     BaseType = NTD->getDeclaredTypeInContext().getPointer();
   else {
     auto *ED = cast<ExtensionDecl *>(Decl.Decl);
@@ -4906,9 +4906,9 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
     PrintedSomething = true;
     Printer.printNewline();
     indent();
-    if (auto decl = element.dyn_cast<Decl*>()) {
+    if (auto decl = dyn_cast<Decl *>(element)) {
       printDeclWithAuxiliaryDecls(decl);
-    } else if (auto stmt = element.dyn_cast<Stmt*>()) {
+    } else if (auto stmt = dyn_cast<Stmt *>(element)) {
       visit(stmt);
     } else {
       visit(cast<Expr *>(element));
@@ -6380,7 +6380,7 @@ void PrintAST::visitReturnStmt(ReturnStmt *stmt) {
   if (!stmt->hasResult()) {
     if (auto *FD = dyn_cast<AbstractFunctionDecl>(Current)) {
       if (auto *Body = FD->getBody()) {
-        if (Body->getLastElement().dyn_cast<Stmt *>() == stmt) {
+        if (dyn_cast<Stmt *>(Body->getLastElement()) == stmt) {
           // Don't print empty return.
           return;
         }

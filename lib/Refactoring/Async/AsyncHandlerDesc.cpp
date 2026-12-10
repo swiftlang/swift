@@ -81,9 +81,10 @@ const ValueDecl *AsyncHandlerDesc::getHandler() const {
   if (!Handler) {
     return nullptr;
   }
-  if (auto Var = Handler.dyn_cast<const VarDecl *>()) {
+  if (auto Var = dyn_cast<const VarDecl *>(Handler)) {
     return Var;
-  } else if (auto Func = Handler.dyn_cast<const AbstractFunctionDecl *>()) {
+  } else if (auto Func =
+                 dyn_cast<const AbstractFunctionDecl *>(Handler)) {
     return Func;
   } else {
     llvm_unreachable("Unknown handler type");
@@ -91,9 +92,9 @@ const ValueDecl *AsyncHandlerDesc::getHandler() const {
 }
 
 StringRef AsyncHandlerDesc::getNameStr() const {
-  if (auto Var = Handler.dyn_cast<const VarDecl *>()) {
+  if (auto Var = dyn_cast<const VarDecl *>(Handler)) {
     return Var->getNameStr();
-  } else if (auto Func = Handler.dyn_cast<const AbstractFunctionDecl *>()) {
+  } else if (auto Func = dyn_cast<const AbstractFunctionDecl *>(Handler)) {
     return Func->getNameStr();
   } else {
     llvm_unreachable("Unknown handler type");
@@ -101,9 +102,9 @@ StringRef AsyncHandlerDesc::getNameStr() const {
 }
 
 swift::Type AsyncHandlerDesc::getType() const {
-  if (auto Var = Handler.dyn_cast<const VarDecl *>()) {
+  if (auto Var = dyn_cast<const VarDecl *>(Handler)) {
     return Var->getTypeInContext();
-  } else if (auto Func = Handler.dyn_cast<const AbstractFunctionDecl *>()) {
+  } else if (auto Func = dyn_cast<const AbstractFunctionDecl *>(Handler)) {
     auto Type = Func->getInterfaceType();
     // Undo the self curry thunk if we are referencing a member function.
     if (Func->hasImplicitSelfDecl()) {
@@ -164,7 +165,7 @@ CallExpr *AsyncHandlerDesc::getAsHandlerCall(ASTNode Node) const {
   if (!isValid())
     return nullptr;
 
-  if (auto E = Node.dyn_cast<Expr *>()) {
+  if (auto E = dyn_cast<Expr *>(Node)) {
     if (auto *CE = dyn_cast<CallExpr>(E->getSemanticsProvidingExpr())) {
       if (CE->getFn()->getReferencedDecl().getDecl() == getHandler()) {
         return CE;

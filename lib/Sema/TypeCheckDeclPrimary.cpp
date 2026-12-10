@@ -221,7 +221,7 @@ static void checkInheritanceClause(
   const ExtensionDecl *ext = nullptr;
   const TypeDecl *typeDecl = nullptr;
   const Decl *decl;
-  if ((ext = declUnion.dyn_cast<const ExtensionDecl *>())) {
+  if ((ext = dyn_cast<const ExtensionDecl *>(declUnion))) {
     decl = ext;
 
     // Protocol extensions can only have an inheritance clause

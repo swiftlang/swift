@@ -145,7 +145,7 @@ static bool isReferencedBySymbolName(const SILGlobalVariable *global,
 }
 
 static bool isVisibleExternally(DisjointAccessLocationKey key, SILModule *mod) {
-  if (auto *decl = key.dyn_cast<const VarDecl *>())
+  if (auto *decl = dyn_cast<const VarDecl *>(key))
     return isDeclVisibleExternally(decl, mod);
 
   auto *global = cast<const SILGlobalVariable *>(key);
@@ -165,7 +165,7 @@ static bool isVisibleExternally(DisjointAccessLocationKey key, SILModule *mod) {
 }
 
 static StringRef getName(DisjointAccessLocationKey key) {
-  if (auto *decl = key.dyn_cast<const VarDecl *>())
+  if (auto *decl = dyn_cast<const VarDecl *>(key))
     return decl->getNameStr();
 
   return cast<const SILGlobalVariable *>(key)->getName();

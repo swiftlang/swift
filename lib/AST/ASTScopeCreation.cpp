@@ -547,7 +547,7 @@ public:
     // scope. When ordering matters (i.e. var decl) we will have split the brace
     // statement into nested scopes.
     for (auto braceElement : bs->getElements()) {
-      if (auto localBinding = braceElement.dyn_cast<Decl *>()) {
+      if (auto localBinding = dyn_cast<Decl *>(braceElement)) {
         if (auto *vd = dyn_cast<ValueDecl>(localBinding)) {
           addDecl(vd);
           auto abiRole = ABIRoleInfo(vd);
@@ -635,16 +635,16 @@ ASTScopeImpl *ScopeCreator::addToScopeTreeAndReturnInsertionPoint(
   // expressions. We need to actually honor lookups through those bindings
   // in case they contain closures that bind additional variables in further
   // scopes.
-  if (auto *d = n.dyn_cast<Decl *>())
+  if (auto *d = dyn_cast<Decl *>(n))
     if (d->isImplicit())
       if (!isa<PatternBindingDecl>(d)
           || !cast<PatternBindingDecl>(d)->isDebuggerBinding())
         return parent;
 
   NodeAdder adder(endLoc);
-  if (auto *p = n.dyn_cast<Decl *>())
+  if (auto *p = dyn_cast<Decl *>(n))
     return adder.visit(p, parent, *this);
-  if (auto *p = n.dyn_cast<Expr *>())
+  if (auto *p = dyn_cast<Expr *>(n))
     return adder.visit(p, parent, *this);
   auto *p = cast<Stmt *>(n);
   return adder.visit(p, parent, *this);

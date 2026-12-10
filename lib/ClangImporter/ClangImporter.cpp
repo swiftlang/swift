@@ -2136,7 +2136,7 @@ bool ClangImporter::Implementation::importHeader(
 
   // Wrap all Clang imports under a Swift import decl.
   for (auto &Import : BridgeHeaderTopLevelImports) {
-    if (auto *ClangImport = Import.dyn_cast<clang::ImportDecl*>()) {
+    if (auto *ClangImport = dyn_cast<clang::ImportDecl *>(Import)) {
       Import = createImportDecl(SwiftContext, adapter, ClangImport, {});
     }
   }
@@ -4417,12 +4417,12 @@ bool ClangImporter::Implementation::isVisibleClangEntry(
 
 bool ClangImporter::Implementation::isVisibleClangEntry(
     SwiftLookupTable::SingleEntry entry) const {
-  if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (auto clangDecl = dyn_cast_if_present<clang::NamedDecl *>(entry)) {
     return isVisibleClangEntry(clangDecl);
   }
 
   // If it's a macro from a module, check whether the module has been imported.
-  if (auto moduleMacro = entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (auto moduleMacro = dyn_cast_if_present<clang::ModuleMacro *>(entry)) {
     clang::Module *module = moduleMacro->getOwningModule();
     return module->NameVisibility == clang::Module::AllVisible;
   }
@@ -4461,7 +4461,7 @@ ClangModuleUnit::lookupNestedType(Identifier name,
     // If the entry is not visible, skip it.
     if (!owner.isVisibleClangEntry(entry)) continue;
 
-    auto *clangDecl = entry.dyn_cast<clang::NamedDecl *>();
+    auto *clangDecl = dyn_cast<clang::NamedDecl *>(entry);
     if (!clangDecl)
       continue;
 
@@ -4537,7 +4537,7 @@ void ClangImporter::loadExtensions(NominalTypeDecl *nominal,
         // If the entry is not visible, skip it.
         if (!Impl.isVisibleClangEntry(entry)) continue;
 
-        if (auto decl = entry.dyn_cast<clang::NamedDecl *>()) {
+        if (auto decl = dyn_cast<clang::NamedDecl *>(entry)) {
           // Import the context of this declaration, which has the
           // side effect of creating instantiations.
           (void)Impl.importDeclContextOf(decl, effectiveClangContext);
@@ -6019,7 +6019,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
     ValueDecl *decl = nullptr;
     // If it's a Clang declaration, try to import it.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       bool isNamespace = isa<clang::NamespaceDecl>(clangDecl);
       Decl *realDecl =
           importDeclReal(clangDecl->getMostRecentDecl(), CurrentVersion,
@@ -6031,9 +6031,9 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
       if (!decl) continue;
     } else if (!name.isSpecial()) {
       // Try to import a macro.
-      if (auto modMacro = entry.dyn_cast<clang::ModuleMacro *>())
+      if (auto modMacro = dyn_cast<clang::ModuleMacro *>(entry))
         decl = importMacro(name.getBaseIdentifier(), modMacro);
-      else if (auto clangMacro = entry.dyn_cast<clang::MacroInfo *>())
+      else if (auto clangMacro = dyn_cast<clang::MacroInfo *>(entry))
         decl = importMacro(name.getBaseIdentifier(), clangMacro);
       else
         llvm_unreachable("new kind of lookup table entry");
@@ -6086,7 +6086,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
     // If we have a declaration and nothing matched so far, try the names used
     // in other versions of Swift.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       const clang::NamedDecl *recentClangDecl =
           clangDecl->getMostRecentDecl();
 
@@ -6239,7 +6239,7 @@ void ClangImporter::Implementation::diagnoseMemberValue(
 void ClangImporter::Implementation::diagnoseTargetDirectly(
     ImportDiagnosticTarget target,
     llvm::SmallPtrSetImpl<const clang::Decl *> &visited) {
-  if (const clang::Decl *decl = target.dyn_cast<const clang::Decl *>()) {
+  if (const clang::Decl *decl = dyn_cast<const clang::Decl *>(target)) {
     if (visited.insert(decl).second)
       Walker.TraverseDecl(const_cast<clang::Decl *>(decl));
 
@@ -6254,7 +6254,7 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
       if (*definition && visited.insert(*definition).second)
         Walker.TraverseDecl(const_cast<clang::Decl *>(*definition));
   } else if (const clang::MacroInfo *macro =
-                 target.dyn_cast<const clang::MacroInfo *>()) {
+                 dyn_cast<const clang::MacroInfo *>(target)) {
     Walker.VisitMacro(macro);
   }
 }
@@ -6262,14 +6262,13 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
 ImportDiagnosticTarget
 ClangImporter::Implementation::importDiagnosticTargetFromLookupTableEntry(
     SwiftLookupTable::SingleEntry entry) {
-  if (clang::NamedDecl *decl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (clang::NamedDecl *decl = dyn_cast<clang::NamedDecl *>(entry)) {
     return decl;
   }
-  if (const clang::MacroInfo *macro = entry.dyn_cast<clang::MacroInfo *>()) {
+  if (const clang::MacroInfo *macro = dyn_cast<clang::MacroInfo *>(entry)) {
     return macro;
   }
-  if (const clang::ModuleMacro *macro =
-          entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (const clang::ModuleMacro *macro = dyn_cast<clang::ModuleMacro *>(entry)) {
     return macro->getMacroInfo();
   }
   llvm_unreachable("SwiftLookupTable::Single entry must be a NamedDecl, "
@@ -6293,7 +6292,7 @@ bool ClangImporter::Implementation::emitDiagnosticsForTarget(
   for (const auto &entry : llvm::reverse(diags)) {
     clang::SourceLocation loc = entry.loc.isValid() ? entry.loc : fallbackLoc;
     HeaderLoc hdrLoc(loc);
-    if (const auto *declTarget = target.dyn_cast<const clang::Decl *>()) {
+    if (const auto *declTarget = dyn_cast<const clang::Decl *>(target)) {
       if (const auto *func = llvm::dyn_cast<clang::FunctionDecl>(declTarget)) {
         if (func->isTemplateInstantiation()) {
           if (const auto *pattern = func->getTemplateInstantiationPattern()) {
@@ -6831,7 +6830,7 @@ getCalledBaseCxxMethod(ClangImporter &importer, const FuncDecl *baseMember) {
   if (body->getElements().empty())
     return nullptr;
   ReturnStmt *returnStmt = dyn_cast_or_null<ReturnStmt>(
-      body->getElements().front().dyn_cast<Stmt *>());
+      dyn_cast<Stmt *>(body->getElements().front()));
   if (!returnStmt)
     return nullptr;
   Expr *returnExpr = returnStmt->getResult();

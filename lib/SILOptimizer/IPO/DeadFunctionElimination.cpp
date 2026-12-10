@@ -338,7 +338,7 @@ class DeadFunctionAndGlobalElimination {
       return;
     mi->methodIsCalled = true;
     for (FuncImpl &FImpl : mi->implementingFunctions) {
-      if (auto Conf = FImpl.Impl.dyn_cast<ProtocolConformance *>()) {
+      if (auto Conf = dyn_cast_if_present<ProtocolConformance *>(FImpl.Impl)) {
         SILWitnessTable *WT = Module->lookUpWitnessTable(Conf);
         if (!WT || isAlive(WT))
           ensureAlive(FImpl.F);

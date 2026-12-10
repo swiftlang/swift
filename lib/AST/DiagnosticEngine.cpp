@@ -395,7 +395,7 @@ SourceLoc DiagnosticEngine::getBestAddImportFixItLoc(SourceFile *SF) const {
   for (auto item : SF->getTopLevelItems()) {
     // If we found an import declaration, we want to insert after it.
     if (auto importDecl =
-            dyn_cast_or_null<ImportDecl>(item.dyn_cast<Decl *>())) {
+            dyn_cast_or_null<ImportDecl>(dyn_cast<Decl *>(item))) {
       SourceLoc loc = importDecl->getEndLoc();
       if (loc.isValid()) {
         bestLoc = Lexer::getLocForEndOfLine(SM, loc);
@@ -412,7 +412,7 @@ SourceLoc DiagnosticEngine::getBestAddImportFixItLoc(SourceFile *SF) const {
     // For any other item, we want to insert before it, including the
     // attributes of a declaration.
     SourceLoc loc = item.getStartLoc();
-    if (auto *D = item.dyn_cast<Decl *>())
+    if (auto *D = dyn_cast<Decl *>(item))
       loc = D->getSourceRangeIncludingAttrs().Start;
     if (loc.isValid()) {
       bestLoc = Lexer::getLocForStartOfLine(SM, loc);
@@ -1656,7 +1656,7 @@ getGeneratedSourceInfoMacroName(const GeneratedSourceInfo &info) {
       }
 
       if (auto expansionExpr = dyn_cast_or_null<MacroExpansionExpr>(
-              expansionNode.dyn_cast<Expr *>())) {
+              dyn_cast<Expr *>(expansionNode))) {
         return expansionExpr->getMacroName().getFullName();
       }
 
@@ -1708,7 +1708,7 @@ DiagnosticEngine::getGeneratedSourceBufferNotes(SourceLoc loc) {
       // is attached to.
       CustomAttr *attachedAttr = generatedInfo->attachedMacroCustomAttr;
       Decl *attachedDecl =
-          attachedAttr ? expansionNode.dyn_cast<Decl *>() : nullptr;
+          attachedAttr ? dyn_cast<Decl *>(expansionNode) : nullptr;
       SourceRange origRange = attachedDecl
                                   ? attachedDecl->getSourceRangeIncludingAttrs()
                                   : expansionNode.getSourceRange();

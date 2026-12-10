@@ -1415,11 +1415,11 @@ AvailabilityScope *AvailabilityScope::getOrBuildForSourceFile(SourceFile &SF) {
   // with StartElem.
   AvailabilityScopeBuilder builder(rootScope, ctx);
   for (auto item : SF.getTopLevelItems()) {
-    if (auto decl = item.dyn_cast<Decl *>())
+    if (auto decl = dyn_cast<Decl *>(item))
       builder.build(decl);
-    else if (auto expr = item.dyn_cast<Expr *>())
+    else if (auto expr = dyn_cast<Expr *>(item))
       builder.build(expr);
-    else if (auto stmt = item.dyn_cast<Stmt *>())
+    else if (auto stmt = dyn_cast<Stmt *>(item))
       builder.build(stmt);
   }
 

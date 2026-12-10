@@ -846,9 +846,10 @@ void ConstraintLocatorBuilder::dump(ConstraintSystem *CS) const {
 }
 
 void ConstraintLocatorBuilder::dump(SourceManager *SM, llvm::raw_ostream &out) const {
-  if (auto prev = previous.dyn_cast<ConstraintLocator *>()) {
+  if (auto prev = dyn_cast_if_present<ConstraintLocator *>(previous)) {
     prev->dump(SM, out);
-  } else if (auto prev = previous.dyn_cast<ConstraintLocatorBuilder *>()) {
+  } else if (auto prev =
+                 dyn_cast_if_present<ConstraintLocatorBuilder *>(previous)) {
     prev->dump(SM, out);
   }
   if (element) {

@@ -3696,7 +3696,7 @@ class DeclDeserializer {
     }
 
     auto inherited = ctx.AllocateCopy(inheritedTypes);
-    if (auto *typeDecl = decl.dyn_cast<TypeDecl *>())
+    if (auto *typeDecl = dyn_cast<TypeDecl *>(decl))
       typeDecl->setInherited(inherited);
     else
       cast<ExtensionDecl *>(decl)->setInherited(inherited);

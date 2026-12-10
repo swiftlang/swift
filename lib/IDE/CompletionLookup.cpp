@@ -159,7 +159,7 @@ bool swift::ide::isCodeCompletionAtTopLevel(const DeclContext *DC) {
       return true;
     if (body->getElements().size() > 1)
       return false;
-    auto expr = body->getFirstElement().dyn_cast<Expr *>();
+    auto expr = dyn_cast<Expr *>(body->getFirstElement());
     if (!expr)
       return false;
     if (CodeCompletionExpr *CCExpr = dyn_cast<CodeCompletionExpr>(expr)) {

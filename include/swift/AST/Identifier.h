@@ -579,7 +579,8 @@ public:
   /// such as the 'foo' in 'func foo(x:Int, y:Int)' or the 'bar' in
   /// 'var bar: Int'.
   DeclBaseName getBaseName() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->BaseName;
 
     return cast<DeclBaseName>(BaseNameOrCompound);
@@ -592,7 +593,8 @@ public:
 
   /// Retrieve the names of the arguments, if there are any.
   ArrayRef<Identifier> getArgumentNames() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->getArgumentNames();
 
     return { };
@@ -601,7 +603,7 @@ public:
   bool isSpecial() const { return getBaseName().isSpecial(); }
 
   explicit operator bool() const {
-    if (BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return true;
     return !cast<DeclBaseName>(BaseNameOrCompound).empty();
   }

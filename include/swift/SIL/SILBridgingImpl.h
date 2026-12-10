@@ -883,7 +883,7 @@ BridgedLocation BridgedLocation::getArtificialUnreachableLocation() {
 //===----------------------------------------------------------------------===//
 
 OptionalBridgedDebugScope BridgedDebugScope::getParentScope() const {
-  return {scope->Parent.dyn_cast<const swift::SILDebugScope *>()};
+  return {llvm::dyn_cast<const swift::SILDebugScope *>(scope->Parent)};
 }
 OptionalBridgedDebugScope BridgedDebugScope::getInlinedCallSite() const {
   return {scope->InlinedCallSite};

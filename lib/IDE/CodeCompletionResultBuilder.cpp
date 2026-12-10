@@ -62,12 +62,12 @@ copyAssociatedUSRs(llvm::BumpPtrAllocator &Allocator, const Decl *D) {
       [&](llvm::PointerUnion<const ValueDecl *, const clang::NamedDecl *> OD) {
         llvm::SmallString<128> SS;
         bool Ignored = true;
-        if (auto *OVD = OD.dyn_cast<const ValueDecl *>()) {
+        if (auto *OVD = dyn_cast<const ValueDecl *>(OD)) {
           if (shouldCopyAssociatedUSRForDecl(OVD)) {
             llvm::raw_svector_ostream OS(SS);
             Ignored = printValueDeclUSR(OVD, OS);
           }
-        } else if (auto *OND = OD.dyn_cast<const clang::NamedDecl *>()) {
+        } else if (auto *OND = dyn_cast<const clang::NamedDecl *>(OD)) {
           Ignored = clang::index::generateUSRForDecl(OND, SS);
         }
 
@@ -198,7 +198,7 @@ CodeCompletionResult *CodeCompletionResultBuilder::takeResult() {
       if (Sink.LastModule.first == CurrentModule.getOpaqueValue()) {
         ModuleName = Sink.LastModule.second;
       } else {
-        if (auto *C = CurrentModule.dyn_cast<const clang::Module *>()) {
+        if (auto *C = dyn_cast<const clang::Module *>(CurrentModule)) {
           ModuleName =
               NullTerminatedStringRef(C->getFullModuleName(), Allocator);
         } else {

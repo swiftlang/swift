@@ -685,9 +685,7 @@ public:
 
   /// If this is for a module lookup, returns the module. Otherwise returns
   /// \c nullptr.
-  ModuleDecl *getModule() const {
-    return fileOrModule.dyn_cast<ModuleDecl *>();
-  }
+  ModuleDecl *getModule() const { return dyn_cast<ModuleDecl *>(fileOrModule); }
 
   /// Retrieve the file or module for the lookup, as a DeclContext.
   DeclContext *getDC() const {

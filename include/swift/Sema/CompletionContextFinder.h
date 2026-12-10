@@ -46,7 +46,7 @@ public:
   PreWalkAction walkToDeclPre(Decl *D) override;
 
   bool hasCompletionExpr() const {
-    return CompletionNode.dyn_cast<CodeCompletionExpr *>() != nullptr;
+    return dyn_cast_if_present<CodeCompletionExpr *>(CompletionNode) != nullptr;
   }
 
   CodeCompletionExpr *getCompletionExpr() const {
@@ -55,7 +55,7 @@ public:
   }
 
   bool hasCompletionKeyPathComponent() const {
-    return CompletionNode.dyn_cast<const KeyPathExpr *>() != nullptr;
+    return dyn_cast_if_present<const KeyPathExpr *>(CompletionNode) != nullptr;
   }
 
   bool hasCompletion() const {

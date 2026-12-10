@@ -2800,8 +2800,8 @@ namespace {
             // Will initially be nullptr if `canonicalCaseIter` points to a
             // memoized result.
             const clang::EnumConstantDecl *canonConstant =
-                canonicalCaseIter->
-                  second.dyn_cast<const clang::EnumConstantDecl *>();
+                dyn_cast<const clang::EnumConstantDecl *>(
+                    canonicalCaseIter->second);
 
             // First, either import the canonical constant for this case,
             // or extract the memoized result of a previous import (and use it
@@ -2895,7 +2895,7 @@ namespace {
       // Verify that they are all in the enum's member list. (rdar://148213237)
       if (CONDITIONAL_ASSERT_enabled()) {
         for (const auto &entry : canonicalEnumConstants) {
-          auto importedCase = entry.second.dyn_cast<EnumElementDecl *>();
+          auto importedCase = dyn_cast<EnumElementDecl *>(entry.second);
           if (!importedCase)
             continue;
 
@@ -8552,7 +8552,7 @@ SwiftDeclConverter::getImplicitProperty(ImportedName importedName,
   bool foundAccessor = false;
   for (auto entry : lookupTable->lookup(SerializedSwiftName(propertyName),
                                         importedName.getEffectiveContext())) {
-    auto decl = entry.dyn_cast<clang::NamedDecl *>();
+    auto decl = dyn_cast<clang::NamedDecl *>(entry);
     if (!decl)
       continue;
 

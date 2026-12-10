@@ -277,8 +277,8 @@ SourceLookupCache &SourceFile::getCache() const {
 static Expr *getAsExpr(Decl *decl) { return nullptr; }
 static Decl *getAsDecl(Decl *decl) { return decl; }
 
-static Expr *getAsExpr(ASTNode node) { return node.dyn_cast<Expr *>(); }
-static Decl *getAsDecl(ASTNode node) { return node.dyn_cast<Decl *>(); }
+static Expr *getAsExpr(ASTNode node) { return dyn_cast<Expr *>(node); }
+static Decl *getAsDecl(ASTNode node) { return dyn_cast<Decl *>(node); }
 
 template <typename Range>
 void SourceLookupCache::addToUnqualifiedLookupCache(Range items,
@@ -455,7 +455,7 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
 
     // Handle macro expansion expressions, which show up in when we have
     // freestanding macros in "script" mode.
-    if (auto expr = item.dyn_cast<MacroExpansionExpr *>()) {
+    if (auto expr = dyn_cast<MacroExpansionExpr *>(item)) {
       topLevelCodeDecl = dyn_cast<TopLevelCodeDecl>(expr->getDeclContext());
       if (topLevelCodeDecl) {
         bool introducesArbitraryNames = false;
@@ -475,7 +475,7 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
       }
     }
 
-    auto *decl = item.dyn_cast<Decl *>();
+    auto *decl = dyn_cast<Decl *>(item);
     if (decl) {
       // This code deliberately avoids `forEachAttachedMacro`, because it
       // will perform overload resolution and possibly invoke unqualified
@@ -1988,7 +1988,7 @@ StringRef ModuleDecl::ReverseFullNameIterator::operator*() const {
   // Return the module's real (binary) name, which can be different from
   // the name if module aliasing was used (-module-alias flag). The real
   // name is used for serialization and loading.
-  if (auto *swiftModule = current.dyn_cast<const ModuleDecl *>())
+  if (auto *swiftModule = dyn_cast<const ModuleDecl *>(current))
     return swiftModule->getRealName().str();
 
   auto *clangModule =
@@ -3858,7 +3858,7 @@ bool SourceFile::walk(ASTWalker &walker) {
                                                         /*freestanding*/ false)
                    : getTopLevelItems();
   for (auto Item : Items) {
-    if (auto D = Item.dyn_cast<Decl *>()) {
+    if (auto D = dyn_cast<Decl *>(Item)) {
       if (D->walk(walker))
         return true;
     } else {
@@ -3870,8 +3870,8 @@ bool SourceFile::walk(ASTWalker &walker) {
       //
       // FIXME: Update existing ASTWalkers to deal with accessors appearing as
       // children of the storage instead.
-      if (auto *ASD = dyn_cast_or_null<AbstractStorageDecl>(
-              Item.dyn_cast<Decl *>())) {
+      if (auto *ASD =
+              dyn_cast_or_null<AbstractStorageDecl>(dyn_cast<Decl *>(Item))) {
         for (auto AD : ASD->getAllAccessors()) {
           if (AD->walk(walker))
             return true;
@@ -4350,28 +4350,28 @@ getClangModule(llvm::PointerUnion<const ModuleDecl *, const void *> Union) {
 
 StringRef ModuleEntity::getName(bool useRealNameIfAliased) const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return useRealNameIfAliased ? SwiftMod->getRealName().str() : SwiftMod->getName().str();
   return getClangModule(Mod)->Name;
 }
 
 std::string ModuleEntity::getFullName(bool useRealNameIfAliased) const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return std::string(useRealNameIfAliased ? SwiftMod->getRealName() : SwiftMod->getName());
   return getClangModule(Mod)->getFullModuleName();
 }
 
 bool ModuleEntity::isSystemModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isSystemModule();
   return getClangModule(Mod)->IsSystem;
 }
 
 bool ModuleEntity::isNonUserModule() const {
   assert(!Mod.isNull());
-  if (auto *SwiftMod = Mod.dyn_cast<const ModuleDecl *>())
+  if (auto *SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isNonUserModule();
   // TODO: Should handle clang modules as well
   return getClangModule(Mod)->IsSystem;
@@ -4379,14 +4379,14 @@ bool ModuleEntity::isNonUserModule() const {
 
 bool ModuleEntity::isBuiltinModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isBuiltinModule();
   return false;
 }
 
 const ModuleDecl* ModuleEntity::getAsSwiftModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod;
   return nullptr;
 }

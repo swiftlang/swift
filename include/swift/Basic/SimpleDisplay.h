@@ -165,7 +165,7 @@ namespace swift {
   template<typename T, typename U>
   void simple_display(llvm::raw_ostream &out,
                       const llvm::PointerUnion<T, U> &ptrUnion) {
-    if (const auto t = ptrUnion.template dyn_cast<T>())
+    if (const auto t = dyn_cast<T>(ptrUnion))
       simple_display(out, t);
     else
       simple_display(out, cast<U>(ptrUnion));

@@ -950,7 +950,7 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
     if (u.isNull())
       return;
 
-    if (auto *SRI = u.dyn_cast<StrongRetainInst *>()) {
+    if (auto *SRI = dyn_cast<StrongRetainInst *>(u)) {
       callbacks.deleteInst(SRI);
       return;
     }
@@ -963,7 +963,7 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
   if (u.isNull())
     return;
 
-  if (auto *rvi = u.dyn_cast<RetainValueInst *>()) {
+  if (auto *rvi = dyn_cast<RetainValueInst *>(u)) {
     callbacks.deleteInst(rvi);
     return;
   }

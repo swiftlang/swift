@@ -553,7 +553,7 @@ private:
         return false;
 
       // Multi-decls should have the same nominal type as a common parent
-      if (auto ParentDecl = Parent.dyn_cast<Decl *>())
+      if (auto ParentDecl = dyn_cast_if_present<Decl *>(Parent))
         return isa<NominalTypeDecl>(ParentDecl);
 
       return false;
@@ -904,7 +904,7 @@ public:
     // Widen the node's source range to include all attributes to get a range
     // match if a function with its attributes has been selected.
     auto getSourceRangeIncludingAttrs = [](ASTNode N) -> SourceRange {
-      if (auto D = N.dyn_cast<Decl *>()) {
+      if (auto D = dyn_cast<Decl *>(N)) {
         return D->getSourceRangeIncludingAttrs();
       } else {
         return N.getSourceRange();

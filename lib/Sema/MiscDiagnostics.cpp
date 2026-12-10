@@ -4250,7 +4250,7 @@ public:
       if (Body->getNumElements() > 1) {
         auto element = Body->getLastElement();
         // Let's see if the last statement would make for a valid return value.
-        if (auto expr = element.dyn_cast<Expr *>()) {
+        if (auto expr = dyn_cast<Expr *>(element)) {
           auto exprType = expr->getType();
           // Function body might not be valid and we cannot reply on
           // \c typeCheckStmt here to propagate HadError because its

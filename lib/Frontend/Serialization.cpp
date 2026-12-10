@@ -22,7 +22,7 @@
 using namespace swift;
 
 static ModuleDecl *getModule(ModuleOrSourceFile DC) {
-  if (auto M = DC.dyn_cast<ModuleDecl *>())
+  if (auto M = dyn_cast<ModuleDecl *>(DC))
     return M;
   return cast<SourceFile *>(DC)->getParentModule();
 }

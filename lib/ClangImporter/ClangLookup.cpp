@@ -186,7 +186,7 @@ directRecordMemberLookup(ClangImporter &Importer,
   // The same Clang decl can appear under multiple contexts, so dedup.
   llvm::SmallPtrSet<const clang::NamedDecl *, 4> seen;
   for (auto entry : foundDecls) {
-    auto *found = entry.dyn_cast<clang::NamedDecl *>();
+    auto *found = dyn_cast<clang::NamedDecl *>(entry);
     if (!found)
       continue; // What we found wasn't a NamedDecl
     if (!seen.insert(found).second)
@@ -241,7 +241,7 @@ TinyPtrVector<ValueDecl *> CXXNamespaceMemberLookup::evaluate(
         lookupTable->lookup(SerializedSwiftName(name.getBaseName()),
                             EffectiveClangContext());
     for (SwiftLookupTable::SingleEntry foundEntry : foundDecls) {
-      auto *foundDecl = foundEntry.dyn_cast<clang::NamedDecl *>();
+      auto *foundDecl = dyn_cast<clang::NamedDecl *>(foundEntry);
       if (!foundDecl)
         continue; // What we found wasn't a NamedDecl
       // Different tables may record different redeclarations of one entity.

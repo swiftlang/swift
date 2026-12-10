@@ -482,7 +482,7 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
         // must mark all functions following one. This makes them behave
         // as if they were in local context for the purposes of capture
         // emission in SILGen.
-        if (auto *stmt = Result.dyn_cast<Stmt *>())
+        if (auto *stmt = dyn_cast<Stmt *>(Result))
           if (isa<GuardStmt>(stmt))
             IsFollowingGuard = true;
       }
@@ -497,11 +497,11 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
 
     if (!NeedParseErrorRecovery && Tok.is(tok::semi)) {
       PreviousHadSemi = true;
-      if (auto *E = Result.dyn_cast<Expr*>())
+      if (auto *E = dyn_cast_if_present<Expr *>(Result))
         E->TrailingSemiLoc = consumeToken(tok::semi);
-      else if (auto *S = Result.dyn_cast<Stmt*>())
+      else if (auto *S = dyn_cast_if_present<Stmt *>(Result))
         S->TrailingSemiLoc = consumeToken(tok::semi);
-      else if (auto *D = Result.dyn_cast<Decl*>())
+      else if (auto *D = dyn_cast_if_present<Decl *>(Result))
         D->TrailingSemiLoc = consumeToken(tok::semi);
       else
         assert(!Result && "Unsupported AST node");

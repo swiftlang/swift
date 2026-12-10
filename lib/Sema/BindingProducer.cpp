@@ -644,7 +644,8 @@ static bool shouldIgnoreHoleForCodeCompletion(ConstraintSystem &cs,
     // Avoid simplifying the locator if the constraint system didn't ignore
     // any arguments.
     auto argExpr = simplifyLocatorToAnchor(typeVar->getImpl().getLocator());
-    if (cs.isArgumentIgnoredForCodeCompletion(argExpr.dyn_cast<Expr *>())) {
+    if (cs.isArgumentIgnoredForCodeCompletion(
+            dyn_cast_if_present<Expr *>(argExpr))) {
       return true;
     }
   }
@@ -952,7 +953,7 @@ void ConjunctionElement::findReferencedVariables(
   }
 
   if (auto *patternBinding =
-          dyn_cast_or_null<PatternBindingDecl>(element.dyn_cast<Decl *>())) {
+          dyn_cast_or_null<PatternBindingDecl>(dyn_cast<Decl *>(element))) {
     // Let's not walk into placeholder variable initializers, since they
     // are type-checked separately right now.
     if (isPlaceholderVar(patternBinding))
