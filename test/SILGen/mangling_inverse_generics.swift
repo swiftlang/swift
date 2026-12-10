@@ -361,6 +361,49 @@ extension E where T: ~Copyable & NoncopyableProto {
 }
 
 //===----------------------------------------------------------------------===//
+// @_preInverseGenerics in @abi
+//===----------------------------------------------------------------------===//
+
+// The ABI-only decl determines the mangling, so the attribute counts when it's
+// on that decl and is ignored when it's only on the API decl.
+
+extension E where T: ~Copyable {
+  // DEMANGLED: test.E.abiOnly() -> ()
+  // CHECK: sil [ossa] @$s4test1EV7abiOnlyyyF : $@convention(method) <T where T : ~Copyable> (@guaranteed E<T>) -> () {
+  @abi(@_preInverseGenerics func abiOnly())
+  public func api_abiOnly() {}
+
+  // DEMANGLED: (extension in test):test.E< where A: ~Swift.Copyable>.apiOnly() -> ()
+  // CHECK: sil [ossa] @$s4test1EVAARi_zrlE7apiOnlyyyF : $@convention(method) <T where T : ~Copyable> (@guaranteed E<T>) -> () {
+  @_preInverseGenerics
+  @abi(func apiOnly())
+  public func api_apiOnly() {}
+
+  // DEMANGLED: default argument 0 of test.E.abiDefaultArg(Swift.Int) -> ()
+  // CHECK: sil non_abi [serialized] [ossa] @$s4test1EV13abiDefaultArgyySiFfA_ : $@convention(thin) <T where T : ~Copyable> () -> Int {
+
+  // DEMANGLED: test.E.abiDefaultArg(Swift.Int) -> ()
+  // CHECK: sil [ossa] @$s4test1EV13abiDefaultArgyySiF : $@convention(method) <T where T : ~Copyable> (Int, @guaranteed E<T>) -> () {
+  @abi(@_preInverseGenerics func abiDefaultArg(_ x: Int))
+  public func api_abiDefaultArg(_ x: Int = 0) {}
+
+  // DEMANGLED: test.E.abiComputed.getter : Swift.Int
+  // CHECK: sil [ossa] @$s4test1EV11abiComputedSivg : $@convention(method) <T where T : ~Copyable> (@guaranteed E<T>) -> Int {
+
+  // DEMANGLED: test.E.abiComputed.setter : Swift.Int
+  // CHECK: sil [ossa] @$s4test1EV11abiComputedSivs : $@convention(method) <T where T : ~Copyable> (Int, @inout E<T>) -> () {
+  // DEMANGLED: test.E.abiComputed.modify : Swift.Int
+  // CHECK: sil [transparent] [serialized] [ossa] @$s4test1EV11abiComputedSivM : $@yield_once @convention(method) <T where T : ~Copyable> (@inout E<T>) -> @yields @inout Int {
+  @abi(@_preInverseGenerics var abiComputed: Int)
+  public var api_abiComputed: Int { get { 0 } set {} }
+
+  // DEMANGLED: (extension in test):test.E< where A: ~Swift.Copyable>.abiExcept<A where A1: ~Swift.Copyable>(A1) -> ()
+  // CHECK: sil [ossa] @$s4test1EVAARi_zrlE9abiExceptyyqd__Ri_d__lF : $@convention(method) <T where T : ~Copyable><U where U : ~Copyable, U : ~Escapable> (@in_guaranteed U, @guaranteed E<T>) -> () {
+  @abi(@_preInverseGenerics(except: ~Copyable) func abiExcept<U: ~Copyable & ~Escapable>(_ u: borrowing U))
+  public func api_abiExcept<U: ~Copyable & ~Escapable>(_ u: borrowing U) {}
+}
+
+//===----------------------------------------------------------------------===//
 // @_preInverseGenerics(except:)
 //===----------------------------------------------------------------------===//
 

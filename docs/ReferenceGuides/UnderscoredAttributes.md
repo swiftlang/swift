@@ -1052,6 +1052,18 @@ The purpose of this attribute is to aid in adopting noncopyable generics
 (SE-427) in existing libraries without breaking ABI; it is for advanced users
 only.
 
+On a declaration with an `@abi` attribute, the ABI-only declaration inside
+`@abi(...)` determines the mangling, so this attribute must be written there.
+It has no effect on the API declaration, and the compiler warns if it's
+written there:
+
+```swift
+extension G where T: ~Copyable {
+  @abi(@_preInverseGenerics func h())
+  public func h() {}
+}
+```
+
 > **WARNING:** Before applying this attribute, you _must manually verify_ that
 > there never were any implementations of `foo` that contained a copy of `t`, 
 > to ensure correctness. There is no way to prove this by simply inspecting the
