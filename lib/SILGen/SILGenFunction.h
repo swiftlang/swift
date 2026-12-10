@@ -1514,9 +1514,11 @@ public:
   ManagedValue emitGlobalActorIsolation(SILLocation loc,
                                         CanType globalActorType);
 
-  /// Emit a "hoppable" reference to an executor for the opaque isolation
-  /// stored in an @isolated(any) function value.
-  SILValue emitLoadErasedExecutor(SILLocation loc, ManagedValue fn);
+  /// Generate a hop to the opaque isolation stored in an @isolated(any)
+  /// function value. The borrow of the function ends after the hop, so the
+  /// caller can consume the function afterward.
+  ExecutorBreadcrumb emitHopToErasedIsolation(SILLocation loc,
+                                              ManagedValue fn);
 
   /// Load the opaque isolation value from an @isolated(any) function
   /// value.
