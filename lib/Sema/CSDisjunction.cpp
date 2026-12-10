@@ -998,4 +998,35 @@ void SolverDisjunction::pruneDisjunction(ConstraintSystem &cs,
         }
       }
     });
+
+  // Clear the lvalue flag on ApplyExpr if none of the choices can yield inout.
+  auto *resultTypeVar = argFuncType->getResult()->getAs<TypeVariableType>();
+  if (!resultTypeVar) {
+    return;
+  }
+  auto &impl = resultTypeVar->getImpl();
+
+  if (!impl.canBindToLValue()) {
+    return;
+  }
+  if (!impl.isFunctionResult()) {
+    return;
+  }
+
+  // Subscript and key path component results are function results too, and they
+  // can be l-values without yielding `inout`.
+  if (!isExpr<ApplyExpr>(impl.getLocator()->getAnchor())) {
+    return;
+  }
+
+  bool anyYieldsInOut = false;
+  forEachDisjunctionChoice(
+      cs, disjunction, [&](Constraint *, ValueDecl *, FunctionType *fnType) {
+        if (fnType->isCoroutine() && fnType->getSingleYield().isInOut()) {
+          anyYieldsInOut = true;
+        }
+      });
+  if (!anyYieldsInOut) {
+    impl.setCanBindToLValue(cs.getTrail(), /*enabled=*/false);
+  }
 }
