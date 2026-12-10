@@ -4668,6 +4668,47 @@ private:
     return true;
   }
 
+  /// Reject a `@c`, `@_cdecl` or `@objc` implementation of a function with
+  /// C++ language linkage, which only `@cxx` can implement. Returns true if an
+  /// error was diagnosed.
+  bool diagnoseCxxFunctionWithoutCxxAttr(ValueDecl *req, ValueDecl *cand) {
+    const auto *clangFD =
+        dyn_cast_or_null<clang::FunctionDecl>(req->getClangDecl());
+    if (!clangFD ||
+        clangFD->getLanguageLinkage() != clang::CXXLanguageLinkage ||
+        cand->getAttrs().hasAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+      return false;
+
+    // In an extension of a C++ type or namespace the attribute itself is
+    // already an error.
+    if (!cand->getDeclContext()->isModuleScopeContext())
+      return false;
+
+    const DeclAttribute *langAttr =
+        cand->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      langAttr = cand->getAttrs().getAttribute<ObjCAttr>(/*AllowInvalid=*/true);
+    if (!langAttr)
+      return false;
+
+    StringRef cxxName = req->getCDeclName();
+    {
+      auto diag = diagnose(cand, diag::cxx_func_requires_cxx_attr, cand,
+                           langAttr, cxxName);
+      // `@_cdecl` names the function with a string literal, which `@cxx`
+      // does not take.
+      bool isUnderscored =
+          isa<CDeclAttr>(langAttr) && cast<CDeclAttr>(langAttr)->Underscored;
+      if (cand->getASTContext().LangOpts.hasFeature(
+              Feature::CxxImplementation) &&
+          !isUnderscored && !langAttr->isImplicit() &&
+          langAttr->getLocation().isValid())
+        diag.fixItReplace(SourceRange(langAttr->getLocation()), "cxx");
+    }
+    diagnose(req, diag::cxx_func_cxx_linkage_here, cxxName, langAttr);
+    return true;
+  }
+
   void diagnoseOutcome(MatchOutcome outcome, ValueDecl *req, ValueDecl *cand,
                        ObjCSelector explicitObjCName) {
     // If the candidate was invalid, we've already diagnosed the likely cause of
@@ -4676,6 +4717,11 @@ private:
       hasDiagnosed = true;
       return;
     }
+
+    // Whether the signatures match does not matter for a function the
+    // attribute cannot implement.
+    if (diagnoseCxxFunctionWithoutCxxAttr(req, cand))
+      return;
 
     // `@c @implementation` originals intentionally have a different
     // signature from the C header declaration (safe Swift types vs. unsafe C
