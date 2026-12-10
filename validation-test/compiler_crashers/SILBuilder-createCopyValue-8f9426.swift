@@ -1,5 +1,5 @@
 // {"extraArgs":["-O","-enable-experimental-feature","Lifetimes"],"kind":"emit-sil","signature":"swift::SILBuilder::createCopyValue(swift::SILLocation, swift::SILValue)","signatureAssert":"Assertion failed: ((getFunction().getFunctionStage() == SILStage::Raw || !operand->getType().isMoveOnly()) && \"should not be copying move-only values in canonical SIL\"), function createCopyValue","signatureNext":"BridgedBuilder::createCopyValue"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O -enable-experimental-feature Lifetimes %s
+// RUN: %target-swift-frontend -emit-sil -O -enable-experimental-feature Lifetimes %s
 // REQUIRES: swift_feature_Lifetimes
 enum c: Error {
   case d(Int)
