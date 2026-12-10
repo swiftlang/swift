@@ -106,12 +106,12 @@ prefix func +// this should be a comment, not an operator
 prefix func -/* this also should be a comment, not an operator */
 (arg: Int) -> Int { return arg }
 
-func +*/ () {}   // expected-error {{expected identifier in function declaration}} expected-error {{unexpected end of block comment}}
+func +*/ () {}   // expected-cparser-error {{expected identifier in function declaration}} expected-cparser-error {{unexpected end of block comment}} expected-astgen-error {{'+*/' is not a valid identifier}}
 func errors() {
-  */    // expected-error {{unexpected end of block comment}}
+  */    // expected-cparser-error {{unexpected end of block comment}} expected-astgen-error {{unexpected code in function}}
   
   // rdar://12962712 - reject */ in an operator as it should end a block comment.
-  */+    // expected-error {{unexpected end of block comment}}
+  */+    // expected-cparser-error {{unexpected end of block comment}}
 }
 
 prefix operator ...
@@ -182,8 +182,8 @@ _ = x☃⃠y
 func test_14705150() {
   let a = 4
   var b! = a  // expected-error {{type annotation missing in pattern}}
-  // expected-error @-1 {{consecutive statements on a line must be separated by ';'}} {{8-8=;}}
-  // expected-error @-2 {{expected expression}}
+  // expected-cparser-error @-1 {{consecutive statements on a line must be separated by ';'}} {{8-8=;}}
+  // expected-cparser-error @-2 {{expected expression}} expected-astgen-error@-2 {{unexpected code '! = a' in function}}
 
 }
 
@@ -256,7 +256,7 @@ protocol P0 {
 }
 
 protocol P1 {
-  func %%%(lhs: Self, rhs: Self) -> Self // expected-error{{operator '%%%' declared in protocol must be 'static'}}{{3-3=static }}
+  func %%%(lhs: Self, rhs: Self) -> Self // expected-cparser-error{{operator '%%%' declared in protocol must be 'static'}}{{3-3=static }} expected-astgen-error {{operator '%%%' declared in type 'P1' must be 'static'}}
 }
 
 struct S0 {
@@ -421,8 +421,8 @@ func testPrefixOperatorOnTuple() {
 
   let foo = (1, 2)
   _ = ∫foo
-  _ = (∫)foo
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = (∫)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '(Int, Int)' is unused}}
   (∫)(foo)
   _ = ∫(1, 2)
@@ -440,8 +440,8 @@ func testPostfixOperatorOnTuple<A, B>(a: A, b: B) {
   _ = foo§
 
   // FIX-ME: "...could not be inferred" is irrelevant
-  _ = (§)foo
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = (§)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}
   // expected-warning@-4 {{expression of type '(A, (B, B), A)' is unused}}

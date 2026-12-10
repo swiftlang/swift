@@ -950,6 +950,21 @@ static std::optional<Feature> getImpliedFeature(Feature specifiedFeature) {
   llvm_unreachable("unhandled Feature in switch");
 }
 
+/// Whether `feature` is an experimental feature that this compiler was built to
+/// enable by default.
+///
+/// Such a feature is enabled unless the command line mentions it, and it can be
+/// turned off with `-disable-experimental-feature` even where experimental
+/// features are otherwise restricted.
+static bool isOnByDefaultInThisBuild(Feature feature) {
+#if SWIFT_BUILD_SWIFT_SYNTAX && defined(SWIFT_ENABLE_ASTGEN_BY_DEFAULT)
+  // Parse with the swift-syntax parser and ASTGen.
+  if (feature == Feature::ParserASTGen)
+    return true;
+#endif
+  return false;
+}
+
 bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
                              DiagnosticEngine &Diags) {
   using namespace options;
@@ -1037,9 +1052,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
     }
 
     // If this is a known experimental feature, allow it in +Asserts
-    // (non-release) builds for testing purposes.
+    // (non-release) builds for testing purposes. A feature this build turns on
+    // by default can always be turned back off.
+    bool isOptingOutOfDefault =
+        !isEnableFeatureFlag && isOnByDefaultInThisBuild(*feature);
     if (Opts.RestrictNonProductionExperimentalFeatures &&
-        !feature->isAvailableInProduction()) {
+        !feature->isAvailableInProduction() && !isOptingOutOfDefault) {
       Diags.diagnose(SourceLoc(),
                      diag::experimental_not_supported_in_production,
                      featureName);
@@ -1160,6 +1178,12 @@ bool swift::parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
       continue;
     }
   }
+
+  // Turn on ASTGen if this build does so by default, unless the command line
+  // enabled or disabled it explicitly.
+  if (isOnByDefaultInThisBuild(Feature::ParserASTGen) &&
+      !seenFeatures.contains(Feature::ParserASTGen))
+    Opts.enableFeature(Feature::ParserASTGen);
 
   // Map historical flags over to experimental features. We do this for all
   // compilers because that's how existing experimental feature flags work.
@@ -2937,6 +2961,23 @@ static bool temporarilySuppressEmbeddedRestrictionDiagnostics(ArgList &args) {
   return false;
 }
 
+/// Add the prefixes of each -verify-additional-prefix-if-feature that apply
+/// now that the enabled features are known.
+static void resolveConditionalVerifierPrefixes(DiagnosticOptions &Opts,
+                                               const LangOptions &LangOpts) {
+  for (const auto &conditional : Opts.ConditionalDiagnosticVerifierPrefixes) {
+    auto feature = Feature::getUpcomingFeature(conditional.FeatureName);
+    if (!feature)
+      feature = Feature::getExperimentalFeature(conditional.FeatureName);
+    assert(feature && "feature name was checked when parsing the option");
+    const std::string &prefix = LangOpts.hasFeature(*feature)
+                                    ? conditional.OnPrefix
+                                    : conditional.OffPrefix;
+    if (!prefix.empty())
+      Opts.AdditionalDiagnosticVerifierPrefixes.push_back(prefix);
+  }
+}
+
 static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
                                 DiagnosticEngine &Diags) {
   // NOTE: This executes at the beginning of parsing the command line and cannot
@@ -2969,6 +3010,19 @@ static bool ParseDiagnosticArgs(DiagnosticOptions &Opts, ArgList &Args,
     Opts.AdditionalVerifierFiles.push_back(A->getValue());
   for (Arg *A : Args.filtered(OPT_verify_additional_prefix))
     Opts.AdditionalDiagnosticVerifierPrefixes.push_back(A->getValue());
+  for (Arg *A : Args.filtered(OPT_verify_additional_prefix_if_feature)) {
+    SmallVector<StringRef, 3> parts;
+    StringRef(A->getValue()).split(parts, ':');
+    if (parts.size() != 3 || parts[0].empty() ||
+        !(Feature::getUpcomingFeature(parts[0]) ||
+          Feature::getExperimentalFeature(parts[0]))) {
+      Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
+                     A->getAsString(Args), A->getValue());
+      return true;
+    }
+    Opts.ConditionalDiagnosticVerifierPrefixes.push_back(
+        {parts[0].str(), parts[1].str(), parts[2].str()});
+  }
 
   Opts.UseColor |=
       Args.hasFlag(OPT_color_diagnostics,
@@ -4767,6 +4821,7 @@ bool CompilerInvocation::parseArgs(
                     ModuleInterfaceOpts, FrontendOpts)) {
     return true;
   }
+  resolveConditionalVerifierPrefixes(DiagnosticOpts, LangOpts);
 
   if (ParseTypeCheckerArgs(TypeCheckerOpts, ParsedArgs, Diags, LangOpts, FrontendOpts)) {
     return true;

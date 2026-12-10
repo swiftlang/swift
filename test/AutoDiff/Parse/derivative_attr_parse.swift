@@ -50,7 +50,7 @@ func dNestedTypeFunc() -> ()
 /// Bad
 
 // expected-error @+2 {{expected an original function name}}
-// expected-error @+1 {{expected declaration}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: 3)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
@@ -62,7 +62,7 @@ func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
 }
 
-// expected-error @+1 {{expected a colon ':' after 'wrt'}}
+// expected-cparser-error @+1 {{expected a colon ':' after 'wrt'}} expected-astgen-error@+1 {{expected ':' and arguments in differentiability argument}}
 @derivative(of: foo, wrt)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
@@ -75,7 +75,7 @@ func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
 }
 
 // expected-error @+2 {{expected ')' in 'derivative' attribute}}
-// expected-error @+1 {{expected declaration}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: foo, wrt: x, blah)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
     return (x, { $0 })
@@ -107,8 +107,8 @@ func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
 }
 
 // TF-1168: missing comma before `wrt:`.
-// expected-error @+2 {{expected ',' separator}} {{20-20=,}}
-// expected-error @+1 {{expected declaration}}
+// expected-cparser-error @+2 {{expected ',' separator}} {{20-20=,}} expected-astgen-error@+2 {{expected ',' separator}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: foo wrt: x)
 func dfoo(x: Float) -> (value: Float, differential: (Float) -> (Float)) {
   return (x, { $0 })
@@ -127,8 +127,13 @@ func testLocalDerivativeRegistration() {
   func dsin()
 }
 
-// expected-error @+2 {{expected ',' separator}}
-// expected-error @+1 {{expected declaration}}
+// The C++ parser rejects a type-qualified accessor here: it backtracks over the
+// whole base type when it sees the accessor label (see the FIXME in
+// `parseBaseTypeForQualifiedDeclName`). ASTGen reads it as intended, as base
+// `nestedType`, name `name`, accessor `set`. This difference is intentional;
+// see test/ASTGen/derivative_qualified_accessor.swift.
+// expected-cparser-error @+2 {{expected ',' separator}}
+// expected-cparser-error @+1 {{expected declaration}}
 @derivative(of: nestedType.name.set)
 func dNestedTypePropertySetter() -> ()
 

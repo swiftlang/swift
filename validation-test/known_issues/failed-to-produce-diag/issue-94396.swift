@@ -7,8 +7,9 @@
 }
 
 struct ContentView {
-  // expected-error@+3 {{failed to produce diagnostic for expression; please submit a bug report}}
-  // expected-error@+2 {{invalid character in source file}}
-  // expected-error@+1 {{unicode curly quote found, replace with '"'}}
+  // expected-error@+4 {{failed to produce diagnostic for expression; please submit a bug report}}
+  // expected-error@+3 {{invalid character in source file}}
+  // expected-cparser-error@+2 {{unicode curly quote found, replace with '"'}}
+  // expected-astgen-error@+1 {{unicode curly quote found; use '"' instead}}
   @State var name: String = „“
 }

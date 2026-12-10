@@ -9,7 +9,7 @@ BOOM
 #endif
 
 #if hasAttribute(cobol)
-this is unparsed junk // expected-error{{consecutive statements on a line must be separated by}}
+this is unparsed junk // expected-error{{consecutive statements on a line must be separated by}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 #endif
 
 #if hasAttribute(optional)
