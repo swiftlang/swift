@@ -20,6 +20,7 @@
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Remarks/RemarkFormat.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Path.h"
@@ -338,20 +339,14 @@ SupplementaryOutputPathsComputer::computeOutputPaths() const {
             deriveDefaultSupplementaryOutputPathExcludingExtension(
               OutputFiles[i], input);
 
-        auto YAMLOptRecordPath = determineSupplementaryOutputFilename(
-          options::OPT_save_optimization_record,
-          "",
-          file_types::TY_YAMLOptRecord, "",
-          defaultSupplementaryOutputPathExcludingExtension, true);
-        outputs.YAMLOptRecordPath = YAMLOptRecordPath;
-
-        auto bitstreamOptRecordPath = determineSupplementaryOutputFilename(
-          options::OPT_save_optimization_record,
-          "",
-          file_types::TY_BitstreamOptRecord, "",
-          defaultSupplementaryOutputPathExcludingExtension, true);
-
-        outputs.BitstreamOptRecordPath = bitstreamOptRecordPath;
+        const file_types::ID optRecordType = getOptRecordType();
+        auto optRecordPath = determineSupplementaryOutputFilename(
+            options::OPT_save_optimization_record, "", optRecordType, "",
+            defaultSupplementaryOutputPathExcludingExtension, true);
+        if (optRecordType == file_types::TY_YAMLOptRecord)
+          outputs.YAMLOptRecordPath = optRecordPath;
+        else
+          outputs.BitstreamOptRecordPath = optRecordPath;
       }
 
       outputPaths.emplace_back(std::move(outputs));
@@ -446,6 +441,14 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
 
   unsigned silOutputIndex = findSILIndexForModuleName();
 
+  // In multi-threaded WMO, N is the number of inputs, but the per-file outputs
+  // can have fewer paths, for example no optimization record path when only IR
+  // is requested. Use an empty path for the inputs that have none.
+  auto getPerFilePath = [](const std::vector<std::string> &paths,
+                           unsigned index) -> std::string {
+    return index < paths.size() ? paths[index] : std::string();
+  };
+
   for (unsigned i = 0; i < N; ++i) {
     SupplementaryOutputPaths sop;
     // In multi-threaded WMO with multiple IR outputs, most supplementary outputs
@@ -470,10 +473,10 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
     sop.ConstValuesOutputPath = (*constValuesOutput)[moduleIndex];
     sop.ModuleSemanticInfoOutputPath = (*moduleSemanticInfoOutput)[moduleIndex];
     // Optimization record paths are per-file in multi-threaded WMO, like IR
-    sop.YAMLOptRecordPath = (*optRecordOutput)[i];
-    sop.BitstreamOptRecordPath = (*optRecordOutput)[i];
+    sop.YAMLOptRecordPath = getPerFilePath(*optRecordOutput, i);
+    sop.BitstreamOptRecordPath = getPerFilePath(*optRecordOutput, i);
     sop.SILOutputPath = (*silOutput)[silOutputIndex];
-    sop.LLVMIROutputPath = (*irOutput)[i];
+    sop.LLVMIROutputPath = getPerFilePath(*irOutput, i);
     result.push_back(sop);
   }
   return result;
@@ -711,14 +714,13 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
       file_types::TY_SwiftModuleFile, mainOutputIfUsableForModule,
       defaultSupplementaryOutputPathExcludingExtension);
 
-  auto YAMLOptRecordPath = determineSupplementaryOutputFilename(
-      OPT_save_optimization_record, pathsFromArguments.YAMLOptRecordPath,
-      file_types::TY_YAMLOptRecord, "",
-      defaultSupplementaryOutputPathExcludingExtension);
-  auto bitstreamOptRecordPath = determineSupplementaryOutputFilename(
-      OPT_save_optimization_record, pathsFromArguments.BitstreamOptRecordPath,
-      file_types::TY_BitstreamOptRecord, "",
-      defaultSupplementaryOutputPathExcludingExtension);
+  const file_types::ID optRecordType = getOptRecordType();
+  const bool isYAMLOptRecord = optRecordType == file_types::TY_YAMLOptRecord;
+  auto optRecordPath = determineSupplementaryOutputFilename(
+      OPT_save_optimization_record,
+      isYAMLOptRecord ? pathsFromArguments.YAMLOptRecordPath
+                      : pathsFromArguments.BitstreamOptRecordPath,
+      optRecordType, "", defaultSupplementaryOutputPathExcludingExtension);
 
   auto SILOutputPath = pathsFromArguments.SILOutputPath;
   auto LLVMIROutputPath = pathsFromArguments.LLVMIROutputPath;
@@ -744,8 +746,10 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
   sop.APIDescriptorOutputPath = APIDescriptorOutputPath;
   sop.ConstValuesOutputPath = constValuesOutputPath;
   sop.ModuleSemanticInfoOutputPath = ModuleSemanticInfoOutputPath;
-  sop.YAMLOptRecordPath = YAMLOptRecordPath;
-  sop.BitstreamOptRecordPath = bitstreamOptRecordPath;
+  if (isYAMLOptRecord)
+    sop.YAMLOptRecordPath = optRecordPath;
+  else
+    sop.BitstreamOptRecordPath = optRecordPath;
   sop.SILOutputPath = SILOutputPath;
   sop.LLVMIROutputPath = LLVMIROutputPath;
   return sop;
@@ -762,6 +766,22 @@ StringRef SupplementaryOutputPathsComputer::
     return llvm::sys::path::filename(input.getFileName());
 
   return ModuleName;
+}
+
+file_types::ID SupplementaryOutputPathsComputer::getOptRecordType() const {
+  // Same as performCompileStepsPostSema(), which writes the YAML record only
+  // for the YAML format. An invalid format is diagnosed with the SIL options.
+  if (const Arg *A =
+          Args.getLastArg(options::OPT_save_optimization_record_EQ)) {
+    auto format = llvm::remarks::parseFormat(A->getValue());
+    if (!format) {
+      llvm::consumeError(format.takeError());
+      return file_types::TY_YAMLOptRecord;
+    }
+    if (*format != llvm::remarks::Format::YAML)
+      return file_types::TY_BitstreamOptRecord;
+  }
+  return file_types::TY_YAMLOptRecord;
 }
 
 std::string

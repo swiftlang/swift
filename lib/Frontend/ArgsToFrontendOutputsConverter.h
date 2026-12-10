@@ -182,6 +182,11 @@ private:
   StringRef deriveDefaultSupplementaryOutputPathExcludingExtension(
       StringRef outputFilename, const InputFile &) const;
 
+  /// The type of the optimization record the compilation writes: only the
+  /// record in the format requested by -save-optimization-record= is written,
+  /// see SILOptions::OptRecordFormat.
+  file_types::ID getOptRecordType() const;
+
   /// \return empty string if no output file.
   std::string determineSupplementaryOutputFilename(
       options::ID emitOpt, std::string pathFromArgumentsOrFilelists,

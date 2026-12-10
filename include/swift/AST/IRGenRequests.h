@@ -73,7 +73,6 @@ private:
   std::unique_ptr<llvm::LLVMContext> Context;
   std::unique_ptr<llvm::Module> Module;
   std::unique_ptr<llvm::TargetMachine> Target;
-  std::unique_ptr<llvm::raw_fd_ostream> RemarkStream;
 
   GeneratedModule() : Context(nullptr), Module(nullptr), Target(nullptr) {}
 
@@ -87,10 +86,9 @@ public:
   /// needed, use \c GeneratedModule::null() instead.
   explicit GeneratedModule(std::unique_ptr<llvm::LLVMContext> &&Context,
                            std::unique_ptr<llvm::Module> &&Module,
-                           std::unique_ptr<llvm::TargetMachine> &&Target,
-                           std::unique_ptr<llvm::raw_fd_ostream> &&RemarkStream)
+                           std::unique_ptr<llvm::TargetMachine> &&Target)
       : Context(std::move(Context)), Module(std::move(Module)),
-        Target(std::move(Target)), RemarkStream(std::move(RemarkStream)) {
+        Target(std::move(Target)) {
     assert(getModule() && "Use GeneratedModule::null() instead");
     assert(getContext() && "Use GeneratedModule::null() instead");
     assert(getTargetMachine() && "Use GeneratedModule::null() instead");
