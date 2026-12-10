@@ -823,6 +823,7 @@ public:
   friend class MissingMemberFailure;
   friend struct ClosureIsolatedByPreconcurrency;
   friend class SolverTrail;
+  friend class SolverDisjunction;
 
   /// Expressions that are known to be unevaluated.
   /// Note: this is only used to support ObjCSelectorExpr at the moment.
