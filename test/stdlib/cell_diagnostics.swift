@@ -1,6 +1,5 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature Cells -enable-experimental-feature Lifetimes -strict-memory-safety
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Lifetimes -strict-memory-safety
 
-// REQUIRES: swift_feature_Cells
 // REQUIRES: swift_feature_Lifetimes
 
 struct Person {

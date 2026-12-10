@@ -1,8 +1,7 @@
-// RUN: %target-run-simple-swift(-enable-experimental-feature Cells -enable-experimental-feature Lifetimes)
-// RUN: %target-run-simple-swift(-O -enable-experimental-feature Cells -enable-experimental-feature Lifetimes)
+// RUN: %target-run-simple-swift(-enable-experimental-feature Lifetimes)
+// RUN: %target-run-simple-swift(-O -enable-experimental-feature Lifetimes)
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_Cells
 // REQUIRES: swift_feature_Lifetimes
 // XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
