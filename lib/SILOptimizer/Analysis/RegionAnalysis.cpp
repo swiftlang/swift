@@ -1981,7 +1981,8 @@ struct PartitionOpBuilder {
         srcOperand));
   }
 
-  void addSend(TrackableValue value, Operand *op) {
+  void addSend(TrackableValue value, Operand *op,
+               PartitionOp::Options options = {}) {
     if (value.isSendable())
       return;
 
@@ -1990,7 +1991,7 @@ struct PartitionOpBuilder {
            "sent value should already have been encountered");
 
     currentInstPartitionOps->emplace_back(
-        PartitionOp::Send(lookupValueID(representative), op));
+        PartitionOp::Send(lookupValueID(representative), op, options));
   }
 
   void addUndoSend(TrackableValue value, SILInstruction *unsendingInst) {
@@ -2369,25 +2370,43 @@ class PartitionOpTranslator {
     return calleeFn;
   }
 
-  /// Returns a bit for each argument operand of \p pai that is sent, or
-  /// std::nullopt if the body needs to be analyzed but isn't available.
-  std::optional<llvm::SmallBitVector>
+  /// The results of getSentCapturesOfNoncopyableClosure for the isolated
+  /// non-escaping noncopyable closures, which are needed both where the
+  /// closure is formed and where it's passed to a call.
+  llvm::DenseMap<PartialApplyInst *, std::optional<SentValues>>
+      isolatedClosureSentCaptures;
+
+  /// Returns the sent captures of the isolated non-escaping noncopyable closure
+  /// \p pai, or std::nullopt if its body isn't available.
+  std::optional<SentValues>
+  getSentCapturesOfIsolatedNoncopyableClosure(PartialApplyInst *pai) {
+    auto [iter, inserted] = isolatedClosureSentCaptures.try_emplace(pai);
+    if (inserted)
+      iter->second =
+          getSentCapturesOfNoncopyableClosure(pai, /*analyzeBody=*/true);
+    return iter->second;
+  }
+
+  /// Returns how each argument operand of \p pai is sent, relative to the
+  /// closure's isolation, or std::nullopt if the body needs to be analyzed but
+  /// isn't available.
+  std::optional<SentValues>
   getSentCapturesOfNoncopyableClosure(PartialApplyInst *pai, bool analyzeBody) {
     ApplySite callSite(pai);
     auto captures = callSite.getArgumentOperands();
-    llvm::SmallBitVector sent(captures.size());
+    SentValues result(captures.size());
 
     SmallVector<unsigned, 4> capturesToAnalyze;
     for (auto [index, op] : llvm::enumerate(captures)) {
       if (!tryToTrackValue(op.get()))
         continue;
       if (callSite.isSending(op))
-        sent.set(index);
+        result.markSent(index, /*outsideIsolation=*/true);
       else if (analyzeBody)
         capturesToAnalyze.push_back(index);
     }
     if (capturesToAnalyze.empty())
-      return sent;
+      return result;
 
     auto *calleeFn = getCalleeDefinition(pai);
     if (!calleeFn)
@@ -2406,7 +2425,7 @@ class PartitionOpTranslator {
       calleeArgs.push_back(calleeArg);
     }
     if (inferableCaptures.empty())
-      return sent;
+      return result;
 
     // If the body can't be analyzed, conservatively send all of the captures
     // that can be inferred to be `sending`.
@@ -2414,16 +2433,17 @@ class PartitionOpTranslator {
     RegionAnalysisFunctionInfo calleeInfo(calleeFn, &calleePOFI);
     if (!calleeInfo.isSupportedFunction()) {
       for (unsigned index : inferableCaptures)
-        sent.set(index);
-      return sent;
+        result.markSent(index, /*outsideIsolation=*/true);
+      return result;
     }
 
-    auto sentArgs = calleeInfo.wereValuesEverSent(calleeArgs);
+    auto sentArgs = calleeInfo.wereValuesEverSent(
+        calleeArgs, SILIsolationInfo::getFunctionIsolation(calleeFn));
     for (auto [argIndex, index] : llvm::enumerate(inferableCaptures)) {
-      if (sentArgs.test(argIndex))
-        sent.set(index);
+      if (sentArgs.isSent(argIndex))
+        result.markSent(index, sentArgs.isSentOutsideIsolation(argIndex));
     }
-    return sent;
+    return result;
   }
 
   /// How translateSILPartialApply translates a partial_apply.
@@ -2505,15 +2525,14 @@ class PartitionOpTranslator {
     if (!calleeFn)
       return;
 
-    auto sentCaptures =
-        getSentCapturesOfNoncopyableClosure(pai, /*analyzeBody=*/true);
+    auto sentCaptures = getSentCapturesOfIsolatedNoncopyableClosure(pai);
     if (!sentCaptures)
       return;
 
     ApplySite callSite(pai);
     SmallVector<Operand *, 4> unsentCaptures;
     for (auto [index, op] : llvm::enumerate(callSite.getArgumentOperands())) {
-      if (sentCaptures->test(index))
+      if (sentCaptures->isSent(index))
         continue;
 
       // The other captures stay sent, like the captures of any other isolated
@@ -2998,7 +3017,7 @@ public:
       if (!lookupResult)
         continue;
 
-      if (sentCaptures && !sentCaptures->test(index)) {
+      if (sentCaptures && !sentCaptures->isSent(index)) {
         operandsToMerge.push_back(&op);
         continue;
       }
@@ -3024,14 +3043,34 @@ public:
     REGIONBASEDISOLATION_LOG(llvm::dbgs()
                              << "Translating Isolated Partial Apply!\n");
 
+    // The body of a non-escaping noncopyable closure treats the captures that
+    // it sends as disconnected, even if they share the closure's isolation. So
+    // the captures that it sends outside of its own isolation domain must be
+    // sent like `sending` arguments, without eliding the send or later uses
+    // because the isolation matches. If the body isn't available, treat every
+    // capture as sent outside of the closure's isolation domain.
+    //
+    // Whether the body treats a capture as disconnected depends on the
+    // closure's AST type (see canInferSendingForClosureCapture), not on the
+    // shape of its uses, so don't check isNoEscapePartialApply here.
+    std::optional<SentValues> capturesSentByBody;
+    bool bodyCanSendCaptures = pai->hasCalledAtMostOnceSemantics();
+    if (bodyCanSendCaptures)
+      capturesSentByBody = getSentCapturesOfIsolatedNoncopyableClosure(pai);
+
     // For each argument operand.
-    for (auto &op : applySite.getArgumentOperands()) {
+    for (auto [index, op] : llvm::enumerate(applySite.getArgumentOperands())) {
       // See if we tracked it.
       if (auto lookupResult = tryToTrackValue(op.get())) {
         // If we are tracking it, sent it and if it is actor derived, mark
         // our partial apply as actor derived.
+        PartitionOp::Options options;
+        if (bodyCanSendCaptures &&
+            (!capturesSentByBody ||
+             capturesSentByBody->isSentOutsideIsolation(index)))
+          options |= PartitionOp::Flag::SendDespiteMatchingIsolation;
         builder.addRequire(*lookupResult);
-        builder.addSend(lookupResult->value, &op);
+        builder.addSend(lookupResult->value, &op, options);
       }
     }
 
@@ -5263,10 +5302,18 @@ struct SendQueryEvaluator final
 
 } // end anonymous namespace
 
-llvm::SmallBitVector
-RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
+SentValues
+RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values,
+                                               SILIsolationInfo isolation) {
   assert(supportedFunction && "Unsupported Function?!");
-  llvm::SmallBitVector result(values.size());
+  SentValues result(values.size());
+
+  // The cache is only valid for one isolation.
+  if (!sentValuesCacheIsolation ||
+      !sentValuesCacheIsolation->hasSameIsolation(isolation)) {
+    sentValuesCache.clear();
+    sentValuesCacheIsolation = isolation;
+  }
 
   // First, use the answers that are already known, and find the elements of
   // the values that need to be checked.
@@ -5274,13 +5321,15 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
   for (auto [index, value] : llvm::enumerate(values)) {
     if (auto iter = sentValuesCache.find(value);
         iter != sentValuesCache.end()) {
-      result[index] = iter->second;
+      if (iter->second != SentValueKind::NotSent)
+        result.markSent(index,
+                        iter->second == SentValueKind::SentOutsideIsolation);
       continue;
     }
 
     auto trackableValue = getValueMap().getTrackableValue(value);
     if (trackableValue.value.isSendable()) {
-      sentValuesCache[value] = false;
+      sentValuesCache[value] = SentValueKind::NotSent;
       continue;
     }
     pending.push_back({unsigned(index), trackableValue.value.getID()});
@@ -5301,16 +5350,37 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
       sendingIndirectResultElts.push_back(argValue.value.getID());
   }
 
-  unsigned numUnsent = pending.size();
-  auto markSent = [&](unsigned index) {
-    if (!result.test(index)) {
-      result.set(index);
-      --numUnsent;
+  // Returns true if \p op sends its value anywhere other than to a region with
+  // \p isolation.
+  auto isSentOutsideIsolation = [&](Operand *op) {
+    if (!isolation.hasActorIsolation())
+      return true;
+
+    // The callee of a `sending` argument can send it anywhere.
+    if (auto fas = FullApplySite::isa(op->getUser())) {
+      if (fas.isSending(*op))
+        return true;
     }
+
+    // So can the body of a noncopyable closure that sends a capture despite
+    // sharing the closure's isolation.
+    if (getSendingOperandToStateMap().get(op).sentDespiteMatchingIsolation)
+      return true;
+
+    return !SILIsolationInfo::get(op->getUser()).hasSameIsolation(isolation);
+  };
+
+  // The number of pending values that aren't known to be sent outside of
+  // isolation. Those values are known to be sent as well.
+  unsigned numUnknown = pending.size();
+  auto markSent = [&](unsigned index, bool outsideIsolation) {
+    if (outsideIsolation && !result.isSentOutsideIsolation(index))
+      --numUnknown;
+    result.markSent(index, outsideIsolation);
   };
 
   for (const auto &[block, blockState] : getRange()) {
-    if (!numUnsent)
+    if (!numUnknown)
       break;
     if (!blockState.getLiveness())
       continue;
@@ -5326,15 +5396,25 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
       for (auto [index, elt] : pending) {
         if (workingPartition.isTrackingElement(elt) &&
             workingPartition.areElementsInSameRegion(elt, outElt))
-          markSent(index);
+          markSent(index, /*outsideIsolation=*/true);
       }
     };
 
     for (auto &partitionOp : blockState.getPartitionOps()) {
       eval.apply(partitionOp);
       for (auto [index, elt] : pending) {
-        if (workingPartition.isSent(elt))
-          markSent(index);
+        if (result.isSentOutsideIsolation(index))
+          continue;
+        // The operands that sent a region only change when a value is sent,
+        // or when the value's region becomes a sent region.
+        if (result.isSent(index) &&
+            partitionOp.getKind() != PartitionOpKind::Send)
+          continue;
+        auto *sentOperands = workingPartition.getSentOperandSet(elt);
+        if (!sentOperands)
+          continue;
+        markSent(index,
+                 llvm::any_of(sentOperands->data(), isSentOutsideIsolation));
       }
       // A value in the region of an `inout sending` parameter when the
       // function exits is handed back to the caller.
@@ -5345,13 +5425,15 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
     // A value that the function merges into an actor's region is sent as
     // well, since the actor can use it after the function returns.
     for (auto [index, elt] : pending) {
-      if (result.test(index) || !workingPartition.isTrackingElement(elt))
+      if (result.isSentOutsideIsolation(index) ||
+          !workingPartition.isTrackingElement(elt))
         continue;
       auto regionInfo =
           eval.getIsolationRegionInfo(workingPartition.getRegion(elt));
       if (regionInfo && regionInfo->isActorIsolated() &&
           !regionInfo->isUnsafeNonIsolated())
-        markSent(index);
+        markSent(index, !isolation.hasActorIsolation() ||
+                            !regionInfo->hasSameIsolation(isolation));
     }
 
     if (!block.getTerminator()->isFunctionExiting())
@@ -5361,7 +5443,7 @@ RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values) {
   }
 
   for (auto [index, elt] : pending)
-    sentValuesCache[values[index]] = result.test(index);
+    sentValuesCache[values[index]] = result[index];
   return result;
 }
 

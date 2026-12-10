@@ -193,6 +193,8 @@ void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
     break;
   case PartitionOpKind::Send: {
     os << "send ";
+    if (getOptions().contains(PartitionOp::Flag::SendDespiteMatchingIsolation))
+      os << "[despite_matching_isolation] ";
     if (extraSpace)
       os << extraSpaceLiteral;
     os << "%%" << getOpArg1();
