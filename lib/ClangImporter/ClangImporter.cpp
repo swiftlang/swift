@@ -2399,10 +2399,11 @@ ClangImporter::cloneCompilerInstanceForPrecompiling() {
   clonedInstance->setVirtualFileSystem(
       Impl.Instance->getVirtualFileSystemPtr());
   clonedInstance->setFileManager(Impl.Instance->getFileManagerPtr());
-  // Share the Swift diagnostic consumer itself, not the original instance's
-  // client: the latter may be a ChainedDiagnosticConsumer wrapping additional
-  // outputs (e.g. -serialize-diagnostics) that are tied to the original
-  // instance and must not see this clone's source files.
+
+  // The original instance may have chained our diagnostic consumer with
+  // one of its own (e.g. with -serialize-diagnostics). We pass only our
+  // own ClangDiagnosticConsumer here, so that the precompile instance
+  // doesn't further chain with the consumer of the original instance.
   assert(Impl.DiagClient && "Clang diagnostic consumer not set up");
   clonedInstance->createDiagnostics(Impl.DiagClient,
                                     /*ShouldOwnClient=*/false);
