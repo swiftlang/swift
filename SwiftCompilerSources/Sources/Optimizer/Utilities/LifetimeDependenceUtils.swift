@@ -668,16 +668,26 @@ extension LifetimeDependence.Scope {
     case .argument, .yield:
       return nil
     case let .store(initializingStore, initialAddr):
-      guard initialAddr is AllocStackInst else {
+      let allocStack: AllocStackInst
+      if let asi = initialAddr as? AllocStackInst {
+        allocStack = asi
+      } else if let storeBorrow = initialAddr as? StoreBorrowInst {
+        allocStack = storeBorrow.allocStack
+      } else {
         return nil
       }
       var isAddressable = false
       var deallocInsts = SingleInlineArray<DeallocStackInst>()
-      for use in initialAddr.uses {
+      for use in allocStack.uses {
         let inst = use.instruction
         switch inst {
         case let apply as ApplySite:
           isAddressable = isAddressable || apply.isAddressable(operand: use)
+        case let storeBorrow as StoreBorrowInst:
+          // The addressable argument is a projection of the store_borrow.
+          var walker = AddressableApplyUseWalker()
+          _ = walker.walkDownUses(ofAddress: storeBorrow, path: UnusedWalkingPath())
+          isAddressable = isAddressable || walker.foundAddressableUse
         case let dealloc as DeallocStackInst:
           deallocInsts.append(dealloc)
         default:
@@ -1838,6 +1848,19 @@ let lifetimeDependenceRootTest = FunctionTest("lifetime_dependence_root") {
     print("root: \(root)")
   }
   walker.deinitialize()
+}
+
+// Finds an apply that takes an address (or its projection) as an addressable argument.
+private struct AddressableApplyUseWalker: AddressDefUseWalker {
+  var foundAddressableUse = false
+
+  mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    if let apply = address.instruction as? ApplySite, apply.isAddressable(operand: address) {
+      foundAddressableUse = true
+      return .abortWalk
+    }
+    return .continueWalk
+  }
 }
 
 // SIL Unit tests
