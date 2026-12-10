@@ -531,6 +531,13 @@ private:
       if (!ConstProtocolFile.empty())
         tracker->trackFile(ConstProtocolFile);
 
+      // Previous module install name map for TBD generation.
+      StringRef InstallNameMapFile = instance.getInvocation()
+                                         .getTBDGenOptions()
+                                         .ModuleInstallNameMapPath;
+      if (!InstallNameMapFile.empty())
+        tracker->trackFile(InstallNameMapFile);
+
       // Profile Data.
       tracker->trackFile(instance.getInvocation().getIRGenOptions().UseProfile);
       tracker->trackFile(instance.getInvocation().getIRGenOptions().UseIRProfile);
