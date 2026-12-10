@@ -179,13 +179,35 @@ DiagnosticState::DiagnosticState() {
   compilerIgnoredDiagnostics.resize(NumDiagIDs);
 }
 
+template <typename ValueType, typename ApplyFn>
+void DiagnosticState::setWarningGroupRules(
+    ArrayRef<WarningGroupRule<ValueType>> rules,
+    ApplyFn apply) {
+  for (const auto &rule : rules) {
+    if (rule.hasGroup()) {
+      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst(
+          [&](const DiagGroupInfo &group) { apply(group, rule); });
+    } else {
+      // A global rule applies to all groups.
+      for (const auto &groupInfo : diagnosticGroupsInfo)
+        apply(groupInfo, rule);
+    }
+  }
+}
+
+void DiagnosticState::setWarningGroupAuditRules(
+    ArrayRef<WarningGroupAuditRule> rules) {
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    addWarningGroupAudit(group.id, rule.getValue());
+  });
+}
+
 bool DiagnosticState::isIgnoredDiagnosticGroupTree(DiagGroupID id) const {
   bool anyEnabled = false;
   getDiagGroupInfoByID(id).traverseDepthFirst([&](auto group) {
     anyEnabled |=
-        !warningGroupBehaviorMap.contains(group.id) ||
-        warningGroupBehaviorMap.find(group.id)->second.getBehavior() !=
-            WarningGroupBehavior::Ignored;
+        warningGroupBehaviorMap.getValue(group.id) !=
+        WarningGroupBehavior::Ignored;
   });
   return !anyEnabled;
 }
@@ -641,26 +663,18 @@ bool DiagnosticEngine::isDiagnosticGroupEnabled(SourceFile *sf, DiagGroupID grou
 }
 
 void DiagnosticState::setWarningGroupControlRules(
-    const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
-  for (const auto &rule : rules) {
-    if (rule.hasGroup()) {
-      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst([&](auto group) {
-        addWarningGroupControl(group.id, rule.getBehavior());
-      });
-    } else {
-      // A global override for all groups of `-warnings-as-errors` or
-      // `-no-warnings-as-errors`.
-      for (const auto &groupInfo : diagnosticGroupsInfo) {
-        // Does not apply to warnings which are default ignored
-        if (warningGroupBehaviorMap.contains(groupInfo.id) &&
-            warningGroupBehaviorMap.find(groupInfo.id)->second.getBehavior() ==
-                WarningGroupBehavior::Ignored)
-          continue;
+    ArrayRef<WarningGroupBehaviorRule> rules) {
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    // A global override for all groups of `-warnings-as-errors` or
+    // `-no-warnings-as-errors` does not apply to warnings which are default
+    // ignored. Rules targeting a specific group always apply.
+    if (!rule.hasGroup() &&
+        warningGroupBehaviorMap.getValue(group.id) ==
+            WarningGroupBehavior::Ignored)
+      return;
 
-        addWarningGroupControl(groupInfo.id, rule.getBehavior());
-      }
-    }
-  }
+    addWarningGroupControl(group.id, rule.getValue());
+  });
 }
 
 /// Skip forward to one of the given delimiters.
@@ -1361,9 +1375,9 @@ DiagnosticState::determineUserControlledWarningBehavior(
   // Compute a behavior relying strictly on command-line provided
   // `warningGroupBehaviorMap`.
   std::optional<DiagnosticBehavior> userControlledBehavior;
-  if (warningGroupBehaviorMap.contains(diag.getGroupID())) {
-    switch (
-        warningGroupBehaviorMap.find(diag.getGroupID())->second.getBehavior()) {
+  if (auto groupBehavior =
+          warningGroupBehaviorMap.getValue(diag.getGroupID())) {
+    switch (*groupBehavior) {
     case WarningGroupBehavior::AsWarning:
       userControlledBehavior = DiagnosticBehavior::Warning;
       break;
