@@ -4359,6 +4359,9 @@ bool isArgumentOfReferenceEqualityOperator(ConstraintLocator *locator);
 /// pattern-matching operator `~=`
 bool isPatternMatchingOperator(ASTNode node);
 
+/// Whether \p type is an l-value type or a type variable that can bind to one.
+bool isOrCanBeLValueType(Type type);
+
 /// Determine whether the given AST node is a reference to a
 /// "standard" comparison operator such as "==", "!=", ">" etc.
 bool isStandardComparisonOperator(ASTNode node);
