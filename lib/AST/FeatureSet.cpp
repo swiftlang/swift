@@ -271,6 +271,12 @@ UNINTERESTING_FEATURE(SerializeAbstractTypeLayoutForHiddenTypes)
 UNINTERESTING_FEATURE(EnforceSPIOperatorGroup)
 
 static bool usesFeatureCAttribute(Decl *decl) {
+  // A Safe Foreign Function Implementation (SafeFFImpl) is printed without its
+  // `@c` (see PrintAST::printAttributes), so it doesn't need this feature.
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(decl))
+    if (AFD->isSafeFFImpl())
+      return false;
+
   for (auto attr : decl->getAttrs()) {
     if (auto cdeclAttr = dyn_cast<CDeclAttr>(attr))
       if (!cdeclAttr->Underscored)
