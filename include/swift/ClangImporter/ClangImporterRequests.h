@@ -772,9 +772,13 @@ private:
 /// its result type. It has no body, and its `DeclContext` is the imported
 /// function's, but it isn't added as a member of it, so name lookup never finds
 /// it. Null if the imported function has no safe signature.
+///
+/// With \c isCxx it is the declaration that a safe `@cxx @implementation`
+/// must match. It has the same signature and is marked `@cxx`. Each parameter
+/// has the Clang node of the parameter it stands for.
 class ExpectedSafeFFImplDeclRequest
     : public SimpleRequest<ExpectedSafeFFImplDeclRequest,
-                           FuncDecl *(const AbstractFunctionDecl *),
+                           FuncDecl *(const AbstractFunctionDecl *, bool),
                            RequestFlags::Cached> {
 public:
   using SimpleRequest::SimpleRequest;
@@ -783,8 +787,8 @@ public:
 private:
   friend SimpleRequest;
 
-  FuncDecl *evaluate(Evaluator &evaluator,
-                     const AbstractFunctionDecl *imported) const;
+  FuncDecl *evaluate(Evaluator &evaluator, const AbstractFunctionDecl *imported,
+                     bool isCxx) const;
 };
 
 #define SWIFT_TYPEID_ZONE ClangImporter

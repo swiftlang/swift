@@ -1819,10 +1819,18 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     return;
 
-  auto *cdeclAttr =
-      AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
-  if (!cdeclAttr || cdeclAttr->Underscored)
-    return;
+  // A `@cxx @implementation` at the top level qualifies too.
+  bool isCxx = AFD->getAttrs().hasAttribute<CxxDeclAttr>();
+  if (isCxx) {
+    // FIXME: Support members of C++ types and namespaces.
+    if (AFD->getDeclContext()->isTypeContext())
+      return;
+  } else {
+    auto *cdeclAttr =
+        AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+    if (!cdeclAttr || cdeclAttr->Underscored)
+      return;
+  }
 
   Decl *implDecl = AFD->getImplementedObjCDecl();
   auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(implDecl);
@@ -1832,8 +1840,15 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
 
   // `@c` cannot implement a function with C++ language linkage; the
   // ObjCImplementationChecker diagnoses that, so generate no entry point.
-  if (cast<clang::FunctionDecl>(importedAFD->getClangDecl())
-          ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+  if (!isCxx && cast<clang::FunctionDecl>(importedAFD->getClangDecl())
+                        ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // A duplicate implementation, which resolving it has just diagnosed,
+  // implements nothing.
+  if (AFD->getAttrs()
+          .getAttribute<ObjCImplementationAttr>(/*AllowInvalid=*/true)
+          ->isInvalid())
     return;
 
   // SafeFFImpl is not supported together with SafeInteropCellSpanParameters
@@ -1859,7 +1874,11 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
   if (!clangLoader)
     return;
 
-  if (diagnoseSafeFFImplSignature(AFD, importedAFD))
+  // A `@cxx` implementation is checked against the signature derived from the
+  // C++ declaration and the rules of `@cxx`.
+  bool diagnosed = isCxx ? diagnoseSafeCxxImplementation(AFD, importedAFD)
+                         : diagnoseSafeFFImplSignature(AFD, importedAFD);
+  if (diagnosed)
     return;
 
   // The safe `@c @implementation` has the expected declaration's signature, so
@@ -2016,7 +2035,25 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
         return;
       }
       auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
-      if (!cdeclAttr || cdeclAttr->Underscored) {
+      if (isa<CxxDeclAttr>(langAttr)) {
+        // FIXME: Support members of C++ types and namespaces. An instance
+        // method in an extension of a `Ref` of a cell is one too.
+        auto *dc = AFD->getDeclContext();
+        bool isConstCell;
+        bool hasCellSelf = isa<FuncDecl>(AFD) && AFD->isInstanceMember() &&
+                           importer::getCellSelfRecord(dc, isConstCell);
+        if (importer::isClangNamespace(dc) || importer::isClangCxxRecord(dc) ||
+            hasCellSelf) {
+          diagnoseAndRemoveAttr(attr, diag::cxx_safe_impl_unsupported, AFD,
+                                /*members*/ 0);
+          return;
+        }
+        // visitCxxDeclAttr diagnoses `@cxx` in any other type context.
+        if (dc->isTypeContext()) {
+          attr->setInvalid();
+          return;
+        }
+      } else if (!cdeclAttr || cdeclAttr->Underscored) {
         diagnoseAndRemoveAttr(attr, diag::implementation_safe_requires_c, AFD);
         return;
       }

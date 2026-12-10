@@ -4522,8 +4522,10 @@ private:
         diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
       return true;
 
-    // A warning only.
-    diagnoseReservedSymbolName(clangFD, cand);
+    // A warning only. The entry point generated for a safe implementation has
+    // the symbol that was checked on the implementation.
+    if (!cand->getCorrespondingSafeFFImpl())
+      diagnoseReservedSymbolName(clangFD, cand);
 
     return false;
   }
@@ -4531,7 +4533,8 @@ private:
   // The rules diagnoseInvalidCxxMatch checks follow, in order. A rule that
   // rejects the match returns true. `req` is the imported declaration of
   // `clangFD`; `params` are the implementation's parameters, one for each
-  // parameter of `clangFD`.
+  // parameter of `clangFD`. A safe implementation has none for a parameter
+  // that is only a count, and the entry is null.
 
   /// A @cxx implementation must be the C++ function's one and only definition.
   /// Reject a match to a function that is already defined in the imported
@@ -4627,6 +4630,8 @@ private:
                                  ArrayRef<ParamDecl *> params) {
     for (unsigned i = 0, n = params.size(); i != n; ++i) {
       auto *param = params[i];
+      if (!param)
+        continue;
       auto ownership = param->getValueOwnership();
       clang::QualType clangType = clangFD->getParamDecl(i)->getType();
 
@@ -5288,6 +5293,23 @@ public:
     fixDeclarationObjCName(diag, decl, ObjCSelector(), correctSelector);
   }
 
+  /// Notes at \p importedAFD the declaration \p expected that a safe
+  /// implementation of it must match.
+  void noteExpectedSafeFFImplDecl(const AbstractFunctionDecl *importedAFD,
+                                  const FuncDecl *expected) {
+    ASTContext &ctx = importedAFD->getASTContext();
+    std::string printed;
+    llvm::raw_string_ostream os(printed);
+    PrintOptions options = PrintOptions::printForDiagnostics(
+        AccessLevel::Private, ctx.TypeCheckerOpts.PrintFullConvention);
+    options.PrintAccess = false;
+    // Keep the declaration on one line, so the note can quote it.
+    options.PrintLongAttrsOnSeparateLines = false;
+    expected->print(os, options);
+    ctx.Diags.diagnose(importedAFD, diag::implementation_safe_signature_here,
+                       importedAFD, printed);
+  }
+
   /// Checks that the safe `@c @implementation` this ObjCImplementationChecker
   /// was created for has the expected declaration of \p importedAFD, the
   /// imported C function it implements. Its parameters are not those of
@@ -5303,11 +5325,13 @@ public:
     // spelling is rejected for SafeFFImpl (#95735).
     DiagnosticEngine &diags = ctx.Diags;
     FuncDecl *expected = evaluateOrDefault(
-        ctx.evaluator, ExpectedSafeFFImplDeclRequest{importedAFD}, nullptr);
+        ctx.evaluator,
+        ExpectedSafeFFImplDeclRequest{importedAFD, /*isCxx=*/false}, nullptr);
     if (!expected) {
       diags.diagnoseWithNotes(
           diags.diagnose(getAttr()->getLocation(),
-                         diag::implementation_safe_no_annotations, safeFD),
+                         diag::implementation_safe_no_annotations, safeFD,
+                         /*isCxx=*/false),
           [&] {
             diags.diagnose(importedAFD,
                            diag::implementation_safe_no_signature_here,
@@ -5318,16 +5342,7 @@ public:
 
     // Each error has a note showing the expected declaration.
     auto noteExpected = [&] {
-      std::string printed;
-      llvm::raw_string_ostream os(printed);
-      PrintOptions options = PrintOptions::printForDiagnostics(
-          AccessLevel::Private, ctx.TypeCheckerOpts.PrintFullConvention);
-      options.PrintAccess = false;
-      // Keep the declaration on one line, so the note can quote it.
-      options.PrintLongAttrsOnSeparateLines = false;
-      expected->print(os, options);
-      diags.diagnose(importedAFD, diag::implementation_safe_signature_here,
-                     importedAFD, printed);
+      noteExpectedSafeFFImplDecl(importedAFD, expected);
     };
 
     auto *safeParams = safeFD->getParameters();
@@ -5381,12 +5396,158 @@ public:
     }
     return diagnosed;
   }
+
+  /// Checks the safe `@cxx` implementation this checker was created for
+  /// against \p req, the C++ function it implements. Its parameters are not
+  /// those of \p req, so matchRequirements() cannot compare the two. Returns
+  /// true if an error was diagnosed.
+  bool diagnoseSafeCxxImplementation(AbstractFunctionDecl *req) {
+    auto *cand = cast<FuncDecl>(decl);
+    ASTContext &ctx = cand->getASTContext();
+    auto *loader = ctx.getClangModuleLoader();
+    const auto *clangFD = cast<clang::FunctionDecl>(req->getClangDecl());
+    StringRef cxxName = req->getCDeclName();
+
+    // A function that has a definition cannot be implemented at all, whatever
+    // the implementation's signature.
+    if (diagnoseCxxFuncDefined(clangFD, cand, cxxName))
+      return true;
+
+    // The declaration a safe implementation of `req` must match.
+    FuncDecl *expected = evaluateOrDefault(
+        ctx.evaluator, ExpectedSafeFFImplDeclRequest{req, /*isCxx=*/true},
+        nullptr);
+    if (!expected) {
+      diagnose(getAttr()->getLocation(),
+               diag::implementation_safe_no_annotations, cand, /*isCxx=*/true);
+      diagnose(req, diag::implementation_safe_no_signature_here, req);
+      return true;
+    }
+
+    auto highlightClangParam = [&](InFlightDiagnostic &&diag,
+                                   const clang::ParmVarDecl *clangParam) {
+      diag.highlight(
+          SourceRange(loader->importSourceLocation(clangParam->getBeginLoc()),
+                      loader->importSourceLocation(clangParam->getEndLoc())));
+    };
+
+    // The comparison below does not know C++ references yet.
+    if (diagnoseCxxRValueReferences(clangFD, cand, cxxName))
+      return true;
+    // FIXME: Support C++ reference parameters.
+    for (const auto *clangParam : clangFD->parameters()) {
+      if (!clangParam->getType()->isLValueReferenceType())
+        continue;
+      diagnose(cand, diag::cxx_safe_impl_unsupported, cand,
+               /*reference parameters*/ 1);
+      highlightClangParam(
+          diagnose(loader->importSourceLocation(clangParam->getLocation()),
+                   diag::cxx_reference_param_declared_here,
+                   clangParam->getIdentifier() != nullptr, clangParam),
+          clangParam);
+      return true;
+    }
+
+    Type expectedResult = expected->getResultInterfaceType();
+    auto *candParams = cand->getParameters();
+    auto *expectedParams = expected->getParameters();
+    if (candParams->size() != expectedParams->size()) {
+      diagnose(cand, diag::cxx_safe_impl_param_count_mismatch, cand, cxxName,
+               expectedParams->size());
+      noteExpectedSafeFFImplDecl(req, expected);
+      return true;
+    }
+
+    bool mismatched = false;
+    SmallVector<ParamDecl *, 8> params(clangFD->getNumParams(), nullptr);
+    for (unsigned i = 0, n = expectedParams->size(); i != n; ++i) {
+      auto *param = candParams->get(i);
+      // The C++ parameter it stands for, itself or the pointer of a pointer
+      // and its count.
+      const auto *clangParam =
+          cast<clang::ParmVarDecl>(expectedParams->get(i)->getClangDecl());
+      unsigned importedIndex = clangParam->getFunctionScopeIndex();
+      params[importedIndex] = param;
+
+      Type expectedType = expectedParams->get(i)->getInterfaceType();
+      bool isTransformed = !expectedType->isEqual(
+          req->getParameters()->get(importedIndex)->getInterfaceType());
+      bool hasType = param->getInterfaceType()->isEqual(expectedType);
+      // A transformed parameter has the expected specifier, which is `inout`
+      // for a mutable span. One that is not transformed must not be `inout`,
+      // and the `@cxx` rules below check the rest.
+      auto expectedSpecifier = expectedParams->get(i)->getSpecifier();
+      bool hasOwnership = isTransformed
+                              ? param->getSpecifier() == expectedSpecifier
+                              : !param->isInOut();
+      if (hasType && hasOwnership)
+        continue;
+      mismatched = true;
+
+      bool mustBeInout =
+          isTransformed && expectedSpecifier == ParamSpecifier::InOut;
+      const auto *repr = param->getTypeRepr();
+      const auto *ownershipRepr = dyn_cast_or_null<OwnershipTypeRepr>(repr);
+      if (!hasType) {
+        auto diag = diagnose(param, diag::cxx_safe_impl_param_type_mismatch,
+                             cand, cxxName, param, expectedType);
+        if (repr)
+          diag.fixItReplace(repr->getSourceRange(), expectedType->getString());
+      } else {
+        auto diag = diagnose(
+            param, diag::cxx_safe_impl_param_ownership_mismatch, cand, cxxName,
+            param, mustBeInout,
+            mustBeInout ? "inout"
+                        : getNameForParamSpecifier(param->getSpecifier()));
+        if (mustBeInout && ownershipRepr)
+          diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "inout");
+        else if (mustBeInout && repr)
+          diag.fixItInsert(repr->getStartLoc(), "inout ");
+        else if (ownershipRepr)
+          diag.fixItRemoveChars(ownershipRepr->getSpecifierLoc(),
+                                ownershipRepr->getBase()->getStartLoc());
+      }
+      highlightClangParam(
+          diagnose(loader->importSourceLocation(clangParam->getLocation()),
+                   diag::cxx_safe_impl_param_declared_here,
+                   clangParam->getIdentifier() != nullptr, clangParam),
+          clangParam);
+    }
+
+    // The entry point returns what the implementation returns.
+    if (!cand->getResultInterfaceType()->isEqual(expectedResult)) {
+      diagnose(cand, diag::cxx_safe_impl_result_type_mismatch, cand, cxxName,
+               expectedResult)
+          .highlight(cand->getResultTypeSourceRange());
+      noteExpectedSafeFFImplDecl(req, expected);
+      mismatched = true;
+    }
+    if (mismatched)
+      return true;
+
+    if (auto mismatch = getAvailabilityMismatch(req, cand)) {
+      diagnoseAvailabilityMismatch(req, cand, *mismatch);
+      return true;
+    }
+
+    if (diagnoseCxxParamOwnership(clangFD, cand, cxxName, params) ||
+        diagnoseCxxRequiresUnsafe(clangFD, cand, cxxName, params))
+      return true;
+    diagnoseReservedSymbolName(clangFD, cand);
+    return diagnoseUnretainedForeignResult(req, cand);
+  }
 };
 }
 
 bool swift::diagnoseSafeFFImplSignature(AbstractFunctionDecl *safeAFD,
                                         AbstractFunctionDecl *importedAFD) {
   return ObjCImplementationChecker(safeAFD).diagnoseSafeFFImplSignature(
+      importedAFD);
+}
+
+bool swift::diagnoseSafeCxxImplementation(AbstractFunctionDecl *safeAFD,
+                                          AbstractFunctionDecl *importedAFD) {
+  return ObjCImplementationChecker(safeAFD).diagnoseSafeCxxImplementation(
       importedAFD);
 }
 

@@ -1683,10 +1683,10 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
-  // Suppress @c on a Safe Foreign Function Implementation
+  // Suppress @c and @cxx on a Safe Foreign Function Implementation
   // (SafeFFImpl) printed without @implementation. Without @implementation, @c
   // would declare an ordinary C function but it wouldn't be allowed because it
-  // uses Safe non-C types in its interface.
+  // uses Safe non-C types in its interface, and @cxx isn't allowed at all.
   // TODO: This is here specifically for generating `.swiftinterface` files
   // but the correct design needs to be decided for other users of this code
   // (#95293).
@@ -1694,6 +1694,7 @@ void PrintAST::printAttributes(const Decl *D) {
     if (AFD->isSafeFFImpl() &&
         Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CxxDecl);
     }
   }
 

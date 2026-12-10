@@ -1874,7 +1874,7 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
 /// referenced purely as another parameter's count (which are dropped from the
 /// forwarding call). \p infos is indexed by clang parameter position
 /// (`clangFD->getNumParams()` entries). Returns false if there is no safe
-/// signature.
+/// signature. The rules are the same for a C and for a C++ function.
 bool deriveParamInfo(ClangImporter::Implementation &Impl,
                      const AbstractFunctionDecl *importedAFD,
                      const clang::FunctionDecl *clangFD,
@@ -1883,6 +1883,18 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   assert(infos.empty());
   ASSERT(importedAFD->getParameters()->size() == clangFD->getNumParams() &&
          "imported and clang parameter lists should agree");
+  // The generated entry point is Swift source, which cannot name an unaliased
+  // template instantiation.
+  auto hasUnaliasedTemplate = [](clang::QualType type) {
+    return UnaliasedInstantiationVisitor::checkTemplates(
+        type, /*hasLifetime=*/false, /*isStdSpan=*/false);
+  };
+  // FIXME: Support operators.
+  if (clangFD->isOverloadedOperator() ||
+      hasUnaliasedTemplate(clangFD->getReturnType())) {
+    DLOG("Operator or unaliased template result\n");
+    return false;
+  }
   // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
   // `__sized_by` result.
   clang::QualType resultType = clangFD->getReturnType();
@@ -1905,7 +1917,16 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
     clang::QualType paramType = clangParam->getType();
+    if (hasUnaliasedTemplate(paramType)) {
+      DLOG("Unaliased template parameter\n");
+      return false;
+    }
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
+    // FIXME: Support std::span.
+    if (info.nonescaping && isStdSpanType(paramType)) {
+      DLOG("std::span parameter\n");
+      return false;
+    }
     if (!info.CAT) {
       infos.push_back(info);
       continue;
@@ -1957,7 +1978,8 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
 }
 
 /// Synthesizes the declaration that a safe `@c @implementation` of
-/// \p importedAFD must match, or returns null if there's no safe signature.
+/// \p importedAFD must match, or a safe `@cxx @implementation` if \p isCxx.
+/// Returns null if there's no safe signature.
 ///
 /// Currently the parameters of the returned `FuncDecl` are those of the
 /// `importedAFD` except:
@@ -1966,7 +1988,8 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
 /// * Count parameters used by __counted_by like types might be removed.
 FuncDecl *
 synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
-                                 const AbstractFunctionDecl *importedAFD) {
+                                 const AbstractFunctionDecl *importedAFD,
+                                 bool isCxx) {
   const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
   const auto *clangFD =
       dyn_cast_or_null<clang::FunctionDecl>(importedAFD->getClangDecl());
@@ -1980,8 +2003,8 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
   DeclContext *dc = importedFD->getDeclContext();
   llvm::SmallVector<ParamDecl *, 8> params;
   llvm::SmallVector<Identifier, 8> labels;
-  for (auto [info, importedParam] :
-       llvm::zip_equal(infos, *importedFD->getParameters())) {
+  for (auto [info, importedParam, clangParam] : llvm::zip_equal(
+           infos, *importedFD->getParameters(), clangFD->parameters())) {
     if (info.isElidedBoundsParam)
       continue;
     Type type = importedParam->getInterfaceType();
@@ -2001,9 +2024,14 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
       if (spelling.isMutableSpan())
         specifier = ParamSpecifier::InOut;
     }
-    auto *param = ParamDecl::createImplicit(
-        ctx, importedParam->getArgumentName(),
-        importedParam->getParameterName(), type, dc, specifier);
+    // The parameter has the Clang node of the parameter it stands for.
+    auto *param = Impl.createDeclWithClangNode<ParamDecl>(
+        clangParam, AccessLevel::Private, SourceLoc(), SourceLoc(),
+        importedParam->getArgumentName(), SourceLoc(),
+        importedParam->getParameterName(), dc);
+    param->setImplicit();
+    param->setSpecifier(specifier);
+    param->setInterfaceType(type);
     param->setImplicitlyUnwrappedOptional(isIUO);
     params.push_back(param);
     labels.push_back(importedParam->getArgumentName());
@@ -2019,8 +2047,12 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
       importedFD->isImplicitlyUnwrappedOptional());
   // Explicit, like the attributes the user writes, so that a diagnostic that
   // prints the declaration shows them.
-  decl->getAttrs().add(new (ctx) CDeclAttr(/*Name=*/"", /*Implicit=*/false,
-                                           /*Underscored=*/false));
+  if (isCxx)
+    decl->getAttrs().add(new (ctx) CxxDeclAttr(/*Name=*/"",
+                                               /*Implicit=*/false));
+  else
+    decl->getAttrs().add(new (ctx) CDeclAttr(/*Name=*/"", /*Implicit=*/false,
+                                             /*Underscored=*/false));
   decl->getAttrs().add(new (ctx) ObjCImplementationAttr(
       Identifier(), SourceLoc(), SourceRange()));
   return decl;
@@ -2028,13 +2060,23 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
 /// header, inheriting access from the safe original \p safeDecl and taking the
-/// signature \p targetParams of the imported C entry point.
+/// signature \p targetParams of the imported C entry point. The peer of a
+/// `@cxx` safe original is a `@cxx @implementation`.
 void emitPeerSignature(llvm::raw_ostream &os,
                        const AbstractFunctionDecl *safeDecl,
                        const AbstractFunctionDecl *importedAFD,
                        const ParameterList *targetParams, Type resultTy) {
   DLOG_SCOPE("Emitting peer signature\n");
-  os << "@c @implementation\n";
+  if (safeDecl->getAttrs().hasAttribute<CxxDeclAttr>()) {
+    if (safeDecl->getExplicitSafety() == ExplicitSafety::Unsafe)
+      os << "@unsafe ";
+    // The C++ name is spelled out, as the safe original may be renamed.
+    os << "@cxx(";
+    printIdentifierEscapingIfNeeded(safeDecl->getCDeclName(), os);
+    os << ") @implementation\n";
+  } else {
+    os << "@c @implementation\n";
+  }
   if (StringRef access = getAccessLevelSpelling(safeDecl->getFormalAccess());
       !access.empty())
     os << access << " ";
@@ -2180,7 +2222,7 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   auto cannotLower = [&](Decl *at) -> std::string {
     if (auto *vd = dyn_cast_or_null<ValueDecl>(at))
       ctx.Diags.diagnose(vd->getLoc(), diag::implementation_safe_cannot_lower,
-                         vd);
+                         vd, vd->getAttrs().hasAttribute<CxxDeclAttr>());
     return "";
   };
 
@@ -2216,8 +2258,9 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
 
   // The forwarding loop below indexes `infos` (clang parameter domain) by the
   // imported Swift parameter position. The signatures always align for a plain
-  // top level C function, but a `swift_name`/`swift_error` remapping could make
-  // them diverge in the future when ObjC or C++ support is added.
+  // top level C or C++ function, but a `swift_name`/`swift_error` remapping
+  // could make them diverge in the future when ObjC or C++ member support is
+  // added.
   if (targetParams->size() != clangFD->getNumParams()) {
     DLOG("Mismatching parameter lists between Swift and clang decls\n");
     return cannotLower(safeDecl);
@@ -2255,11 +2298,13 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
 
 } // namespace
 
-FuncDecl *ExpectedSafeFFImplDeclRequest::evaluate(
-    Evaluator &evaluator, const AbstractFunctionDecl *imported) const {
+FuncDecl *
+ExpectedSafeFFImplDeclRequest::evaluate(Evaluator &evaluator,
+                                        const AbstractFunctionDecl *imported,
+                                        bool isCxx) const {
   auto *importer = static_cast<ClangImporter *>(
       imported->getASTContext().getClangModuleLoader());
-  return synthesizeExpectedSafeFFImplDecl(importer->Impl, imported);
+  return synthesizeExpectedSafeFFImplDecl(importer->Impl, imported, isCxx);
 }
 
 MacroDecl *ClangImporter::Implementation::createSafeFFImplMacroDecl(
