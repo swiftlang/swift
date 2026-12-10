@@ -387,6 +387,20 @@ public:
   /// with it.
   void emitDistributedThunkForDecl(AbstractFunctionDecl * afd);
 
+  /// Whether SILGen can emit the body of the distributed target accessor
+  /// for the given distributed thunk, see
+  /// `SILDeclRef::Kind::DistributedAccessorBody`. If not, the thunk has no
+  /// accessor.
+  bool canEmitDistributedAccessorBody(FuncDecl *thunk);
+
+  /// Emits the body of the distributed target accessor for the given
+  /// distributed thunk, if supported.
+  void emitDistributedAccessorBodyForThunk(FuncDecl *thunk);
+
+  /// Emits the bodies of the distributed target accessors of the distributed
+  /// requirements of the given protocol.
+  void emitDistributedAccessorBodiesForRequirements(ProtocolDecl *protocol);
+
   /// Emits the distributed 'resolvable proxy adapter' thunk for the decl
   /// if there is one associated with it.
   void emitDistributedResolvableProxyAdapterThunkForDecl(

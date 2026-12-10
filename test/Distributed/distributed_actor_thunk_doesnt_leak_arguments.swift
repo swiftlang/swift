@@ -1,6 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-swift-frontend -module-name no_to_arg_leaks -emit-irgen -target %target-swift-5.7-abi-triple -I %t 2>&1 %s | %IRGenFileCheck %s -check-prefix CHECK-%target-import-type
+// RUN: %target-swift-frontend -module-name no_to_arg_leaks -emit-silgen -target %target-swift-5.7-abi-triple -I %t %s | %FileCheck %s
 
 // UNSUPPORTED: back_deploy_concurrency
 // REQUIRES: concurrency
@@ -70,21 +70,44 @@ struct ArgumentType: Codable {
   func encode(to encoder: Encoder) throws {}
 }
 
+// The decoded arguments are destroyed after the call of the target, on both
+// the normal and the error path, by the accessor body.
 distributed actor Greeter {
-  // CHECK-LABEL: define linkonce_odr hidden swifttailcc void @"$s15no_to_arg_leaks7GreeterC5test1yyAA9SomeClassCyxGYaKlFTETF"
-  // CHECK: call void {{.*}}(ptr noalias [[PARAM:%.*]], ptr %arg_type)
-  // CHECK-NEXT: call swiftcc void @swift_task_dealloc(ptr [[PARAM]])
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s15no_to_arg_leaks7GreeterC5test1yyAA9SomeClassCyxGYaKlFTETwF :
+  // CHECK: [[ARG:%.*]] = alloc_stack $SomeClass<τ_0_0>
+  // CHECK: function_ref @$s15no_to_arg_leaks7GreeterC5test1yyAA9SomeClassCyxGYaKlFTE :
+  // CHECK-NEXT: try_apply {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+  // CHECK: [[ERROR]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
+  // CHECK: [[NORMAL]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
   distributed func test1<T>(_: SomeClass<T>) {
   }
 
-  // CHECK-LABEL: define linkonce_odr hidden swifttailcc void @"$s15no_to_arg_leaks7GreeterC5test2yyAA1SVyxGYaKlFTETF"
-  // CHECK: call void {{.*}}(ptr noalias [[PARAM:%.*]], ptr %arg_type)
-  // CHECK-NEXT: call swiftcc void @swift_task_dealloc(ptr [[PARAM]])
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s15no_to_arg_leaks7GreeterC5test2yyAA1SVyxGYaKlFTETwF :
+  // CHECK: [[ARG:%.*]] = alloc_stack $S<τ_0_0>
+  // CHECK: function_ref @$s15no_to_arg_leaks7GreeterC5test2yyAA1SVyxGYaKlFTE :
+  // CHECK-NEXT: try_apply {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+  // CHECK: [[ERROR]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
+  // CHECK: [[NORMAL]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
   distributed func test2<T>(_: S<T>) {}
 
-  // CHECK-LABEL: define linkonce_odr hidden swifttailcc void @"$s15no_to_arg_leaks7GreeterC5test3yyAA12ArgumentTypeVYaKFTETF"
-  // CHECK: call void {{.*}}(ptr noalias [[PARAM:%.*]], ptr %arg_type)
-  // CHECK-NEXT: call swiftcc void @swift_task_dealloc(ptr [[PARAM]])
+  // CHECK-LABEL: sil private [distributed] [ossa] @$s15no_to_arg_leaks7GreeterC5test3yyAA12ArgumentTypeVYaKFTETwF :
+  // CHECK: [[ARG:%.*]] = alloc_stack $ArgumentType
+  // CHECK: function_ref @$s15no_to_arg_leaks7GreeterC5test3yyAA12ArgumentTypeVYaKFTE :
+  // CHECK-NEXT: try_apply {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+  // CHECK: [[ERROR]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
+  // CHECK: [[NORMAL]]({{.*}}):
+  // CHECK: destroy_addr [[ARG]]
+  // CHECK-NEXT: dealloc_stack [[ARG]]
   distributed func test3(_: ArgumentType) {}
 }
 

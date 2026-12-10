@@ -20,6 +20,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/DistributedDecl.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/Module.h"
@@ -4769,6 +4770,75 @@ static CanAnyFunctionType getEntryPointInterfaceType(ASTContext &C) {
                                  /* yields */ {}, Int32Ty, extInfo);
 }
 
+/// The generic signature of the SILGen emitted body of a distributed
+/// accessor: the generic signature of its distributed thunk, plus an
+/// additional innermost generic parameter `D: DistributedTargetInvocationDecoder`
+/// for the invocation decoder.
+static CanGenericSignature
+getDistributedAccessorBodyGenericSignature(ASTContext &C, FuncDecl *thunk) {
+  auto thunkSig = thunk->getGenericSignature();
+  auto *decoderTy =
+      GenericTypeParamType::getType(thunkSig.getNextDepth(), 0, C);
+  auto *decoderProto =
+      C.getProtocol(KnownProtocolKind::DistributedTargetInvocationDecoder);
+  assert(decoderProto && "missing DistributedTargetInvocationDecoder");
+
+  auto sig = buildGenericSignature(
+      C, thunkSig, {decoderTy},
+      {Requirement(RequirementKind::Conformance, decoderTy,
+                   decoderProto->getDeclaredInterfaceType())},
+      /*options=*/ExpandDefaults);
+  return sig.getCanonicalSignature();
+}
+
+/// The interface type of the SILGen emitted body of a distributed accessor:
+///
+/// ```
+/// <thunk generic params..., D: DistributedTargetInvocationDecoder>
+///   (inout D, Builtin.RawPointer /*result buffer*/, Actor) async throws -> ()
+/// ```
+///
+/// If the distributed thunk is `nonisolated(nonsending)`, the body takes an
+/// additional trailing `(any Actor)?` parameter, the isolation to enter the
+/// thunk on.
+static CanAnyFunctionType
+getDistributedAccessorBodyInterfaceType(TypeConverter &TC, SILDeclRef c) {
+  auto &C = TC.Context;
+  auto *thunk = cast<FuncDecl>(c.getDecl());
+  auto sig = getDistributedAccessorBodyGenericSignature(C, thunk);
+  auto decoderTy = CanType(sig.getGenericParams().back());
+  auto actorTy =
+      thunk->getDeclContext()->getSelfInterfaceType()->getCanonicalType();
+
+  using Param = FunctionType::Param;
+  SmallVector<Param, 4> params = {
+      Param::bodyAccess(decoderTy, Identifier(),
+                        ParameterTypeFlags().withInOut(true)),
+      Param::bodyAccess(C.TheRawPointerType),
+      Param::bodyAccess(actorTy),
+  };
+  // The isolation is passed if the function the body calls is
+  // `nonisolated(nonsending)`: the thunk, or its resolvable proxy adapter
+  // thunk if it has one, see `getDistributedAccessorBodyTarget`.
+  ValueDecl *target = thunk;
+  if (!isa<ProtocolDecl>(thunk->getDeclContext()))
+    if (auto *original = getDistributedThunkOriginalDecl(thunk))
+      if (auto *adapter = original->getDistributedResolvableProxyAdapterThunk())
+        target = adapter;
+  if (getActorIsolation(target).isNonisolatedNonsending())
+    params.push_back(
+        Param::bodyAccess(SILType::getOpaqueIsolationType(C).getASTType()));
+
+  auto extInfo = FunctionType::ExtInfoBuilder()
+                     .withRepresentation(FunctionTypeRepresentation::Thin)
+                     .withAsync(true)
+                     .withThrows(true, Type())
+                     .build();
+
+  return CanAnyFunctionType::get(sig, llvm::ArrayRef(params),
+                                 /*yields=*/{}, C.TheEmptyTupleType, extInfo);
+}
+
 CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
   if (auto *derivativeId = c.getDerivativeFunctionIdentifier()) {
     auto originalFnTy =
@@ -4859,6 +4929,8 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
     return getAsyncEntryPoint(Context);
   case SILDeclRef::Kind::EntryPoint:
     return getEntryPointInterfaceType(Context);
+  case SILDeclRef::Kind::DistributedAccessorBody:
+    return getDistributedAccessorBodyInterfaceType(*this, c);
   }
 
   llvm_unreachable("Unhandled SILDeclRefKind in switch.");
@@ -4919,6 +4991,10 @@ TypeConverter::getGenericSignatureWithCapturedEnvironments(SILDeclRef c) {
   case SILDeclRef::Kind::EntryPoint:
   case SILDeclRef::Kind::AsyncEntryPoint:
     return GenericSignatureWithCapturedEnvironments();
+  case SILDeclRef::Kind::DistributedAccessorBody:
+    return GenericSignatureWithCapturedEnvironments(
+        getDistributedAccessorBodyGenericSignature(Context,
+                                                   cast<FuncDecl>(vd)));
   }
 
   llvm_unreachable("Unhandled SILDeclRefKind in switch.");

@@ -280,7 +280,18 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
     auto recordGenericSubstitutionDeclRef =
         UnresolvedDeclRefExpr::createImplicit(C, recordGenericSubstitutionName);
 
-    for (auto genParamType : genEnv->getGenericParams()) {
+    // The runtime binds the generic parameters of the target from the
+    // decoded substitutions in key argument order, so only record the generic
+    // parameters which are key arguments, skipping those made concrete or
+    // equated to another generic parameter by a same-type requirement.
+    SmallVector<GenericTypeParamType *, 4> keyGenericParams;
+    genEnv->getGenericSignature()->forEachParam(
+        [&](GenericTypeParamType *param, bool canonical) {
+          if (canonical)
+            keyGenericParams.push_back(param);
+        });
+
+    for (auto genParamType : keyGenericParams) {
       auto tyExpr = TypeExpr::createImplicit(genEnv->mapTypeIntoEnvironment(genParamType), C);
       auto subTypeExpr = new (C) DotSelfExpr(
           tyExpr,

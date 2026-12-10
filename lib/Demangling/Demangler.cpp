@@ -155,6 +155,7 @@ bool swift::Demangle::isFunctionAttr(Node::Kind kind) {
     case Node::Kind::BackDeploymentThunk:
     case Node::Kind::BackDeploymentFallback:
     case Node::Kind::BackDeploymentCopy:
+    case Node::Kind::DistributedAccessorBody:
     case Node::Kind::HasSymbolQuery:
     case Node::Kind::CoroFunctionPointer:
     case Node::Kind::DefaultOverride:
@@ -3348,6 +3349,7 @@ NodePointer Demangler::demangleThunkOrSpecialization() {
       case 'd':
         return createNode(Node::Kind::DefaultOverride);
       case 'S': return createNode(Node::Kind::HasSymbolQuery);
+      case 'F': return createNode(Node::Kind::DistributedAccessorBody);
       default:
         return nullptr;
       }

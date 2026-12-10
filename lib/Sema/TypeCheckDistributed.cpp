@@ -964,6 +964,33 @@ static bool checkEmbeddedDistributedFunction(AbstractFunctionDecl *func) {
   return anyMissing;
 }
 
+/// Diagnose a distributed target (func or computed property) that has a value
+/// generic parameter (`<let N: Int>`) or a parameter pack (`<each T>`), in its
+/// own generic signature or the one of its context.
+///
+/// The caller records one generic substitution per generic parameter, and the
+/// runtime decodes them back as types (metatypes). A value or a pack has no
+/// such metatype, so the accessor could not bind it. Returns true if the
+/// target has such a parameter; `diagnose` controls whether an error
+/// (`distributed_actor_func_unsupported_generic_param`) is emitted.
+/// Tested in `test/Distributed/distributed_actor_func_value_generics_and_packs.swift`.
+static bool checkDistributedTargetGenericParams(ValueDecl *target,
+                                                bool diagnose) {
+  auto sig = target->getInnermostDeclContext()->getGenericSignatureOfContext();
+  if (!sig)
+    return false;
+
+  for (auto *param : sig.getGenericParams()) {
+    if (param->isValue() || param->isParameterPack()) {
+      if (diagnose)
+        target->diagnose(diag::distributed_actor_func_unsupported_generic_param,
+                         param->isParameterPack(), param, target);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CheckDistributedFunctionRequest::evaluate(
     Evaluator &evaluator, AbstractFunctionDecl *func) const {
   if (auto *accessor = dyn_cast<AccessorDecl>(func)) {
@@ -988,6 +1015,9 @@ bool CheckDistributedFunctionRequest::evaluate(
   // single targeted diagnostic rather than also tripping the generic
   // "does not conform to serialization requirement" diagnostic.
   if (checkEmbeddedDistributedFunction(func))
+    return true;
+
+  if (checkDistributedTargetGenericParams(func, /*diagnose=*/true))
     return true;
 
   Type serializationReqType =
@@ -1155,6 +1185,9 @@ bool swift::checkDistributedActorProperty(VarDecl *var, bool diagnose) {
                     var->getName());
     return true;
   }
+
+  if (checkDistributedTargetGenericParams(var, diagnose))
+    return true;
 
   auto serializationRequirement =
       getDistributedActorSerializationType(var->getDeclContext());

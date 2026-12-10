@@ -437,6 +437,7 @@ NODE(YieldTypes)
 NODE(CalledAtMostOnceFunctionType)
 NODE(ImplCalledAtMostOnceFunction)
 NODE(BackDeploymentCopy)
+NODE(DistributedAccessorBody)
 
 #undef CONTEXT_NODE
 #undef NODE

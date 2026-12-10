@@ -687,6 +687,7 @@ namespace {
       case SILDeclRef::Kind::EntryPoint:
       case SILDeclRef::Kind::AsyncEntryPoint:
       case SILDeclRef::Kind::IsolatedDeallocator:
+      case SILDeclRef::Kind::DistributedAccessorBody:
         llvm_unreachable("Method does not have a selector");
 
       case SILDeclRef::Kind::Destroyer:
