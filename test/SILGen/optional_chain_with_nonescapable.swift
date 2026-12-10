@@ -209,8 +209,27 @@ func unownedBase(_ r: Ref) {
   f(u.refView())
 }
 
-// A consuming accessor takes its base by value, so the optional is not
-// borrowed in place.
+let strongGlobal = Ref()
+weak let weakGlobal: Ref? = strongGlobal
+unowned(unsafe) let unmanagedGlobal: Ref = strongGlobal
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test14weakGlobalBase{{.*}} : $@convention(thin) () -> () {
+// CHECK:         load_weak
+// CHECK:         apply {{%.*}}<Ref>({{%.*}}) : $@convention(method) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test14weakGlobalBase{{.*}}'
+func weakGlobalBase() {
+  f(weakGlobal?.refView())
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test19unmanagedGlobalBase{{.*}} : $@convention(thin) () -> () {
+// CHECK:         strong_copy_unmanaged_value
+// CHECK:         apply {{%.*}}<Ref>({{%.*}}) : $@convention(method) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> @lifetime(borrow address_for_deps 0) @owned View
+// CHECK-LABEL: } // end sil function '$s4test19unmanagedGlobalBase{{.*}}'
+func unmanagedGlobalBase() {
+  f(unmanagedGlobal.refView())
+}
+
+// A consuming accessor takes its base by value.
 //
 // CHECK-LABEL: sil hidden [ossa] @$s4test15consumingGetter{{.*}} : $@convention(thin) () -> () {
 // CHECK-NOT:     unchecked_inplace_enum_data_addr
