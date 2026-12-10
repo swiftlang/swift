@@ -866,6 +866,29 @@ a configuration file using the `-Xllvm -sil-pass-count-config-file=<file>`
 option. For details see the comment for `SILPassCountConfigFile` in the pass
 manager sources.
 
+### Automatic re-runs on crashes in SIL passes
+
+If `swift-frontend` crashes in a SIL pass (of an optimization or mandatory
+pass pipeline), it re-runs itself
+to collect more information about the crash:
+
+1. If the command line doesn't contain `-sil-verify-all`, the compilation is
+   re-run with `-sil-verify-all` and `-compiler-assertions` (if not already
+   present). If the crash is caused by an earlier pass which produced invalid
+   SIL, this re-run crashes in the SIL verifier after that pass. The
+   conditional assertions might also catch the problem earlier.
+
+2. If the command line already contains `-sil-verify-all` (which is the
+   case for the first re-run), the compilation is re-run with
+   `-Xllvm -sil-print-before=<n>`, where `<n>` is the number of the pass which
+   crashed (or after which the verifier failed). This prints the SIL function
+   before the bad pass. This re-run is not done if the crashing pass is a
+   module pass, because the SIL of a whole module can be huge.
+
+The second re-run is not done if the command line already contains a
+`-sil-print-before` option. The re-runs can be disabled by setting the environment variable
+`SWIFT_DISABLE_SIL_PASS_CRASH_RERUN`.
+
 ### Using git-bisect in the presence of branch forwarding/feature branches
 
 `git-bisect` is a useful tool for finding where a regression was
