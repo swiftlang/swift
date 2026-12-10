@@ -45,9 +45,15 @@ syn match swiftMultiwordKeyword
 " `copy`/`consume` are only the explicit-copy/move operators (`copy x`,
 " `consume x`) when immediately followed by an identifier/self/$ident on
 " the same line; otherwise they are ordinary identifiers (`copy()`,
-" `let copy = ...`, `x.copy`, and likewise for `consume`).
+" `let copy = ...`, `x.copy`, and likewise for `consume`). `each` (`repeat
+" each T`) and `discard` (`discard self`) follow the same rule.
 syn match swiftKeyword /\<copy\>\ze\s\+[A-Za-z_$]/
 syn match swiftKeyword /\<consume\>\ze\s\+[A-Za-z_$]/
+syn match swiftKeyword /\<each\>\ze\s\+[A-Za-z_$]/
+syn match swiftKeyword /\<discard\>\ze\s\+self\>/
+" Inside a generic clause (`<each T>`), `each` is always the pack keyword.
+syn keyword swiftPackKeyword contained
+      \ each
 
 syn keyword swiftIdentifierKeyword
       \ Self
@@ -81,14 +87,18 @@ syn keyword swiftDefinitionModifier skipwhite skipempty nextgroup=swiftModifierA
 syn keyword swiftDefinitionModifier
       \ async
       \ convenience
+      \ distributed
       \ dynamic
       \ fileprivate
       \ final
+      \ infix
       \ internal
       \ lazy
       \ nonmutating
       \ open
+      \ optional
       \ override
+      \ postfix
       \ prefix
       \ package
       \ private
@@ -132,8 +142,10 @@ syn keyword swiftFuncKeyword
 
 syn keyword swiftFuncDefinition skipwhite skipempty nextgroup=swiftTypeName,swiftOperator
       \ func
+      \ macro
 
 syn keyword swiftTypeDefinition skipwhite skipempty nextgroup=swiftTypeName
+      \ actor
       \ class
       \ enum
       \ extension
@@ -221,7 +233,7 @@ syn region swiftType contained contains=swiftParamDelim,@swiftTypeContext
 syn match swiftParamDelim contained
       \ /,/
 " <Generic Clause> (generics)
-syn region swiftTypeParameters contained contains=swiftVarName,swiftConstraint,swiftOpaqueType,swiftExistentialType
+syn region swiftTypeParameters contained contains=swiftVarName,swiftConstraint,swiftOpaqueType,swiftExistentialType,swiftPackKeyword
       \ matchgroup=Delimiter start="<" end=">" matchgroup=NONE skip=","
 syn keyword swiftConstraint contained
       \ where
@@ -369,6 +381,7 @@ syn region swiftReservedIdentifier oneline
 " ---- Highlighting links ----
 
 hi def link swiftKeyword Statement
+hi def link swiftPackKeyword Statement
 hi def link swiftMultiwordKeyword Statement
 hi def link swiftIdentifierKeyword Identifier
 hi def link swiftScope Statement
