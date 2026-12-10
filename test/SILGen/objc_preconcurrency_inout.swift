@@ -1,12 +1,13 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -verify -enable-sil-opaque-values -Xllvm -sil-print-types -module-name objc_preconcurrency_inout -sdk %S/Inputs -I %S/Inputs -enable-source-import -import-objc-header %S/Inputs/objc_preconcurrency.h %s -disable-objc-attr-requires-foundation-module
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -verify -verify-additional-prefix strict- -enable-sil-opaque-values -Xllvm -sil-print-types -module-name objc_preconcurrency_inout -sdk %S/Inputs -I %S/Inputs -enable-source-import -import-objc-header %S/Inputs/objc_preconcurrency.h %s -disable-objc-attr-requires-foundation-module -strict-concurrency=complete
 
 // REQUIRES: objc_interop
 
-// Passing an `@Sendable`-typed `@preconcurrency` variable (or an imported
-// C/ObjC declaration, which always predates concurrency) as non-`@Sendable`
-// `inout` must be diagnosed: the writeback would store a non-`@Sendable`
-// value into a `@Sendable`-typed slot. This matches the behavior for
-// ordinary (non-`@preconcurrency`) `@Sendable` variables.
+// Passing an `@Sendable`-typed `@preconcurrency` variable as non-`@Sendable`
+// `inout` is accepted under default checking: exact matches compare
+// compatibility-marked sides as the old adjustment left them (stripped).
+// Strict checking gets no compatibility bit, so it keeps the error the
+// old code produced there.
 
 @objc protocol P {
   @preconcurrency var sendyHandler: @Sendable () -> Void { get set }
@@ -17,9 +18,9 @@ func modify(_ v: inout () -> Void) {
 }
 
 func testInoutAccess(_ grass: NSTouchGrass) {
-  modify(&grass.exceptionHandler) // expected-error{{converting non-Sendable function value to '() -> Void' may introduce data races}}
+  modify(&grass.exceptionHandler) // expected-strict-error {{converting non-Sendable function value to '() -> Void' may introduce data races}}
 }
 
 func testProtocolVarAccess(p: P) {
-  modify(&p.sendyHandler) // expected-error{{converting non-Sendable function value to '() -> Void' may introduce data races}}
+  modify(&p.sendyHandler) // expected-strict-error {{converting non-Sendable function value to '() -> Void' may introduce data races}}
 }
