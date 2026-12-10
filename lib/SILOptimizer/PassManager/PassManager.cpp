@@ -151,7 +151,9 @@ llvm::cl::opt<std::string>
 llvm::cl::list<std::string>
     SILPrintBefore("sil-print-before", llvm::cl::CommaSeparated,
                    llvm::cl::desc("Print out the sil before passes which "
-                                  "contain a string from this list."));
+                                  "contain a string from this list. A number "
+                                  "in the list selects the pass with this "
+                                  "pass number."));
 
 llvm::cl::list<std::string>
     SILPrintAfter("sil-print-after", llvm::cl::CommaSeparated,
@@ -325,6 +327,15 @@ static bool passMatches(SILTransform *T,
   });
 }
 
+/// True if one of \p Passes is a number which is equal to \p passNumber.
+static bool passNumberMatches(unsigned passNumber,
+                              const llvm::cl::list<std::string> &Passes) {
+  return llvm::any_of(Passes, [&](const std::string &Str) {
+    unsigned n;
+    return !StringRef(Str).getAsInteger(10, n) && n == passNumber;
+  });
+}
+
 bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
   if (NumPassesRun == maxNumPassesToRun - 1 && SILPrintLast &&
       maxNumSubpassesToRun == UINT_MAX && !isMandatory)
@@ -334,6 +345,10 @@ bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
     return false;
 
   if (passMatches(T, SILPrintBefore))
+    return true;
+  // Note that pass numbers are not unique across pass pipelines. The SIL
+  // might be printed for passes in multiple pipelines.
+  if (passNumberMatches(NumPassesRun, SILPrintBefore))
     return true;
   if (!SILPrintBefore.empty())
     return false;

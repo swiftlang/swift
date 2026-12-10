@@ -299,7 +299,8 @@ A short (non-exhaustive) list of SIL printing options:
   `-sil-print-function` and/or `-sil-print-functions`.
 
 * `-Xllvm -sil-print-before=$PASS_NAME`: Like `-sil-print-around`, but prints
-  the SIL only _before_ the specified pass runs.
+  the SIL only _before_ the specified pass runs. `$PASS_NAME` can also be the
+  pass number `<n>`.
 
 * `-Xllvm -sil-print-after=$PASS_NAME`: Like `-sil-print-around`, but prints
   the SIL only _after_ the specified pass did run.
