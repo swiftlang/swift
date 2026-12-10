@@ -377,9 +377,16 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       }
 
       // Skip C-exported @implementation functions along with the attribute.
+      // Clients call them via the imported C declarations that they implement
+      // so they don't need to be exported.
+      //
+      // A Safe Foreign Function Implementation (SafeFFImpl) is the exception:
+      // no C declaration declares its Swift signature, and clients can call it
+      // directly, so print it.
       if (auto AFD = dyn_cast<AbstractFunctionDecl>(D)) {
         if (options.excludeAttrKind(DeclAttrKind::ObjCImplementation) &&
-            AFD->isObjCImplementation() && AFD->getCDeclKind())
+            AFD->isObjCImplementation() && AFD->getCDeclKind() &&
+            !AFD->isSafeFFImpl())
           return false;
       }
 
@@ -1672,6 +1679,20 @@ void PrintAST::printAttributes(const Decl *D) {
     if (ED->isObjCImplementation() &&
             Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::ObjC);
+    }
+  }
+
+  // Suppress @c on a Safe Foreign Function Implementation
+  // (SafeFFImpl) printed without @implementation. Without @implementation, @c
+  // would declare an ordinary C function but it wouldn't be allowed because it
+  // uses Safe non-C types in its interface.
+  // TODO: This is here specifically for generating `.swiftinterface` files
+  // but the correct design needs to be decided for other users of this code
+  // (#95293).
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    if (AFD->isSafeFFImpl() &&
+        Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
     }
   }
 
