@@ -2881,10 +2881,12 @@ public:
 
   SILFunction *getFunction() const { return getOperand()->getFunction(); }
 
-  SILValue getNeverSentValue() const { return neverSent.dyn_cast<SILValue>(); }
+  SILValue getNeverSentValue() const {
+    return dyn_cast_if_present<SILValue>(neverSent);
+  }
 
   SILInstruction *getNeverSentActorIntroducingInst() const {
-    return neverSent.dyn_cast<SILInstruction *>();
+    return dyn_cast_if_present<SILInstruction *>(neverSent);
   }
 
   /// Return Warning iff the consuming apply's `ApplyExpr` isolation

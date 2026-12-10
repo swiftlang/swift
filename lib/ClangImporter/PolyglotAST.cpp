@@ -209,7 +209,7 @@ void ClangImporter::Implementation::lookupImplementationFileDecls(
          llvm::function_ref<void(const swift::ImportDecl *)> receiverImports
      ) const {
   for (auto &Import : BridgeHeaderTopLevelImports) {
-    if (const auto *ImportD = Import.dyn_cast<swift::ImportDecl*>()) {
+    if (const auto *ImportD = dyn_cast<swift::ImportDecl *>(Import)) {
       receiverImports(ImportD);
     }
   }

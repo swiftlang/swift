@@ -198,12 +198,12 @@ static const SILDebugScope *getCommonScope(const SILDebugScope *lhs,
   SmallPtrSet<const SILDebugScope *, 8> ancestors;
   while (lhs) {
     ancestors.insert(lhs);
-    lhs = lhs->Parent.dyn_cast<const SILDebugScope *>();
+    lhs = dyn_cast<const SILDebugScope *>(lhs->Parent);
   }
   while (rhs) {
     if (ancestors.count(rhs))
       return rhs;
-    rhs = rhs->Parent.dyn_cast<const SILDebugScope *>();
+    rhs = dyn_cast<const SILDebugScope *>(rhs->Parent);
   }
   ABORT("scopes of the same function must have a common ancestor");
 }

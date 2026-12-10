@@ -1159,9 +1159,9 @@ namespace {
     /// Print an \c ASTNode as a child node.
     void printRec(const ASTNode &Elt, const ASTContext *Ctx,
                   Label label) {
-      if (auto *SubExpr = Elt.dyn_cast<Expr*>())
+      if (auto *SubExpr = dyn_cast<Expr *>(Elt))
         printRec(SubExpr, label);
-      else if (auto *SubStmt = Elt.dyn_cast<Stmt*>())
+      else if (auto *SubStmt = dyn_cast<Stmt *>(Elt))
         printRec(SubStmt, Ctx, label);
       else
         printRec(cast<Decl *>(Elt), label);
@@ -2070,7 +2070,7 @@ namespace {
     void printWhereRequirements(
         PointerUnion<const AssociatedTypeDecl *, const GenericContext *> Owner
                                 ) {
-      if (const auto GC = Owner.dyn_cast<const GenericContext *>()) {
+      if (const auto GC = dyn_cast<const GenericContext *>(Owner)) {
         printWhereClause(GC->getTrailingWhereClause(),
                          Label::always("where_requirements"));
       } else {
@@ -2635,7 +2635,7 @@ namespace {
 
           // If the item is a decl, also collect any auxiliary decls associated
           // with it so that we get macro expansions.
-          if (auto decl = item.dyn_cast<Decl *>()) {
+          if (auto decl = dyn_cast<Decl *>(item)) {
             decl->visitAuxiliaryDecls(
                 [&items](Decl *auxDecl) { items.push_back(auxDecl); });
           }
@@ -2648,9 +2648,9 @@ namespace {
             if (!shouldPrintImplicit && item.isImplicit())
               return;
 
-            if (auto decl = item.dyn_cast<Decl *>()) {
+            if (auto decl = dyn_cast<Decl *>(item)) {
               printRec(decl, label);
-            } else if (auto stmt = item.dyn_cast<Stmt *>()) {
+            } else if (auto stmt = dyn_cast<Stmt *>(item)) {
               printRec(stmt, &SF.getASTContext(), label);
             } else {
               auto expr = cast<Expr *>(item);

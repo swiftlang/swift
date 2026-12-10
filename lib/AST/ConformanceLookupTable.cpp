@@ -54,7 +54,7 @@ DeclContext *ConformanceLookupTable::ConformanceSource::getDeclContext() const {
 }
 
 ProtocolDecl *ConformanceLookupTable::ConformanceEntry::getProtocol() const {
-  if (auto protocol = Conformance.dyn_cast<ProtocolDecl *>())
+  if (auto protocol = dyn_cast<ProtocolDecl *>(Conformance))
     return protocol;
 
   return cast<ProtocolConformance *>(Conformance)->getProtocol();

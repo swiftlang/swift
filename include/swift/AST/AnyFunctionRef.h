@@ -69,13 +69,13 @@ public:
   }
 
   CaptureInfo getCaptureInfo() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getCaptureInfo();
     return cast<AbstractClosureExpr *>(TheFunction)->getCaptureInfo();
   }
 
   ParameterList *getParameters() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getParameters();
     return cast<AbstractClosureExpr *>(TheFunction)->getParameters();
   }
@@ -87,13 +87,13 @@ public:
   }
 
   Type getType() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getInterfaceType();
     return cast<AbstractClosureExpr *>(TheFunction)->getType();
   }
 
   Type getBodyResultType() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       if (auto *FD = dyn_cast<FuncDecl>(AFD))
         return FD->mapTypeIntoEnvironment(FD->getResultInterfaceType());
       return TupleType::getEmpty(AFD->getASTContext());
@@ -112,7 +112,7 @@ public:
   }
 
   BraceStmt *getBody() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getBody();
     auto *ACE = cast<AbstractClosureExpr *>(TheFunction);
     if (auto *CE = dyn_cast<ClosureExpr>(ACE))
@@ -121,7 +121,7 @@ public:
   }
 
   void setParsedBody(BraceStmt *stmt) {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       AFD->setBody(stmt, AbstractFunctionDecl::BodyKind::Parsed);
       return;
     }
@@ -137,7 +137,7 @@ public:
   }
 
   void setTypecheckedBody(BraceStmt *stmt) {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       AFD->setBody(stmt, AbstractFunctionDecl::BodyKind::TypeChecked);
       return;
     }
@@ -165,22 +165,22 @@ public:
   void getExplicitReturnStmts(SmallVectorImpl<ReturnStmt *> &results) const;
 
   DeclContext *getAsDeclContext() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD;
     return cast<AbstractClosureExpr *>(TheFunction);
   }
   
   AbstractFunctionDecl *getAbstractFunctionDecl() const {
-    return TheFunction.dyn_cast<AbstractFunctionDecl*>();
+    return dyn_cast<AbstractFunctionDecl *>(TheFunction);
   }
   
   AbstractClosureExpr *getAbstractClosureExpr() const {
-    return TheFunction.dyn_cast<AbstractClosureExpr*>();
+    return dyn_cast<AbstractClosureExpr *>(TheFunction);
   }
 
   AccessorDecl *getAccessorDecl() const {
     if (auto *accessor = dyn_cast_or_null<AccessorDecl>(
-            TheFunction.dyn_cast<AbstractFunctionDecl *>())) {
+            dyn_cast<AbstractFunctionDecl *>(TheFunction))) {
       return accessor;
     }
     return nullptr;
@@ -204,10 +204,10 @@ public:
   }
 
   bool isObjC() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->isObjC();
     }
-    if (TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       // Closures are never @objc.
       return false;
     }
@@ -215,10 +215,10 @@ public:
   }
   
   SourceLoc getLoc(bool SerializedOK = true) const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getLoc(SerializedOK);
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getLoc();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
@@ -240,31 +240,31 @@ public:
   }
   
   GenericEnvironment *getGenericEnvironment() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getGenericEnvironment();
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getGenericEnvironmentOfContext();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
   }
 
   GenericSignature getGenericSignature() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getGenericSignature();
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getGenericSignatureOfContext();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
   }
 
   DeclAttributes getDeclAttributes() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getExpandedAttrs();
     }
 
-    if (auto ace = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ace = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       if (auto *ce = dyn_cast<ClosureExpr>(ace)) {
         return ce->getAttrs();
       }

@@ -183,7 +183,7 @@ SILDeclRef::SILDeclRef(void *opaqueLoc, Kind kind, bool isForeign,
       backDeploymentKind(backDeploymentKind),
       defaultArgIndex(defaultArgIndex), isAsyncLetClosure(isAsyncLetClosure),
       pointer(derivativeId) {
-  assertDistributedThunkLoc(loc.dyn_cast<ValueDecl *>(), kind);
+  assertDistributedThunkLoc(dyn_cast_if_present<ValueDecl *>(loc), kind);
 }
 
 SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
@@ -192,7 +192,7 @@ SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
       backDeploymentKind(SILDeclRef::BackDeploymentKind::None),
       defaultArgIndex(0), isAsyncLetClosure(0),
       pointer((AutoDiffDerivativeFunctionIdentifier *)nullptr) {
-  if (auto *vd = baseLoc.dyn_cast<ValueDecl*>()) {
+  if (auto *vd = dyn_cast<ValueDecl *>(baseLoc)) {
     if (auto *fd = dyn_cast<FuncDecl>(vd)) {
       // Map FuncDecls directly to Func SILDeclRefs.
       loc = fd;
@@ -220,7 +220,7 @@ SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
     else {
       llvm_unreachable("invalid loc decl for SILDeclRef!");
     }
-  } else if (auto *ACE = baseLoc.dyn_cast<AbstractClosureExpr *>()) {
+  } else if (auto *ACE = dyn_cast<AbstractClosureExpr *>(baseLoc)) {
     loc = ACE;
     kind = Kind::Func;
     if (ACE->getASTContext().LangOpts.hasFeature(
@@ -253,8 +253,8 @@ SILDeclRef SILDeclRef::getDistributedThunkDeclRef() const {
   // Make sure the new 'loc' is a distributed thunk.
   // If we're in a decl that as a distributed thunk, get it and store it as the new loc.
   // If it already is the right decl, this still just works.
-  if (auto *afd =
-          dyn_cast_or_null<AbstractFunctionDecl>(loc.dyn_cast<ValueDecl *>())) {
+  if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(
+          dyn_cast_if_present<ValueDecl *>(loc))) {
     auto *thunk = afd->getDistributedThunk();
     assert(thunk && "decl has no synthesized distributed thunk to point at, "
                     "this is a mistake in the compiler in how asDistributed() is used");
@@ -269,7 +269,7 @@ SILDeclRef SILDeclRef::getDistributedThunkDeclRef() const {
 }
 
 ValueDecl *SILDeclRef::getDecl() const {
-  return loc.dyn_cast<ValueDecl *>();
+  return dyn_cast_if_present<ValueDecl *>(loc);
 }
 
 std::optional<AnyFunctionRef> SILDeclRef::getAnyFunctionRef() const {
@@ -1428,7 +1428,7 @@ FuncDecl *SILDeclRef::getDistributedThunk() const {
     return nullptr;
   // With `kind == Kind::DistributedThunk`, `loc` is the synthesized thunk
   // itself (normalized at construction time).
-  return dyn_cast_or_null<FuncDecl>(loc.dyn_cast<ValueDecl *>());
+  return dyn_cast_or_null<FuncDecl>(dyn_cast_if_present<ValueDecl *>(loc));
 }
 
 bool SILDeclRef::isDistributed() const {

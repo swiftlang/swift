@@ -51,7 +51,7 @@ SILFunction *SILDebugScope::getInlinedFunction() const {
 SILFunction *SILDebugScope::getParentFunction() const {
   if (InlinedCallSite)
     return InlinedCallSite->getParentFunction();
-  if (auto *ParentScope = Parent.dyn_cast<const SILDebugScope *>())
+  if (auto *ParentScope = dyn_cast<const SILDebugScope *>(Parent))
     return ParentScope->getParentFunction();
   return cast<SILFunction *>(Parent);
 }

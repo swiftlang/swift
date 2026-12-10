@@ -437,10 +437,10 @@ void SILGenTopLevel::visitTopLevelCodeDecl(TopLevelCodeDecl *TD) {
 
   for (auto &ESD : TD->getBody()->getElements()) {
     if (!SGF.B.hasValidInsertionPoint()) {
-      if (auto *S = ESD.dyn_cast<Stmt *>()) {
+      if (auto *S = dyn_cast<Stmt *>(ESD)) {
         if (S->isImplicit())
           continue;
-      } else if (auto *E = ESD.dyn_cast<Expr *>()) {
+      } else if (auto *E = dyn_cast<Expr *>(ESD)) {
         if (E->isImplicit())
           continue;
       }
@@ -450,9 +450,9 @@ void SILGenTopLevel::visitTopLevelCodeDecl(TopLevelCodeDecl *TD) {
       return;
     }
 
-    if (auto *S = ESD.dyn_cast<Stmt *>()) {
+    if (auto *S = dyn_cast<Stmt *>(ESD)) {
       SGF.emitStmt(S);
-    } else if (auto *E = ESD.dyn_cast<Expr *>()) {
+    } else if (auto *E = dyn_cast<Expr *>(ESD)) {
       SGF.emitIgnoredExpr(E);
     } else {
       SGF.visit(cast<Decl *>(ESD));

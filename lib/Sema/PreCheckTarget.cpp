@@ -1860,7 +1860,7 @@ void PreCheckTarget::transformForExpression(SingleValueStmtExpr *SVE) {
       continue;
 
     auto &result = BS->getElements().back();
-    if (auto stmt = result.dyn_cast<Stmt *>()) {
+    if (auto stmt = dyn_cast<Stmt *>(result)) {
       if (auto *then = dyn_cast<ThenStmt>(stmt)) {
         auto *declRefExpr =
             new (astCtx) DeclRefExpr(varDecl, DeclNameLoc(), true);

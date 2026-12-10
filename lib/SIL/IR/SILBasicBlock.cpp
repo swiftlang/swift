@@ -408,7 +408,7 @@ ScopeCloner::getOrCreateClonedScope(const SILDebugScope *OrigScope) {
     ClonedScope->InlinedCallSite =
         getOrCreateClonedScope(OrigScope->InlinedCallSite);
   } else {
-    if (auto *ParentScope = OrigScope->Parent.dyn_cast<const SILDebugScope *>())
+    if (auto *ParentScope = dyn_cast<const SILDebugScope *>(OrigScope->Parent))
       ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
     else
       ClonedScope->Parent = &NewFn;

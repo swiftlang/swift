@@ -7860,7 +7860,7 @@ public:
   ///
   /// The associated type will only be available after successful type checking.
   AssociatedTypeDecl *getAssocType() const {
-    return NameOrAssocType.dyn_cast<AssociatedTypeDecl *>();
+    return dyn_cast_if_present<AssociatedTypeDecl *>(NameOrAssocType);
   }
 
   // Implement isa/cast/dyncast/etc.

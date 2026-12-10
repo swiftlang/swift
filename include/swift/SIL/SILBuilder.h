@@ -3034,7 +3034,7 @@ public:
     auto U = emitStrongRelease(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *SRI = U.dyn_cast<StrongReleaseInst *>())
+    if (auto *SRI = dyn_cast<StrongReleaseInst *>(U))
       return SRI;
     cast<StrongRetainInst *>(U)->eraseFromParent();
     return nullptr;
@@ -3051,7 +3051,7 @@ public:
     auto U = emitReleaseValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *RVI = U.dyn_cast<ReleaseValueInst *>())
+    if (auto *RVI = dyn_cast<ReleaseValueInst *>(U))
       return RVI;
     cast<RetainValueInst *>(U)->eraseFromParent();
     return nullptr;
@@ -3068,7 +3068,7 @@ public:
     auto U = emitDestroyValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *DVI = U.dyn_cast<DestroyValueInst *>())
+    if (auto *DVI = dyn_cast<DestroyValueInst *>(U))
       return DVI;
     auto *CVI = cast<CopyValueInst *>(U);
     CVI->replaceAllUsesWith(CVI->getOperand());

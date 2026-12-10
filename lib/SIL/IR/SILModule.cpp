@@ -135,7 +135,7 @@ SILModule::SILModule(llvm::PointerUnion<FileUnit *, ModuleDecl *> context,
       prespecializedFunctionDeclsImported(false), SerializeSILAction(),
       Types(TC) {
   assert(!context.isNull());
-  if (auto *file = context.dyn_cast<FileUnit *>()) {
+  if (auto *file = dyn_cast<FileUnit *>(context)) {
     AssociatedDeclContext = file;
   } else {
     AssociatedDeclContext = cast<ModuleDecl *>(context);

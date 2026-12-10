@@ -7764,7 +7764,7 @@ public:
         const SILDebugScope *Tmp = Previous;
         while (Tmp) {
           auto Parent = Tmp->Parent;
-          auto *ParentScope = Parent.dyn_cast<const SILDebugScope *>();
+          auto *ParentScope = dyn_cast<const SILDebugScope *>(Parent);
           if (ParentScope == Cur)
             return true;
           Tmp = ParentScope;

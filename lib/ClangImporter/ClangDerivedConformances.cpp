@@ -189,7 +189,7 @@ static ValueDecl *lookupOperator(
            EffectiveClangContext(
                clangDecl->getASTContext().getTranslationUnitDecl()))) {
     auto decl = dyn_cast_or_null<clang::FunctionDecl>(
-        entry.dyn_cast<clang::NamedDecl *>());
+        dyn_cast<clang::NamedDecl *>(entry));
     if (!decl)
       continue;
     if (isValidClangGlobal(decl)) {

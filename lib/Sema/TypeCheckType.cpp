@@ -3447,7 +3447,7 @@ TypeRepr *TypeAttrSet::accumulate(AttributedTypeRepr *attrRepr) {
 void TypeAttrSet::accumulate(ArrayRef<TypeOrCustomAttr> attrs) {
   for (auto attr : attrs) {
     // Just put custom attributes into a separate list.
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       customAttrs.push_back(customAttr);
       continue;
     }
@@ -7824,7 +7824,7 @@ Type ExplicitCaughtTypeRequest::evaluate(
   }
 
   // Functions
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     TypeRepr *thrownTypeRepr = func->getThrownTypeRepr();
 
     // If there is no explicit thrown type, check whether it throws at all.
@@ -7850,7 +7850,7 @@ Type ExplicitCaughtTypeRequest::evaluate(
   }
 
   // Closures
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     // Explicit thrown error type.
     if (auto thrownTypeRepr = closure->getExplicitThrownTypeRepr()) {
       return TypeResolution::resolveContextualType(
@@ -7871,7 +7871,7 @@ Type ExplicitCaughtTypeRequest::evaluate(
   }
 
   // do..catch statements.
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     // A do..catch block with no explicit 'throws' annotation will infer
     // the thrown error type.
     if (doCatch->getThrowsLoc().isInvalid()) {

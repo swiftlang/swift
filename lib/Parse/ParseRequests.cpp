@@ -430,8 +430,8 @@ SourceFileParsingResult parseSourceFileViaASTGen(SourceFile &SF) {
   }
   Decl *attachedDecl = nullptr;
   if (genInfo && genInfo->astNode) {
-    attachedDecl =
-        ASTNode::getFromOpaqueValue(genInfo->astNode).dyn_cast<Decl *>();
+    attachedDecl = dyn_cast<Decl *>(
+        ASTNode::getFromOpaqueValue(genInfo->astNode));
   }
 
   // Parse the file.
@@ -728,7 +728,7 @@ ArrayRef<Decl *> ParseTopLevelDeclsRequest::evaluate(
 
   std::vector<Decl *> decls;
   for (auto item : items) {
-    if (auto decl = item.dyn_cast<Decl *>())
+    if (auto decl = dyn_cast<Decl *>(item))
       decls.push_back(decl);
   }
 

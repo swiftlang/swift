@@ -189,7 +189,7 @@ BraceStmt::BraceStmt(SourceLoc lbloc, ArrayRef<ASTNode> elts, SourceLoc rbloc,
 
 #ifndef NDEBUG
   for (auto elt : elts)
-    if (auto *decl = elt.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast<Decl *>(elt))
       assert(!isa<AccessorDecl>(decl) && "accessors should not be added here");
 #endif
 }
@@ -222,7 +222,7 @@ SourceLoc BraceStmt::getEndLoc() const {
 
 SourceLoc BraceStmt::getContentStartLoc() const {
   for (auto elt : getElements()) {
-    if (auto *D = elt.dyn_cast<Decl *>()) {
+    if (auto *D = dyn_cast<Decl *>(elt)) {
       // FIXME: This should really be the default behavior of Decl::getStartLoc.
       if (auto range = D->getSourceRangeIncludingAttrs())
         return range.Start;
@@ -327,11 +327,11 @@ ASTNode BraceStmt::getSingleActiveElement() const {
 }
 
 Expr *BraceStmt::getSingleActiveExpression() const {
-  return getSingleActiveElement().dyn_cast<Expr *>();
+  return dyn_cast_if_present<Expr *>(getSingleActiveElement());
 }
 
 Stmt *BraceStmt::getSingleActiveStatement() const {
-  return getSingleActiveElement().dyn_cast<Stmt *>();
+  return dyn_cast_if_present<Stmt *>(getSingleActiveElement());
 }
 
 IsSingleValueStmtResult Stmt::mayProduceSingleValue(ASTContext &ctx) const {

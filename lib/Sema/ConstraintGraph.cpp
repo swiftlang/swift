@@ -795,7 +795,8 @@ namespace {
 
       for (auto typeVar : typeVars) {
         auto &impl = typeVar->getImpl();
-        if (auto *rep = impl.getRepresentativeOrFixed().dyn_cast<TypeVariableType *>()) {
+        if (auto *rep =
+                dyn_cast<TypeVariableType *>(impl.getRepresentativeOrFixed())) {
           impl.setComponent(rep);
           if (typeVar == rep) {
             if (impl.markValidComponent())

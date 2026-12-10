@@ -380,7 +380,7 @@ GlobalActorAttributeRequest::evaluate(
     llvm::PointerUnion<Decl *, ClosureExpr *> subject) const {
   DeclAttributes *declAttrs = nullptr;
   SourceLoc loc;
-  if (auto decl = subject.dyn_cast<Decl *>()) {
+  if (auto decl = dyn_cast<Decl *>(subject)) {
     declAttrs = &decl->getAttrs();
     // HACK: `getLoc`, when querying the attr from a serialized decl,
     // depending on deserialization order, may launch into arbitrary
@@ -708,7 +708,7 @@ findReference(Expr *expr) {
 static bool isAsyncCall(
     llvm::PointerUnion<ApplyExpr *, LookupExpr *> call) {
 
-  if (auto *apply = call.dyn_cast<ApplyExpr *>()) {
+  if (auto *apply = dyn_cast<ApplyExpr *>(call)) {
     if (apply->isImplicitlyAsync())
       return true;
 
@@ -2435,7 +2435,7 @@ namespace {
       if (applyStack.empty())
         return nullptr;
 
-      return applyStack.back().dyn_cast<ApplyExpr *>();
+      return dyn_cast<ApplyExpr *>(applyStack.back());
     }
 
     /// Note when the enclosing context could be put on a global actor.
@@ -2539,7 +2539,7 @@ namespace {
           return VarRefUseEnv::Read;
         else if (isa<AssignExpr *>(parent))
           return VarRefUseEnv::Mutating;
-        else if (auto inout = parent.dyn_cast<InOutExpr*>())
+        else if (auto inout = dyn_cast<InOutExpr *>(parent))
           return inout->isImplicit() ? VarRefUseEnv::Mutating
                                      : VarRefUseEnv::Inout;
         else
@@ -3158,7 +3158,7 @@ namespace {
 
       const auto End = applyStack.rend();
       for (auto I = applyStack.rbegin(); I != End; ++I) {
-        auto *apply = I->dyn_cast<ApplyExpr *>();
+        auto *apply = dyn_cast<ApplyExpr *>(*I);
         if (!apply || isa<SelfApplyExpr>(apply)) {
           continue;
         }
@@ -3559,7 +3559,7 @@ namespace {
       } else if (auto *lookupExpr = dyn_cast<LookupExpr>(expr)) {
         mutableLocalVarParent.erase(lookupExpr);
 
-        assert(applyStack.back().dyn_cast<LookupExpr *>() == lookupExpr);
+        assert(dyn_cast<LookupExpr *>(applyStack.back()) == lookupExpr);
         applyStack.pop_back();
       } else if (auto *inoutExpr = dyn_cast<InOutExpr>(expr)) {
         mutableLocalVarParent.erase(inoutExpr);
@@ -3929,7 +3929,7 @@ namespace {
         }
 
         bool isImplicitlyAsync;
-        if (auto *apply = call.dyn_cast<ApplyExpr *>()) {
+        if (auto *apply = dyn_cast<ApplyExpr *>(call)) {
           isImplicitlyAsync = apply->isImplicitlyAsync().has_value();
         } else {
           auto *lookup = cast<LookupExpr *>(call);
@@ -4572,7 +4572,7 @@ namespace {
         if (!var->supportsMutation() ||
             (ctx.LangOpts.hasFeature(
                  Feature::FlowSensitiveConcurrencyCaptures) &&
-             parent.dyn_cast<LoadExpr *>())) {
+             dyn_cast_if_present<LoadExpr *>(parent))) {
           return false;
         }
 
@@ -4592,11 +4592,10 @@ namespace {
         }
 
         // Otherwise, we have concurrent access. Complain.
-        ctx.Diags.diagnose(
-            loc, diag::concurrent_access_of_local_capture,
-            parent.dyn_cast<LoadExpr *>(),
-            var)
-          .limitBehaviorWithPreconcurrency(limit, preconcurrency);
+        ctx.Diags
+            .diagnose(loc, diag::concurrent_access_of_local_capture,
+                      dyn_cast_if_present<LoadExpr *>(parent), var)
+            .limitBehaviorWithPreconcurrency(limit, preconcurrency);
         return true;
       }
 
@@ -7316,7 +7315,7 @@ InferredActorIsolation ActorIsolationRequest::evaluate(
   // Extensions don't participate in most value-decl isolation rules (isolated
   // parameters, overrides, witnessed requirements, ...). Their isolation is
   // inferred from attributes and file-level defaults.
-  if (auto *ext = declOrExtension.dyn_cast<ExtensionDecl *>())
+  if (auto *ext = dyn_cast<ExtensionDecl *>(declOrExtension))
     return computeExtensionActorIsolation(ext);
 
   auto *value = cast<ValueDecl *>(declOrExtension);

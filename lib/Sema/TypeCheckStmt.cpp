@@ -326,7 +326,7 @@ namespace {
       if (auto tap = dyn_cast<TapExpr>(E)) {
         if (auto body = tap->getBody()) {
           if (!body->empty()) {
-            if (auto decl = body->getFirstElement().dyn_cast<Decl *>()) {
+            if (auto decl = dyn_cast<Decl *>(body->getFirstElement())) {
               if (auto var = dyn_cast<VarDecl>(decl))
                 if (var->getName() ==
                         var->getASTContext().Id_dollarInterpolation)
@@ -2162,7 +2162,7 @@ Stmt *PreCheckReturnStmtRequest::evaluate(Evaluator &evaluator, ReturnStmt *RS,
 
 void StmtChecker::typeCheckASTNode(ASTNode &node) {
   // Type check the expression
-  if (auto *E = node.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(node)) {
     auto checkMacroExpansion = [&] {
       // If we have a macro expansion expression that's been replaced with a
       // declaration, type-check that declaration.
@@ -2210,19 +2210,19 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
   }
 
   // Type check the statement.
-  if (auto *S = node.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(node)) {
     typeCheckStmt(S);
     node = S;
     return;
   }
 
   // Type check the declaration.
-  if (auto *D = node.dyn_cast<Decl *>()) {
+  if (auto *D = dyn_cast<Decl *>(node)) {
     TypeChecker::typeCheckDecl(D);
     return;
   }
 
-  if (auto *Cond = node.dyn_cast<StmtConditionElement *>()) {
+  if (auto *Cond = dyn_cast<StmtConditionElement *>(node)) {
     bool IsFalsable; // ignored
     TypeChecker::typeCheckStmtConditionElement(*Cond, IsFalsable, DC);
     return;
@@ -2238,8 +2238,7 @@ Stmt *StmtChecker::visitBraceStmt(BraceStmt *BS) {
   // Diagnose defer statement being last one in block (only if
   // BraceStmt does not start a TopLevelDecl).
   if (!BS->empty()) {
-    if (auto stmt =
-            BS->getLastElement().dyn_cast<Stmt *>()) {
+    if (auto stmt = dyn_cast<Stmt *>(BS->getLastElement())) {
       if (auto deferStmt = dyn_cast<DeferStmt>(stmt)) {
         if (!isa<TopLevelCodeDecl>(DC) ||
             cast<TopLevelCodeDecl>(DC)->getBody() != BS) {
@@ -2412,7 +2411,7 @@ static bool checkSuperInit(ConstructorDecl *fromCtor,
 }
 
 static bool isKnownEndOfConstructor(ASTNode N) {
-  auto *S = N.dyn_cast<Stmt*>();
+  auto *S = dyn_cast<Stmt *>(N);
   if (!S) return false;
 
   return isa<ReturnStmt>(S) || isa<FailStmt>(S);
@@ -2869,7 +2868,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
 
   // For a constructor, we only support nil literals as the implicit result.
   if (auto *ctor = dyn_cast<ConstructorDecl>(dc)) {
-    if (auto *E = node.dyn_cast<Expr *>()) {
+    if (auto *E = dyn_cast<Expr *>(node)) {
       if (ctor->isFailable() && isa<NilLiteralExpr>(E))
         makeResult(E);
     }
@@ -2887,7 +2886,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
   }
 
   // A statement can potentially become an expression.
-  if (auto *S = node.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(node)) {
     if (S->mayProduceSingleValue(ctx)) {
       auto *SVE = SingleValueStmtExpr::createWithWrappedBranches(
           ctx, S, dc, /*mustBeExpr*/ false);
@@ -2896,7 +2895,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
     }
   }
 
-  if (auto *E = node.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(node)) {
     // Take any expression, except for assignments. This helps improves
     // diagnostics.
     // TODO: We probably ought to apply this to closures too, but that currently
@@ -3273,7 +3272,7 @@ areBranchesValidForSingleValueStmt(ASTContext &ctx, const Stmt *parentStmt,
       if (BS->empty())
         return false;
 
-      auto *S = BS->getLastElement().dyn_cast<Stmt *>();
+      auto *S = dyn_cast<Stmt *>(BS->getLastElement());
       if (!S)
         return false;
 

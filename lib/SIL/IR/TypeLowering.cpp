@@ -4786,7 +4786,7 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
   case SILDeclRef::Kind::Func:
   case SILDeclRef::Kind::DistributedThunk: {
     CanAnyFunctionType funcTy;
-    if (auto *ACE = c.loc.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto *ACE = dyn_cast<AbstractClosureExpr *>(c.loc)) {
       funcTy = cast<AnyFunctionType>(ACE->getType()->getCanonicalType());
 
       // If we have a closure expr, see if we need to add Sendable to work
@@ -4866,7 +4866,7 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
 
 GenericSignatureWithCapturedEnvironments
 TypeConverter::getGenericSignatureWithCapturedEnvironments(SILDeclRef c) {
-  auto *vd = c.loc.dyn_cast<ValueDecl *>();
+  auto *vd = dyn_cast<ValueDecl *>(c.loc);
 
   /// Get the function generic params, including outer params.
   switch (c.kind) {

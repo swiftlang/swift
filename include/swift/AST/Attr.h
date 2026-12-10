@@ -2393,7 +2393,7 @@ public:
   std::optional<ProtocolDecl *> getCachedProtocol(DeclContext *dc) const;
 
   TypeRepr *getProtocolTypeRepr() const {
-    return TyROrDC.dyn_cast<TypeRepr *>();
+    return dyn_cast<TypeRepr *>(TyROrDC);
   }
 
   DeclName getMemberName() const { return MemberName; }
@@ -2409,7 +2409,7 @@ public:
       return create(ctx, AtLoc, Range, tyR, getMemberName(),
                     getMemberNameLoc());
     }
-    auto dc = TyROrDC.dyn_cast<DeclContext *>();
+    auto dc = dyn_cast<DeclContext *>(TyROrDC);
     return create(dc, getProtocol(dc), getMemberName());
   }
 
@@ -2560,7 +2560,7 @@ public:
   CustomAttrOwner(DeclContext *DC) : Owner(DC) {}
 
   /// If the owner is a declaration, returns it, \c nullptr otherwise.
-  Decl *getAsDecl() const { return Owner.dyn_cast<Decl *>(); }
+  Decl *getAsDecl() const { return dyn_cast_if_present<Decl *>(Owner); }
 
   /// Retrieve the DeclContext for the CustomAttr.
   DeclContext *getDeclContext() const;

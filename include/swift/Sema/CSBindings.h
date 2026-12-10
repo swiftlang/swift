@@ -101,7 +101,7 @@ struct PotentialBinding {
             /*originator=*/nullptr) {}
 
   bool isDefaultableBinding() const {
-    if (auto *constraint = BindingSource.dyn_cast<Constraint *>())
+    if (auto *constraint = dyn_cast<Constraint *>(BindingSource))
       return constraint->getKind() == ConstraintKind::Defaultable;
     // If binding source is not constraint - it's a hole, which is
     // a last resort default binding for a type variable.
@@ -113,7 +113,7 @@ struct PotentialBinding {
   }
 
   ProtocolDecl *getDefaultedLiteralProtocol() const {
-    auto *constraint = BindingSource.dyn_cast<Constraint *>();
+    auto *constraint = dyn_cast<Constraint *>(BindingSource);
     if (!constraint)
       return nullptr;
 
@@ -123,7 +123,7 @@ struct PotentialBinding {
   }
 
   ConstraintLocator *getLocator() const {
-    if (auto *constraint = BindingSource.dyn_cast<Constraint *>())
+    if (auto *constraint = dyn_cast<Constraint *>(BindingSource))
       return constraint->getLocator();
     return cast<ConstraintLocator *>(BindingSource);
   }

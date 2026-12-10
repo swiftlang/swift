@@ -801,10 +801,10 @@ namespace {
     PointerUnion<DeclContext *, VarDecl *> Name;
   
     DeclContext *getInnermostDeclContext() {
-      if (auto DC = Name.dyn_cast<DeclContext *>()) {
+      if (auto DC = dyn_cast<DeclContext *>(Name)) {
         return DC;
       }
-      if (auto VD = Name.dyn_cast<VarDecl *>()) {
+      if (auto VD = dyn_cast<VarDecl *>(Name)) {
         return VD->getInnermostDeclContext();
       }
       llvm_unreachable("unknown name kind");

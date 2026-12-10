@@ -200,12 +200,12 @@ public:
   operator bool() const { return bool(value); }
 
   void print(llvm::raw_ostream &os) const {
-    if (auto *inst = value.dyn_cast<SILInstruction *>()) {
+    if (auto *inst = dyn_cast<SILInstruction *>(value)) {
       os << "ActorRegionIntroducingInst: " << *inst;
       return;
     }
 
-    if (auto *op = value.dyn_cast<Operand *>()) {
+    if (auto *op = dyn_cast<Operand *>(value)) {
       os << "Value from Overwritten Memory. Op Num: " << op->getOperandNumber()
          << ". User: " << *op->getUser();
       return;
@@ -215,13 +215,17 @@ public:
   }
 
   SILValue getValue() const { return cast<SILValue>(value); }
-  SILValue maybeGetValue() const { return value.dyn_cast<SILValue>(); }
+  SILValue maybeGetValue() const {
+    return dyn_cast_if_present<SILValue>(value);
+  }
   bool hasRegionIntroducingInst() const { return isa<SILInstruction *>(value); }
   SILInstruction *getActorRegionIntroducingInst() const {
     return cast<SILInstruction *>(value);
   }
   Operand *getOperand() const { return cast<Operand *>(value); }
-  Operand *maybeGetOperand() const { return value.dyn_cast<Operand *>(); }
+  Operand *maybeGetOperand() const {
+    return dyn_cast_if_present<Operand *>(value);
+  }
 
   bool operator==(SILValue other) const {
     if (hasRegionIntroducingInst())

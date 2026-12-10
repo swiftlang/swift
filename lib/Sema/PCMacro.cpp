@@ -381,7 +381,7 @@ public:
 
     for (size_t EI = 0; EI != Elements.size(); ++EI) {
       swift::ASTNode &Element = Elements[EI];
-      if (auto *E = Element.dyn_cast<Expr *>()) {
+      if (auto *E = dyn_cast<Expr *>(Element)) {
         E->walk(CF);
 
         Added<Stmt *> LogBefore = buildLoggerCall(LogBeforeName, E->getSourceRange());
@@ -393,7 +393,7 @@ public:
           Elements.insert(Elements.begin() + (EI + 2), *LogAfter);
           EI += 2;
         }
-      } else if (auto *S = Element.dyn_cast<Stmt *>()) {
+      } else if (auto *S = dyn_cast<Stmt *>(Element)) {
         S->walk(CF);
         if (auto *RS = dyn_cast<ReturnStmt>(S)) {
           if (RS->hasResult()) {
@@ -467,7 +467,7 @@ public:
             Elements[EI] = NS;
           }
         }
-      } else if (auto *D = Element.dyn_cast<Decl *>()) {
+      } else if (auto *D = dyn_cast<Decl *>(Element)) {
         D->walk(CF);
         if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
           // FIXME: Should iterate all var decls

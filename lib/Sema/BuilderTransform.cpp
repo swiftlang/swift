@@ -175,7 +175,7 @@ protected:
         element = thenStmt->getResult();
     }
 
-    if (auto *decl = element.dyn_cast<Decl *>()) {
+    if (auto *decl = dyn_cast<Decl *>(element)) {
       switch (decl->getKind()) {
       case DeclKind::PatternBinding:
       case DeclKind::Var:
@@ -189,7 +189,7 @@ protected:
       llvm_unreachable("Unhandled case in switch!");
     }
 
-    if (auto *stmt = element.dyn_cast<Stmt *>()) {
+    if (auto *stmt = dyn_cast<Stmt *>(element)) {
       // Throw is allowed as is.
       if (auto *throwStmt = dyn_cast<ThrowStmt>(stmt)) {
         newBody.push_back(throwStmt);
