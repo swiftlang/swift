@@ -14886,13 +14886,6 @@ ConstraintSystem::simplifyLValueObjectConstraint(
     return SolutionKind::Unsolved;
   };
 
-  auto isOrCanBeLValueType = [](Type type) {
-    if (auto *typeVar = type->getAs<TypeVariableType>()) {
-      return typeVar->getImpl().canBindToLValue();
-    }
-    return type->is<LValueType>();
-  };
-
   if (lvalueTy->is<HoleType>()) {
     if (!shouldAttemptFixes())
       return SolutionKind::Error;
