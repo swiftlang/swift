@@ -6612,7 +6612,7 @@ RValue SILGenFunction::emitApply(
       break;
 
     case ActorIsolation::Erased:
-      executor = emitLoadErasedExecutor(loc, fn);
+      breadcrumb = emitHopToErasedIsolation(loc, fn);
       break;
 
     case ActorIsolation::Unspecified:
@@ -6624,7 +6624,8 @@ RValue SILGenFunction::emitApply(
       break;
     }
 
-    breadcrumb = emitHopToTargetExecutor(loc, executor);
+    if (executor)
+      breadcrumb = emitHopToTargetExecutor(loc, executor);
   } else if ((substFnType->isAsync() || calleeTypeInfo.foreign.async) &&
              ExpectedExecutor.isNecessary()) {
     assert(F.isAsync());
