@@ -391,6 +391,10 @@ void SymbolGraph::recordConformanceSynthesizedMemberRelationships(Symbol S) {
                 continue;
               }
 
+              if (isUnconditionallyUnavailableOnAllPlatforms(SynthMember)) {
+                continue;
+              }
+
               // There can be synthesized members on effectively private
               // protocols or things that conform to them. We don't want to
               // include those.
