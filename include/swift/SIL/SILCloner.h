@@ -2316,13 +2316,14 @@ SILCloner<ImplClass>::visitUnconditionalCheckedCastInst(
                                           UnconditionalCheckedCastInst *Inst) {
   SILLocation OpLoc = getOpLocation(Inst->getLoc());
   SILValue OpValue = getOpValue(Inst->getOperand());
+  CanType OpSourceFormalType = getOpASTType(Inst->getSourceFormalType());
   SILType OpLoweredType = getOpType(Inst->getTargetLoweredType());
   CanType OpFormalType = getOpASTType(Inst->getTargetFormalType());
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(Inst,
                           getBuilder().createUnconditionalCheckedCast(
                               OpLoc, Inst->getCheckedCastOptions(), OpValue,
-                              OpLoweredType, OpFormalType,
+                              OpSourceFormalType, OpLoweredType, OpFormalType,
                               getBuilder().hasOwnership()
                                   ? Inst->getForwardingOwnershipKind()
                                   : ValueOwnershipKind(OwnershipKind::None)));

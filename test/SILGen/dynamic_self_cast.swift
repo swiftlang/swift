@@ -3,7 +3,7 @@
 
 public class SelfCasts {
   // CHECK-LABEL: sil [ossa] @$s17dynamic_self_cast9SelfCastsC02toD0yACXDACFZ : $@convention(method) (@guaranteed SelfCasts, @thick SelfCasts.Type) -> @owned SelfCasts {
-  // CHECK: unconditional_checked_cast {{.*}} : $SelfCasts to @dynamic_self SelfCasts
+  // CHECK: unconditional_checked_cast SelfCasts in {{.*}} : $SelfCasts to @dynamic_self SelfCasts
   // CHECK: }
   public static func toSelf(_ s: SelfCasts) -> Self {
     return s as! Self
@@ -17,7 +17,7 @@ public class SelfCasts {
   }
 
   // CHECK-LABEL: sil [ossa] @$s17dynamic_self_cast9SelfCastsC014classGenericToD0yACXDxRlzClFZ : $@convention(method) <T where T : AnyObject> (@guaranteed T, @thick SelfCasts.Type) -> @owned SelfCasts {
-  // CHECK: unconditional_checked_cast {{.*}} : $T to @dynamic_self SelfCasts
+  // CHECK: unconditional_checked_cast T in {{.*}} : $T to @dynamic_self SelfCasts
   // CHECK: }
   public static func classGenericToSelf<T : AnyObject>(_ s: T) -> Self {
     return s as! Self
@@ -32,7 +32,7 @@ public class SelfCasts {
   }
 
   // CHECK-LABEL: sil [ossa] @$s17dynamic_self_cast9SelfCastsC016classGenericFromD0xyRlzClFZ : $@convention(method) <T where T : AnyObject> (@thick SelfCasts.Type) -> @owned T
-  // CHECK: unconditional_checked_cast {{.*}} : $SelfCasts to T
+  // CHECK: unconditional_checked_cast @dynamic_self SelfCasts in {{.*}} : $SelfCasts to T
   // CHECK: }
   public static func classGenericFromSelf<T : AnyObject>() -> T {
     let s = Self()

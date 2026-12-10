@@ -200,7 +200,8 @@ namespace {
       }
       case CastStrategy::Scalar: {
         ManagedValue result = SGF.B.createUnconditionalCheckedCast(
-            Loc, Options, operand, origTargetTL.getLoweredType(), TargetType);
+            Loc, Options, operand, SourceType, origTargetTL.getLoweredType(),
+            TargetType);
         return RValue(SGF, Loc, TargetType,
                       finishFromResultScalar(hasAbstraction, result,
                                              CastConsumptionKind::TakeAlways,

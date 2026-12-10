@@ -6998,6 +6998,7 @@ class UnconditionalCheckedCastInst final
           SILInstructionKind::UnconditionalCheckedCastInst,
           UnconditionalCheckedCastInst,
           OwnershipForwardingSingleValueInstruction> {
+  CanType SrcFormalTy;
   CanType DestFormalTy;
   CheckedCastInstOptions Options;
   friend SILBuilder;
@@ -7005,23 +7006,25 @@ class UnconditionalCheckedCastInst final
   UnconditionalCheckedCastInst(SILDebugLocation DebugLoc,
                                CheckedCastInstOptions Options, SILValue Operand,
                                ArrayRef<SILValue> TypeDependentOperands,
-                               SILType DestLoweredTy, CanType DestFormalTy,
+                               CanType SrcFormalTy, SILType DestLoweredTy,
+                               CanType DestFormalTy,
                                ValueOwnershipKind forwardingOwnershipKind,
                                bool preservesOwnership)
       : UnaryInstructionWithTypeDependentOperandsBase(
             DebugLoc, Operand, TypeDependentOperands, DestLoweredTy,
             forwardingOwnershipKind, preservesOwnership),
-        DestFormalTy(DestFormalTy), Options(Options) {}
+        SrcFormalTy(SrcFormalTy), DestFormalTy(DestFormalTy), Options(Options) {
+  }
 
   static UnconditionalCheckedCastInst *
   create(SILDebugLocation DebugLoc, CheckedCastInstOptions options,
-         SILValue Operand, SILType DestLoweredTy,
+         SILValue Operand, CanType SrcFormalTy, SILType DestLoweredTy,
          CanType DestFormalTy, SILFunction &F,
          ValueOwnershipKind forwardingOwnershipKind);
 
 public:
   SILType getSourceLoweredType() const { return getOperand()->getType(); }
-  CanType getSourceFormalType() const { return getSourceLoweredType().getASTType(); }
+  CanType getSourceFormalType() const { return SrcFormalTy; }
 
   CanType getTargetFormalType() const { return DestFormalTy; }
   SILType getTargetLoweredType() const { return getType(); }

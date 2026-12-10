@@ -4924,6 +4924,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   case SILInstructionKind::UnconditionalCheckedCastInst: {
     CheckedCastInstOptions options = parseCheckedCastInstOptions(nullptr);
 
+    if (parseASTType(SourceType) || parseVerbatim("in"))
+      return true;
+
     if (parseTypedValueRef(Val, B) || parseVerbatim("to") ||
         parseASTType(TargetType))
       return true;
@@ -4935,9 +4938,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     auto opaque = Lowering::AbstractionPattern::getOpaque();
     ResultVal = B.createUnconditionalCheckedCast(
-        InstLoc, options, Val,
-        F->getLoweredType(opaque, TargetType), TargetType,
-        forwardingOwnership);
+        InstLoc, options, Val, SourceType,
+        F->getLoweredType(opaque, TargetType), TargetType, forwardingOwnership);
     break;
   }
 

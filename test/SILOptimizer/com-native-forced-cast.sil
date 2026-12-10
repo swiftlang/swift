@@ -15,7 +15,7 @@ public class NativeDerived: NativeBase {}
 // reference. Destroying the result must not destroy the borrowed source.
 // CHECK-LABEL: sil {{.*}}@recover
 // CHECK: [[COPY:%.*]] = copy_value %0
-// CHECK: [[NATIVE:%.*]] = unconditional_checked_cast [[COPY]]
+// CHECK: [[NATIVE:%.*]] = unconditional_checked_cast {{.*}} in [[COPY]]
 // CHECK: destroy_value [[NATIVE]]
 // CHECK: return
 // EFFECTS-LABEL: sil {{.*}}@recover
@@ -24,7 +24,7 @@ public class NativeDerived: NativeBase {}
 sil [ossa] @recover : $@convention(thin) (@guaranteed any ISource) -> () {
 bb0(%source : @guaranteed $any ISource):
   %copy = copy_value %source : $any ISource
-  %native = unconditional_checked_cast %copy : $any ISource to NativeBase
+  %native = unconditional_checked_cast any ISource in %copy : $any ISource to NativeBase
   destroy_value %native : $NativeBase
   %unit = tuple ()
   return %unit : $()
@@ -39,7 +39,7 @@ bb0(%source : @guaranteed $any ISource):
 sil [ossa] @native : $@convention(thin) (@guaranteed NativeBase) -> () {
 bb0(%source : @guaranteed $NativeBase):
   %copy = copy_value %source : $NativeBase
-  %derived = unconditional_checked_cast %copy : $NativeBase to NativeDerived
+  %derived = unconditional_checked_cast NativeBase in %copy : $NativeBase to NativeDerived
   destroy_value %derived : $NativeDerived
   %unit = tuple ()
   return %unit : $()
@@ -49,7 +49,7 @@ bb0(%source : @guaranteed $NativeBase):
 // cannot assume the result shares the source's reference count.
 // CHECK-LABEL: sil {{.*}}@unwrap_anyobject
 // CHECK: [[COPY:%.*]] = copy_value %0
-// CHECK: [[NATIVE:%.*]] = unconditional_checked_cast [[COPY]]
+// CHECK: [[NATIVE:%.*]] = unconditional_checked_cast {{.*}} in [[COPY]]
 // CHECK: destroy_value [[NATIVE]]
 // CHECK: return
 // EFFECTS-LABEL: sil {{.*}}@unwrap_anyobject
@@ -58,7 +58,7 @@ bb0(%source : @guaranteed $NativeBase):
 sil [ossa] @unwrap_anyobject : $@convention(thin) (@guaranteed AnyObject) -> () {
 bb0(%source : @guaranteed $AnyObject):
   %copy = copy_value %source : $AnyObject
-  %native = unconditional_checked_cast %copy : $AnyObject to NativeBase
+  %native = unconditional_checked_cast AnyObject in %copy : $AnyObject to NativeBase
   destroy_value %native : $NativeBase
   %unit = tuple ()
   return %unit : $()
@@ -73,7 +73,7 @@ sil [ossa] @recover_tuple_element : $@convention(thin) (@guaranteed (any ISource
 bb0(%pair : @guaranteed $(any ISource, NativeBase)):
   %source = tuple_extract %pair : $(any ISource, NativeBase), 0
   %copy = copy_value %source : $any ISource
-  %native = unconditional_checked_cast %copy : $any ISource to NativeBase
+  %native = unconditional_checked_cast any ISource in %copy : $any ISource to NativeBase
   return %native : $NativeBase
 }
 
@@ -82,7 +82,7 @@ bb0(%pair : @guaranteed $(any ISource, NativeBase)):
 // EFFECTS-NEXT: [global: ]
 sil [ossa] @borrow_native : $@convention(thin) (@guaranteed NativeBase) -> () {
 bb0(%source : @guaranteed $NativeBase):
-  %derived = unconditional_checked_cast %source : $NativeBase to NativeDerived
+  %derived = unconditional_checked_cast NativeBase in %source : $NativeBase to NativeDerived
   %unit = tuple ()
   return %unit : $()
 }

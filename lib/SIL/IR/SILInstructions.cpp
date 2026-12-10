@@ -2998,10 +2998,9 @@ UncheckedBitwiseCastInst::create(SILDebugLocation DebugLoc, SILValue Operand,
 }
 
 UnconditionalCheckedCastInst *UnconditionalCheckedCastInst::create(
-    SILDebugLocation DebugLoc, CheckedCastInstOptions options,
-    SILValue Operand, SILType DestLoweredTy,
-    CanType DestFormalTy, SILFunction &F,
-    ValueOwnershipKind forwardingOwnershipKind) {
+    SILDebugLocation DebugLoc, CheckedCastInstOptions options, SILValue Operand,
+    CanType SrcFormalTy, SILType DestLoweredTy, CanType DestFormalTy,
+    SILFunction &F, ValueOwnershipKind forwardingOwnershipKind) {
   SILModule &Mod = F.getModule();
   SmallVector<SILValue, 8> TypeDependentOperands;
   collectTypeDependentOperands(TypeDependentOperands, F, DestFormalTy);
@@ -3009,8 +3008,8 @@ UnconditionalCheckedCastInst *UnconditionalCheckedCastInst::create(
       totalSizeToAlloc<swift::Operand>(1 + TypeDependentOperands.size());
   void *Buffer = Mod.allocateInst(size, alignof(UnconditionalCheckedCastInst));
   return ::new (Buffer) UnconditionalCheckedCastInst(
-      DebugLoc, options, Operand, TypeDependentOperands, DestLoweredTy,
-      DestFormalTy, forwardingOwnershipKind,
+      DebugLoc, options, Operand, TypeDependentOperands, SrcFormalTy,
+      DestLoweredTy, DestFormalTy, forwardingOwnershipKind,
       doesCastPreserveOwnershipForTypes(Mod, Operand->getType().getASTType(),
                                         DestFormalTy));
 }

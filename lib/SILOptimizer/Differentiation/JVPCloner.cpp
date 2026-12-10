@@ -1102,8 +1102,8 @@ public:
     auto tanSrc = materializeTangent(getTangentValue(ucci->getOperand()), loc);
     auto tanDestType = getRemappedTangentType(ucci->getType());
     auto *tanDest = diffBuilder.createUnconditionalCheckedCast(
-        loc, ucci->getCheckedCastOptions(), tanSrc, tanDestType,
-        tanDestType.getASTType());
+        loc, ucci->getCheckedCastOptions(), tanSrc,
+        tanSrc->getType().getASTType(), tanDestType, tanDestType.getASTType());
     setTangentValue(ucci->getParent(), ucci, makeConcreteTangentValue(tanDest));
   }
 

@@ -11,7 +11,7 @@ func t_is_u<T, U>(_: T, _: U) -> Bool {
 func int_is_t<T>() -> (Bool, T.Type?, T.Type) {
   // CHECK: checked_cast_br Int.Type in {{%.*}} : $@thick Int.Type to T.Type
   // CHECK: checked_cast_br Int.Type in {{%.*}} : $@thick Int.Type to T.Type
-  // CHECK: unconditional_checked_cast {{%.*}} : $@thick Int.Type to T.Type
+  // CHECK: unconditional_checked_cast Int.Type in {{%.*}} : $@thick Int.Type to T.Type
   return (Int.self is T.Type, Int.self as? T.Type, Int.self as! T.Type)
 }
 
@@ -19,7 +19,7 @@ func int_is_t<T>() -> (Bool, T.Type?, T.Type) {
 func t_is_int<T>(_: T) -> (Bool, Int.Type?, Int.Type) {
   // CHECK: checked_cast_br T.Type in {{%.*}} : $@thick T.Type to Int.Type
   // CHECK: checked_cast_br T.Type in {{%.*}} : $@thick T.Type to Int.Type
-  // CHECK: unconditional_checked_cast {{%.*}} : $@thick T.Type to Int.Type
+  // CHECK: unconditional_checked_cast T.Type in {{%.*}} : $@thick T.Type to Int.Type
   return (T.self is Int.Type, T.self as? Int.Type, T.self as! Int.Type)
 }
 

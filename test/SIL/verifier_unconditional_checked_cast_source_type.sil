@@ -1,0 +1,24 @@
+// RUN: not --crash %target-sil-opt -enable-sil-verify-all -enable-sil-opaque-values %s -o /dev/null 2>&1 | %FileCheck %s
+
+// REQUIRES: asserts
+
+// The operand of an `unconditional_checked_cast` must be the maximally
+// abstracted lowering of the cast's source formal type. Here the formal source
+// type is `(Int) -> Int`, whose maximally abstracted lowering takes its
+// argument and result indirectly, but the operand has the natural lowering of
+// that function type.
+
+// CHECK: SIL verification failed: unconditional_checked_cast operand must be the maximally-abstracted lowering of its source formal type
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+sil [ossa] @operand_not_maximally_abstracted : $@convention(thin) (@owned @callee_guaranteed (Int) -> Int) -> () {
+bb0(%0 : @owned $@callee_guaranteed (Int) -> Int):
+  %1 = unconditional_checked_cast (Int) -> Int in %0 : $@callee_guaranteed (Int) -> Int to (Int) -> ()
+  destroy_value %1
+  %2 = tuple ()
+  return %2
+}

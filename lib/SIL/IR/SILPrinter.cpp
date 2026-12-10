@@ -2347,6 +2347,7 @@ public:
 
   void visitUnconditionalCheckedCastInst(UnconditionalCheckedCastInst *CI) {
     printCheckedCastInstOptions(CI->getCheckedCastOptions());
+    *this << CI->getSourceFormalType() << " in ";
     *this << getIDAndType(CI->getOperand()) << " to " << CI->getTargetFormalType();
     printForwardingOwnershipKind(CI, CI->getOperand());
   }

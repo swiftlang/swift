@@ -2249,7 +2249,7 @@ bb0(%0 : @guaranteed $Container):
   %1 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
   %2 = ref_element_addr [immutable] %0 : $Container, #Container.b
   %3 = load_borrow %2 : $*Base
-  %4 = unconditional_checked_cast %3 : $Base to Derived
+  %4 = unconditional_checked_cast Base in %3 : $Base to Derived
   %5 = upcast %4 : $Derived to $Base
   %6 = ref_element_addr [immutable] %5 : $Base, #Base.c
   %7 = load [copy] %6 : $*C

@@ -100,10 +100,10 @@ convertObjectToLoadableBridgeableType(SILBuilderWithScope &builder,
 
     // Otherwise, just perform an unconditional checked cast to the sil bridged
     // ty. We return the cast as our value and as our new cast instruction.
-    auto *cast =
-        builder.createUnconditionalCheckedCast(
-          loc, dynamicCast.getCheckedCastOptions(), load, silBridgedTy,
-          dynamicCast.getBridgedTargetType());
+    auto *cast = builder.createUnconditionalCheckedCast(
+        loc, dynamicCast.getCheckedCastOptions(), load,
+        load->getType().getASTType(), silBridgedTy,
+        dynamicCast.getBridgedTargetType());
     return {cast, cast};
   }
 
@@ -571,7 +571,7 @@ static SILValue computeFinalCastedValue(SILBuilderWithScope &builder,
     if (!isConditional) {
       return builder.createUnconditionalCheckedCast(
           loc, dynamicCast.getCheckedCastOptions(), newAI,
-          destLoweredTy, destFormalTy);
+          newAI->getType().getASTType(), destLoweredTy, destFormalTy);
     }
 
     // Otherwise if we /are/ emitting a conditional cast, make sure that we
@@ -1117,10 +1117,10 @@ CastOptimizer::simplifyCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
         CastedValue = SILUndef::get(F, TargetLoweredType);
       }
       if (!CastedValue)
-        CastedValue =
-            Builder.createUnconditionalCheckedCast(
-              Loc, Inst->getCheckedCastOptions(), Op, TargetLoweredType,
-              TargetFormalType);
+        CastedValue = Builder.createUnconditionalCheckedCast(
+            Loc, Inst->getCheckedCastOptions(), Op,
+            dynamicCast.getSourceFormalType(), TargetLoweredType,
+            TargetFormalType);
     }
 
   } else {

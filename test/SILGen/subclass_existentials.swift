@@ -293,7 +293,7 @@ func downcasts(
   let _ = baseAndP as? Derived
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG0]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<Int> & P to Derived
+  // CHECK-NEXT: unconditional_checked_cast any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to Derived
   let _ = baseAndP as! Derived
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG0]] : $any Base<Int> & P
@@ -301,25 +301,25 @@ func downcasts(
   let _ = baseAndP as? (Derived & R)
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG0]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] [[COPIED]] : $any Base<Int> & P to any Derived & R
+  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to any Derived & R
   let _ = baseAndP as! (Derived & R)
 
   // CHECK:      checked_cast_br [prohibit_isolated_conformances] Derived.Type in %3 : $@thick Derived.Type to any (Derived & R).Type
   let _ = derivedType as? (Derived & R).Type
 
-  // CHECK:      unconditional_checked_cast [prohibit_isolated_conformances] %3 : $@thick Derived.Type to any (Derived & R).Type
+  // CHECK:      unconditional_checked_cast [prohibit_isolated_conformances] Derived.Type in %3 : $@thick Derived.Type to any (Derived & R).Type
   let _ = derivedType as! (Derived & R).Type
 
   // CHECK:      checked_cast_br any (Base<Int> & P).Type in %2 : $@thick any (Base<Int> & P).Type to Derived.Type
   let _ = baseAndPType as? Derived.Type
 
-  // CHECK:      unconditional_checked_cast %2 : $@thick any (Base<Int> & P).Type to Derived.Type
+  // CHECK:      unconditional_checked_cast any (Base<Int> & P).Type in %2 : $@thick any (Base<Int> & P).Type to Derived.Type
   let _ = baseAndPType as! Derived.Type
 
   // CHECK:      checked_cast_br [prohibit_isolated_conformances] any (Base<Int> & P).Type in %2 : $@thick any (Base<Int> & P).Type to any (Derived & R).Type
   let _ = baseAndPType as? (Derived & R).Type
 
-  // CHECK:      unconditional_checked_cast [prohibit_isolated_conformances] %2 : $@thick any (Base<Int> & P).Type to any (Derived & R).Type
+  // CHECK:      unconditional_checked_cast [prohibit_isolated_conformances] any (Base<Int> & P).Type in %2 : $@thick any (Base<Int> & P).Type to any (Derived & R).Type
   let _ = baseAndPType as! (Derived & R).Type
 
   // CHECK:      return
@@ -405,7 +405,7 @@ func archetypeDowncasts<S,
   let _ = baseTAndP_archetype as? (Derived & R)
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG5]] : $BaseTAndP
-  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] [[COPIED]] : $BaseTAndP to any Derived & R
+  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] BaseTAndP in [[COPIED]] : $BaseTAndP to any Derived & R
   let _ = baseTAndP_archetype as! (Derived & R)
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
@@ -428,7 +428,7 @@ func archetypeDowncasts<S,
   let _ = baseTAndP_concrete as? BaseT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<T> & P to BaseT
+  // CHECK-NEXT: unconditional_checked_cast any Base<T> & P in [[COPIED]] : $any Base<T> & P to BaseT
   let _ = baseTAndP_concrete as! BaseT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
@@ -436,7 +436,7 @@ func archetypeDowncasts<S,
   let _ = baseTAndP_concrete as? BaseInt
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<T> & P to BaseInt
+  // CHECK-NEXT: unconditional_checked_cast any Base<T> & P in [[COPIED]] : $any Base<T> & P to BaseInt
   let _ = baseTAndP_concrete as! BaseInt
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
@@ -444,7 +444,7 @@ func archetypeDowncasts<S,
   let _ = baseTAndP_concrete as? BaseTAndP
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG9]] : $any Base<T> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<T> & P to BaseTAndP
+  // CHECK-NEXT: unconditional_checked_cast any Base<T> & P in [[COPIED]] : $any Base<T> & P to BaseTAndP
   let _ = baseTAndP_concrete as! BaseTAndP
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG6]] : $BaseIntAndP
@@ -452,7 +452,7 @@ func archetypeDowncasts<S,
   let _ = baseIntAndP_archetype as? (Derived & R)
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG6]] : $BaseIntAndP
-  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] [[COPIED]] : $BaseIntAndP to any Derived & R
+  // CHECK-NEXT: unconditional_checked_cast [prohibit_isolated_conformances] BaseIntAndP in [[COPIED]] : $BaseIntAndP to any Derived & R
   let _ = baseIntAndP_archetype as! (Derived & R)
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
@@ -475,7 +475,7 @@ func archetypeDowncasts<S,
   let _ = baseIntAndP_concrete as? DerivedT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<Int> & P to DerivedT
+  // CHECK-NEXT: unconditional_checked_cast any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to DerivedT
   let _ = baseIntAndP_concrete as! DerivedT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
@@ -483,7 +483,7 @@ func archetypeDowncasts<S,
   let _ = baseIntAndP_concrete as? BaseT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<Int> & P to BaseT
+  // CHECK-NEXT: unconditional_checked_cast any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to BaseT
   let _ = baseIntAndP_concrete as! BaseT
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
@@ -491,7 +491,7 @@ func archetypeDowncasts<S,
   let _ = baseIntAndP_concrete as? BaseInt
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<Int> & P to BaseInt
+  // CHECK-NEXT: unconditional_checked_cast any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to BaseInt
   let _ = baseIntAndP_concrete as! BaseInt
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
@@ -499,7 +499,7 @@ func archetypeDowncasts<S,
   let _ = baseIntAndP_concrete as? BaseTAndP
 
   // CHECK: [[COPIED:%.*]] = copy_value [[ARG10]] : $any Base<Int> & P
-  // CHECK-NEXT: unconditional_checked_cast [[COPIED]] : $any Base<Int> & P to BaseTAndP
+  // CHECK-NEXT: unconditional_checked_cast any Base<Int> & P in [[COPIED]] : $any Base<Int> & P to BaseTAndP
   let _ = baseIntAndP_concrete as! BaseTAndP
 
   // CHECK:      return

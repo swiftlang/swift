@@ -64,7 +64,7 @@ bb0(%0 : @owned $C):
 // CHECK:       } // end sil function 'unconditional_checked_cast'
 sil [ossa] @unconditional_checked_cast : $@convention(thin) (@owned any P) -> () {
 bb0(%0 : @owned $any P):
-  %1 = unconditional_checked_cast %0 to C
+  %1 = unconditional_checked_cast any P in %0 to C
   end_lifetime %1
   %r = tuple ()
   return %r
