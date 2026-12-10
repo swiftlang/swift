@@ -1599,14 +1599,13 @@ bool swift::dependencies::scanDependencies(CompilerInstance &CI) {
           .InputsAndOutputs.getSingleOutputFilename();
   // `-scan-dependencies` invocations use a single new instance
   // of a module cache
-  SwiftDependencyScanningService *service =
-      ctx.Allocate<SwiftDependencyScanningService>();
+  SwiftDependencyScanningService service;
   ModuleDependenciesCache cache(CI.getMainModule()->getNameStr().str(),
                                 CI.getInvocation().getModuleScanningHash());
 
   // Execute scan
   llvm::ErrorOr<swiftscan_dependency_graph_t> dependenciesOrErr =
-      performModuleScanImpl(*service, &CI, cache, nullptr);
+      performModuleScanImpl(service, &CI, cache, nullptr);
 
   if (dependenciesOrErr.getError())
     return true;
@@ -1625,15 +1624,14 @@ bool swift::dependencies::prescanDependencies(CompilerInstance &instance) {
   std::string path = opts.InputsAndOutputs.getSingleOutputFilename();
   // `-scan-dependencies` invocations use a single new instance
   // of a module cache
-  SwiftDependencyScanningService *singleUseService =
-      Context.Allocate<SwiftDependencyScanningService>();
+  SwiftDependencyScanningService singleUseService;
   ModuleDependenciesCache cache(
       instance.getMainModule()->getNameStr().str(),
       instance.getInvocation().getModuleScanningHash());
 
   // Execute import prescan, and write JSON output to the output stream
   auto importSetOrErr =
-      performModulePrescanImpl(*singleUseService, &instance, cache, nullptr);
+      performModulePrescanImpl(singleUseService, &instance, cache, nullptr);
   if (importSetOrErr.getError())
     return true;
   auto importSet = std::move(*importSetOrErr);
