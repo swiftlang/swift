@@ -752,22 +752,22 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
   }
 
   // Makes printRefAvailability pass refAvailability, which makes the macro
-  // expose a returned span as Span<[Const]Cell<T>>.
+  // expose a returned span as Span<[Mutable]Cell<T>>.
   void requestCellSpanReturn() { refAvailabilityDecl = "Cell"; }
 
-  // Whether the macro can wrap C++ references in Ref<Cell<T>>.
+  // Whether the macro can wrap C++ references in Ref<[Mutable]Cell<T>>.
   bool hasReferenceSupport() {
     return hasSwiftifyInfoCase("reference") &&
            hasMacroParameter("refAvailability");
   }
 
-  // Whether the macro can expose returned spans as Span<[Const]Cell<T>>.
+  // Whether the macro can expose returned spans as Span<[Mutable]Cell<T>>.
   bool hasCellSpanSupport() {
     return hasMacroParameter("refAvailability") &&
-           getKnownSingleDecl(SwiftContext, "Cell");
+           getKnownSingleDecl(SwiftContext, "MutableCell");
   }
 
-  // Ref is newer than Cell, ConstCell and Span, and Cell's availability is
+  // Ref is newer than Cell, MutableCell and Span, and Cell's availability is
   // equivalent to Span's, so this covers the whole wrapper. It is printed even
   // without availability info, since it also selects the Cell-based wrapper.
   void printRefAvailability() {
@@ -1100,7 +1100,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
       ABORT("Unexpected AbstractFunctionDecl subclass.");
 
     // A C++ lvalue reference imported as Unsafe[Mutable]Pointer<T> can be
-    // wrapped in Ref<[Const]Cell<T>> if it has lifetime info. Functions
+    // wrapped in Ref<[Mutable]Cell<T>> if it has lifetime info. Functions
     // returning a reference that are imported as initializers return a copy,
     // so only plain functions qualify.
     bool returnIsReference = false;
@@ -1127,7 +1127,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     const bool LegacyLifetimebound =
         Self.SwiftContext.LangOpts.hasFeature(Feature::SafeInteropWrappers);
     // Outside the legacy SafeInteropWrappers mode, a returned std::span or
-    // __counted_by pointer is exposed as Span<[Const]Cell<T>>, since C++ may
+    // __counted_by pointer is exposed as Span<[Mutable]Cell<T>>, since C++ may
     // mutate the elements through aliases while the span is alive. Functions
     // imported as initializers cannot bind the result to a variable.
     bool returnIsCellSpan = false;

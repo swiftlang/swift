@@ -39,14 +39,14 @@ suite.test("free function") {
   var a: CInt = 1
   var b: CInt = 2
   do {
-    let r: Ref<Cell<CInt>> = pick(&a, &b)
+    let r: Ref<MutableCell<CInt>> = pick(&a, &b)
     expectEqual(r.value.value, 1)
     r.value.value = 42
   }
   expectEqual(a, 42)
   expectEqual(b, 2)
 
-  let c: Ref<ConstCell<CInt>> = constPick(a)
+  let c: Ref<Cell<CInt>> = constPick(a)
   expectEqual(c.value.value, 42)
 }
 
@@ -54,13 +54,13 @@ suite.test("method") {
   guard #available(SwiftStdlib 6.2, *) else { return }
   var counter = Counter()
   do {
-    let r: Ref<Cell<CInt>> = counter.get()
+    let r: Ref<MutableCell<CInt>> = counter.get()
     r.value.value = 5
     r.value.value += 1
   }
   expectEqual(counter.value, 6)
 
-  let c: Ref<ConstCell<CInt>> = counter.cget()
+  let c: Ref<Cell<CInt>> = counter.cget()
   expectEqual(c.value.value, 6)
 }
 
