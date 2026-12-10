@@ -98,6 +98,33 @@ public struct UnownedJob: Sendable {
     return JobPriority(rawValue: raw)
   }
 
+  #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  /// Claim a scheduled job for its timer.  An executor calls this when the
+  /// job's timer fires, before it runs or enqueues the job.
+  ///
+  /// This is the version for executors that track their jobs as `UnownedJob`s.
+  /// It returns `true` if the timer owns the job, and `false` if the job was
+  /// cancelled, in which case the executor must no longer touch it.  See
+  /// `ExecutorJob.claimForTimer()`.
+  @_spi(ExperimentalScheduling)
+  @available(StdlibDeploymentTarget 6.5, *)
+  public func claimForTimer() -> Bool {
+    return _jobClaimForTimer(context)
+  }
+
+  /// Execute a closure, passing it the scheduler's own storage for a job that
+  /// has been scheduled, if it has any.  See
+  /// `ExecutorJob.withUnsafeScheduledPrivateData(body:)`.
+  @_spi(ExperimentalScheduling)
+  @available(StdlibDeploymentTarget 6.5, *)
+  @safe public func withUnsafeScheduledPrivateData<R, E>(
+    body: (UnsafeMutableRawBufferPointer?) throws(E) -> R
+  ) throws(E) -> R {
+    return try _withScheduledPrivateData(of: context, body: body)
+  }
+  #endif
+
+
   @available(StdlibDeploymentTarget 5.9, *)
   internal var _context: Builtin.Job {
     context
@@ -372,6 +399,84 @@ public struct ExecutorJob: Sendable, ~Copyable {
     return Kind(rawValue: _jobGetKind(self.context))!
   }
 
+  #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  /// Claim a scheduled job for its timer.  An executor calls this when the
+  /// job's timer fires, before it runs or enqueues the job.
+  ///
+  /// - Returns: `nil` if the job was cancelled, in which case the executor must
+  ///            no longer touch the job (the call consumes it, so it can't);
+  ///            otherwise it will return the job itself.
+  ///
+  /// An executor can call this and do nothing if it fails: the runtime knows
+  /// when the job has been cancelled, so _either_ this returns the job, _or_
+  /// the executor is asked to cancel it (`JobCanceller.cancel(jobWithToken:)`
+  /// has been, or is about to be, called, and must give the job back or run
+  /// it, even if the timer has already taken the job out of the executor's
+  /// structures), but not both.
+  ///
+  /// Timer jobs created by the runtime are always split continuations; if this
+  /// is called on any other job, it will just return the job, and the executor
+  /// has to see that the job doesn't run twice.  It is safe to call this more
+  /// than once.
+  ///
+  /// The claim has to be made while nothing else can run the job.  An executor
+  /// on which `cancel` may run on another thread *and then execute the job
+  /// immediately* (the Dispatch executor is an example) cannot use this, since
+  /// that would free the underlying job; it must implement its own claim
+  /// mechanism that is not based on the job.
+  @_spi(ExperimentalScheduling)
+  @available(StdlibDeploymentTarget 6.5, *)
+  public consuming func claimForTimer() -> ExecutorJob? {
+    if _jobClaimForTimer(self.context) {
+      return self
+    }
+    // The job now belongs to `cancel(jobWithToken:)`; dropping this reference
+    // doesn't free or invalidate it.
+    return nil
+  }
+
+  /// Execute a closure, passing it the scheduler's own storage for a job that
+  /// has been scheduled, if it has any.
+  ///
+  /// A job that the runtime scheduled itself, as `Task.sleep()` does with the
+  /// continuation that it is waiting on, has eight words of storage (use the
+  /// count of the buffer, rather than that number), zeroed before the job is
+  /// given to the scheduler, for the scheduler that it was given to: enough for
+  /// a scheduler to keep what it needs for the timer (links, a heap index, the
+  /// deadline) in the job, instead of allocating something.  Any other job has
+  /// none, and the closure is passed `nil`; a scheduler then has to keep what
+  /// it needs somewhere else, such as the job's executor private data (see
+  /// `withUnsafeExecutorPrivateData`), which is two words long, or in an
+  /// allocation of its own.  (Only a continuation with no result can be
+  /// scheduled, and the runtime only prepares one for it.)
+  ///
+  /// The storage belongs to the scheduler from when it is given the job (when
+  /// `schedule` is called) until it runs the job, or until a cancellation that
+  /// it was asked for has run it, so it can be used for whatever the scheduler
+  /// likes in that time: links for an inbox, a position in a heap, the
+  /// deadline.  It can be used from `cancel` too, which can rely on the job
+  /// being there.  An executor that is merely asked to `enqueue` a job that has
+  /// storage (as a clock that hops through a trampoline does, with the job that
+  /// it was given to schedule) is not that scheduler, and has no claim on it.
+  /// It is not valid after the job has run, since the runtime frees it once the
+  /// task has been resumed; and, as with the executor private data, the
+  /// scheduler is responsible for making sure that anything that it refers to is
+  /// cleaned up before the job is run.
+  ///
+  /// - Parameter body: The closure to execute.  It is given `nil` for a job
+  ///                   with no storage; otherwise the storage, which is aligned
+  ///                   for a pointer.
+  ///
+  /// - Returns: The result of executing the closure.
+  @_spi(ExperimentalScheduling)
+  @available(StdlibDeploymentTarget 6.5, *)
+  @safe public func withUnsafeScheduledPrivateData<R, E>(
+    body: (UnsafeMutableRawBufferPointer?) throws(E) -> R
+  ) throws(E) -> R {
+    return try _withScheduledPrivateData(of: self.context, body: body)
+  }
+  #endif
+
   // TODO: move only types cannot conform to protocols, so we can't conform to CustomStringConvertible;
   //       we can still offer a description to be called explicitly though.
   @_unavailableInEmbedded
@@ -495,9 +600,13 @@ extension ExecutorJob {
     )
 
     let unownedJob = UnownedJob(context: self.context)
-    let (trampolineTask, _) = Builtin.createAsyncTask(flags) {
+    // The trampoline must not hop to another executor to do this: whoever
+    // runs it does so where they want the job to be enqueued.
+    @_unsafeInheritExecutor
+    func enqueueJob() async {
       executor.enqueue(unownedJob)
     }
+    let (trampolineTask, _) = Builtin.createAsyncTask(flags, enqueueJob)
     let trampoline = Builtin.convertTaskToJob(trampolineTask)
 
     return ExecutorJob(context: trampoline)

@@ -37,56 +37,440 @@ public protocol Executor: AnyObject, Sendable {
   #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 }
 
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
+/// Represents the time at which a job should be scheduled.
+///
+/// A `SchedulingExecutorFireTime` is either relative or absolute, and
+/// provides methods to convert to relative or absolute as required by its
+/// user.
 @_spi(ExperimentalScheduling)
-@available(StdlibDeploymentTarget 6.3, *)
-public protocol SchedulingExecutor: Executor {
+@available(StdlibDeploymentTarget 6.5, *)
+public enum SchedulingExecutorFireTime<C: Clock> {
+  /// A relative time.
+  case after(C.Duration)
 
-  #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+  /// An absolute time.
+  case at(C.Instant)
 
-  /// Enqueue a job to run after a specified delay.
-  ///
-  /// You need only implement one of the two enqueue functions here;
-  /// the default implementation for the other will then call the one
-  /// you have implemented.
-  ///
-  /// Parameters:
-  ///
-  /// - job:       The job to schedule.
-  /// - after:     A `Duration` specifying the time after which the job
-  ///              is to run.  The job will not be executed before this
-  ///              time has elapsed.
-  /// - tolerance: The maximum additional delay permissible before the
-  ///              job is executed.  `nil` means no limit.
-  /// - clock:     The clock used for the delay.
-  @available(StdlibDeploymentTarget 6.3, *)
-  func enqueue<C: Clock>(_ job: consuming ExecutorJob,
-                         after delay: C.Duration,
-                         tolerance: C.Duration?,
-                         clock: C)
+  /// Return the duration from now until the fire time.
+  public func asDuration(clock: C) -> C.Duration {
+    switch self {
+    case let .after(duration):
+      return duration
+    case let .at(instant):
+      return clock.now.duration(to: instant)
+    }
+  }
 
-  /// Enqueue a job to run at a specified time.
-  ///
-  /// You need only implement one of the two enqueue functions here;
-  /// the default implementation for the other will then call the one
-  /// you have implemented.
-  ///
-  /// Parameters:
-  ///
-  /// - job:       The job to schedule.
-  /// - at:        The `Instant` at which the job should run.  The job
-  ///              will not be executed before this time.
-  /// - tolerance: The maximum additional delay permissible before the
-  ///              job is executed.  `nil` means no limit.
-  /// - clock:     The clock used for the delay.
-  @available(StdlibDeploymentTarget 6.3, *)
-  func enqueue<C: Clock>(_ job: consuming ExecutorJob,
-                         at instant: C.Instant,
-                         tolerance: C.Duration?,
-                         clock: C)
+  /// Return the absolute time represented by the fire time.
+  public func asInstant(clock: C) -> C.Instant {
+    switch self {
+    case let .after(duration):
+      return clock.now.advanced(by: duration)
+    case let .at(instant):
+      return instant
+    }
+  }
+}
 
-  #endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SchedulingExecutorFireTime: Sendable {}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SchedulingExecutorFireTime: Equatable {
+  /// Two fire times are equal if they are both relative to now and have equal
+  /// durations, or are both absolute and have equal instants.  A relative time
+  /// is never equal to an absolute time, even if they happen to describe the
+  /// same moment, since that depends on what time it is.
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    switch (lhs, rhs) {
+    case let (.after(a), .after(b)):
+      return a == b
+    case let (.at(a), .at(b)):
+      return a == b
+    default:
+      return false
+    }
+  }
+}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SchedulingExecutorFireTime: Hashable where C.Duration: Hashable {
+  public func hash(into hasher: inout Hasher) {
+    switch self {
+    case let .after(duration):
+      hasher.combine(0 as UInt8)
+      hasher.combine(duration)
+    case let .at(instant):
+      hasher.combine(1 as UInt8)
+      hasher.combine(instant)
+    }
+  }
+}
+
+/// The result of cancelling a scheduled job; see
+/// `JobCanceller.cancel(jobWithToken:)`.
+///
+/// This is not to be ignored.  If it is `.removed`, it has the job, which nothing
+/// else will run.
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public enum JobCancellationResult: ~Copyable {
+  /// The scheduler took the job off its timer and has given it back.  The
+  /// caller owns it, and has to run it, enqueue it, or (if it made it, and has
+  /// no use for it) dispose of it.
+  case removed(ExecutorJob)
+
+  /// The scheduler is running the job early, or will promptly, or it has
+  /// already started, or finished, or been cancelled.  The caller has nothing to
+  /// do for it, other than wait for it if it needs it to be gone.
+  case cancelled
+}
+
+/// Something that can cancel or escalate a job that it scheduled.
+///
+/// Every `SchedulingExecutor` is one.  A `Clock` that schedules work itself
+/// (see `SchedulingClock`) can conform to this as well, if it needs to be the
+/// target of the tokens that it hands out.
+///
+/// Because `JobCanceller` is class-bound, a `Clock` that keeps jobs itself will
+/// need to be a class.  This has no effect for `Executor` implementations,
+/// because `Executor` is already class-bound.  (A non-class-bound existential
+/// is five words; requiring `JobCanceller` to be class-bound reduces that to
+/// two, which makes each token smaller.)
+///
+/// ### Implementing `cancel` and `escalate`
+///
+/// `cancel` and `escalate` can both be called from arbitrary threads, and in
+/// particular they may be called within a task's cancellation or escalation
+/// handlers.
+///
+/// Because the concurrency runtime runs these handlers with the task's status
+/// record lock held, there are a number of restrictions on what implementations
+/// may safely do within these methods.  Therefore:
+///
+/// * Avoid taking locks within these methods.  Remember that you can use
+///   atomics instead for many operations.
+///
+/// * If you must take a lock, don't call out while holding it, and ensure that
+///   no other thread that might hold that lock does so while performing any
+///   operation on a task that might take the status record lock.
+///
+/// * As a last resort, you could _try_ to take a lock, and if you can't then
+///   pass the request to whatever owns the lock or your timers (for `cancel`
+///   specifically, in this case you'd return `.cancelled`).
+///
+/// Some executors may specify that they are for single-threaded use only, and
+/// can therefore avoid some of these concerns, but in that case the
+/// documentation for the executor should make very clear what the restrictions
+/// are.
+///
+/// Note also that cancellation is inherently racy, so a result of `.cancelled`
+/// from `cancel` does not provide any information to the caller other than that
+/// the `JobCanceller` has handled the call.  It doesn't tell you that the job
+/// was actually cancelled: it might have run already, or it might already have
+/// been cancelled, or it might be just about to run.
+///
+/// Executors are expected to implement cancellation; waiting for the deadline
+/// to release resources creates a risk of denial of service attacks and should
+/// be avoided.
+///
+/// ### Deciding between the timer and `cancel`
+///
+/// There is a potential race between a timer firing and a cancellation, and in
+/// that case we need at most one of the two to succeed.
+///
+/// To that end, `ExecutorJob` provides `claimForTimer()`, which an executor
+/// calls when a job's timer fires.  An executor can call it and do nothing if
+/// it fails; this works because the split continuation implementation knows
+/// when it has been cancelled, so we can guarantee that _either_
+/// `claimForTimer()` returns the job, _or_ cancellation happens, but not both.
+///
+/// Timer jobs created by the runtime are always split continuations; if
+/// `claimForTimer()` is called on a job that is not a split continuation, it
+/// will just return the job.
+///
+/// For other jobs, the token must do nothing if used after a job has gone.
+/// However, for the specific case of timer jobs constructed by the runtime, the
+/// runtime guarantees that it will call `cancel` at most once, and only while
+/// the job hasn't yet run.  This makes it easier to use an address in the
+/// token, but it does mean that the executor must not keep or copy the token,
+/// or use it to cancel the job itself.
+///
+/// Note: some executors may allow `cancel` to run on another thread *and then
+/// execute the job immediately*.  This would free the underlying job, and so
+/// executors with this property cannot use `claimForTimer()` but must
+/// implement their own claim mechanism not based on the job, because the job
+/// may have gone away.  The Dispatch executor is an example of such an
+/// executor.
+///
+/// ### Escalation
+///
+/// A job's priority is fixed when the job is created, and the job that resumes
+/// a sleeping task takes the task's priority at that point.  If the task is
+/// escalated while it sleeps, the job doesn't know, so an executor that
+/// enqueues the job when its timer fires puts it in the queue at the old
+/// priority, where it can wait behind work of lower priority than the task's,
+/// creating a priority inversion.
+///
+/// To avoid this, the runtime installs an escalation handler while waiting for
+/// a timer, and from that handler it calls `escalate(jobWithToken:to:)` on the
+/// job's canceller, by way of `ScheduledJobToken.escalate(to:)`.  This call is
+/// made once when the task starts to wait, and again each time the task is
+/// escalated.
+///
+/// This allows an executor to handle the updated priority (for instance by
+/// reordering the job in its internal queues, or by telling the operating
+/// system to boost the timer's priority).
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public protocol JobCanceller: AnyObject, Sendable {
+  /// Cancel a scheduled job.
+  ///
+  /// This method can safely be called more than once, and may safely be called
+  /// from any thread, as well as from a task's cancellation handler.
+  ///
+  /// - Parameter jobWithToken: The token returned when the job was scheduled.
+  ///
+  /// - Returns:
+  ///   - `.cancelled`: there is nothing for the caller to do.  This may mean
+  ///     that the job has already run, or is about to run, or that it has
+  ///     already been cancelled.
+  ///   - `.removed(job)`: the caller is now responsible for the job, which
+  ///     generally means it must run, or enqueue the job.
+  ///
+  /// N.B. You *MUST NOT* ignore this result; if you get `.removed(job)`, your
+  ///      code is responsible for running, enqueuing or otherwise disposing of
+  ///      the job in question.
+  ///
+  /// N.B. Because this method may be called from a task's cancellation handler,
+  ///      it may be called with a task's status record lock held.  It must
+  ///      therefore take care not to take other locks, unless it can show that
+  ///      the lock will not be held by another thread that is attempting to
+  ///      take the status record lock.
+  ///
+  /// An implementation can rely only on the tokens that it issued.
+  func cancel(jobWithToken: borrowing ScheduledJobToken)
+    -> JobCancellationResult
+
+  /// Called exactly once when a token that this canceller issued is destroyed,
+  /// whether or not the job was cancelled.
+  func release(token: borrowing ScheduledJobToken)
+
+  /// Escalate a scheduled job.
+  ///
+  /// This method can safely be called from any thread, as well as from a task's
+  /// escalation handler.
+  ///
+  /// - Parameters:
+  ///   - jobWithToken: The token representing the scheduled job.
+  ///   - newPriority: The new job priority.
+  ///
+  /// There is a default implementation that does nothing.
+  ///
+  /// N.B. Because this method may be called from a task's escalation handler,
+  ///      it may be called with the task's status record lock held.  It must
+  ///      therefore take care not to take other locks, unless it can show that
+  ///      the lock will not be held by another thread that is attempting to
+  ///      take the status record lock.
+  func escalate(jobWithToken: borrowing ScheduledJobToken,
+                to newPriority: JobPriority)
+}
+
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension JobCanceller {
+  public func release(token: borrowing ScheduledJobToken) {}
+
+  public func escalate(jobWithToken: borrowing ScheduledJobToken,
+                       to newPriority: JobPriority) {}
+}
+
+/// Represents a job that is scheduled for future execution.
+///
+/// The token records the entity responsible for cancellation and/or escalation
+/// as a `JobCanceller`, which allows executors and/or clocks to delegate
+/// cancellation, for example where they implement scheduling by asking some
+/// other executor (or clock) to schedule a job.
+///
+/// The token also contains two words of `JobCanceller`-specific data, which can
+/// be used to identify the job (for example by storing a job ID or a pointer to
+/// a job record).  The initializer is marked `@unsafe` because the
+/// `JobCanceller` implicitly trusts the data in the `opaqueData` array;
+/// cancellers should rely only on tokens they have themselves issued and should
+/// not inspect tokens issued by other cancellers.
+///
+/// When a token is destroyed, the canceller's `release(token:)` method will be
+/// called, which allows cancellers the opportunity to perform some clean-up
+/// where necessary.  Dropping the token without cancelling does not otherwise
+/// affect the job.
+///
+/// The `cancel()` method _borrows_ the token, rather than _consuming_ it,
+/// because doing the latter would force us to heap-box the token in order to
+/// use it from a cancellation or escalation handler (since closures can't
+/// capture a token that is being consumed).  The upshot of that is that it is
+/// possible to call `cancel()` more than once, and `JobCanceller`
+/// implementations must cope with that by returning `.cancelled` for every call
+/// after the first.
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public struct ScheduledJobToken: ~Copyable, Sendable {
+  /// What to ask to cancel the job: the executor it was scheduled on or,
+  /// for work scheduled by a `Clock`, possibly the clock.
+  public let canceller: any JobCanceller
+
+  /// Opaque, `JobCanceller`-specific data.
+  public let opaqueData: InlineArray<2, Int>
+
+  /// Create a token.  This is unsafe: executors trust the contents of the
+  /// tokens they are given back, so a token that didn't come from `canceller`
+  /// could make it misbehave.
+  @unsafe
+  public init(canceller: any JobCanceller,
+              opaqueData: InlineArray<2, Int>) {
+    self.canceller = canceller
+    self.opaqueData = opaqueData
+  }
+
+  deinit {
+    canceller.release(token: self)
+  }
+
+  /// A convenience method that calls `canceller.cancel(jobWithToken:)` with
+  /// this token.
+  ///
+  /// This method can safely be called more than once, and may safely be called
+  /// from any thread, as well as from a task's cancellation handler.
+  ///
+  /// - Returns:
+  ///   - `.cancelled`: there is nothing for the caller to do.  This may mean
+  ///     that the job has already run, or is about to run, or that it has
+  ///     already been cancelled.
+  ///   - `.removed(job)`: the caller is now responsible for the job, which
+  ///     generally means it must run, or enqueue the job.
+  ///
+  /// N.B. You *MUST NOT* ignore this result; if you get `.removed(job)`, your
+  ///      code is responsible for running, enqueuing or otherwise disposing of
+  ///      the job in question.
+  public borrowing func cancel() -> JobCancellationResult {
+    return canceller.cancel(jobWithToken: self)
+  }
+
+  /// Tell the scheduler that the job's priority is now `newPriority`.
+  public borrowing func escalate(to newPriority: JobPriority) {
+    canceller.escalate(jobWithToken: self, to: newPriority)
+  }
+}
+
+#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public protocol SchedulingExecutor: Executor, JobCanceller {
+
+  /// Schedule a job to run at a specified time.
+  ///
+  /// - Parameters:
+  ///   - job:       The job to schedule.
+  ///   - at:        A `SchedulingExecutorFireTime` specifying when the job
+  ///                should execute.  The job will not execute before the
+  ///                specified time.
+  ///   - tolerance: The maximum additional delay permissible before the job is
+  ///                executed.  `nil` means that the executor chooses a default
+  ///                (Dispatch, for example, allows about 6.7% of the delay, up
+  ///                to a minute).
+  ///   - clock:     The clock used to interpret `at`.
+  ///
+  /// - Returns: a `ScheduledJobToken` that can be used to cancel the job before
+  ///            it runs.
+  ///
+  /// The default implementation handles the standard clocks by calling
+  /// `scheduleContinuous` or `scheduleSuspending`, and any other clock by
+  /// asking the clock, with `clock.schedule(_:at:tolerance:)`, to run a job
+  /// that enqueues `job` on this executor.
+  @available(StdlibDeploymentTarget 6.5, *)
+  func schedule<C: Clock>(_ job: consuming ExecutorJob,
+                          at: SchedulingExecutorFireTime<C>,
+                          tolerance: C.Duration?,
+                          clock: C) -> ScheduledJobToken
+
+  /// Schedule a job against `ContinuousClock`.  The default implementation
+  /// asks the default executor to run a job that enqueues `job` on this one;
+  /// the default executor must override it.
+  func scheduleContinuous(_ job: consuming ExecutorJob,
+                          at: SchedulingExecutorFireTime<ContinuousClock>,
+                          tolerance: Duration?) -> ScheduledJobToken
+
+  /// Schedule a job against `SuspendingClock`.  As for `scheduleContinuous`.
+  func scheduleSuspending(_ job: consuming ExecutorJob,
+                          at: SchedulingExecutorFireTime<SuspendingClock>,
+                          tolerance: Duration?) -> ScheduledJobToken
 
 }
+#else
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+public protocol SchedulingExecutor: Executor {
+}
+#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+@_spi(ExperimentalScheduling)
+@available(StdlibDeploymentTarget 6.5, *)
+extension SchedulingExecutor {
+  /// The default implementation handles the standard clocks by calling
+  /// `scheduleContinuous` or `scheduleSuspending`, and any other clock by
+  /// asking the clock, with `clock.schedule(_:at:tolerance:)`, to run a job
+  /// that enqueues `job` on this executor.
+  public func schedule<C: Clock>(_ job: consuming ExecutorJob,
+                                 at fireTime: SchedulingExecutorFireTime<C>,
+                                 tolerance: C.Duration?,
+                                 clock: C) -> ScheduledJobToken {
+    // A comparison of metadata pointers, rather than a dynamic cast.
+    if C.self == ContinuousClock.self {
+      return scheduleContinuous(
+        job,
+        at: unsafe unsafeBitCast(
+          fireTime, to: SchedulingExecutorFireTime<ContinuousClock>.self),
+        tolerance: unsafe unsafeBitCast(tolerance, to: Duration?.self))
+    }
+    if C.self == SuspendingClock.self {
+      return scheduleSuspending(
+        job,
+        at: unsafe unsafeBitCast(
+          fireTime, to: SchedulingExecutorFireTime<SuspendingClock>.self),
+        tolerance: unsafe unsafeBitCast(tolerance, to: Duration?.self))
+    }
+    return _scheduleUsingClock(job, on: self, at: fireTime,
+                               tolerance: tolerance, clock: clock)
+  }
+
+  public func scheduleContinuous(
+    _ job: consuming ExecutorJob,
+    at fireTime: SchedulingExecutorFireTime<ContinuousClock>,
+    tolerance: Duration?
+  ) -> ScheduledJobToken {
+    return _scheduleViaDefaultExecutor(job, on: self, at: fireTime,
+                                       tolerance: tolerance,
+                                       clock: ContinuousClock())
+  }
+
+  public func scheduleSuspending(
+    _ job: consuming ExecutorJob,
+    at fireTime: SchedulingExecutorFireTime<SuspendingClock>,
+    tolerance: Duration?
+  ) -> ScheduledJobToken {
+    return _scheduleViaDefaultExecutor(job, on: self, at: fireTime,
+                                       tolerance: tolerance,
+                                       clock: SuspendingClock())
+  }
+}
+#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
 extension Actor {
 
@@ -125,7 +509,7 @@ extension Executor {
   #if !os(Windows)
   @_weakLinked
   #endif
-  @available(StdlibDeploymentTarget 6.3, *)
+  @available(StdlibDeploymentTarget 6.5, *)
   internal var asSchedulingExecutor: (any SchedulingExecutor)? {
     return self as? SchedulingExecutor
   }
@@ -167,35 +551,182 @@ extension Executor {
 
 // Delay support
 @_spi(ExperimentalScheduling)
-@available(StdlibDeploymentTarget 6.3, *)
+@available(StdlibDeploymentTarget 6.5, *)
 extension SchedulingExecutor {
 
   #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
-  @available(StdlibDeploymentTarget 6.3, *)
-  public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
-                                after delay: C.Duration,
-                                tolerance: C.Duration? = nil,
-                                clock: C) {
-    // If you crash here with a mutual recursion, it's because you didn't
-    // implement one of these two functions
-    enqueue(job, at: clock.now.advanced(by: delay),
-            tolerance: tolerance, clock: clock)
-  }
-
-  @available(StdlibDeploymentTarget 6.3, *)
-  public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
-                                at instant: C.Instant,
-                                tolerance: C.Duration? = nil,
-                                clock: C) {
-    // If you crash here with a mutual recursion, it's because you didn't
-    // implement one of these two functions
-    enqueue(job, after: clock.now.duration(to: instant),
-            tolerance: tolerance, clock: clock)
+  /// Schedule a job to run at a specified time, with no tolerance (which is the
+  /// same as passing `nil` for the tolerance).
+  @available(StdlibDeploymentTarget 6.5, *)
+  public func schedule<C: Clock>(_ job: consuming ExecutorJob,
+                                 at fireTime: SchedulingExecutorFireTime<C>,
+                                 clock: C) -> ScheduledJobToken {
+    return schedule(job, at: fireTime, tolerance: nil, clock: clock)
   }
 
   #endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 }
+
+#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
+/// A continuation that has been scheduled to be resumed at some point in the
+/// future.
+///
+/// It is resumed when the scheduled time arrives, unless it is cancelled before
+/// then, which happens if this is passed to `ContinuationWaiter.wait(for:)`
+/// and the task is cancelled while waiting.  Dropping this instead is fine
+/// (and is what to do for a continuation whose error type isn't
+/// `CancellationError`); the continuation will be resumed when its time comes.
+@available(StdlibDeploymentTarget 6.5, *)
+@safe
+internal struct ScheduledContinuation<Failure: Error>: ~Copyable, Sendable {
+  private let token: ScheduledJobToken
+  private let continuation: UnsafeContinuation<Void, Failure>
+
+  /// Give `continuation` to `schedule` as a job.
+  ///
+  /// The continuation must have had its scheduler storage allocated (see
+  /// `_continuationAllocScheduledStorage`), by the caller, which is also the one
+  /// that frees it, once the wait is over.
+  internal init(
+    _ continuation: UnsafeContinuation<Void, Failure>,
+    schedule: (consuming ExecutorJob) -> ScheduledJobToken
+  ) {
+    unsafe self.continuation = continuation
+    self.token = unsafe schedule(_jobToResume(continuation))
+  }
+
+  /// Tell the scheduler that the task waiting for the continuation has been
+  /// escalated.  See ``JobCanceller/escalate(jobWithToken:to:)``.
+  internal borrowing func _escalate(to priority: JobPriority) {
+    token.escalate(to: priority)
+  }
+
+  /// Whether this is the continuation that `context` refers to.
+  internal func _isContinuation(_ context: Builtin.RawUnsafeContinuation)
+    -> Bool {
+    return unsafe unsafeBitCast(continuation.context, to: UInt.self)
+      == unsafeBitCast(context, to: UInt.self)
+  }
+
+  /// Arrange for the continuation to be resumed by throwing `error`, if the
+  /// timer hasn't fired, and ask for the timer to fire now.
+  ///
+  /// This must only be called while the task that is waiting for the
+  /// continuation can't have been resumed, which is to say from the
+  /// cancellation handler of `ContinuationWaiter.wait(for:)`: the
+  /// continuation's storage, where we record the error, is freed once it has.
+  internal borrowing func _cancel(throwing error: Failure) {
+    // The job that resumes the continuation is part of its storage, so the
+    // executor still has it, and will run it; tell it to throw first.
+    guard unsafe _continuationCancelScheduled(continuation.context, error) else {
+      return
+    }
+    // Get the executor to give the job back, or to run it now rather than when
+    // the timer fires.  The executor has to do one or the other (it is not
+    // allowed to wait for the deadline), and it has to run the job exactly
+    // once, whichever of the timer and this gets there first: either it decides
+    // that itself, or it asks the job to, with `claimForTimer()`, which fails
+    // now that we have recorded the error.
+    switch token.cancel() {
+    case .removed(let job):
+      // It is ours, and nothing else will run it.  It was given to the
+      // executor as the job that resumes this continuation, so that is what it
+      // is, and all that running it does is resume the continuation (by
+      // throwing the error that we have recorded), which only makes the task
+      // runnable, so it is safe to do from a cancellation handler.
+      let givenBack = UnownedJob(job)
+      precondition(unsafe unsafeBitCast(givenBack, to: UInt.self)
+                     == unsafeBitCast(continuation.context, to: UInt.self),
+                   "a scheduler gave back a job other than the one it was given")
+      unsafe _continuationRunCancelled(continuation.context)
+    case .cancelled:
+      break
+    }
+  }
+}
+
+/// Allocate, from the current task's allocator, the storage that a scheduler can
+/// use for a continuation that is going to be scheduled as a job, and prepare
+/// it to be run as one.  Only for a continuation with no result.  It must be
+/// freed, with `_continuationFreeScheduledStorage`, by the function that
+/// allocated it, after anything that was allocated after it has been freed.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_allocScheduledStorage")
+internal func _continuationAllocScheduledStorage(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
+/// Free the storage allocated by `_continuationAllocScheduledStorage`.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_freeScheduledStorage")
+internal func _continuationFreeScheduledStorage(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
+/// Run a split continuation as a job, which resumes it, by throwing the error
+/// that `_continuationCancelScheduled` recorded.  The job must be one that an
+/// executor has given back.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_runCancelled")
+internal func _continuationRunCancelled(
+  _ continuation: Builtin.RawUnsafeContinuation)
+
+/// Arrange for a split continuation that has been scheduled as a job to be
+/// resumed by throwing `error` when the job runs, if the job hasn't run yet.
+/// Takes ownership of `error`.
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_continuation_cancelScheduled")
+internal func _continuationCancelScheduled(
+  _ continuation: Builtin.RawUnsafeContinuation,
+  _ error: __owned any Error
+) -> Bool
+
+@available(StdlibDeploymentTarget 6.5, *)
+extension ContinuationWaiter
+  where Success == Void, Failure == CancellationError {
+  /// Suspend until the paired continuation, which has been scheduled, is
+  /// resumed, or until the current task is cancelled.
+  ///
+  /// If the task is cancelled while we wait (or already has been), and the
+  /// timer hasn't fired, the continuation is made to throw a
+  /// `CancellationError` with the reason the task was cancelled with, and
+  /// the executor is asked to fire the timer now, which it has to do without
+  /// waiting for the deadline.  If the timer has already fired, this returns
+  /// normally.
+  ///
+  /// - Parameters:
+  ///   - scheduled: The scheduled continuation, which must be the one that
+  ///     pairs with this waiter.
+  internal nonisolated(nonsending) consuming func wait(
+    for scheduled: consuming ScheduledContinuation<CancellationError>
+  ) async throws(CancellationError) {
+    precondition(scheduled._isContinuation(context),
+                 "waiting for a scheduled continuation that isn't ours")
+    var scheduled = scheduled
+    defer { withExtendedLifetime(scheduled) {} }
+    // The two handlers both need the scheduled continuation, which can't be
+    // copied or captured by two closures, so they share it by address.  It is
+    // a local, so it is in this function's frame, which is there until the
+    // wait has finished and the handlers have been removed.
+    nonisolated(unsafe) let shared = unsafe withUnsafeMutablePointer(
+      to: &scheduled) { unsafe $0 }
+    // A cancellation handler runs either before we suspend or while the task
+    // can't get past the status record lock, so the continuation's storage is
+    // there for `_cancel` to use.
+    try await self.wait(
+      onCancel: { reason in
+        unsafe shared.pointee._cancel(throwing: CancellationError(
+          reason: reason))
+      },
+      onPriorityEscalated: { _, newPriority in
+        // This is called once when we start to wait, with the task's current
+        // priority, and then whenever the task is escalated.
+        unsafe shared.pointee._escalate(to: JobPriority(newPriority))
+      })
+  }
+}
+
+#endif // !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
 /// A service that executes jobs.
 ///
@@ -722,22 +1253,15 @@ extension Task where Success == Never, Failure == Never {
   }
 
   #if !$Embedded
-  /// Get the current *scheduling* executor, if any.
+  /// Get the executor that a timer for the current task should be scheduled
+  /// on, if there is one.
   ///
-  /// This follows the same logic as `currentExecutor`, except that it ignores
-  /// any executor that isn't a `SchedulingExecutor`.
-  @available(StdlibDeploymentTarget 6.3, *)
+  /// That is the current executor if it is a `SchedulingExecutor`, and
+  /// otherwise the default executor, which every other executor's timers
+  /// are handled by.  There is nothing to try in between.
+  @available(StdlibDeploymentTarget 6.5, *)
   static var currentSchedulingExecutor: (any SchedulingExecutor)? {
-    if let activeExecutor = unsafe _getActiveExecutor().asSerialExecutor(),
-       let scheduling = activeExecutor.asSchedulingExecutor {
-      return scheduling
-    }
-    if let taskExecutor = unsafe _getPreferredTaskExecutor().asTaskExecutor(),
-       let scheduling = taskExecutor.asSchedulingExecutor {
-      return scheduling
-    }
-    if let taskExecutor = unsafe _getCurrentTaskExecutor().asTaskExecutor(),
-       let scheduling = taskExecutor.asSchedulingExecutor {
+    if let scheduling = currentExecutor.asSchedulingExecutor {
       return scheduling
     }
     if let scheduling = defaultExecutor.asSchedulingExecutor {

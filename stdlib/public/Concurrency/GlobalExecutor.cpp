@@ -154,13 +154,21 @@ uint64_t swift::swift_task_getCurrentTaskId() {
 }
 
 extern "C" void *swift_job_alloc(SwiftJob *job, size_t size) {
-  auto task = cast<AsyncTask>(reinterpret_cast<Job *>(job));
-  return _swift_task_alloc_specific(task, size);
+  // Only a task has an allocator; any other kind of job (a split continuation
+  // or a nullary continuation job, say) doesn't, and the caller has to cope.
+  auto *j = reinterpret_cast<Job *>(job);
+  if (!j->isAsyncTask())
+    return nullptr;
+  return _swift_task_alloc_specific(static_cast<AsyncTask *>(j), size);
 }
 
 extern "C" void swift_job_dealloc(SwiftJob *job, void *ptr) {
-  auto task = cast<AsyncTask>(reinterpret_cast<Job *>(job));
-  return _swift_task_dealloc_specific(task, ptr);
+  // We only ever hand out memory for tasks, so there is nothing to release for
+  // any other kind of job.
+  auto *j = reinterpret_cast<Job *>(job);
+  if (!j->isAsyncTask())
+    return;
+  _swift_task_dealloc_specific(static_cast<AsyncTask *>(j), ptr);
 }
 
 IsIsolatingCurrentContextDecision

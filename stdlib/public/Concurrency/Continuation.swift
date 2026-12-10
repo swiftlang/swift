@@ -816,3 +816,29 @@ extension UnsafeContinuation {
     unsafe self = UnsafeContinuation(continuation._takeContext())
   }
 }
+
+// MARK: - Continuations as jobs
+
+/// The job that resumes the task awaiting a split continuation, which is the
+/// continuation itself.
+///
+/// This is deliberately not available to clients.  The job is part of the
+/// continuation's storage, so the continuation must not be resumed any other
+/// way while the job might run, nor the job used once the continuation has been
+/// resumed.  `ScheduledContinuation` is the safe interface to it.
+///
+/// A split continuation begins with a job header, so the raw continuation
+/// is also a job.  Running the job resumes the continuation normally, so it can
+/// be handed to an executor to schedule the resumption, with no other object
+/// standing in for it.  This is only meaningful if the continuation's result
+/// is `Void`.
+@available(StdlibDeploymentTarget 6.5, *)
+internal func _jobToResume<Failure: Error>(
+  _ continuation: UnsafeContinuation<Void, Failure>
+) -> ExecutorJob {
+  let job = unsafe ExecutorJob(
+    unsafeBitCast(continuation, to: UnownedJob.self))
+  precondition(job.kind != .task,
+               "only a split continuation can be converted to a job")
+  return job
+}
