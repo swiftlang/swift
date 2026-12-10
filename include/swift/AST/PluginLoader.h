@@ -14,10 +14,15 @@
 
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/PluginRegistry.h"
+#include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/Support/PrefixMapper.h"
 #include <optional>
-#include "llvm/ADT/ArrayRef.h"
+
+namespace llvm {
+namespace vfs {
+class FileSystem;
+} // namespace vfs
+} // namespace llvm
 
 namespace swift {
 
@@ -57,16 +62,11 @@ private:
   /// Get or lazily create and populate 'PluginMap'.
   llvm::DenseMap<swift::Identifier, PluginEntry> &getPluginMap();
 
-  /// Resolved plugin path remappings.
-  std::optional<llvm::PrefixMapper> PathRemapper;
-
   /// Map a prefix mapped plugin path back to the local path.
   std::string remapPath(StringRef path);
 
 public:
   PluginLoader(ASTContext &Ctx, DependencyTracker *DepTracker,
-               std::optional<std::vector<std::pair<std::string, std::string>>>
-                   Remap = std::nullopt,
                bool disableSandbox = false);
 
   void setRegistry(PluginRegistry *newValue);

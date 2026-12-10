@@ -95,15 +95,10 @@ reversePathSortedFilenames(const Container &elts) {
 static void emitMakeDependenciesFile(std::vector<std::string> dependencies,
                                      const FrontendOptions &opts,
                                      const InputFile &input,
-                                     const std::vector<std::pair<std::string, std::string>> &prefixMap,
+                                     const llvm::PrefixMapper &mapper,
                                      llvm::raw_ostream &os) {
   // Prefix map all the path if needed.
-  if (!prefixMap.empty()) {
-    SmallVector<llvm::MappedPrefix, 4> prefixes;
-    llvm::MappedPrefix::transformPairs(prefixMap, prefixes);
-    llvm::PrefixMapper mapper;
-    mapper.addRange(prefixes);
-    mapper.sort();
+  if (!mapper.empty()) {
     llvm::for_each(dependencies, [&mapper](std::string &dep) {
       dep = mapper.mapToString(dep);
     });
@@ -150,11 +145,11 @@ static std::vector<std::string> deserializeDependencies(StringRef buffer) {
 
 bool swift::emitMakeDependenciesFromSerializedBuffer(
     llvm::StringRef buffer, llvm::raw_ostream &os, const FrontendOptions &opts,
-    const InputFile &input, DiagnosticEngine &diags) {
+    const llvm::PrefixMapper &mapper, const InputFile &input,
+    DiagnosticEngine &diags) {
   auto dependencies = deserializeDependencies(buffer);
 
-  emitMakeDependenciesFile(dependencies, opts, input, opts.CacheReplayPrefixMap,
-                           os);
+  emitMakeDependenciesFile(dependencies, opts, input, mapper, os);
   return false;
 }
 
@@ -203,8 +198,9 @@ bool swift::emitMakeDependenciesIfNeeded(CompilerInstance &instance,
     return true;
   }
 
-  emitMakeDependenciesFile(dependencies, opts, input, opts.CacheReplayPrefixMap,
-                           *out);
+  emitMakeDependenciesFile(
+      dependencies, opts, input,
+      instance.getInvocation().getCASOptions().CacheReplayPrefixMapper, *out);
 
   if (auto error = out->keep()) {
     instance.getDiags().diagnose(SourceLoc(), diag::error_closing_output,

@@ -1632,7 +1632,7 @@ bool writeAsJSONToFile(const std::vector<ConstValueTypeInfo> &ConstValueInfos,
 /// Remap the "file" field in a single JSON object using the given
 /// PrefixMapper, if present.
 static void remapLocationInObject(llvm::json::Object &Obj,
-                                  llvm::PrefixMapper &Mapper) {
+                                  const llvm::PrefixMapper &Mapper) {
   auto FilePath = Obj.getString("file");
   if (FilePath)
     Obj["file"] = Mapper.mapToString(*FilePath);
@@ -1640,7 +1640,7 @@ static void remapLocationInObject(llvm::json::Object &Obj,
 
 /// Iterate the "propertyWrappers" array and remap locations in each element.
 static void remapPropertyWrappers(llvm::json::Object &Property,
-                                  llvm::PrefixMapper &Mapper) {
+                                  const llvm::PrefixMapper &Mapper) {
   auto *Wrappers = Property.getArray("propertyWrappers");
   if (!Wrappers)
     return;
@@ -1653,7 +1653,7 @@ static void remapPropertyWrappers(llvm::json::Object &Property,
 /// Iterate the "properties" array and remap locations in each element and
 /// its nested propertyWrappers.
 static void remapProperties(llvm::json::Object &TypeEntry,
-                            llvm::PrefixMapper &Mapper) {
+                            const llvm::PrefixMapper &Mapper) {
   auto *Properties = TypeEntry.getArray("properties");
   if (!Properties)
     return;
@@ -1665,19 +1665,12 @@ static void remapProperties(llvm::json::Object &TypeEntry,
   }
 }
 
-bool remapConstValuesJSON(
-    llvm::StringRef Input, llvm::raw_ostream &OS,
-    llvm::ArrayRef<std::pair<std::string, std::string>> PrefixMap) {
-  if (PrefixMap.empty()) {
+bool remapConstValuesJSON(llvm::StringRef Input, llvm::raw_ostream &OS,
+                          const llvm::PrefixMapper &Mapper) {
+  if (Mapper.empty()) {
     OS << Input;
     return false;
   }
-
-  llvm::SmallVector<llvm::MappedPrefix, 4> Prefixes;
-  llvm::MappedPrefix::transformPairs(PrefixMap, Prefixes);
-  llvm::PrefixMapper Mapper;
-  Mapper.addRange(Prefixes);
-  Mapper.sort();
 
   auto ParsedJSON = llvm::json::parse(Input);
   if (!ParsedJSON) {

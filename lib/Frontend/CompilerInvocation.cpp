@@ -918,8 +918,14 @@ static bool ParseCASArgs(CASOptions &Opts, ArgList &Args,
   if (!Opts.ClangIncludeTree.empty() || !Opts.ClangIncludeTreeFileList.empty())
     Opts.HasImmutableFileSystem = true;
 
-  for (const auto &Mapping : FrontendOpts.CacheReplayPrefixMap)
-    Opts.ScannerMappedPrefixes.push_back(Mapping.first);
+  // Rebuild the mapper, rather than adding to it, so that it matches
+  // FrontendOpts even when parsing on top of an inherited invocation.
+  SmallVector<llvm::MappedPrefix, 4> ReplayPrefixes;
+  llvm::MappedPrefix::transformPairs(FrontendOpts.CacheReplayPrefixMap,
+                                     ReplayPrefixes);
+  Opts.CacheReplayPrefixMapper = llvm::PrefixMapper();
+  Opts.CacheReplayPrefixMapper.addRange(ReplayPrefixes);
+  Opts.CacheReplayPrefixMapper.sort();
 
   Opts.CASFSInputOverlay |= Args.hasArg(OPT_cas_fs_input_overlay);
   if (Opts.CASFSInputOverlay && Opts.EnableCaching) {

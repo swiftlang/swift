@@ -48,12 +48,6 @@ private:
   CompilerInstance &instance;
   const CompilerInvocation &invocation;
 
-  // With compilation caching, diagnostics are emitted through a SourceManager
-  // whose buffers are named after applying the cache replay prefix map. The
-  // input file names used to dispatch diagnostics to the per-file consumers
-  // need to be mapped the same way.
-  llvm::PrefixMapper ReplayPrefixMapper;
-
   // potentially created diagnostic consumers.
   PrintingDiagnosticConsumer PDC;
   std::unique_ptr<DiagnosticConsumer> SerializedConsumerDispatcher;
@@ -120,7 +114,7 @@ private:
 static std::unique_ptr<DiagnosticConsumer>
 createDispatchingDiagnosticConsumerIfNeeded(
     const FrontendInputsAndOutputs &inputsAndOutputs,
-    llvm::PrefixMapper &replayPrefixMapper,
+    const llvm::PrefixMapper &replayPrefixMapper,
     llvm::function_ref<std::unique_ptr<DiagnosticConsumer>(const InputFile &)>
         maybeCreateConsumerForDiagnosticsFrom) {
 
@@ -175,7 +169,7 @@ createDispatchingDiagnosticConsumerIfNeeded(
 /// If no serialized diagnostics are being produced, returns null.
 static std::unique_ptr<DiagnosticConsumer> createDiagnosticConsumerIfNeeded(
     const FrontendInputsAndOutputs &inputsAndOutputs,
-    llvm::PrefixMapper &replayPrefixMapper,
+    const llvm::PrefixMapper &replayPrefixMapper,
     DiagnosticOptions::SerializedFormat format, bool emitMacroExpansionFiles) {
   return createDispatchingDiagnosticConsumerIfNeeded(
       inputsAndOutputs, replayPrefixMapper,
@@ -213,7 +207,7 @@ static std::unique_ptr<DiagnosticConsumer> createDiagnosticConsumerIfNeeded(
 static std::unique_ptr<DiagnosticConsumer>
 createJSONFixItDiagnosticConsumerIfNeeded(
     const CompilerInvocation &invocation,
-    llvm::PrefixMapper &replayPrefixMapper) {
+    const llvm::PrefixMapper &replayPrefixMapper) {
   return createDispatchingDiagnosticConsumerIfNeeded(
       invocation.getFrontendOptions().InputsAndOutputs, replayPrefixMapper,
       [&](const InputFile &input) -> std::unique_ptr<DiagnosticConsumer> {
@@ -233,12 +227,13 @@ DiagnosticHelper::Implementation::Implementation(
 }
 
 void DiagnosticHelper::Implementation::initDiagnosticConsumers() {
-  // The invocation is only fully parsed at this point.
-  SmallVector<llvm::MappedPrefix, 4> Prefixes;
-  llvm::MappedPrefix::transformPairs(
-      invocation.getFrontendOptions().CacheReplayPrefixMap, Prefixes);
-  ReplayPrefixMapper.addRange(Prefixes);
-  ReplayPrefixMapper.sort();
+  // With compilation caching, diagnostics are emitted through a SourceManager
+  // whose buffers are named after applying the cache replay prefix map. The
+  // input file names used to dispatch diagnostics to the per-file consumers
+  // need to be mapped the same way. The invocation is only fully parsed at
+  // this point.
+  const auto &replayPrefixMapper =
+      invocation.getCASOptions().CacheReplayPrefixMapper;
 
   // Because the serialized diagnostics consumer is initialized here,
   // diagnostics emitted above, within CompilerInvocation::parseArgs, are never
@@ -250,13 +245,13 @@ void DiagnosticHelper::Implementation::initDiagnosticConsumers() {
   // consumer for the requested format is created.
   const auto &diagOpts = invocation.getDiagnosticOptions();
   SerializedConsumerDispatcher = createDiagnosticConsumerIfNeeded(
-      invocation.getFrontendOptions().InputsAndOutputs, ReplayPrefixMapper,
+      invocation.getFrontendOptions().InputsAndOutputs, replayPrefixMapper,
       diagOpts.SerializedDiagnosticsFormat, diagOpts.EmitMacroExpansionFiles);
   if (SerializedConsumerDispatcher)
     instance.addDiagnosticConsumer(SerializedConsumerDispatcher.get());
 
   FixItsConsumer =
-      createJSONFixItDiagnosticConsumerIfNeeded(invocation, ReplayPrefixMapper);
+      createJSONFixItDiagnosticConsumerIfNeeded(invocation, replayPrefixMapper);
   if (FixItsConsumer)
     instance.addDiagnosticConsumer(FixItsConsumer.get());
 
