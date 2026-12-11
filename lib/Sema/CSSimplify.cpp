@@ -10952,6 +10952,7 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
           result.addUnviable(choice,
                              MemberLookupResult::UR_InstanceMemberOnType);
 
+          // Note: intentionally no return here
         }
       }
 
@@ -11045,6 +11046,30 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
       result.addUnviable(candidate,
                          MemberLookupResult::UR_UnavailableInExistential);
       return;
+    }
+
+    // For protocol extension members that are called with a concrete
+    // base type, check conditional conformance.
+    //
+    // For now, only do this in non-diagnostic mode. This is a sort of
+    // hacky performance optimization, and it could be better handled
+    // in disjunction pruning if the latter had visibility into the
+    // Self type. Alternatively, if we decide to do this in diagnostic
+    // mode also, we will need to record a fix in fixMemberRef().
+    if (!shouldAttemptFixes()) {
+      if (auto *proto = decl->getDeclContext()->getSelfProtocolDecl()) {
+        if (!instanceTy->isExistentialType()) {
+          if (auto conformance = checkConformanceWithoutContext(instanceTy, proto,
+                                                                /*allowMissing=*/true)) {
+            if (conformance->isInvalid()) {
+              result.addUnviable(
+                  candidate,
+                  MemberLookupResult::UR_ConditionalConformance);
+              return;
+            }
+          }
+        }
+      }
     }
 
     // If we have an rvalue base, make sure that the result isn't 'mutating'
@@ -11617,6 +11642,14 @@ static ConstraintFix *fixMemberRef(
     case MemberLookupResult::UR_UnavailableWithinInitAccessor:
       return AllowInvalidMemberReferenceInInitAccessor::create(cs, memberName,
                                                                locator);
+
+    case MemberLookupResult::UR_ConditionalConformance:
+      // We only produce such results in non-diagnostic mode currently,
+      // because we rely on the existing diagnostic path to diagnose
+      // invalid references otherwise.
+      //
+      // See the comment in performMemberLookup().
+      return nullptr;
     }
   }
 
