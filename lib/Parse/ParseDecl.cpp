@@ -7456,8 +7456,12 @@ Parser::parseDeclFileDefault(ParseDeclOptions Flags,
 
   SourceLoc DefaultLoc = consumeToken(tok::kw_default);
 
-  if (!Attributes.isEmpty()) {
-    diagnose((*Attributes.begin())->getStartLoc(),
+  // `parseDecl` stores a preceding comment as a `RawDocCommentAttr` when
+  // `AttachCommentsToDecls` is set.
+  auto writtenAttr =
+      llvm::find_if_not(Attributes, llvm::IsaPred<RawDocCommentAttr>);
+  if (writtenAttr != Attributes.end()) {
+    diagnose((*writtenAttr)->getStartLoc(),
              diag::file_default_rejects_attributes);
   }
 

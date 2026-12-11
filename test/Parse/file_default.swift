@@ -1,5 +1,9 @@
 // RUN: %target-typecheck-verify-swift
 
+// Indexing attaches preceding comments to decls. A comment before `default`
+// shouldn't produce an error.
+// RUN: %target-typecheck-verify-swift -index-store-path %t/idx
+
 // REQUIRES: concurrency
 
 default @MainActor
@@ -9,8 +13,10 @@ nonisolated func foo() {}
 foo(); default nonisolated; foo()
 // expected-error@-1:8 {{invalid redeclaration of file-level default isolation}}
 
+/// Doc comment.
 default @diagnose(StrictMemorySafety, as: error)
 
+// Ordinary comment.
 default @diagnose(StrictMemorySafety, as: warning); default @diagnose(StrictMemorySafety, as: error)
 
 default @diagnose(StrictMemorySafety, as: error) func frog() {}
