@@ -175,7 +175,7 @@ extension Optional where Wrapped: ~Copyable & ~Escapable {
 extension Optional where Wrapped: ~Copyable {
   /// Returns a borrowed reference to the payload within the optional, if there
   /// is one.
-  @available(StdlibDeploymentTarget 6.4, *)
+  @available(SwiftStdlib 6.2, *)
   @export(implementation)
   @_transparent
   public var ref: Ref<Wrapped>? {
@@ -193,7 +193,7 @@ extension Optional where Wrapped: ~Copyable {
 
   /// Returns the mutable reference to the payload within the optional, if there
   /// is one.
-  @available(StdlibDeploymentTarget 6.4, *)
+  @available(SwiftStdlib 5.0, *)
   @export(implementation)
   public var mutableRef: MutableRef<Wrapped>? {
     @_lifetime(&self)
@@ -335,7 +335,6 @@ extension Optional where Wrapped: ~Copyable & ~Escapable {
   ///   postfix `!` operator.
   @inlinable
   @unsafe
-  @_owned
   @_preInverseGenerics
   public var unsafelyUnwrapped: Wrapped {
     @inline(__always)
@@ -356,7 +355,6 @@ extension Optional where Wrapped: ~Copyable & ~Escapable {
   /// overhead for users, even in Debug builds.
   @inlinable
   @unsafe
-  @_owned
   @_preInverseGenerics
   internal var _unsafelyUnwrappedUnchecked: Wrapped {
     @inline(__always)
