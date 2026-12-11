@@ -548,7 +548,7 @@ public func swift_deallocPartialClassInstance(object: Builtin.RawPointer, metada
 
 func swift_deallocPartialClassInstance(object: UnsafeMutablePointer<HeapObject>, metadata: UnsafePointer<ClassMetadata>, allocatedSize: Int, allocatedAlignMask: Int) {
   var classMetadata = unsafe _swift_embedded_get_heap_object_metadata_pointer(object).assumingMemoryBound(to: ClassMetadata.self)
-  while unsafe classMetadata != metadata {
+  while unsafe !swift_isSameTypeMetadata(UnsafeRawPointer(classMetadata), UnsafeRawPointer(metadata)) {
     unsafe _swift_embedded_invoke_heap_object_optional_ivardestroyer(object, classMetadata)
     guard let superclassMetadata = unsafe classMetadata.pointee.superclassMetadata else { break }
     unsafe classMetadata = superclassMetadata

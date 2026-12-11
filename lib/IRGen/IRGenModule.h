@@ -2232,6 +2232,21 @@ public:
 
   bool isEmbeddedWithExistentials() const;
 
+  /// In Embedded Swift, whether \p type's metadata is guaranteed to be unique
+  /// in the program, i.e. pointer equality is type identity. Non-unique
+  /// metadata carries the type's mangled name in its header (see
+  /// MetadataAdjustmentIndex::EmbeddedWithExistentials), and comparisons fall
+  /// back to comparing names.
+  ///
+  /// This is independent of the module being compiled: the defining module's
+  /// copy and every importing module's copy of the metadata agree on it.
+  bool hasUniqueEmbeddedMetadata(CanType type) const;
+
+  /// The mangled-name header word of \p type's Embedded Swift metadata: null
+  /// if the metadata is unique, otherwise a C string with \p type's flat
+  /// mangled name.
+  llvm::Constant *getAddrOfEmbeddedMetadataTypeName(CanType type);
+
 private:
   llvm::Constant *
   getAddrOfSharedContextDescriptor(LinkEntity entity,

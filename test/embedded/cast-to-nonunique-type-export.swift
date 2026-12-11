@@ -2,9 +2,11 @@
 // RUN: split-file %s %t
 
 // Marking the class @export(interface) gives it a unique metadata definition,
-// so the cross-module downcast is sound and must not be diagnosed.
+// so the cross-module downcast is a plain address comparison and must not be
+// diagnosed.
 // RUN: %target-swift-frontend -enable-experimental-feature Embedded -wmo -parse-as-library -c -I %t %t/Lib.swift -o %t/Lib.o -emit-module -emit-module-path %t/Lib.swiftmodule -emit-empty-object-file
-// RUN: %target-swift-frontend -enable-experimental-feature Embedded -wmo -parse-as-library -emit-ir -verify -I %t %t/Main.swift
+// RUN: %target-swift-frontend -enable-experimental-feature Embedded -wmo -parse-as-library -emit-ir -verify -Wwarning NonUniqueTypeMetadata -I %t %t/Main.swift -o %t/Main.ll
+// RUN: %FileCheck %s < %t/Main.ll
 
 // REQUIRES: swift_feature_Embedded
 
@@ -29,5 +31,11 @@ import Lib
 
 public func conditionalCast() -> Bool {
   let w = makeWriter()
-  return (w as? PSWriterM3Demo) != nil // no error: @export(interface) makes the metadata unique
+  return (w as? PSWriterM3Demo) != nil // no warning: @export(interface) makes the metadata unique
 }
+
+// CHECK-LABEL: define {{.*}}@"$e4Main15conditionalCastSbyF"
+// CHECK-NOT: swift_isSameTypeMetadata
+// CHECK: icmp
+// CHECK-NOT: swift_isSameTypeMetadata
+// CHECK: ret

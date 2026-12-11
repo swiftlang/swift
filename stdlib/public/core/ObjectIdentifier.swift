@@ -87,6 +87,11 @@ public struct ObjectIdentifier: Sendable {
     self._value = Builtin.bridgeToRawPointer(x)
   }
 
+  // In Embedded Swift, a type's metadata is not necessarily unique: unless the
+  // type is `@export(interface)`, every module using it can have its own copy,
+  // so an identifier of a metatype would not identify the type
+  // (rdar://185587733). Compare metatypes with `==` instead.
+  @available(*, unavailable, message: "metatypes do not have a unique identity in embedded Swift; compare metatypes with '==' instead")
   @inlinable // trivial-implementation
   public init<T: ~Copyable & ~Escapable>(_ x: T.Type) {
     self._value = unsafe unsafeBitCast(x, to: Builtin.RawPointer.self)
