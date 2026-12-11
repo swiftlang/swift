@@ -9,7 +9,10 @@ import StdlibUnittest
 let suite = TestSuite("Optional Noncopyable Additions")
 
 suite.test("Optional.ref")
-.require(.minimumStdlib(.stdlib_6_4)) {
+.require(.minimumStdlib(.stdlib_6_4))
+.code {
+  guard #available(SwiftStdlib 6.2, *) else { return }
+
   var o = Optional<[Int]>.none
   do {
     let ref = o.ref
@@ -26,7 +29,8 @@ suite.test("Optional.ref")
 }
 
 suite.test("Optional.mutableRef")
-.require(.minimumStdlib(.stdlib_6_4)) {
+.require(.minimumStdlib(.stdlib_6_4))
+.code {
   var o = Optional<[Int]>.none
   do {
     let ref = o.mutableRef
@@ -45,6 +49,20 @@ suite.test("Optional.mutableRef")
   }
   expectEqual(o?.count, 1)
   expectEqual(o?.first, 100)
+}
+
+suite.test("Optional.put")
+.require(.minimumStdlib(.stdlib_6_4))
+.code {
+  var o: Int? = nil
+  var oRef = o.put(123)
+
+  expectEqual(oRef.value, 123)
+
+  oRef.value = 67
+
+  expectEqual(oRef.value, 67)
+  expectEqual(o, 67)
 }
 
 runAllTests()
