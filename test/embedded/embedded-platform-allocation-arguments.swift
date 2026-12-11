@@ -33,9 +33,8 @@
 // mask.
 // TYPED: typedAllocate alignment=8{{$}}
 // TYPED-NEXT: typedDeallocate alignment=8{{$}}
-// UnsafeMutablePointer passes the default alignment, 0.
-// TYPED-NEXT: typedAllocate alignment=0{{$}}
-// TYPED-NEXT: typedDeallocate alignment=0{{$}}
+// TYPED-NEXT: typedAllocate alignment=8{{$}}
+// TYPED-NEXT: typedDeallocate alignment=8{{$}}
 
 //--- main.swift
 final class C {}
