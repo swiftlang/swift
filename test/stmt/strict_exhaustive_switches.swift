@@ -176,14 +176,14 @@ func testGuardedWildcardWithDefault(enum e: ReasonableEnum) -> Bool {
 import enums
 
 func testExhaustiveWithDefault(enum e: ReasonableEnum) -> Bool {
-  switch e { // expected-error {{switch covers all known cases of 'ReasonableEnum' before reaching 'default'; replace with '@unknown default'}} {{7:3-3=@unknown }}
+  switch e { // expected-warning {{switch covers all known cases of 'ReasonableEnum' before reaching 'default'; replace with '@unknown default'}} {{7:3-3=@unknown }}
   case .zero, .one: return true
   default: return false
   }
 }
 
 func testGuardedWildcardWithDefault(enum e: ReasonableEnum) -> Bool {
-  switch e { // expected-error {{switch covers all known cases of 'ReasonableEnum' before reaching 'default'; replace with '@unknown default'}}
+  switch e { // expected-warning {{switch covers all known cases of 'ReasonableEnum' before reaching 'default'; replace with '@unknown default'}}
     case .zero, .one:
       return true
     case _ where e == .one:
@@ -194,7 +194,7 @@ func testGuardedWildcardWithDefault(enum e: ReasonableEnum) -> Bool {
 }
 
 func testExhaustiveWithDefaultFuture(enum e: FutureEnum) -> Bool {
-  switch e { // expected-error {{switch covers all known cases of 'FutureEnum' before reaching 'default'; replace with '@unknown default'}} {{25:3-3=@unknown }}
+  switch e { // expected-warning {{switch covers all known cases of 'FutureEnum' before reaching 'default'; replace with '@unknown default'}} {{25:3-3=@unknown }}
   case .zero, .one: return true
   default: return false
   }
