@@ -1,3 +1,5 @@
+// RUN: whoami /all
+
 // RUN: %empty-directory(%t)
 // RUN: %target-build-swift %S/Inputs/Crash.swift -parse-as-library -Onone -o %t/CrashNoDebug.exe
 // RUN: %target-build-swift %S/Inputs/Crash.swift -parse-as-library -O -o %t/CrashOptNoDebug.exe
