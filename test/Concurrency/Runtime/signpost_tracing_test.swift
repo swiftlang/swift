@@ -22,6 +22,7 @@ import StdlibUnittest
 /// Represents one NDJSON record from `log stream --style ndjson`.
 struct LogStreamRecord: Decodable {
   var signpostName: String?
+  var category: String?
   var signpostType: SignpostType?
   var eventMessage: String?
 
@@ -36,11 +37,37 @@ struct LogStreamRecord: Decodable {
 
 struct SignpostEvent: CustomStringConvertible {
   var name: String
+  var category: String
   var type: LogStreamRecord.SignpostType
   var message: String
 
-  var description: String { "\(name) (\(type.rawValue)): \(message)" }
+  var description: String {
+    "\(category)/\(name) (\(type.rawValue)): \(message)"
+  }
 }
+
+// MARK: - Expected Categories
+
+/// The category each signpost must be emitted in.
+let expectedCategories: [String: String] = [
+  "task_lifetime": "Task",
+  "job_run": "Task",
+  "task_wait": "Task",
+  "task_continuation": "Task",
+  "task_status_changed": "Task.Compact",
+  "task_flags_changed": "Task.Compact",
+  "task_continuation_await": "Task.Compact",
+  "task_switch_executor": "Task.Compact",
+  "job_enqueue_global": "Task.Compact",
+  "job_enqueue_global_with_delay": "Task.Compact",
+  "job_enqueue_executor": "Task.Compact",
+  "actor_lifetime": "Actor.Compact",
+  "actor_deallocate": "Actor.Compact",
+  "actor_enqueue": "Actor.Compact",
+  "actor_dequeue": "Actor.Compact",
+  "actor_state_changed": "Actor.Compact",
+  "actor_job_queue": "Actor.Compact",
+]
 
 // MARK: - Expected Signpost
 
@@ -278,6 +305,7 @@ class SignpostMonitor {
 
     let event = SignpostEvent(
       name: name,
+      category: record.category ?? "",
       type: record.signpostType ?? .event,
       message: record.eventMessage ?? ""
     )
@@ -301,6 +329,9 @@ class SignpostMonitor {
     do {
       for try await event in events {
         observed.append(event)
+        if let category = expectedCategories[event.name] {
+          expectEqual(category, event.category, "category of \(event)")
+        }
         if let idx = remaining.firstIndex(where: { $0.matches(event) }) {
           remaining.remove(at: idx)
           if remaining.isEmpty {
