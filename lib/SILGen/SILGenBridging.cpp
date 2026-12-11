@@ -2342,6 +2342,11 @@ void SILGenFunction::emitForeignToNativeThunk(SILDeclRef thunk) {
           param = emitManagedRValueWithCleanup(paramValue);
           break;
         case ParameterConvention::Indirect_In_Guaranteed: {
+          // With opaque values the parameter is an object, not an address.
+          if (!useLoweredAddresses()) {
+            param = emitManagedCopy(fd, paramValue);
+            break;
+          }
           auto tmp = emitTemporaryAllocation(fd, paramValue->getType());
           B.createCopyAddr(fd, paramValue, tmp, IsNotTake, IsInitialization);
           param = emitManagedRValueWithCleanup(tmp);
