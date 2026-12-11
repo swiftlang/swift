@@ -49,6 +49,12 @@ SILGenFunction::emitInjectOptional(SILLocation loc,
   // TODO: honor +0 contexts?
   if (optTL.isLoadableOrOpaque(F)) {
     ManagedValue objectResult = generator(SGFContext());
+    // With opaque values, an address-only payload is an object. Aggregating a
+    // borrowed one would forward it with guaranteed ownership, which is not
+    // allowed for address-only values (see "Forwarding Address-Only Values" in
+    // docs/SIL/Ownership.md), so the new enum must own a copy.
+    if (objectResult.getType().isAddressOnly(F))
+      objectResult = objectResult.ensurePlusOne(*this, loc);
     return B.createEnum(loc, objectResult, someDecl, optTy);
   }
 
