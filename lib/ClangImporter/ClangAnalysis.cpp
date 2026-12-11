@@ -1207,26 +1207,55 @@ static bool isUnsafePointer(const NominalTypeDecl *nominal) {
 /// i.e., each nominal type in \p type except parent types of nested types,
 /// pointees of unsafe pointers, and parameter and result types of C function
 /// pointers. Stops when \p fn returns true.
+///
+/// If \p usableTypes is non-null, skips the types in it, and adds each type in
+/// \p type for which \p fn returned false for every nominal type it holds. So
+/// \p fn must return the same result whenever it is called on a nominal type.
 static void
 forEachNominalHeldByValue(Type type,
-                          llvm::function_ref<bool(NominalTypeDecl *)> fn) {
+                          llvm::function_ref<bool(NominalTypeDecl *)> fn,
+                          UsableForeignTypeCache *usableTypes = nullptr) {
   class Walker : public TypeWalker {
     llvm::function_ref<bool(NominalTypeDecl *)> Fn;
+    UsableForeignTypeCache *UsableTypes;
+
+    /// Skips the children of \p ty, which holds no other nominal type that
+    /// \p Fn needs to be called on.
+    Action skipUsable(Type ty) {
+      if (UsableTypes)
+        UsableTypes->insert(ty->getCanonicalType());
+      return Action::SkipNode;
+    }
+
   public:
-    explicit Walker(llvm::function_ref<bool(NominalTypeDecl *)> fn) : Fn(fn) {}
+    Walker(llvm::function_ref<bool(NominalTypeDecl *)> fn,
+           UsableForeignTypeCache *usableTypes)
+        : Fn(fn), UsableTypes(usableTypes) {}
+
     Action walkToTypePre(Type ty) override {
+      if (UsableTypes && UsableTypes->contains(ty->getCanonicalType()))
+        return Action::SkipNode;
+
       // Copying a C function pointer doesn't copy any values of its parameter
       // or result types.
       if (auto *fnTy = ty->getAs<AnyFunctionType>())
         if (fnTy->getRepresentation() ==
             FunctionTypeRepresentation::CFunctionPointer)
-          return Action::SkipNode;
+          return skipUsable(ty);
 
       if (auto *nominal = ty->getAnyNominal()) {
         if (Fn(nominal))
           return Action::Stop;
+
+        // A nominal type that is neither generic nor nested holds no other
+        // type.
+        auto *nominalTy = ty->getAs<NominalType>();
+        if (nominalTy && !nominalTy->hasGenericArgs() &&
+            !nominalTy->getParent())
+          return skipUsable(ty);
+
         if (isUnsafePointer(nominal))
-          return Action::SkipNode;
+          return skipUsable(ty);
       }
 
       // A value of Outer<T>.Inner does not hold an Outer<T>, so do not visit
@@ -1245,11 +1274,18 @@ forEachNominalHeldByValue(Type type,
         Type parent = level->getParent();
         level = parent ? parent->getAs<AnyGenericType>() : nullptr;
       }
-      return Action::SkipNode;
+      return skipUsable(ty);
+    }
+
+    Action walkToTypePost(Type ty) override {
+      // Reached only if Fn returned false for every nominal type in ty.
+      if (UsableTypes)
+        UsableTypes->insert(ty->getCanonicalType());
+      return Action::Continue;
     }
   };
 
-  type->getCanonicalType().walk(Walker(fn));
+  type->getCanonicalType().walk(Walker(fn, usableTypes));
 }
 
 bool importer::hasExposedStorage(const NominalTypeDecl *nominal) {
@@ -1397,19 +1433,33 @@ private:
 };
 } // end anonymous namespace
 
-UnusableForeignType
-ClangImporter::Implementation::exposesUnusableForeignType(Type type) {
+UnusableForeignType ClangImporter::Implementation::exposesUnusableForeignType(
+    CanType type, UsableForeignTypeCache &usableTypes) {
   if (UnusableForeignTypes.empty() || !type || type->hasError())
     return UnusableForeignType();
 
   if (auto *stats = SwiftContext.Stats)
     ++stats->getFrontendCounters().UnusableForeignTypeQueries;
 
+  if (usableTypes.contains(type))
+    return UnusableForeignType();
+
   UnusableForeignType found;
-  forEachNominalHeldByValue(type, [&](NominalTypeDecl *nominal) {
-    found = UnusableForeignTypeFinder(*this).find(nominal);
-    return bool(found);
-  });
+  forEachNominalHeldByValue(
+      type,
+      [&](NominalTypeDecl *nominal) {
+        // Avoid constructing a finder if the result is already known.
+        if (nominal->hasNoExposedUnusableForeignTypes())
+          return false;
+        auto known = UnusableForeignTypes.find(nominal);
+        if (known != UnusableForeignTypes.end()) {
+          found = known->second;
+          return true;
+        }
+        found = UnusableForeignTypeFinder(*this).find(nominal);
+        return bool(found);
+      },
+      &usableTypes);
   return found;
 }
 
@@ -1441,13 +1491,15 @@ static const Decl *getOutermostEnclosingDecl(const DeclContext *DC) {
 /// enclosing \p DC, or in \p fallbackEnclosing if there is none. Returns true
 /// if \p type exposes an unusable type.
 static bool diagnoseUnusableForeignTypeUse(ClangImporter::Implementation &Impl,
+                                           UsableForeignTypeCache &usableTypes,
                                            Type type, SourceLoc loc,
                                            const DeclContext *DC,
                                            const Decl *fallbackEnclosing) {
   if (!type || type->hasError() || loc.isInvalid())
     return false;
   type = type->getWithoutSpecifierType();
-  UnusableForeignType unusable = Impl.exposesUnusableForeignType(type);
+  UnusableForeignType unusable =
+      Impl.exposesUnusableForeignType(type->getCanonicalType(), usableTypes);
   if (!unusable)
     return false;
 
@@ -1472,20 +1524,31 @@ static bool hasSignatureCheckedForUnusableForeignTypes(const Decl *D) {
   if (D->isImplicit() || isa<AccessorDecl>(D))
     return false;
 
-  return isa<PatternBindingDecl, AbstractFunctionDecl, SubscriptDecl,
-             EnumElementDecl, ExtensionDecl, TypeAliasDecl>(D);
+  // The initializers of a pattern binding are checked instead of its
+  // variables, so only a binding with an uninitialized entry is checked.
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+    for (auto i : range(PBD->getNumPatternEntries())) {
+      if (!PBD->isExplicitlyInitialized(i))
+        return true;
+    }
+    return false;
+  }
+
+  return isa<AbstractFunctionDecl, SubscriptDecl, EnumElementDecl,
+             ExtensionDecl, TypeAliasDecl>(D);
 }
 
 /// Diagnoses the types in the signature of \p D that expose unusable foreign
 /// types.
 static void
 diagnoseUnusableForeignTypesInDecl(ClangImporter::Implementation &Impl,
+                                   UsableForeignTypeCache &usableTypes,
                                    const Decl *D) {
   if (!hasSignatureCheckedForUnusableForeignTypes(D) || D->isInvalid()) {
     return;
   }
   auto check = [&](Type type, SourceLoc loc) {
-    diagnoseUnusableForeignTypeUse(Impl, type,
+    diagnoseUnusableForeignTypeUse(Impl, usableTypes, type,
                                    loc.isValid() ? loc : D->getLoc(),
                                    D->getDeclContext(),
                                    /*fallbackEnclosing=*/D);
@@ -1542,14 +1605,17 @@ diagnoseUnusableForeignTypesInDecl(ClangImporter::Implementation &Impl,
 /// \p DC, whose type exposes an unusable foreign type.
 static void
 diagnoseUnusableForeignTypesInExpr(ClangImporter::Implementation &Impl,
+                                   UsableForeignTypeCache &usableTypes,
                                    const Expr *E, const DeclContext *DC) {
   class DiagnoseWalker : public ASTWalker {
     ClangImporter::Implementation &Impl;
+    UsableForeignTypeCache &UsableTypes;
     const DeclContext *DC;
 
   public:
-    DiagnoseWalker(ClangImporter::Implementation &Impl, const DeclContext *DC)
-        : Impl(Impl), DC(DC) {}
+    DiagnoseWalker(ClangImporter::Implementation &Impl,
+                   UsableForeignTypeCache &usableTypes, const DeclContext *DC)
+        : Impl(Impl), UsableTypes(usableTypes), DC(DC) {}
 
     // Nested local declarations other than pattern bindings, and macro
     // expansions, are type-checked separately, so they are diagnosed
@@ -1563,16 +1629,25 @@ diagnoseUnusableForeignTypesInExpr(ClangImporter::Implementation &Impl,
       return MacroWalking::Arguments;
     }
 
+    // Type annotations and closure parameter lists contain no expressions.
+    PreWalkAction walkToTypeReprPre(TypeRepr *T) override {
+      return Action::SkipNode();
+    }
+    PreWalkAction walkToParameterListPre(ParameterList *PL) override {
+      return Action::SkipNode();
+    }
+
     // Post-order, so that the error is on the innermost offending expression.
     PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
-      if (diagnoseUnusableForeignTypeUse(Impl, E->getType(), E->getLoc(), DC,
+      if (diagnoseUnusableForeignTypeUse(Impl, UsableTypes, E->getType(),
+                                         E->getLoc(), DC,
                                          /*fallbackEnclosing=*/nullptr))
         return Action::Stop();
       return Action::Continue(E);
     }
   };
 
-  DiagnoseWalker walker(Impl, DC);
+  DiagnoseWalker walker(Impl, usableTypes, DC);
   const_cast<Expr *>(E)->walk(walker);
 }
 
@@ -1595,6 +1670,7 @@ void ClangImporter::diagnoseUnusableForeignTypes() {
 
   FrontendStatsTracer tracer(Impl.SwiftContext.Stats,
                              "diagnose-unusable-foreign-types");
+  UsableForeignTypeCache usableTypes;
   // A check may type-check code that was not type-checked yet, which records
   // more checks.
   while (!pending.empty()) {
@@ -1602,10 +1678,10 @@ void ClangImporter::diagnoseUnusableForeignTypes() {
     checks.swap(pending);
     for (auto &check : checks) {
       if (auto *decl = check.getDecl()) {
-        diagnoseUnusableForeignTypesInDecl(Impl, decl);
+        diagnoseUnusableForeignTypesInDecl(Impl, usableTypes, decl);
       } else {
         auto [expr, dc] = check.getExpr();
-        diagnoseUnusableForeignTypesInExpr(Impl, expr, dc);
+        diagnoseUnusableForeignTypesInExpr(Impl, usableTypes, expr, dc);
       }
     }
   }
