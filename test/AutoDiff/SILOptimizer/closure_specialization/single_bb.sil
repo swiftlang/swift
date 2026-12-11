@@ -201,7 +201,7 @@ struct X : Differentiable {
 }
 
 // A sample valid mangled name for AutoDiff subset parameters thunk (detection relies on demangling).
-sil [transparent] [thunk] @$sS3fIegydd_TJSpSSUpSrUSUP : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
+sil [transparent] [thunk] @$sS3fIegydd_TJSpSSUpSrUSUPSR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
 
 sil @pullback_f : $@convention(thin) (Float, Double) -> X.TangentVector
 
@@ -216,7 +216,7 @@ sil hidden [ossa] @$s5test21g1xSfAA1XV_tFTJrSpSr : $@convention(thin) (X) -> (Fl
 bb0(%0 : $X):
   // CHECK:         sil shared [ossa] @$s10pullback_g0A2_fTf1nc_n : $@convention(thin) (Float) -> X.TangentVector {
   // CHECK:         bb0(%0 : $Float):
-  // CHECK:           %[[#D3:]] = function_ref @$sS3fIegydd_TJSpSSUpSrUSUP : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
+  // CHECK:           %[[#D3:]] = function_ref @$sS3fIegydd_TJSpSSUpSrUSUPSR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
   // CHECK:           %[[#D1:]] = function_ref @pullback_f : $@convention(thin) (Float, Double) -> X.TangentVector
   // CHECK:           %[[#D2:]] = thin_to_thick_function %[[#D1]] : $@convention(thin) (Float, Double) -> X.TangentVector to $@callee_guaranteed (Float, Double) -> X.TangentVector
   // COMBINE:         %[[#D5:]] = apply %[[#D3]](%0, %[[#D2]]) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
@@ -226,7 +226,7 @@ bb0(%0 : $X):
   // CHECK:         bb0(%0 : $X):
   // CHECK:           %[[#D6:]] = struct_extract %0 : $X, #X.a
   // COMBINE-NOT:     function_ref @pullback_f
-  // COMBINE-NOT:     function_ref @$sS3fIegydd_TJSpSSUpSrUSUP
+  // COMBINE-NOT:     function_ref @$sS3fIegydd_TJSpSSUpSrUSUPSR
   // CHECK:           %[[#D7:]] = function_ref @$s10pullback_g0A2_fTf1nc_n : $@convention(thin) (Float) -> X.TangentVector
   // COMBINE:         %[[#D8:]] = thin_to_thick_function %[[#D7]] : $@convention(thin) (Float) -> X.TangentVector to $@callee_guaranteed (Float) -> X.TangentVector
   // CHECK:           %[[#D9:]] = tuple (%[[#D6]] : $Float, %[[#D8]] : $@callee_guaranteed (Float) -> X.TangentVector)
@@ -236,8 +236,8 @@ bb0(%0 : $X):
   // function_ref pullback_f
   %2 = function_ref @pullback_f : $@convention(thin) (Float, Double) -> X.TangentVector
   %3 = thin_to_thick_function %2 : $@convention(thin) (Float, Double) -> X.TangentVector to $@callee_guaranteed (Float, Double) -> X.TangentVector
-  // function_ref $sS3fIegydd_TJSpSSUpSrUSUP
-  %4 = function_ref @$sS3fIegydd_TJSpSSUpSrUSUP : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
+  // function_ref $sS3fIegydd_TJSpSSUpSrUSUPSR
+  %4 = function_ref @$sS3fIegydd_TJSpSSUpSrUSUPSR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
   %5 = partial_apply [callee_guaranteed] %4(%3) : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
   // function_ref pullback_g
   %6 = function_ref @pullback_g : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> X.TangentVector) -> X.TangentVector

@@ -3210,6 +3210,8 @@ ManglingError Remangler::mangleAutoDiffSubsetParametersThunk(Node *node,
   Buffer << 'r';
   RETURN_IF_ERROR(mangle(*childIt++, depth + 1)); // to parameter indices
   Buffer << 'P';
+  RETURN_IF_ERROR(mangle(*childIt++, depth + 1)); // to result indices
+  Buffer << 'R';
   return ManglingError::Success;
 }
 

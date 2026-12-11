@@ -1,5 +1,5 @@
 // {"kind":"emit-sil","signature":"swift::autodiff::getOrCreateSubsetParametersThunkForLinearMap(swift::SILOptFunctionBuilder&, swift::SILFunction*, swift::CanTypeWrapper<swift::SILFunctionType>, swift::CanTypeWrapper<swift::SILFunctionType>, swift::CanTypeWrapper<swift::SILFunctionType>, swift::AutoDiffDerivativeFunctionKind, swift::AutoDiffConfig const&, swift::AutoDiffConfig const&, swift::autodiff::ADContext&)","signatureAssert":"Assertion failed: (Index < Length && \"Invalid index!\"), function operator[]","signatureNext":"getOrCreateSubsetParametersThunkForDerivativeFunction"}
-// RUN: not --crash %target-swift-frontend -emit-sil %s
+// RUN: not %target-swift-frontend -emit-sil %s
 // REQUIRES: OS=macosx
 // REQUIRES: differentiable_programming
 import _Differentiation
@@ -13,7 +13,7 @@ struct d<b> {
 extension d: Differentiable {
 }
 @differentiable()
-func f<l>(_: d<a<l>>) -> (l, Double) {
+func f<l>(_ x: d<a<l>>) -> (l, Double) {
 }
 func g(_ h: d<a<Float>>) -> Float {
   f(h).0
