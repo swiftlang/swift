@@ -1223,10 +1223,7 @@ private:
 
     // Emit debug information for the argument.
     SILDebugVariable DebugVar(PD->isLet(), ArgNo);
-    if (argrv.getType().isAddress())
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
-    else
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
+    SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
   }
 };
 } // end anonymous namespace
@@ -1589,8 +1586,6 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   SILDebugVariable DbgVar(VD->isLet(), ArgNo);
   if (auto *AllocStack = dyn_cast<AllocStackInst>(arg)) {
     AllocStack->setArgNo(ArgNo);
-  } else if (box || ty.isAddress()) {
-    SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   } else {
     SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   }
