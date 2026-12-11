@@ -35,7 +35,9 @@ import ArrayTests
 import AssumeIsolated
 import AsyncStreamYield
 import AsyncTree
+#if canImport(_Differentiation)
 import AutoDiffBuildingSimulator
+#endif
 import BinaryFloatingPointConversionFromBinaryInteger
 import BinaryFloatingPointProperties
 import BitCount
@@ -266,7 +268,9 @@ register(ArrayTests.benchmarks)
 register(AssumeIsolated.benchmarks)
 register(AsyncStreamYield.benchmarks)
 register(AsyncTree.benchmarks)
+#if canImport(_Differentiation)
 register(AutoDiffBuildingSimulator.benchmarks)
+#endif
 register(BinaryFloatingPointConversionFromBinaryInteger.benchmarks)
 register(BinaryFloatingPointProperties.benchmarks)
 register(BitCount.benchmarks)
