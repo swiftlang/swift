@@ -694,6 +694,10 @@ extension Float16 {
 
 @available(SwiftStdlib 5.3, *)
 extension Float16 {
+  /// Returns the additive inverse of the specified value.
+  ///
+  /// - Parameter x: The value to negate.
+  /// - Returns: The additive inverse of `x`.
   @_transparent
   public static prefix func -(x: Float16) -> Float16 {
     return Float16(Builtin.fneg_FPIEEE16(x._value))
@@ -710,6 +714,9 @@ extension Float16: Sendable { }
 // Construction from other concrete types.
 @available(SwiftStdlib 5.3, *)
 extension Float16 {
+  /// Creates a new instance from the given integer.
+  ///
+  /// - Parameter v: The integer value to convert to this type.
   @_transparent
   public init(_ v: Int) {
 #if _pointerBitWidth(_64)
@@ -1050,6 +1057,10 @@ extension Float16: Strideable {
     return other - self
   }
 
+  /// Returns a value that is offset the specified distance from this value.
+  ///
+  /// - Parameter amount: The distance to advance this value.
+  /// - Returns: A value that is offset from this value by `amount`.
   @_transparent
   public func advanced(by amount: Float16) -> Float16 {
     return self + amount

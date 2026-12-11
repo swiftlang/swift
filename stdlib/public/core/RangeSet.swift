@@ -151,6 +151,11 @@ public struct RangeSet<Bound: Comparable> {
 
 @available(SwiftStdlib 6.0, *)
 extension RangeSet: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   public static func == (left: Self, right: Self) -> Bool {
     left._ranges == right._ranges
   }

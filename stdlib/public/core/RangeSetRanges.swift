@@ -394,6 +394,10 @@ extension RangeSet.Ranges: Collection {
     self.endIndex
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter i: The position of the element to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   public subscript(i: Index) -> Element {
     _storage[i]
   }
@@ -404,6 +408,11 @@ extension RangeSet.Ranges: RandomAccessCollection {}
 
 @available(SwiftStdlib 6.0, *)
 extension RangeSet.Ranges: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - left: A value to compare.
+  ///   - right: Another value to compare.
   public static func == (left: Self, right: Self) -> Bool {
     left._storage == right._storage
   }
