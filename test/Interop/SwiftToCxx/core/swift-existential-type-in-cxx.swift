@@ -23,7 +23,7 @@
 
 // --- Check the out-of-line method definitions in the scaffolding ---
 
-// CHECK: #if defined(SWIFT_CXX_EXISTENTIAL_INTEROP) && __cplusplus >= 201703L
+// CHECK: #if __cplusplus >= 201703L
 // CHECK-LABEL: // Out-of-line SwiftExistentialType methods.
 
 // CHECK: SwiftExistentialType<Tags...>::_getVWT() const noexcept {
@@ -97,17 +97,6 @@
 // CHECK:   auto *self = static_cast<const Derived *>(this);
 // CHECK:   result._type = self->_type;
 // CHECK:   self->_getVWT()->initializeBufferWithCopyOfBuffer(
-// CHECK: }
-
-// --- SwiftClassExistentialType conversion operator to Any ---
-
-// CHECK: SwiftClassExistentialType<Tags...>::operator SwiftExistentialType<>() const noexcept {
-// CHECK:   SwiftExistentialType<> result(
-// CHECK:       typename SwiftExistentialType<>::uninit_t{});
-// CHECK:   if (!_value)
-// CHECK:     _swift_stdlib_reportFatalError(
-// CHECK:   result._type = swift_getObjectType(
-// CHECK:   _retainClassValue(_value);
 // CHECK: }
 
 // CHECK: } // namespace _impl
