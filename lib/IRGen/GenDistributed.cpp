@@ -324,18 +324,10 @@ private:
     return AccessorType->maybeGetIsolatedParameter().has_value();
   }
 
-  /// Emit the accessor's hop to the isolation it passes to a
-  /// `nonisolated(nonsending)` target. When \p isolatedActor is a null value
-  /// at runtime, or there is no isolated parameter at all (\p isolatedActor
-  /// is nullptr), this hops to the generic executor, otherwise it hops to
-  /// that actor's executor.
-  void emitIsolationHop(llvm::Value *isolatedActor,
-                        llvm::Value *isolatedActorWTable);
-
-  /// Dynamically call `Actor.unownedExecutor` through the given witness
-  /// table, returning the resulting `Builtin.Executor`.
-  std::pair<llvm::Value *, llvm::Value *>
-  emitLoadOfUnownedExecutor(llvm::Value *actor, llvm::Value *actorWTable);
+  /// Emit a hop to the generic executor. A `nonisolated(nonsending)` target
+  /// passed no isolation expects to be running on the generic executor, and
+  /// returns there after each suspension.
+  void emitHopToGenericExecutor();
 
   /// Load witness table addresses (if any) from the given buffer
   /// into the given argument explosion.
@@ -374,7 +366,8 @@ private:
 /// `swift_distributed_execute_target_with_isolation`. In that case the
 /// accessor has a leading isolated `(any Actor)?` parameter carrying the
 /// isolation of the caller of `executeDistributedTarget`, which the accessor
-/// passes on to the thunk.
+/// passes on to the thunk. The runtime calls the accessor on the executor of
+/// that isolation, so the accessor does not switch executors itself.
 static CanSILFunctionType getAccessorType(IRGenModule &IGM,
                                           bool hasIsolatedActorParameter) {
   auto &Context = IGM.Context;
@@ -864,113 +857,15 @@ static llvm::Value *emitActorMetadataRef(IRGenFunction &IGF,
   return emitHeapMetadataRefForUnknownHeapObject(IGF, actor);
 }
 
-std::pair<llvm::Value *, llvm::Value *>
-DistributedAccessor::emitLoadOfUnownedExecutor(llvm::Value *actor,
-                                               llvm::Value *actorWTable) {
-  auto &ctx = IGM.Context;
-  auto *actorProtocol = ctx.getProtocol(KnownProtocolKind::Actor);
-
-  VarDecl *unownedExecutorVar = nullptr;
-  for (auto *member : actorProtocol->getAllMembers()) {
-    if (auto *var = dyn_cast<VarDecl>(member)) {
-      if (var->getName() == ctx.Id_unownedExecutor) {
-        unownedExecutorVar = var;
-        break;
-      }
-    }
-  }
-  assert(unownedExecutorVar && "Can't find unownedExecutor of Actor");
-
-  SILDeclRef getterRef(unownedExecutorVar->getAccessor(AccessorKind::Get));
-  auto fnType = IGM.getSILTypes().getConstantFunctionType(
-      IGM.getMaximalTypeExpansionContext(), getterRef);
-
-  FunctionPointer witness;
-  if (IGM.isResilient(actorProtocol, ResilienceExpansion::Maximal)) {
-    auto *fnPtr = IGM.getAddrOfDispatchThunk(getterRef, NotForDefinition);
-    auto signature = IGM.getSignature(fnType);
-    witness = FunctionPointer::forDirect(fnType, fnPtr,
-                                         /*secondaryValue=*/nullptr, signature,
-                                         true);
-  } else {
-    witness = emitWitnessMethodValue(IGF, actorWTable, getterRef);
-  }
-
-  WitnessMetadata witnessMetadata;
-  witnessMetadata.SelfMetadata = emitActorMetadataRef(IGF, actor);
-  witnessMetadata.SelfWitnessTable = actorWTable;
-
-  CalleeInfo info(fnType, fnType, SubstitutionMap());
-  Callee callee(std::move(info), witness, actor);
-
-  auto emission =
-      getCallEmission(IGF, callee.getSwiftContext(), std::move(callee));
-
-  emission->begin();
-  Explosion noArgs;
-  emission->setArgs(noArgs, /*isOutlined=*/false, &witnessMetadata);
-
-  Explosion result;
-  emission->emitToExplosion(result, /*isOutlined=*/false);
-  emission->end();
-
-  llvm::Value *identity = result.claimNext();
-  llvm::Value *impl = result.claimNext();
-  return {identity, impl};
-}
-
-void DistributedAccessor::emitIsolationHop(llvm::Value *isolatedActor,
-                                           llvm::Value *isolatedActorWTable) {
+void DistributedAccessor::emitHopToGenericExecutor() {
   // A nil identity represents the generic executor, matching how a plain
   // `nonisolated` function's unconditional hop is lowered.
-  auto *genericExecutorIdentity =
-      llvm::ConstantInt::get(IGM.ExecutorFirstTy, 0);
-  auto *genericExecutorImpl = llvm::ConstantInt::get(IGM.ExecutorSecondTy, 0);
-
-  // Legacy-shaped accessor: there is no isolation to hop to, the target is
-  // entered as if called from a `nonisolated` context.
-  if (!isolatedActor) {
-    llvm::Value *resumeFn =
-        IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_async_resume, {});
-    Explosion executor;
-    executor.add(genericExecutorIdentity);
-    executor.add(genericExecutorImpl);
-    IGF.emitSuspensionPoint(executor, resumeFn);
-    return;
-  }
-
-  auto *hasActorBB = IGF.createBasicBlock("distributed-accessor-has-isolation");
-  auto *noActorBB = IGF.createBasicBlock("distributed-accessor-no-isolation");
-  auto *contBB = IGF.createBasicBlock("distributed-accessor-executor");
-
-  llvm::Value *isNoActor = IGF.Builder.CreateIsNull(isolatedActor);
-  IGF.Builder.CreateCondBr(isNoActor, noActorBB, hasActorBB);
-
-  IGF.Builder.emitBlock(hasActorBB);
-  llvm::Value *actorExecutorIdentity, *actorExecutorImpl;
-  std::tie(actorExecutorIdentity, actorExecutorImpl) =
-      emitLoadOfUnownedExecutor(isolatedActor, isolatedActorWTable);
-  IGF.Builder.CreateBr(contBB);
-  auto *hasActorBBEnd = IGF.Builder.GetInsertBlock();
-
-  IGF.Builder.emitBlock(noActorBB);
-  IGF.Builder.CreateBr(contBB);
-
-  IGF.Builder.emitBlock(contBB);
-  auto *identityPHI = IGF.Builder.CreatePHI(IGM.ExecutorFirstTy, 2);
-  identityPHI->addIncoming(actorExecutorIdentity, hasActorBBEnd);
-  identityPHI->addIncoming(genericExecutorIdentity, noActorBB);
-
-  auto *implPHI = IGF.Builder.CreatePHI(IGM.ExecutorSecondTy, 2);
-  implPHI->addIncoming(actorExecutorImpl, hasActorBBEnd);
-  implPHI->addIncoming(genericExecutorImpl, noActorBB);
+  Explosion executor;
+  executor.add(llvm::ConstantInt::get(IGM.ExecutorFirstTy, 0));
+  executor.add(llvm::ConstantInt::get(IGM.ExecutorSecondTy, 0));
 
   llvm::Value *resumeFn =
       IGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_async_resume, {});
-
-  Explosion executor;
-  executor.add(identityPHI);
-  executor.add(implPHI);
   IGF.emitSuspensionPoint(executor, resumeFn);
 }
 
@@ -1085,7 +980,7 @@ void DistributedAccessor::emit() {
   auto *numWitnessTables = params.claimNext();
   // Reference to a `self` of the actor to be called.
   auto *actorSelf = params.claimNext();
-  // The same actor as above, erased to `(any Actor)?`; or nil when the actor is remote.
+  // The isolation of the caller of `executeDistributedTarget`, as `(any Actor)?`.
   llvm::Value *isolatedActor = nullptr;
   llvm::Value *isolatedActorWTable = nullptr;
   if (hasIsolatedActorParameter()) {
@@ -1179,10 +1074,21 @@ void DistributedAccessor::emit() {
                             expandedSignature.numWitnessTablePtrs, arguments);
   }
 
-  // A `nonisolated(nonsending)` target must be entered on the expected isolation (it does not hop by itself).
-  // We make the hop after decoding was done.
-  if (Target.hasIsolatedActorParameter())
-    emitIsolationHop(isolatedActor, isolatedActorWTable);
+  // A `nonisolated(nonsending)` target runs on the isolation it is passed, it
+  // does not switch executors by itself.
+  //
+  // An accessor with the isolated parameter needs no hop: the runtime calls it
+  // on the executor of `isolatedActor`, which is the isolation of the
+  // `nonisolated(nonsending)` caller of `executeDistributedTarget`. Decoding
+  // the arguments does not suspend, so the accessor is still there.
+  //
+  // A legacy-shaped accessor can't pass on the caller's isolation, so the
+  // target gets none. Hop to the generic executor that matches it, otherwise
+  // the target would run on the caller's executor only until its first
+  // suspension. With an old runtime's `@concurrent` `executeDistributedTarget`
+  // the accessor is already on the generic executor and this hop is free.
+  if (Target.hasIsolatedActorParameter() && !hasIsolatedActorParameter())
+    emitHopToGenericExecutor();
 
   // Step two, let's form and emit a call to the distributed method
   // using computed argument explosion.

@@ -1163,10 +1163,10 @@ func _executeDistributedTargetWithIsolation<D: DistributedTargetInvocationDecode
   // NOT `isolated`: this runtime entry is plumbing, it must not become
   // actor-isolated to `isolatedActor` (that would make the caller emit an
   // executor hop / continuation dance the C++ runtime never performs, which
-  // desyncs the async continuation and crashes on resume). The genuine hop
-  // happens in the accessor, whose own `isolated (any Actor)?` parameter this
-  // value is forwarded into. Here it is just a value: the isolation of the
-  // caller of `executeDistributedTarget`.
+  // desyncs the async continuation and crashes on resume). Here it is just a
+  // value: the isolation of the caller of `executeDistributedTarget`, which
+  // the accessor passes on to a `nonisolated(nonsending)` thunk. The caller
+  // must be running on its executor, since the accessor does not hop to it.
   isolatedActor: (any Actor)?,
   _ targetName: UnsafePointer<UInt8>, _ targetNameLength: UInt,
   argumentDecoder: inout D,
