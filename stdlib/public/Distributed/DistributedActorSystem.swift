@@ -858,41 +858,28 @@ extension DistributedActorSystem {
       let returnType = try invocationDecoder.decodeReturnType() ?? returnTypeFromTypeInfo
       // let errorType = try invocationDecoder.decodeErrorType() // TODO(distributed): decide how to use when typed throws are done
 
-      // If the target actor is a local instance, tell the runtime to enter
-      // the distributed accessor with the target actor as its isolation.
-      // An accessor whose thunk is `nonisolated(nonsending)` switches onto
-      // the target actor's executor itself, directly from the executor this
-      // function is running on (the caller's, since it is nonsending), and
-      // the thunk and target then run without any further switch.
-      // After the accessor returns we switch back to the caller's isolation.
+      // Enter the distributed accessor with the caller's isolation, which is
+      // the isolation this function runs on, since it is
+      // `nonisolated(nonsending)`. An accessor whose thunk is
+      // `nonisolated(nonsending)` passes it on, like any other call to a
+      // `nonisolated(nonsending)` function:
+      // - a `nonisolated(nonsending)` distributed func runs on the caller's
+      //   isolation, without any executor switch, and
+      // - an actor-isolated distributed func is called from the local branch
+      //   of its thunk, which switches onto the target actor like any other
+      //   call to an actor-isolated function.
       //
-      // The distributed accessor is `isolated` to this actor, so it needs
-      // an `any Actor` here. `Act` is statically known at this call site,
-      // so this works even for generic distributed actor types - no
-      // witness-table lookup is required in IRGen for this. `asLocalActor`
-      // itself is actor-isolated (it can only be read from a context
-      // already isolated to the actor), so its underlying builtin is used
-      // directly here instead.
-      //
-      // Critical safety property: we must never pass a real actor here for
-      // a remote actor reference - the accessor would then attempt to hop
-      // onto a remote reference. `__isLocalActor` gates that.
+      // This is never a remote distributed actor reference: a context can
+      // only be isolated to a distributed actor that is local.
       //
       // The `_executeDistributedTargetWithIsolation` runtime entry point is
       // only available on SwiftStdlib 6.5 and later. This check only exists
       // for the compiler: this function ships in the same library as that
       // entry point, so the legacy branch is not taken at runtime.
       if #available(SwiftStdlib 6.5, *) {
-        let isolatedActor: (any Actor)? =
-          if __isLocalActor(actor) {
-            Builtin.distributedActorAsAnyActor(actor)
-          } else {
-            nil
-          }
-
         try unsafe await _executeDistributedTargetWithIsolation(
           on: actor,
-          isolatedActor: isolatedActor,
+          isolatedActor: #isolation,
           /*targetNameData:*/targetName,
           /*targetNameLength:*/UInt(targetName.utf8.count),
           argumentDecoder: &invocationDecoder,
@@ -1178,8 +1165,8 @@ func _executeDistributedTargetWithIsolation<D: DistributedTargetInvocationDecode
   // executor hop / continuation dance the C++ runtime never performs, which
   // desyncs the async continuation and crashes on resume). The genuine hop
   // happens in the accessor, whose own `isolated (any Actor)?` parameter this
-  // value is forwarded into. Here it is just a value: the erased target actor
-  // when local, nil when remote.
+  // value is forwarded into. Here it is just a value: the isolation of the
+  // caller of `executeDistributedTarget`.
   isolatedActor: (any Actor)?,
   _ targetName: UnsafePointer<UInt8>, _ targetNameLength: UInt,
   argumentDecoder: inout D,

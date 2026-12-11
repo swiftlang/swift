@@ -1,8 +1,18 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-build-swift -module-name main -target %target-swift-5.7-abi-triple -enable-experimental-feature NonisolatedDistributedFunctions -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a.out
-// RUN: %target-codesign %t/a.out
-// RUN: %target-run %t/a.out | %FileCheck %s --enable-var-scope
+// RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-6.0-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
+// RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeNonsendingActorSystems.swiftmodule -module-name FakeNonsendingActorSystems -target %target-swift-6.0-abi-triple -I %t %S/../Inputs/FakeNonsendingActorSystems.swift
+
+// Deploying to an older runtime emits the legacy accessor, which can't pass
+// on the caller's isolation. Only Apple platforms have older runtimes.
+// RUN: %if VENDOR=apple %{ %target-build-swift -module-name main -target %target-swift-6.0-abi-triple -enable-experimental-feature NonisolatedDistributedFunctions -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a.out %}
+// RUN: %if VENDOR=apple %{ %target-codesign %t/a.out %}
+// RUN: %if VENDOR=apple %{ %target-run %t/a.out | %FileCheck %s --check-prefixes=CHECK,LEGACY --enable-var-scope %}
+
+// Deploying to a runtime with swift_distributed_execute_target_with_isolation
+// passes the caller's isolation through executeDistributedTarget.
+// RUN: %target-build-swift -module-name main -target %target-future-triple -enable-experimental-feature NonisolatedDistributedFunctions -D CALLER_ISOLATED_ACCESSOR -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift %S/../Inputs/FakeNonsendingActorSystems.swift -o %t/a-isolated.out
+// RUN: %target-codesign %t/a-isolated.out
+// RUN: %target-run %t/a-isolated.out | %FileCheck %s --check-prefixes=CHECK,ISOLATED --enable-var-scope
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -16,8 +26,10 @@
 // FIXME(distributed): Distributed actors currently have some issues on windows, isRemote always returns false. rdar://82593574
 // UNSUPPORTED: OS=windows-msvc
 
+import Dispatch
 import Distributed
 import FakeDistributedActorSystems
+import FakeNonsendingActorSystems
 
 typealias DefaultDistributedActorSystem = FakeRoundtripActorSystem
 
@@ -33,6 +45,32 @@ distributed actor Service {
 
   @concurrent distributed func concurrentEcho(name: String) async -> String {
     "Concurrent echo: \(name) (impl on: \(self.id))"
+  }
+}
+
+// This system's `remoteCall` calls `executeDistributedTarget` on the isolation
+// of its own caller, so a `nonisolated(nonsending)` target should run there too.
+distributed actor ServiceOnNonsendingSystem {
+  typealias ActorSystem = FakeNonsendingRoundtripActorSystem
+
+  // `#isolation` is the isolation value the function was called with, which
+  // alone doesn't prove it is running on that executor, so check both.
+  //
+  // Read `#isolation` outside of `precondition`'s autoclosure: inside it,
+  // `#isolation` does not evaluate to this function's isolation.
+  nonisolated(nonsending) distributed func whereAmI() async -> String {
+    let isolation = #isolation
+#if CALLER_ISOLATED_ACCESSOR
+    precondition(isolation === MainActor.shared,
+                 "executeDistributedTarget did not pass on the caller's isolation")
+    MainActor.preconditionIsolated("not running on the caller's executor")
+    return "on the caller's isolation"
+#else
+    // The legacy accessor enters the target on the generic executor.
+    precondition(isolation == nil, "expected no isolation")
+    dispatchPrecondition(condition: .notOnQueue(.main))
+    return "on the generic executor"
+#endif
   }
 }
 
@@ -64,6 +102,14 @@ func test() async throws {
   // CHECK: << onReturn: Concurrent echo: Caplin (impl on: ActorAddress(address: "<unique-id>"))
   print("got: \(concurrentReply)")
   // CHECK: got: Concurrent echo: Caplin (impl on: ActorAddress(address: "<unique-id>"))
+
+  // A remote call, delivered through executeDistributedTarget.
+  let nonsendingSystem = FakeNonsendingRoundtripActorSystem()
+  let nsLocal = ServiceOnNonsendingSystem(actorSystem: nonsendingSystem)
+  let nsRef = try ServiceOnNonsendingSystem.resolve(id: nsLocal.id, using: nonsendingSystem)
+  print("received: \(try await nsRef.whereAmI())")
+  // LEGACY: received: on the generic executor
+  // ISOLATED: received: on the caller's isolation
 }
 
 @main struct Main {

@@ -185,7 +185,9 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
       fatalError("Attempted to call mock 'roundtrip' on: \(actor.id) without active actor")
     }
 
-    func doIt<A: DistributedActor>(active: A) async throws -> Res {
+    // Must not hop off the caller's isolation before 'executeDistributedTarget',
+    // which passes that isolation on to 'nonisolated(nonsending)' targets.
+    nonisolated(nonsending) func doIt<A: DistributedActor>(active: A) async throws -> Res {
       let resultHandler = FakeRoundtripResultHandler { value in
         self.remoteCallResult = value
         self.remoteCallError = nil
@@ -238,7 +240,9 @@ public final class FakeNonsendingRoundtripActorSystem: DistributedActorSystem, @
       fatalError("Attempted to call mock 'roundtrip' on: \(actor.id) without active actor")
     }
 
-    func doIt<A: DistributedActor>(active: A) async throws {
+    // Must not hop off the caller's isolation before 'executeDistributedTarget',
+    // which passes that isolation on to 'nonisolated(nonsending)' targets.
+    nonisolated(nonsending) func doIt<A: DistributedActor>(active: A) async throws {
       let resultHandler = FakeRoundtripResultHandler { value in
         self.remoteCallResult = value
         self.remoteCallError = nil
