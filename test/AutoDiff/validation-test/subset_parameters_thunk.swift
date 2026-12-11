@@ -74,4 +74,86 @@ SubsetParameterThunkTests.test("InoutParametersIndirect") {
   expectEqual((0, 1), gradient(at: x, y, of: { x, y in inoutIndirectCaller(x, y, z) }))
 }
 
+SubsetParameterThunkTests.test("ThunkResults") {
+  @differentiable(reverse)
+  func pair(_ x: Float) -> (Float, Double) {
+    (2 * x, 3 * Double(x))
+  }
+
+  @differentiable(reverse)
+  func pairT<T: Differentiable>(_ x: T) -> (T, T) {
+    (x, x)
+  }
+
+  func first(_ x: Float) -> Float { pair(x).0 }
+  func second(_ x: Float) -> Double { pair(x).1 }
+
+  expectEqual(2.0, gradient(at: Float(4), of: first))
+  expectEqual(3.0, gradient(at: Float(4), of: second))
+}
+
+SubsetParameterThunkTests.test("ThunkParameters") {
+  @differentiable(reverse, wrt: x)
+  func plain<T: Differentiable>(
+    _ x: T, _ fixed: T, _ f: @differentiable(reverse) (T, T) -> T
+  ) -> T {
+    f(x, fixed)
+  }
+
+  @differentiable(reverse, wrt: x)
+  func alsoEquatable<T: Differentiable & Equatable>(
+    _ x: T, _ fixed: T, _ f: @differentiable(reverse) (T, T) -> T
+  ) -> T {
+    f(x, fixed)
+  }
+
+  @differentiable(reverse)
+  func multiply(_ x: Float, _ y: Float) -> Float { x * y }
+
+  expectEqual(2.0, gradient(at: Float(3)) { x in plain(x, 2, multiply) })
+  expectEqual(2.0, gradient(at: Float(3)) { x in alsoEquatable(x, 2, multiply) })
+}
+
+SubsetParameterThunkTests.test("ThunkBoth") {
+  @differentiable(reverse)
+  func pairT<T: Differentiable, U: Differentiable>(_ x: T, _ y: U) -> (U, T) {
+    (y, x)
+  }
+
+  @differentiable(reverse)
+  func firstT<T: Differentiable>(_ x: T) -> T {
+    return pairT(42, x).0
+  }
+
+  @differentiable(reverse)
+  func secondT<T: Differentiable>(_ x: T) -> Double {
+    return pairT(42, x).1
+  }
+
+  expectEqual(1.0, gradient(at: Float(4), of: firstT))
+  expectEqual(0.0, gradient(at: Float(4), of: secondT))
+}
+
+SubsetParameterThunkTests.test("ThunkBothValue") {
+  @differentiable(reverse, wrt: x)
+  func plain<T: Differentiable, U: Differentiable>(
+    _ x: T, _ fixed: U, _ f: @differentiable(reverse) (T, U) -> (T, U)
+  ) -> U {
+    f(x, fixed).1
+  }
+
+  @differentiable(reverse, wrt: x)
+  func alsoEquatable<T: Differentiable & Equatable, U: Differentiable & Equatable>(
+    _ x: T, _ fixed: U, _ f: @differentiable(reverse) (U, T) -> (U, T)
+  ) -> U {
+    f(fixed, x).0
+  }
+
+  @differentiable(reverse)
+  func multiplyAdd(_ x: Float, _ y: Double) -> (Float, Double) { (x * Float(y), Double(x) + y) }
+
+  expectEqual(1.0, gradient(at: Float(3)) { x in plain(x, 2.0, multiplyAdd) })
+  expectEqual(2.0, gradient(at: Double(3)) { x in alsoEquatable(x, 2.0, multiplyAdd) })
+}
+
 runAllTests()

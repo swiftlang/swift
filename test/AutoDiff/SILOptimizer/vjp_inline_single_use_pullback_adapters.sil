@@ -140,10 +140,10 @@ bb3(%18 : $Float, %19 : $_AD__$s12vjp_inlining5clampyS2fF_bb3__Pred__src_0_wrt_0
   %26 = function_ref @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFSf_TG5 : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> @out Float // user: %27
   %27 = thin_to_thick_function %26 to $@callee_guaranteed (@in_guaranteed Float, @in_guaranteed Float) -> @out Float // user: %32; ownership: none
   // function_ref autodiff subset parameters thunk for forward-mode derivative from minimum<A>(_:_:)
-  %28 = function_ref @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSfSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %29
+  %28 = function_ref @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSfSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %29
   %29 = thin_to_thick_function %28 to $@callee_guaranteed (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %32; ownership: none
   // function_ref autodiff subset parameters thunk for reverse-mode derivative from minimum<A>(_:_:)
-  %30 = function_ref @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSrSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %31
+  %30 = function_ref @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSrSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %31
   %31 = thin_to_thick_function %30 to $@callee_guaranteed (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float) // user: %32; ownership: none
   %32 = differentiable_function [parameters 0] [results 0] %27 with_derivative {%29, %31} // user: %33
   destroy_value %32                               // id: %33
@@ -153,7 +153,7 @@ bb3(%18 : $Float, %19 : $_AD__$s12vjp_inlining5clampyS2fF_bb3__Pred__src_0_wrt_0
   %36 = load [trivial] %24                        // user: %37
   %37 = apply %34(%2, %35, %36) : $@convention(thin) (Float, Float) -> (@out Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) // user: %39
   // function_ref autodiff subset parameters thunk for pullback from @escaping @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)
-  %38 = function_ref @$sS3fIegnrr_TJSpSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)) -> @out Float // user: %40
+  %38 = function_ref @$sS3fIegnrr_TJSpSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)) -> @out Float // user: %40
   %39 = convert_function %37 to $@callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float) // user: %40
   %40 = partial_apply [callee_guaranteed] %38(%39) : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)) -> @out Float // user: %42
   // function_ref thunk for @escaping @callee_guaranteed (@in_guaranteed Float) -> (@out Float)
@@ -174,11 +174,11 @@ sil hidden_external [ossa] @$s12vjp_inlining5clampyS2fFTJpSpSr : $@convention(th
 
 sil hidden_external [transparent] [reabstraction_thunk] [ossa] @$sS2fIegnr_S2fIegyd_TR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> @out Float) -> Float
 
-sil hidden_external [transparent] [thunk] [ossa] @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSfSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float)
+sil hidden_external [transparent] [thunk] [ossa] @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSfSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float)
 
-sil hidden_external [transparent] [thunk] [ossa] @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSrSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float)
+sil hidden_external [transparent] [thunk] [ossa] @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFS5fIegnr_Iegnnro_TJSrSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> (@out Float, @owned @callee_guaranteed (@in_guaranteed Float) -> @out Float)
 
-sil hidden_external [transparent] [thunk] [ossa] @$sS3fIegnrr_TJSpSSpSrSUP : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)) -> @out Float
+sil hidden_external [transparent] [thunk] [ossa] @$sS3fIegnrr_TJSpSSpSrSUPSR : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float)) -> @out Float
 
 sil hidden_external [transparent] [thunk] [ossa] @$s12vjp_inlining7minimumyxx_xtSLRz16_Differentiation14DifferentiableRzlFSf_TG5 : $@convention(thin) (@in_guaranteed Float, @in_guaranteed Float) -> @out Float
 

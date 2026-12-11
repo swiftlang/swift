@@ -610,7 +610,7 @@ getOrCreateSubsetParametersThunkForLinearMap(
   //   - Zeros (when parameter is not in desired indices).
   // - All actual arguments.
   case AutoDiffDerivativeFunctionKind::VJP: {
-    // Collect pullback arguments.
+    // Deal with indirect results first.
     unsigned pullbackResultIndex = 0;
     for (unsigned i : actualConfig.parameterIndices->getIndices()) {
       auto origParamInfo = origFnType->getParameters()[i];
@@ -637,17 +637,19 @@ getOrCreateSubsetParametersThunkForLinearMap(
       localAllocations.push_back(indirectResult);
       arguments.push_back(indirectResult);
     }
+
     // Forward all actual non-indirect-result arguments.
     auto thunkArgs = thunk->getArgumentsWithoutIndirectResults();
     // Slice out the function to be called
     thunkArgs = thunkArgs.slice(0, thunkArgs.size() - 1);
     unsigned thunkArg = 0;
-    for (unsigned idx : *actualConfig.resultIndices) {
+    for (auto [thunkedArg, idx] :
+         llvm::enumerate(*actualConfig.resultIndices)) {
       // Forward result argument in case we do not need to thunk it away
       if (desiredConfig.resultIndices->contains(idx))
         arguments.push_back(thunkArgs[thunkArg++]);
       else // otherwise, zero it out
-        buildZeroArgument(linearMapType->getParameters()[arguments.size()]);
+        buildZeroArgument(linearMapType->getParameters()[thunkedArg]);
     }
     break;
   }
@@ -809,9 +811,8 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
   assert(!origName.empty() && "Original function name could not be resolved");
   Mangle::DifferentiationMangler mangler(adContext.getASTContext());
   auto thunkName = mangler.mangleDerivativeFunctionSubsetParametersThunk(
-      origName, targetType->mapTypeOutOfEnvironment()->getCanonicalType(),
-      kind, actualConfig.parameterIndices, actualConfig.resultIndices,
-      desiredConfig.parameterIndices);
+      origName, targetType->mapTypeOutOfEnvironment()->getCanonicalType(), kind,
+      actualConfig, desiredConfig);
 
   auto loc = origFnOperand.getLoc();
   auto *thunk = fb.getOrCreateSharedFunction(
