@@ -1479,6 +1479,64 @@ bb0(%0 : $*Int, %1 : @owned $@noescape @once @callee_owned (Int) -> Int, %2 : $I
   return %9 : $()
 }
 
+sil @noncopyableCaptureFun : $@convention(thin) (@owned NoncopyableCapture) -> Int
+
+// A dead on-stack closure is deleted, and the capture that it owns is destroyed
+// where the closure was destroyed, so that the capture's deinit stays after the
+// call.
+//
+// CHECK-LABEL: sil [ossa] @test_dead_on_stack_closure_capture_destroy_order :
+// CHECK-NOT:     partial_apply
+// CHECK:         apply {{%.*}}() : $@convention(thin) () -> ()
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'test_dead_on_stack_closure_capture_destroy_order'
+sil [ossa] @test_dead_on_stack_closure_capture_destroy_order : $@convention(thin) (@owned NoncopyableCapture) -> () {
+bb0(%0 : @owned $NoncopyableCapture):
+  %1 = function_ref @noncopyableCaptureFun : $@convention(thin) (@owned NoncopyableCapture) -> Int
+  %2 = partial_apply [on_stack] [called_at_most_once] %1(%0) : $@convention(thin) (@owned NoncopyableCapture) -> Int
+  %3 = function_ref @unknown : $@convention(thin) () -> ()
+  %4 = apply %3() : $@convention(thin) () -> ()
+  destroy_value %2 : $@noescape @callable(once) @callee_owned () -> Int
+  %6 = tuple ()
+  return %6 : $()
+}
+
+// A dead on-stack thunk whose only destroy is in a dead end destroys the
+// closure that it captures in the dead end, too. A regular destroy of the
+// exactly-once closure would trap.
+//
+// CHECK-LABEL: sil [ossa] @test_dead_on_stack_thunk_dead_end_destroy :
+// CHECK-NOT:     partial_apply
+// CHECK:         destroy_value [dead_end] %0
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_dead_on_stack_thunk_dead_end_destroy'
+sil [ossa] @test_dead_on_stack_thunk_dead_end_destroy : $@convention(thin) (@owned @noescape @once @callee_owned (Int) -> Int) -> () {
+bb0(%0 : @owned $@noescape @once @callee_owned (Int) -> Int):
+  %1 = function_ref @exactlyOnceThunk : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> Int) -> @out Int
+  %2 = partial_apply [on_stack] [called_once] %1(%0) : $@convention(thin) (Int, @owned @noescape @once @callee_owned (Int) -> Int) -> @out Int
+  destroy_value [dead_end] %2 : $@noescape @once @callee_owned (Int) -> @out Int
+  unreachable
+}
+
+// A dead on-stack closure that isn't destroyed only reaches dead ends, so the
+// capture that it owns gets a dead-end destroy, which doesn't run its deinit
+// before the call.
+//
+// CHECK-LABEL: sil [ossa] @test_dead_on_stack_closure_without_destroy :
+// CHECK-NOT:     partial_apply
+// CHECK:         destroy_value [dead_end] %0
+// CHECK:         apply {{%.*}}() : $@convention(thin) () -> Never
+// CHECK-NEXT:    unreachable
+// CHECK:       } // end sil function 'test_dead_on_stack_closure_without_destroy'
+sil [ossa] @test_dead_on_stack_closure_without_destroy : $@convention(thin) (@owned NoncopyableCapture) -> () {
+bb0(%0 : @owned $NoncopyableCapture):
+  %1 = function_ref @noncopyableCaptureFun : $@convention(thin) (@owned NoncopyableCapture) -> Int
+  %2 = partial_apply [on_stack] [called_at_most_once] %1(%0) : $@convention(thin) (@owned NoncopyableCapture) -> Int
+  %3 = function_ref @noreturn_func : $@convention(thin) () -> Never
+  %4 = apply %3() : $@convention(thin) () -> Never
+  unreachable
+}
+
 // CHECK-LABEL: sil [ossa] @test_dead_closure_with_mark_dependence :
 // CHECK-NOT:     partial_apply
 // CHECK-LABEL: } // end sil function 'test_dead_closure_with_mark_dependence'

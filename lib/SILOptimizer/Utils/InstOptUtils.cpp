@@ -1224,11 +1224,30 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
 
     // A noncopyable on-stack closure can also own (consume) its
     // captures, and is responsible for releasing them via its destructor.
-    // Release such captures here to make up for that.
+    // Release such captures to make up for that. In OSSA, release them where
+    // the closure is destroyed, so that their deinits stay in place. If the
+    // closure isn't destroyed, each path from it ends in a dead end, so a
+    // dead-end release at the closure is enough. Without ownership, release
+    // them at the closure.
     if (pa->isNoncopyable()) {
-      SILBuilderWithScope builder(pa);
-      emitDestroysOfCapturesOwnedByClosure(pa, builder, pa->getLoc(),
-                                           callbacks);
+      bool isDestroyed = false;
+      if (pa->getFunction()->hasOwnership()) {
+        for (auto *inst : deleteInsts) {
+          auto *dvi = dyn_cast<DestroyValueInst>(inst);
+          if (!dvi)
+            continue;
+          isDestroyed = true;
+          SILBuilderWithScope builder(dvi);
+          emitDestroysOfCapturesOwnedByClosure(pa, builder, dvi->getLoc(),
+                                               callbacks, dvi->isDeadEnd());
+        }
+      }
+      if (!isDestroyed) {
+        SILBuilderWithScope builder(pa);
+        emitDestroysOfCapturesOwnedByClosure(
+            pa, builder, pa->getLoc(), callbacks,
+            IsDeadEnd_t(pa->getFunction()->hasOwnership()));
+      }
     }
 
     for (auto *inst : reverse(deleteInsts)) {
