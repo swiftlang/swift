@@ -82,6 +82,8 @@ class ModuleFile;
 
 namespace swift {
 
+class ClangDiagnosticConsumer;
+
 class ASTContext;
 class ClassDecl;
 class ConstructorDecl;
@@ -590,6 +592,13 @@ private:
   /// Clang compiler instance, which is used to actually load Clang
   /// modules.
   std::unique_ptr<clang::CompilerInstance> Instance;
+
+  /// The Swift diagnostic consumer installed on \c Instance. Clang may wrap
+  /// the consumer in a \c ChainedDiagnosticConsumer (e.g. when
+  /// -serialize-diagnostics is given), so the diagnostics engine's client
+  /// must not be assumed to be a \c ClangDiagnosticConsumer. Owned by the
+  /// diagnostics engine of \c Instance.
+  ClangDiagnosticConsumer *DiagClient = nullptr;
 
   /// Clang compiler action, which is used to actually run the
   /// parser.

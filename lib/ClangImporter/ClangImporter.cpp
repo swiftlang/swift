@@ -1742,6 +1742,7 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
   auto actualDiagClient = std::make_unique<ClangDiagnosticConsumer>(
       importer->Impl, instance.getDiagnosticOpts(),
       importerOpts.DumpClangDiagnostics);
+  importer->Impl.DiagClient = actualDiagClient.get();
   instance.createVirtualFileSystem(std::move(vfs), actualDiagClient.get());
   instance.createFileManager();
   instance.createDiagnostics(actualDiagClient.release());
@@ -2413,7 +2414,15 @@ ClangImporter::cloneCompilerInstanceForPrecompiling() {
   clonedInstance->setVirtualFileSystem(
       Impl.Instance->getVirtualFileSystemPtr());
   clonedInstance->setFileManager(Impl.Instance->getFileManagerPtr());
-  clonedInstance->createDiagnostics(&Impl.Instance->getDiagnosticClient(),
+
+  // When createDiagnostics was called on the original instance, it may
+  // have chained our diagnostic consumer with one of its own (e.g. for
+  // -serialize-diagnostics). It will do so again when we call createDiagnostics
+  // on the clone, so we pass only our DiagClient here (and not the
+  // instance's current diagnostic consumer) to ensure the clone only
+  // has one copy of any "additional" diagnostics consumers.
+  ASSERT(Impl.DiagClient && "Clang diagnostic consumer not set up");
+  clonedInstance->createDiagnostics(Impl.DiagClient,
                                     /*ShouldOwnClient=*/false);
   clonedInstance->createSourceManager();
   clonedInstance->setTarget(&Impl.Instance->getTarget());
@@ -2755,8 +2764,8 @@ ModuleDecl *ClangImporter::Implementation::loadModuleClang(
   }
 
   auto &diagEngine = Instance->getDiagnostics();
-  auto &rawDiagClient = *diagEngine.getClient();
-  auto &diagClient = static_cast<ClangDiagnosticConsumer &>(rawDiagClient);
+  ASSERT(DiagClient && "Clang diagnostic consumer not set up");
+  auto &diagClient = *DiagClient;
 
   auto loadModule = [&](clang::ModuleIdPath path,
                         clang::Module::NameVisibilityKind visibility)
